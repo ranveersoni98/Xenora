@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 623 |
+| Services with a declared ABI | 722 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 608 |
-| Unique handler implementations | 547 |
-| Implemented | 161 |
-| Partial | 461 |
-| Stub | 1 |
-| Conformance-tested through guest dispatch | 623 |
-| API-set aliases (not services) | 517 |
+| Generated adapters | 707 |
+| Unique handler implementations | 637 |
+| Implemented | 163 |
+| Partial | 555 |
+| Stub | 4 |
+| Conformance-tested through guest dispatch | 722 |
+| API-set aliases (not services) | 591 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,6 +443,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!OpenProcess` | `(access: u64, inherit: u64, pid: u64) -> u64` | partial | 0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented |
+| `kernel32.dll!ReadProcessMemory` | `(handle: ptr, source: ptr, dest: ptr, count: u64, read_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented |
+| `kernel32.dll!IsWow64Process` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout |
+| `kernel32.dll!GetProcessTimes` | `(handle: ptr, creation_out: ptr, exit_out: ptr, kernel_out: ptr, user_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `xinput1_3.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput1_4.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput9_1_0.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
@@ -468,19 +476,104 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!FileTimeToSystemTime` | `(filetime: ptr, system_time: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented |
-| `kernel32.dll!SystemTimeToFileTime` | `(system_time: ptr, filetime: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented |
-| `kernel32.dll!QueryUnbiasedInterruptTime` | `(out: ptr) -> u64` | partial | never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented |
-| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
-| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
-| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
-| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
 | `kernel32.dll!GetStartupInfoW` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
 | `kernel32.dll!GetCommandLineA` | `() -> ptr` | partial | never; the process code page is always UTF-8 |
 | `kernel32.dll!GetCommandLineW` | `() -> ptr` | partial | never |
 | `ucrtbase.dll!_get_narrow_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the narrow command line, as the CRT winmain startup consumes it |
 | `ucrtbase.dll!_get_wide_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the wide command line |
+| `kernel32.dll!GetProcessIdOfThread` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread and ERROR_ACCESS_DENIED without the query rights, exactly as documented |
+| `kernel32.dll!GetCurrentThreadStackLimits` | `(low_out: ptr, high_out: ptr) -> u64` | partial | never with a last error: the bounds come from the calling thread's own TEB, and an output the guest cannot write stops it with a memory fault instead, exactly as documented for a service that returns nothing |
+| `kernel32.dll!GetThreadGroupAffinity` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the query rights and ERROR_NOACCESS for an unwritable output, exactly as documented |
+| `kernel32.dll!SetThreadGroupAffinity` | `(handle: ptr, requested: ptr, previous: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the set and query rights, ERROR_NOACCESS for an unreadable request or unwritable previous, ERROR_INVALID_PARAMETER for a mask outside the one group or nonzero reserved words, and ERROR_NOT_SUPPORTED for a restriction that has no meaning when guest threads take turns on one host thread, exactly as documented |
+| `kernel32.dll!GetNumberOfConsoleInputEvents` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for a null count output, exactly as documented |
+| `kernel32.dll!PeekConsoleInputA` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing |
+| `kernel32.dll!PeekConsoleInputW` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing |
+| `kernel32.dll!ReadConsoleInputA` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | stub | 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang |
+| `kernel32.dll!ReadConsoleInputW` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | stub | 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang |
+| `kernel32.dll!SetConsoleCP` | `(codepage: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented |
+| `kernel32.dll!SetConsoleOutputCP` | `(codepage: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented |
+| `kernel32.dll!SetConsoleCtrlHandler` | `(handler: ptr, add: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null handler being added, exactly as documented; handlers never fire because the machine generates no control events, which is correct rather than a missing feature |
+| `kernel32.dll!GenerateConsoleCtrlEvent` | `(event: u64, process_group: u64) -> u64` | stub | 0 with ERROR_NOT_SUPPORTED always: generating a control event would need asynchronous delivery to the one process, machinery the machine does not have |
+| `kernel32.dll!CreateConsoleScreenBuffer` | `(access: u64, share: u64, security: ptr, flags: u64, reserved: ptr) -> u64` | partial | with the invalid handle value: ERROR_INVALID_PARAMETER for security attributes, a type other than CONSOLE_TEXTMODE_BUFFER or a nonzero reserved parameter, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented |
+| `kernel32.dll!GetConsoleScreenBufferInfo` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented |
+| `kernel32.dll!SetConsoleCursorPosition` | `(handle: ptr, position: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
+| `kernel32.dll!SetConsoleTextAttribute` | `(handle: ptr, attribute: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented |
+| `kernel32.dll!SetConsoleScreenBufferSize` | `(handle: ptr, size: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a zero dimension, exactly as documented |
+| `kernel32.dll!SetConsoleActiveScreenBuffer` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer, exactly as documented |
+| `kernel32.dll!FillConsoleOutputCharacterA` | `(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
+| `kernel32.dll!FillConsoleOutputCharacterW` | `(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
+| `kernel32.dll!FillConsoleOutputAttribute` | `(handle: ptr, value: u64, count: u64, position: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented |
+| `kernel32.dll!SetFilePointer` | `(handle: ptr, low: u64, high: ptr, method: u64) -> u64` | partial | with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_INVALID_PARAMETER for an unknown method and ERROR_NEGATIVE_SEEK for a negative result, answering the documented low word of -1 with the last error telling it apart from a real position |
+| `kernel32.dll!SetFilePointerEx` | `(handle: ptr, distance: u64, output: ptr, method: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, ERROR_INVALID_PARAMETER for an unknown method or an overflowing result, ERROR_NEGATIVE_SEEK for a negative result and ERROR_NOACCESS for an unwritable output, exactly as documented |
+| `kernel32.dll!SetEndOfFile` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write access and ERROR_DISK_FULL beyond the drive budget, exactly as documented |
+| `kernel32.dll!PeekNamedPipe` | `(handle: ptr, buffer: ptr, buffer_size: u64, copied_out: ptr, total_out: ptr, left_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented |
+| `kernel32.dll!LockFile` | `(handle: ptr, offset_low: u64, offset_high: u64, length_low: u64, length_high: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented |
+| `kernel32.dll!UnlockFile` | `(handle: ptr, offset_low: u64, offset_high: u64, length_low: u64, length_high: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented |
+| `kernel32.dll!LockFileEx` | `(handle: ptr, flags: u64, reserved: u64, length_low: u64, length_high: u64, overlapped: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented |
+| `kernel32.dll!UnlockFileEx` | `(handle: ptr, reserved: u64, length_low: u64, length_high: u64, overlapped: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented |
+| `kernel32.dll!CreateDirectoryW` | `(path: ptr, security: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented |
+| `kernel32.dll!CreateDirectoryA` | `(path: ptr, security: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented |
+| `kernel32.dll!RemoveDirectoryW` | `(path: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented |
+| `kernel32.dll!RemoveDirectoryA` | `(path: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented |
+| `kernel32.dll!MoveFileW` | `(source: ptr, target: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented |
+| `kernel32.dll!MoveFileA` | `(source: ptr, target: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented |
+| `kernel32.dll!MoveFileExW` | `(source: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive |
+| `kernel32.dll!MoveFileExA` | `(source: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive |
+| `kernel32.dll!DeleteFileW` | `(path: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_ACCESS_DENIED for a directory, ERROR_PATH_NOT_FOUND for a missing parent, ERROR_SHARING_VIOLATION for an open file and ERROR_FILE_NOT_FOUND for everything else missing, exactly as documented |
+| `kernel32.dll!SetFileTime` | `(handle: ptr, creation: ptr, access: ptr, write: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write or write-attributes access, and ERROR_NOACCESS for an unreadable time pointer, exactly as documented |
+| `kernel32.dll!SetSystemTime` | `(time: ptr) -> u64` | implemented | 0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have |
+| `kernel32.dll!FindClose` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented |
+| `kernel32.dll!FindVolumeClose` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented |
+| `kernel32.dll!GetFileAttributesW` | `(path: ptr) -> u64` | partial | with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented |
+| `kernel32.dll!GetFileAttributesA` | `(path: ptr) -> u64` | partial | with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented |
+| `kernel32.dll!GetFileAttributesExW` | `(path: ptr, class: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented |
+| `kernel32.dll!GetFileAttributesExA` | `(path: ptr, class: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented |
+| `kernel32.dll!SetFileAttributesW` | `(path: ptr, attributes: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented |
+| `kernel32.dll!SetFileAttributesA` | `(path: ptr, attributes: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented |
+| `kernel32.dll!GetFileSize` | `(handle: ptr, high_out: ptr) -> u64` | partial | with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable high word, answering the documented 0xFFFFFFFF failure value exactly as documented |
+| `kernel32.dll!GetFileSizeEx` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for a null or unwritable output, exactly as documented |
+| `kernel32.dll!GetFileTime` | `(handle: ptr, creation_out: ptr, access_out: ptr, write_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable output, exactly as documented; the times are the tracked ones, defaulting to the Unix epoch rather than an invented time |
+| `kernel32.dll!FlushFileBuffers` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_ACCESS_DENIED for a file without write access, exactly as documented |
+| `kernel32.dll!GetLogicalDrives` | `() -> u64` | partial | never of its own: the bitmask of the one fixed disk is a constant |
+| `kernel32.dll!GetDriveTypeA` | `(root: ptr) -> u64` | partial | never of its own: whatever the path, the machine's drives are the one fixed disk |
+| `kernel32.dll!GetDriveTypeW` | `(root: ptr) -> u64` | partial | never of its own: whatever the path, the machine's drives are the one fixed disk |
+| `kernel32.dll!GetDiskFreeSpaceExA` | `(root: ptr, free_to_user: ptr, total: ptr, total_free: ptr) -> u64` | partial | 0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented |
+| `kernel32.dll!GetDiskFreeSpaceExW` | `(root: ptr, free_to_user: ptr, total: ptr, total_free: ptr) -> u64` | partial | 0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented |
+| `kernel32.dll!SetHandleInformation` | `(handle: ptr, mask: u64, flags: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented; the flags are accepted and not stored because there is no child process to inherit into |
+| `kernel32.dll!CreateMutexA` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateMutexW` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateMutexExA` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!CreateMutexExW` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!ReleaseMutex` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-mutex handle and ERROR_NOT_OWNER for a thread that does not own the recursion, exactly as documented |
+| `kernel32.dll!CreateEventA` | `(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateEventW` | `(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateEventExA` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!CreateEventExW` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!SetEvent` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented |
+| `kernel32.dll!ResetEvent` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented |
+| `kernel32.dll!GetSystemInfo` | `(out: ptr) -> u64` | partial | never of its own: the system-information structure of the simulated guest machine is written exactly as documented |
+| `kernel32.dll!GetNativeSystemInfo` | `(out: ptr) -> u64` | partial | never of its own: the native structure equals the emulated one on the simulated machine exactly as documented |
+| `kernel32.dll!GlobalMemoryStatusEx` | `(status: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented |
+| `kernel32.dll!GetSystemTime` | `(out: ptr) -> u64` | partial | never of its own: the injected clock system-time fields are written exactly as documented |
+| `kernel32.dll!GetLocalTime` | `(out: ptr) -> u64` | partial | never of its own: the guest time zone is UTC, so local time equals system time exactly as documented |
+| `kernel32.dll!GetSystemTimePreciseAsFileTime` | `(out: ptr) -> u64` | partial | never of its own: the injected clock file time is written exactly as documented |
+| `kernel32.dll!GetWindowsDirectoryA` | `(buffer: ptr, size: u32) -> u64` | partial | never of its own: a small buffer answers the required size, terminator included, exactly as documented |
+| `kernel32.dll!GetSystemDirectoryA` | `(buffer: ptr, size: u32) -> u64` | partial | never of its own: a small buffer answers the required size, terminator included, exactly as documented |
+| `kernel32.dll!GetVersionExW` | `(info: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented |
+| `kernel32.dll!GetVersionExA` | `(info: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented |
+| `kernel32.dll!GetComputerNameW` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented |
+| `kernel32.dll!GetComputerNameA` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented |
+| `kernel32.dll!GetCurrentProcessorNumber` | `() -> u64` | partial | never of its own: the answer is zero, the one virtual processor of the simulated machine |
+| `kernel32.dll!GetActiveProcessorCount` | `(group: u32) -> u64` | partial | never of its own: the answer is one for the one group and the all-groups selector, zero otherwise, exactly as documented |
+| `kernel32.dll!GetProcessAffinityMask` | `(process: ptr, process_mask: ptr, system_mask: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for any process but the current one exactly as documented |
+| `kernel32.dll!SetThreadAffinityMask` | `(thread: ptr, mask: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a zero mask or bits outside the one processor exactly as documented |
+| `kernel32.dll!IsProcessorFeaturePresent` | `(feature: u32) -> u64` | partial | never of its own: the answer reflects the guest CPUID table, never the Apple host, exactly as documented |
+| `kernel32.dll!GetLogicalProcessorInformation` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented |
+| `kernel32.dll!GetLogicalProcessorInformationEx` | `(relation: u32, buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented |
+| `kernel32.dll!FileTimeToSystemTime` | `(filetime: ptr, system_time: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented |
+| `kernel32.dll!SystemTimeToFileTime` | `(system_time: ptr, filetime: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented |
+| `kernel32.dll!QueryUnbiasedInterruptTime` | `(out: ptr) -> u64` | partial | never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented |
 | `ucrtbase.dll!malloc` | `(size: u64) -> u64` | partial | 0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented |
 | `ucrtbase.dll!calloc` | `(count: u64, size: u64) -> u64` | partial | 0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented |
 | `ucrtbase.dll!realloc` | `(address: ptr, size: u64) -> u64` | partial | 0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented |
@@ -635,6 +728,12 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!strtok_s` | `(s: ptr, delim: ptr, ctx: ptr) -> u64` | implemented | null when the input is exhausted; stops the guest for memory it cannot read or write |
 | `ucrtbase.dll!wcscat_s` | `(dst: ptr, dstsz: u64, src: ptr) -> u64` | implemented | EINVAL for a null argument, ERANGE with the destination emptied when the concatenation does not fit |
 | `ucrtbase.dll!wcsncpy` | `(dst: ptr, src: ptr, count: u64) -> u64` | implemented | never of its own: the copy zero-pads the remaining width exactly as the CRT documents; stops the guest for memory it cannot read or write |
+| `kernel32.dll!AreFileApisANSI` | `() -> u64` | partial | never of its own: the query answers the recorded mode |
+| `kernel32.dll!SetFileApisToANSI` | `() -> u64` | partial | never of its own: the selection is always recorded |
+| `kernel32.dll!SetFileApisToOEM` | `() -> u64` | partial | never of its own: the selection is always recorded |
+| `kernel32.dll!IsDBCSLeadByteEx` | `(test_char: u64, codepage: u64) -> u64` | implemented | never of its own: every code page the machine serves is single-byte or UTF-8, so false is the correct answer for every byte rather than a stub |
+| `kernel32.dll!LocalFileTimeToFileTime` | `(input: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for an unreadable input pointer and ERROR_NOACCESS for an unwritable output, exactly as documented |
+| `kernel32.dll!GetFileType` | `(handle: ptr) -> u64` | partial | with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented |
 | `msvcp140.dll!?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z` | `(name: ptr, flags: i32, protection: i32) -> ptr` | partial | null on open failure; unsupported sharing or modes stop the guest |
 | `msvcp140.dll!?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z` | `(name: ptr, flags: i32, protection: i32) -> ptr` | partial | null on open failure; unsupported sharing or modes stop the guest |
 | `ucrtbase.dll!__stdio_common_vfwprintf` | `(options: u64, stream: ptr, format: ptr, locale: ptr, arguments: ptr) -> i32` | partial | -1 on invalid parameters or stream errors; unsupported formatting stops the guest |

@@ -13,17 +13,17 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1783 |
-| Typed registry services | 623 |
-| Manual code registrations | 1160 |
+| Typed registry services | 722 |
+| Manual code registrations | 1061 |
 | Canonical libraries | 61 |
-| Implemented | 322 |
-| Partial | 1387 |
-| Stub | 74 |
+| Implemented | 310 |
+| Partial | 1396 |
+| Stub | 77 |
 | Data-import services | 23 |
-| Aliases of every kind | 1118 |
-| API-set aliases | 904 |
+| Aliases of every kind | 1119 |
+| API-set aliases | 905 |
 | Ordinal aliases | 36 |
-| Statuses never explicitly set | 78 |
+| Statuses never explicitly set | 64 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 5 |
 
@@ -44,7 +44,7 @@ independent acceptance or compatibility claims.
 | <code>d3d12.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>gameinput.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 369 | 103 | 266 | 0 | 46 | 322 | 1 | 32 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 369 | 202 | 167 | 0 | 34 | 331 | 4 | 18 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libhttpclient.gdk.dll</code> | <code>other</code> | 47 | 0 | 47 | 0 | 0 | 47 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
@@ -100,7 +100,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 904 |
+| API-set | 905 |
 | Ordinal | 36 |
 | Other module | 178 |
 
@@ -125,29 +125,15 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!FindFirstFileExA (name)</code> | implemented | manual |
 | <code>kernel32.dll!FindFirstFileExW (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetCompressedFileSizeA (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetDiskFreeSpaceExA (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetDriveTypeA (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetDriveTypeW (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetFileSize (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetFileTime (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetLogicalDrives (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetProcessTimes (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
-| <code>kernel32.dll!IsWow64Process (name)</code> | implemented | manual |
-| <code>kernel32.dll!LocalFileTimeToFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!MapViewOfFileEx (name)</code> | implemented | manual |
-| <code>kernel32.dll!MoveFileExA (name)</code> | implemented | manual |
-| <code>kernel32.dll!MoveFileExW (name)</code> | implemented | manual |
-| <code>kernel32.dll!PeekNamedPipe (name)</code> | implemented | manual |
 | <code>kernel32.dll!Process32First (name)</code> | implemented | manual |
 | <code>kernel32.dll!Process32FirstW (name)</code> | implemented | manual |
 | <code>kernel32.dll!Process32Next (name)</code> | implemented | manual |
 | <code>kernel32.dll!Process32NextW (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceFrequency (name)</code> | implemented | manual |
-| <code>kernel32.dll!SetFileAttributesA (name)</code> | implemented | manual |
-| <code>kernel32.dll!SetHandleInformation (name)</code> | implemented | manual |
 | <code>msvcrt.dll!__iob_func (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_getpid (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_onexit (name)</code> | implemented | manual |

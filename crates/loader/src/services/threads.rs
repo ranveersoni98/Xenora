@@ -990,6 +990,72 @@ impl ServicesState {
     }
 }
 
+// ---- typed thread-query services, one per catalog handler ----
+
+/// GetProcessIdOfThread answers the owning process exactly as documented:
+/// the one process of the machine, behind the query rights of the handle.
+pub(super) fn get_process_id_of_thread_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    match state.thread_rights(handle) {
+        Ok(access) if access & THREAD_QUERY_RIGHTS != 0 => Ok(u64::from(state.process_id)),
+        Ok(_) => state.fail(teb, ERROR_ACCESS_DENIED, 0),
+        Err(error) => state.fail(teb, error, 0),
+    }
+}
+
+/// GetCurrentThreadStackLimits answers the bounds of the calling thread's
+/// stack from its TEB exactly as documented: the high limit is StackBase
+/// and the low limit is the bottom of the mapped stack, which is also the
+/// reservation because stacks are committed whole.
+pub(super) fn get_current_thread_stack_limits_typed(
+    memory: &mut GuestMemory,
+    teb: u64,
+    low_out: u64,
+    high_out: u64,
+) -> Result<u64, ExitReason> {
+    let high = memory
+        .read_u64_bypass(teb + TEB_STACK_BASE)
+        .map_err(ExitReason::MemoryFault)?;
+    let low = memory
+        .read_u64_bypass(teb + TEB_STACK_LIMIT)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(low_out, low)
+        .and_then(|()| memory.write_u64(high_out, high))
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(0)
+}
+
+/// GetThreadGroupAffinity answers the one group's mask exactly as
+/// documented: every thread may run on all the processors the guest is
+/// shown, and no other affinity is modelled.
+pub(super) fn get_thread_group_affinity_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    state.get_group_affinity(teb, handle, output, memory)
+}
+
+/// SetThreadGroupAffinity validates the one group exactly as documented:
+/// restricting a thread to fewer processors has no meaning when guest
+/// threads take turns on one host thread, so it is refused, not ignored.
+pub(super) fn set_thread_group_affinity_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    requested: u64,
+    previous: u64,
+) -> Result<u64, ExitReason> {
+    state.set_group_affinity(teb, handle, requested, previous, memory)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let s = Arc::clone(state);
     registry.register(KERNEL32, "CreateThread", move |args, cpu, memory| {
@@ -1045,56 +1111,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(1)
     });
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        KERNEL32,
-        "GetProcessIdOfThread",
-        ServiceStatus::Partial,
-        move |args, cpu, _| match s.thread_rights(args.rcx) {
-            Ok(access) if access & THREAD_QUERY_RIGHTS != 0 => Ok(u64::from(s.process_id)),
-            Ok(_) => s.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0),
-            Err(error) => s.fail(cpu.gs_base, error, 0),
-        },
-    );
-
-    // The bounds of the calling thread's stack, from its TEB: the high limit is
-    // StackBase and the low limit is the bottom of the mapped stack, which is
-    // also the reservation (stacks are committed whole). It returns nothing, so
-    // an output the guest cannot write stops it with a memory fault.
-    registry.register(
-        KERNEL32,
-        "GetCurrentThreadStackLimits",
-        move |args, cpu, memory| {
-            let high = memory
-                .read_u64_bypass(cpu.gs_base + TEB_STACK_BASE)
-                .map_err(ExitReason::MemoryFault)?;
-            let low = memory
-                .read_u64_bypass(cpu.gs_base + TEB_STACK_LIMIT)
-                .map_err(ExitReason::MemoryFault)?;
-            memory
-                .write_u64(args.rcx, low)
-                .and_then(|()| memory.write_u64(args.rdx, high))
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(0)
-        },
-    );
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetThreadGroupAffinity",
-        move |args, cpu, memory| s.get_group_affinity(cpu.gs_base, args.rcx, args.rdx, memory),
-    );
-
-    let s = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "SetThreadGroupAffinity",
-        move |args, cpu, memory| {
-            s.set_group_affinity(cpu.gs_base, args.rcx, args.rdx, args.r8, memory)
-        },
-    );
-
     for (symbol, resume) in [("SuspendThread", false), ("ResumeThread", true)] {
         let s = Arc::clone(state);
         registry.register(KERNEL32, symbol, move |args, cpu, _| {
@@ -1128,23 +1144,5 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.alias(PROCESS_THREADS_V1, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
-    for symbol in ["GetThreadGroupAffinity", "SetThreadGroupAffinity"] {
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-        registry.alias(
-            "api-ms-win-core-processtopology-l1-1-0.dll",
-            KERNEL32,
-            symbol,
-        );
-    }
-    registry.set_status(
-        KERNEL32,
-        "GetCurrentThreadStackLimits",
-        ServiceStatus::Partial,
-    );
-    registry.alias(
-        "api-ms-win-core-processthreads-l1-1-1.dll",
-        KERNEL32,
-        "GetCurrentThreadStackLimits",
-    );
     const _: () = assert!(THREAD_ALL_ACCESS & SYNCHRONIZE != 0);
 }

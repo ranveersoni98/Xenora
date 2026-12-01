@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 623] = [
+pub static SERVICES: [ServiceMetadata; 722] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -4680,312 +4680,48 @@ pub static SERVICES: [ServiceMetadata; 623] = [
         tests: &["crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields", "crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval"],
     },
     ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
-        result: "u32",
+        library: "kernel32.dll",
+        symbol: "OpenProcess",
+        parameters: &[Parameter { name: "access", kind: "u64" }, Parameter { name: "inherit", kind: "u64" }, Parameter { name: "pid", kind: "u64" }],
+        result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or output",
-        reference: "xinput.h XInputGetState",
-        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or output",
-        reference: "xinput.h XInputGetState",
-        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
-    },
-    ServiceMetadata {
-        library: "xinput9_1_0.dll",
-        symbol: "XInputGetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or output",
-        reference: "xinput.h XInputGetState",
-        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or output",
-        reference: "xinput.h XInputGetState",
-        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputSetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or input",
-        reference: "xinput.h XInputSetState",
-        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputSetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or input",
-        reference: "xinput.h XInputSetState",
-        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
-    },
-    ServiceMetadata {
-        library: "xinput9_1_0.dll",
-        symbol: "XInputSetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or input",
-        reference: "xinput.h XInputSetState",
-        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputSetState",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for a bad index or input",
-        reference: "xinput.h XInputSetState",
-        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetCapabilities",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad flags or output",
-        reference: "xinput.h XInputGetCapabilities",
-        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetCapabilities",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad flags or output",
-        reference: "xinput.h XInputGetCapabilities",
-        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
-    },
-    ServiceMetadata {
-        library: "xinput9_1_0.dll",
-        symbol: "XInputGetCapabilities",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad flags or output",
-        reference: "xinput.h XInputGetCapabilities",
-        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetCapabilities",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad flags or output",
-        reference: "xinput.h XInputGetCapabilities",
-        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputEnable",
-        parameters: &[Parameter { name: "enable", kind: "bool32" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never; disabled input reads the documented neutral state",
-        reference: "xinput.h XInputEnable",
-        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputEnable",
-        parameters: &[Parameter { name: "enable", kind: "bool32" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never; disabled input reads the documented neutral state",
-        reference: "xinput.h XInputEnable",
-        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputEnable",
-        parameters: &[Parameter { name: "enable", kind: "bool32" }],
-        result: "void",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never; disabled input reads the documented neutral state",
-        reference: "xinput.h XInputEnable",
-        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetKeystroke",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
-        reference: "xinput.h XInputGetKeystroke",
-        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetKeystroke",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
-        reference: "xinput.h XInputGetKeystroke",
-        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetKeystroke",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
-        reference: "xinput.h XInputGetKeystroke",
-        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetBatteryInformation",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
-        reference: "xinput.h XInputGetBatteryInformation",
-        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetBatteryInformation",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
-        reference: "xinput.h XInputGetBatteryInformation",
-        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetBatteryInformation",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
-        reference: "xinput.h XInputGetBatteryInformation",
-        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
-    },
-    ServiceMetadata {
-        library: "xinput1_4.dll",
-        symbol: "XInputGetAudioDeviceIds",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_buffer", kind: "ptr" }, Parameter { name: "render_count", kind: "ptr" }, Parameter { name: "capture_buffer", kind: "ptr" }, Parameter { name: "capture_count", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists",
-        reference: "xinput.h XInputGetAudioDeviceIds",
-        tests: &["xinput_services::audio_device_ids_report_the_documented_no_headset_result"],
-    },
-    ServiceMetadata {
-        library: "xinputuap.dll",
-        symbol: "XInputGetAudioDeviceIds",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_buffer", kind: "ptr" }, Parameter { name: "render_count", kind: "ptr" }, Parameter { name: "capture_buffer", kind: "ptr" }, Parameter { name: "capture_count", kind: "ptr" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists",
-        reference: "xinput.h XInputGetAudioDeviceIds",
-        tests: &["xinput_services::audio_device_ids_report_the_documented_no_headset_result"],
-    },
-    ServiceMetadata {
-        library: "xinput1_3.dll",
-        symbol: "XInputGetDSoundAudioDeviceGuids",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_guid", kind: "out<16>" }, Parameter { name: "capture_guid", kind: "out<16>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result",
-        reference: "xinput.h XInputGetDSoundAudioDeviceGuids",
-        tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
-    },
-    ServiceMetadata {
-        library: "xinput9_1_0.dll",
-        symbol: "XInputGetDSoundAudioDeviceGuids",
-        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_guid", kind: "out<16>" }, Parameter { name: "capture_guid", kind: "out<16>" }],
-        result: "u32",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result",
-        reference: "xinput.h XInputGetDSoundAudioDeviceGuids",
-        tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented",
+        reference: "processthreadsapi.h OpenProcess",
+        tests: &["runtime_snapshot::open_process_and_read_process_memory_see_the_one_process"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "FileTimeToSystemTime",
-        parameters: &[Parameter { name: "filetime", kind: "ptr" }, Parameter { name: "system_time", kind: "ptr" }],
+        symbol: "ReadProcessMemory",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "source", kind: "ptr" }, Parameter { name: "dest", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "read_out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented",
-        reference: "timezoneapi.h FileTimeToSystemTime",
-        tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented",
+        reference: "memoryapi.h ReadProcessMemory",
+        tests: &["runtime_snapshot::open_process_and_read_process_memory_see_the_one_process"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "SystemTimeToFileTime",
-        parameters: &[Parameter { name: "system_time", kind: "ptr" }, Parameter { name: "filetime", kind: "ptr" }],
+        symbol: "IsWow64Process",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented",
-        reference: "timezoneapi.h SystemTimeToFileTime",
-        tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
+        failure: "0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout",
+        reference: "processthreadsapi.h IsWow64Process",
+        tests: &["runtime_snapshot::nothing_runs_under_wow64"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "QueryUnbiasedInterruptTime",
-        parameters: &[Parameter { name: "out", kind: "ptr" }],
+        symbol: "GetProcessTimes",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "creation_out", kind: "ptr" }, Parameter { name: "exit_out", kind: "ptr" }, Parameter { name: "kernel_out", kind: "ptr" }, Parameter { name: "user_out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented",
-        reference: "realtimeapiset.h QueryUnbiasedInterruptTime",
-        tests: &["runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit", "runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented",
+        reference: "processthreadsapi.h GetProcessTimes",
+        tests: &["runtime_snapshot::the_process_times_of_the_one_process"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -5030,6 +4766,281 @@ pub static SERVICES: [ServiceMetadata; 623] = [
         failure: "never; waking an address nobody waits on is a documented no-op",
         reference: "synchapi.h WakeByAddressAll",
         tests: &["guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputGetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or output",
+        reference: "xinput.h XInputGetState",
+        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputGetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or output",
+        reference: "xinput.h XInputGetState",
+        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
+    },
+    ServiceMetadata {
+        library: "xinput9_1_0.dll",
+        symbol: "XInputGetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or output",
+        reference: "xinput.h XInputGetState",
+        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "state", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or output",
+        reference: "xinput.h XInputGetState",
+        tests: &["xinput_services::connected_controller_state_serializes_with_packet_numbers"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputSetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or input",
+        reference: "xinput.h XInputSetState",
+        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputSetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or input",
+        reference: "xinput.h XInputSetState",
+        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
+    },
+    ServiceMetadata {
+        library: "xinput9_1_0.dll",
+        symbol: "XInputSetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or input",
+        reference: "xinput.h XInputSetState",
+        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputSetState",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "vibration", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for a bad index or input",
+        reference: "xinput.h XInputSetState",
+        tests: &["xinput_services::vibration_commands_sequence_only_while_connected"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputGetCapabilities",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad flags or output",
+        reference: "xinput.h XInputGetCapabilities",
+        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputGetCapabilities",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad flags or output",
+        reference: "xinput.h XInputGetCapabilities",
+        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
+    },
+    ServiceMetadata {
+        library: "xinput9_1_0.dll",
+        symbol: "XInputGetCapabilities",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad flags or output",
+        reference: "xinput.h XInputGetCapabilities",
+        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetCapabilities",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "capabilities", kind: "out<20>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad flags or output",
+        reference: "xinput.h XInputGetCapabilities",
+        tests: &["xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputEnable",
+        parameters: &[Parameter { name: "enable", kind: "bool32" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never; disabled input reads the documented neutral state",
+        reference: "xinput.h XInputEnable",
+        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputEnable",
+        parameters: &[Parameter { name: "enable", kind: "bool32" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never; disabled input reads the documented neutral state",
+        reference: "xinput.h XInputEnable",
+        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputEnable",
+        parameters: &[Parameter { name: "enable", kind: "bool32" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never; disabled input reads the documented neutral state",
+        reference: "xinput.h XInputEnable",
+        tests: &["xinput_services::disabled_input_reads_neutral_state_with_zero_packet"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputGetKeystroke",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
+        reference: "xinput.h XInputGetKeystroke",
+        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputGetKeystroke",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
+        reference: "xinput.h XInputGetKeystroke",
+        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetKeystroke",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }, Parameter { name: "keystroke", kind: "out<8>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists",
+        reference: "xinput.h XInputGetKeystroke",
+        tests: &["xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputGetBatteryInformation",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
+        reference: "xinput.h XInputGetBatteryInformation",
+        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputGetBatteryInformation",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
+        reference: "xinput.h XInputGetBatteryInformation",
+        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetBatteryInformation",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "device_type", kind: "u32" }, Parameter { name: "battery_information", kind: "out<2>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "160 for a bad index, device type or output; a disconnected slot is a result, not an error",
+        reference: "xinput.h XInputGetBatteryInformation",
+        tests: &["xinput_services::battery_information_reports_host_charge_evidence"],
+    },
+    ServiceMetadata {
+        library: "xinput1_4.dll",
+        symbol: "XInputGetAudioDeviceIds",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_buffer", kind: "ptr" }, Parameter { name: "render_count", kind: "ptr" }, Parameter { name: "capture_buffer", kind: "ptr" }, Parameter { name: "capture_count", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists",
+        reference: "xinput.h XInputGetAudioDeviceIds",
+        tests: &["xinput_services::audio_device_ids_report_the_documented_no_headset_result"],
+    },
+    ServiceMetadata {
+        library: "xinputuap.dll",
+        symbol: "XInputGetAudioDeviceIds",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_buffer", kind: "ptr" }, Parameter { name: "render_count", kind: "ptr" }, Parameter { name: "capture_buffer", kind: "ptr" }, Parameter { name: "capture_count", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists",
+        reference: "xinput.h XInputGetAudioDeviceIds",
+        tests: &["xinput_services::audio_device_ids_report_the_documented_no_headset_result"],
+    },
+    ServiceMetadata {
+        library: "xinput1_3.dll",
+        symbol: "XInputGetDSoundAudioDeviceGuids",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_guid", kind: "out<16>" }, Parameter { name: "capture_guid", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result",
+        reference: "xinput.h XInputGetDSoundAudioDeviceGuids",
+        tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
+    },
+    ServiceMetadata {
+        library: "xinput9_1_0.dll",
+        symbol: "XInputGetDSoundAudioDeviceGuids",
+        parameters: &[Parameter { name: "user_index", kind: "u32" }, Parameter { name: "render_guid", kind: "out<16>" }, Parameter { name: "capture_guid", kind: "out<16>" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result",
+        reference: "xinput.h XInputGetDSoundAudioDeviceGuids",
+        tests: &["xinput_services::dsound_audio_device_guids_are_null_without_a_headset"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -5096,6 +5107,1018 @@ pub static SERVICES: [ServiceMetadata; 623] = [
         failure: "never; the argument tail of the wide command line",
         reference: "Microsoft CRT startup source, _get_wide_winmain_command_line",
         tests: &["startup_info::the_command_line_splits_into_the_programs_arguments"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetProcessIdOfThread",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a thread and ERROR_ACCESS_DENIED without the query rights, exactly as documented",
+        reference: "processthreadsapi.h GetProcessIdOfThread",
+        tests: &["guest_thread_process_id::get_process_id_of_thread_resolves_owned_handles_and_checks_rights"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetCurrentThreadStackLimits",
+        parameters: &[Parameter { name: "low_out", kind: "ptr" }, Parameter { name: "high_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-1.dll"],
+        failure: "never with a last error: the bounds come from the calling thread's own TEB, and an output the guest cannot write stops it with a memory fault instead, exactly as documented for a service that returns nothing",
+        reference: "processthreadsapi.h GetCurrentThreadStackLimits",
+        tests: &["process_lifecycle::a_c_program_uses_the_lifecycle_services_and_terminates_itself"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetThreadGroupAffinity",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processtopology-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the query rights and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "processtopologyapi.h GetThreadGroupAffinity",
+        tests: &["guest_thread_group_affinity::original_guest_checks_thread_group_affinity_through_the_exact_api_set"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetThreadGroupAffinity",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "requested", kind: "ptr" }, Parameter { name: "previous", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processtopology-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the set and query rights, ERROR_NOACCESS for an unreadable request or unwritable previous, ERROR_INVALID_PARAMETER for a mask outside the one group or nonzero reserved words, and ERROR_NOT_SUPPORTED for a restriction that has no meaning when guest threads take turns on one host thread, exactly as documented",
+        reference: "processtopologyapi.h SetThreadGroupAffinity",
+        tests: &["guest_thread_group_affinity::original_guest_checks_thread_group_affinity_through_the_exact_api_set"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetNumberOfConsoleInputEvents",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for a null count output, exactly as documented",
+        reference: "consoleapi.h GetNumberOfConsoleInputEvents",
+        tests: &["runtime_console_input::the_input_buffer_is_empty_and_countable"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "PeekConsoleInputA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing",
+        reference: "consoleapi.h PeekConsoleInputA",
+        tests: &["runtime_console_input::peek_zeroes_only_the_fourth_argument_count_for_an_empty_queue"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "PeekConsoleInputW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing",
+        reference: "consoleapi.h PeekConsoleInputW",
+        tests: &["runtime_console_input::peek_zeroes_only_the_fourth_argument_count_for_an_empty_queue"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleInputA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang",
+        reference: "consoleapi.h ReadConsoleInputA",
+        tests: &["runtime_console_input::the_input_buffer_is_empty_and_countable"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleInputW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "count_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang",
+        reference: "consoleapi.h ReadConsoleInputW",
+        tests: &["runtime_console_input::the_input_buffer_is_empty_and_countable"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleCP",
+        parameters: &[Parameter { name: "codepage", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented",
+        reference: "consoleapi.h SetConsoleCP",
+        tests: &["runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleOutputCP",
+        parameters: &[Parameter { name: "codepage", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented",
+        reference: "consoleapi.h SetConsoleOutputCP",
+        tests: &["runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleCtrlHandler",
+        parameters: &[Parameter { name: "handler", kind: "ptr" }, Parameter { name: "add", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null handler being added, exactly as documented; handlers never fire because the machine generates no control events, which is correct rather than a missing feature",
+        reference: "consoleapi.h SetConsoleCtrlHandler",
+        tests: &["runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GenerateConsoleCtrlEvent",
+        parameters: &[Parameter { name: "event", kind: "u64" }, Parameter { name: "process_group", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Stub,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED always: generating a control event would need asynchronous delivery to the one process, machinery the machine does not have",
+        reference: "consoleapi.h GenerateConsoleCtrlEvent",
+        tests: &["runtime_console_input::code_pages_are_utf8_and_control_handlers_are_inert"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateConsoleScreenBuffer",
+        parameters: &[Parameter { name: "access", kind: "u64" }, Parameter { name: "share", kind: "u64" }, Parameter { name: "security", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "reserved", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "with the invalid handle value: ERROR_INVALID_PARAMETER for security attributes, a type other than CONSOLE_TEXTMODE_BUFFER or a nonzero reserved parameter, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented",
+        reference: "consoleapi.h CreateConsoleScreenBuffer",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetConsoleScreenBufferInfo",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented",
+        reference: "consoleapi.h GetConsoleScreenBufferInfo",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleCursorPosition",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "position", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented",
+        reference: "consoleapi.h SetConsoleCursorPosition",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleTextAttribute",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "attribute", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer or a standard device, exactly as documented",
+        reference: "consoleapi.h SetConsoleTextAttribute",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleScreenBufferSize",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a zero dimension, exactly as documented",
+        reference: "consoleapi.h SetConsoleScreenBufferSize",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetConsoleActiveScreenBuffer",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer, exactly as documented",
+        reference: "consoleapi.h SetConsoleActiveScreenBuffer",
+        tests: &["runtime_console_buffer::a_screen_buffer_reports_its_grid_cursor_and_attribute"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FillConsoleOutputCharacterA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "value", kind: "u64" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "position", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented",
+        reference: "consoleapi.h FillConsoleOutputCharacterA",
+        tests: &["runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FillConsoleOutputCharacterW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "value", kind: "u64" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "position", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented",
+        reference: "consoleapi.h FillConsoleOutputCharacterW",
+        tests: &["runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FillConsoleOutputAttribute",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "value", kind: "u64" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "position", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a console buffer and ERROR_INVALID_PARAMETER for a coordinate outside the grid, exactly as documented",
+        reference: "consoleapi.h FillConsoleOutputAttribute",
+        tests: &["runtime_console_buffer::fills_write_their_count_and_stay_in_the_grid"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetFilePointer",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "low", kind: "u64" }, Parameter { name: "high", kind: "ptr" }, Parameter { name: "method", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_INVALID_PARAMETER for an unknown method and ERROR_NEGATIVE_SEEK for a negative result, answering the documented low word of -1 with the last error telling it apart from a real position",
+        reference: "fileapi.h SetFilePointer",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetFilePointerEx",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "distance", kind: "u64" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "method", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, ERROR_INVALID_PARAMETER for an unknown method or an overflowing result, ERROR_NEGATIVE_SEEK for a negative result and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "fileapi.h SetFilePointerEx",
+        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetEndOfFile",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write access and ERROR_DISK_FULL beyond the drive budget, exactly as documented",
+        reference: "fileapi.h SetEndOfFile",
+        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "PeekNamedPipe",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "buffer_size", kind: "u64" }, Parameter { name: "copied_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }, Parameter { name: "left_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented",
+        reference: "namedpipeapi.h PeekNamedPipe",
+        tests: &["runtime_pipes::peek_reports_without_taking"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "LockFile",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
+        reference: "fileapi.h LockFile",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "UnlockFile",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "offset_low", kind: "u64" }, Parameter { name: "offset_high", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
+        reference: "fileapi.h UnlockFile",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "LockFileEx",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented lock violation for an overlapping range exactly as documented",
+        reference: "fileapi.h LockFileEx",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "UnlockFileEx",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "length_low", kind: "u64" }, Parameter { name: "length_high", kind: "u64" }, Parameter { name: "overlapped", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without read or write access, and the documented unlock errors exactly as documented",
+        reference: "fileapi.h UnlockFileEx",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateDirectoryW",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented",
+        reference: "fileapi.h CreateDirectoryW",
+        tests: &["crt_files::directories_are_not_files_and_hold_files"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateDirectoryA",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "security", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOT_SUPPORTED for a security descriptor the machine does not model, ERROR_INVALID_NAME for an unreadable path, and the documented creation errors exactly as documented",
+        reference: "fileapi.h CreateDirectoryA",
+        tests: &["crt_files::root_anchored_paths_resolve_at_the_drive_root"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "RemoveDirectoryW",
+        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented",
+        reference: "fileapi.h RemoveDirectoryW",
+        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "RemoveDirectoryA",
+        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented removal errors exactly as documented",
+        reference: "fileapi.h RemoveDirectoryA",
+        tests: &["crt_files::directories_are_not_files_and_hold_files"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "MoveFileW",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented",
+        reference: "fileapi.h MoveFileW",
+        tests: &["runtime_x15::test_guest_synthetic_file_io_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "MoveFileA",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path and the documented rename errors telling missing parents, directories and existing targets apart, exactly as documented",
+        reference: "fileapi.h MoveFileA",
+        tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "MoveFileExW",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive",
+        reference: "fileapi.h MoveFileExW",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "MoveFileExA",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive",
+        reference: "fileapi.h MoveFileExA",
+        tests: &["runtime_file_types::move_file_ex_and_the_byte_range_locks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "DeleteFileW",
+        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path, ERROR_ACCESS_DENIED for a directory, ERROR_PATH_NOT_FOUND for a missing parent, ERROR_SHARING_VIOLATION for an open file and ERROR_FILE_NOT_FOUND for everything else missing, exactly as documented",
+        reference: "fileapi.h DeleteFileW",
+        tests: &["crt_files::a_stream_whose_file_was_deleted_fails_cleanly"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetFileTime",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "creation", kind: "ptr" }, Parameter { name: "access", kind: "ptr" }, Parameter { name: "write", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_ACCESS_DENIED for a file without write or write-attributes access, and ERROR_NOACCESS for an unreadable time pointer, exactly as documented",
+        reference: "fileapi.h SetFileTime",
+        tests: &["runtime_file_types::set_file_time_writes_times_the_attributes_read_back"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetSystemTime",
+        parameters: &[Parameter { name: "time", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED always: moving the injected clock for the one process is machinery the machine honestly does not have",
+        reference: "sysinfoapi.h SetSystemTime",
+        tests: &["runtime_file_types::set_file_time_writes_times_the_attributes_read_back"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindClose",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented",
+        reference: "fileapi.h FindClose",
+        tests: &["runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindVolumeClose",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search exactly as documented",
+        reference: "fileapi.h FindVolumeClose",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileAttributesW",
+        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented",
+        reference: "fileapi.h GetFileAttributesW",
+        tests: &["runtime_file_types::api_set_aliases_reach_the_existing_file_handlers"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileAttributesA",
+        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented",
+        reference: "fileapi.h GetFileAttributesA",
+        tests: &["runtime_file_types::api_set_aliases_reach_the_existing_file_handlers"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileAttributesExW",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "class", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented",
+        reference: "fileapi.h GetFileAttributesExW",
+        tests: &["runtime_file_types::the_extended_attributes_pack_attributes_times_and_size"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileAttributesExA",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "class", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented",
+        reference: "fileapi.h GetFileAttributesExA",
+        tests: &["runtime_file_types::the_extended_attributes_pack_attributes_times_and_size"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetFileAttributesW",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "attributes", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented",
+        reference: "fileapi.h SetFileAttributesW",
+        tests: &["runtime_file_types::narrow_attributes_round_trip"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetFileAttributesA",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "attributes", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented",
+        reference: "fileapi.h SetFileAttributesA",
+        tests: &["runtime_file_types::narrow_attributes_round_trip"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileSize",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "high_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable high word, answering the documented 0xFFFFFFFF failure value exactly as documented",
+        reference: "fileapi.h GetFileSize",
+        tests: &["runtime_file_types::handle_information_and_the_size_form"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileSizeEx",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for a null or unwritable output, exactly as documented",
+        reference: "fileapi.h GetFileSizeEx",
+        tests: &["runtime_file_types::handle_information_and_the_size_form"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileTime",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "creation_out", kind: "ptr" }, Parameter { name: "access_out", kind: "ptr" }, Parameter { name: "write_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable output, exactly as documented; the times are the tracked ones, defaulting to the Unix epoch rather than an invented time",
+        reference: "fileapi.h GetFileTime",
+        tests: &["runtime_file_types::the_find_data_carries_real_times_at_the_documented_offsets"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FlushFileBuffers",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_ACCESS_DENIED for a file without write access, exactly as documented",
+        reference: "fileapi.h FlushFileBuffers",
+        tests: &["runtime_file_types::flush_file_buffers_accepts_a_written_file_and_refuses_the_rest"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetLogicalDrives",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the bitmask of the one fixed disk is a constant",
+        reference: "fileapi.h GetLogicalDrives",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDriveTypeA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: whatever the path, the machine's drives are the one fixed disk",
+        reference: "fileapi.h GetDriveTypeA",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDriveTypeW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: whatever the path, the machine's drives are the one fixed disk",
+        reference: "fileapi.h GetDriveTypeW",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDiskFreeSpaceExA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "free_to_user", kind: "ptr" }, Parameter { name: "total", kind: "ptr" }, Parameter { name: "total_free", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented",
+        reference: "fileapi.h GetDiskFreeSpaceExA",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDiskFreeSpaceExW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "free_to_user", kind: "ptr" }, Parameter { name: "total", kind: "ptr" }, Parameter { name: "total_free", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented",
+        reference: "fileapi.h GetDiskFreeSpaceExW",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetHandleInformation",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "mask", kind: "u64" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented; the flags are accepted and not stored because there is no child process to inherit into",
+        reference: "handleapi.h SetHandleInformation",
+        tests: &["runtime_file_types::handle_information_and_the_size_form"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateMutexA",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "initial_owner", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented",
+        reference: "synchapi.h CreateMutexA",
+        tests: &["kernel32_mutex_narrow::the_narrow_mutex_forms_validate_and_create_exactly_as_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateMutexW",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "initial_owner", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented",
+        reference: "synchapi.h CreateMutexW",
+        tests: &["runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateMutexExA",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "access", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented",
+        reference: "synchapi.h CreateMutexExA",
+        tests: &["kernel32_mutex_narrow::the_narrow_mutex_forms_validate_and_create_exactly_as_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateMutexExW",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "access", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented",
+        reference: "synchapi.h CreateMutexExW",
+        tests: &["runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReleaseMutex",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign or non-mutex handle and ERROR_NOT_OWNER for a thread that does not own the recursion, exactly as documented",
+        reference: "synchapi.h ReleaseMutex",
+        tests: &["runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateEventA",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "manual_reset", kind: "u64" }, Parameter { name: "signaled", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented",
+        reference: "synchapi.h CreateEventA",
+        tests: &["runtime_x15::test_guest_event_signaling_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateEventW",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "manual_reset", kind: "u64" }, Parameter { name: "signaled", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented",
+        reference: "synchapi.h CreateEventW",
+        tests: &["runtime_x15::test_guest_event_signaling_through_iat", "runtime_x15::test_guest_waits_for_multiple_events_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateEventExA",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "access", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll", "api-ms-win-core-synch-l1-2-0.dll", "api-ms-win-core-synch-l1-2-1.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented",
+        reference: "synchapi.h CreateEventExA",
+        tests: &["event_rights::extended_event_api_sets_resolve_to_the_canonical_partial_services", "event_rights::rejected_event_creation_leaves_the_live_handle_table_unchanged"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateEventExW",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "access", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll", "api-ms-win-core-synch-l1-2-0.dll", "api-ms-win-core-synch-l1-2-1.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented",
+        reference: "synchapi.h CreateEventExW",
+        tests: &["event_rights::extended_event_api_sets_resolve_to_the_canonical_partial_services", "event_rights::rejected_event_creation_leaves_the_live_handle_table_unchanged"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetEvent",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented",
+        reference: "synchapi.h SetEvent",
+        tests: &["runtime_x15::test_guest_event_signaling_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ResetEvent",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented",
+        reference: "synchapi.h ResetEvent",
+        tests: &["runtime_x15::test_guest_event_signaling_through_iat"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetSystemInfo",
+        parameters: &[Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "never of its own: the system-information structure of the simulated guest machine is written exactly as documented",
+        reference: "sysinfoapi.h GetSystemInfo",
+        tests: &["runtime_sysinfo::system_info_reports_the_simulated_guest_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetNativeSystemInfo",
+        parameters: &[Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-2-0.dll"],
+        failure: "never of its own: the native structure equals the emulated one on the simulated machine exactly as documented",
+        reference: "sysinfoapi.h GetNativeSystemInfo",
+        tests: &["runtime_sysinfo::system_info_reports_the_simulated_guest_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GlobalMemoryStatusEx",
+        parameters: &[Parameter { name: "status", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented",
+        reference: "sysinfoapi.h GlobalMemoryStatusEx",
+        tests: &["runtime_sysinfo::memory_status_tracks_guest_allocations_against_the_budget"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetSystemTime",
+        parameters: &[Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "never of its own: the injected clock system-time fields are written exactly as documented",
+        reference: "sysinfoapi.h GetSystemTime",
+        tests: &["runtime_sysinfo::calendar_time_comes_from_the_injected_clock"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetLocalTime",
+        parameters: &[Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "never of its own: the guest time zone is UTC, so local time equals system time exactly as documented",
+        reference: "sysinfoapi.h GetLocalTime",
+        tests: &["runtime_sysinfo::calendar_time_comes_from_the_injected_clock"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetSystemTimePreciseAsFileTime",
+        parameters: &[Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-2-0.dll"],
+        failure: "never of its own: the injected clock file time is written exactly as documented",
+        reference: "sysinfoapi.h GetSystemTimePreciseAsFileTime",
+        tests: &["runtime_sysinfo::calendar_time_comes_from_the_injected_clock"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetWindowsDirectoryA",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "never of its own: a small buffer answers the required size, terminator included, exactly as documented",
+        reference: "sysinfoapi.h GetWindowsDirectoryA",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetSystemDirectoryA",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "never of its own: a small buffer answers the required size, terminator included, exactly as documented",
+        reference: "sysinfoapi.h GetSystemDirectoryA",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVersionExW",
+        parameters: &[Parameter { name: "info", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-version-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented",
+        reference: "sysinfoapi.h GetVersionExW",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVersionExA",
+        parameters: &[Parameter { name: "info", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-version-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented",
+        reference: "sysinfoapi.h GetVersionExA",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetComputerNameW",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented",
+        reference: "sysinfoapi.h GetComputerNameW",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetComputerNameA",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented",
+        reference: "sysinfoapi.h GetComputerNameA",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetCurrentProcessorNumber",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the answer is zero, the one virtual processor of the simulated machine",
+        reference: "sysinfoapi.h GetCurrentProcessorNumber",
+        tests: &["kernel32_processor_number::the_current_processor_number_is_always_zero_on_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetActiveProcessorCount",
+        parameters: &[Parameter { name: "group", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "never of its own: the answer is one for the one group and the all-groups selector, zero otherwise, exactly as documented",
+        reference: "sysinfoapi.h GetActiveProcessorCount",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetProcessAffinityMask",
+        parameters: &[Parameter { name: "process", kind: "ptr" }, Parameter { name: "process_mask", kind: "ptr" }, Parameter { name: "system_mask", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for any process but the current one exactly as documented",
+        reference: "sysinfoapi.h GetProcessAffinityMask",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetThreadAffinityMask",
+        parameters: &[Parameter { name: "thread", kind: "ptr" }, Parameter { name: "mask", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a zero mask or bits outside the one processor exactly as documented",
+        reference: "sysinfoapi.h SetThreadAffinityMask",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "IsProcessorFeaturePresent",
+        parameters: &[Parameter { name: "feature", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-1.dll"],
+        failure: "never of its own: the answer reflects the guest CPUID table, never the Apple host, exactly as documented",
+        reference: "processthreadsapi.h IsProcessorFeaturePresent",
+        tests: &["runtime_sysinfo::processor_features_follow_the_guest_cpuid_table"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetLogicalProcessorInformation",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented",
+        reference: "sysinfoapi.h GetLogicalProcessorInformation",
+        tests: &["runtime_sysinfo::legacy_processor_topology_reports_one_node_core_and_package"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetLogicalProcessorInformationEx",
+        parameters: &[Parameter { name: "relation", kind: "u32" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-sysinfo-l1-1-0.dll"],
+        failure: "0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented",
+        reference: "sysinfoapi.h GetLogicalProcessorInformationEx",
+        tests: &["runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FileTimeToSystemTime",
+        parameters: &[Parameter { name: "filetime", kind: "ptr" }, Parameter { name: "system_time", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented",
+        reference: "timezoneapi.h FileTimeToSystemTime",
+        tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SystemTimeToFileTime",
+        parameters: &[Parameter { name: "system_time", kind: "ptr" }, Parameter { name: "filetime", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented",
+        reference: "timezoneapi.h SystemTimeToFileTime",
+        tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "QueryUnbiasedInterruptTime",
+        parameters: &[Parameter { name: "out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented",
+        reference: "realtimeapiset.h QueryUnbiasedInterruptTime",
+        tests: &["runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit", "runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -6790,6 +7813,72 @@ pub static SERVICES: [ServiceMetadata; 623] = [
         failure: "never of its own: the copy zero-pads the remaining width exactly as the CRT documents; stops the guest for memory it cannot read or write",
         reference: "wchar.h wcsncpy",
         tests: &["crt_probe_strings::wcsncpy_pads_the_remaining_width_with_zeroes"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "AreFileApisANSI",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "never of its own: the query answers the recorded mode",
+        reference: "fileapi.h AreFileApisANSI",
+        tests: &["runtime_x15::guest_file_api_mode_disk_space_and_heap_queries"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetFileApisToANSI",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "never of its own: the selection is always recorded",
+        reference: "fileapi.h SetFileApisToANSI",
+        tests: &["runtime_x15::guest_file_api_mode_disk_space_and_heap_queries"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetFileApisToOEM",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "never of its own: the selection is always recorded",
+        reference: "fileapi.h SetFileApisToOEM",
+        tests: &["runtime_x15::guest_file_api_mode_disk_space_and_heap_queries"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "IsDBCSLeadByteEx",
+        parameters: &[Parameter { name: "test_char", kind: "u64" }, Parameter { name: "codepage", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "never of its own: every code page the machine serves is single-byte or UTF-8, so false is the correct answer for every byte rather than a stub",
+        reference: "winnls.h IsDBCSLeadByteEx",
+        tests: &["runtime_file_types::narrow_file_operations_are_ansi"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "LocalFileTimeToFileTime",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for an unreadable input pointer and ERROR_NOACCESS for an unwritable output, exactly as documented",
+        reference: "timezoneapi.h LocalFileTimeToFileTime",
+        tests: &["runtime_file_types::narrow_file_operations_are_ansi"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetFileType",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented",
+        reference: "fileapi.h GetFileType",
+        tests: &["runtime_file_types::the_file_type_distinguishes_disks_consoles_and_other_objects"],
     },
     ServiceMetadata {
         library: "msvcp140.dll",
@@ -10487,6 +11576,85 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("kernel32.dll", "OpenProcess", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::open_process(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadProcessMemory", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_process_memory(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "IsWow64Process", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::is_wow64_process(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetProcessTimes", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_process_times(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "nexttowardf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let a1 = call.f64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::nexttowardf(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WaitOnAddress", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::wait_on_address(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WakeByAddressSingle", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::wake_by_address_single(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WakeByAddressAll", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::wake_by_address_all(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
     registry.register_with_status("xinput1_3.dll", "XInputGetState", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
@@ -10727,68 +11895,6 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "FileTimeToSystemTime", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::filetime_to_system_time(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SystemTimeToFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::system_time_to_filetime(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "QueryUnbiasedInterruptTime", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::query_unbiased_interrupt_time(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("ucrtbase.dll", "nexttowardf", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.f32(0)?;
-        let a1 = call.f64(1)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: crate::runtime::Float32 = handlers::nexttowardf(&mut context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WaitOnAddress", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let a3 = call.u32(3)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: bool = handlers::wait_on_address(&mut context, a0, a1, a2, a3)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WakeByAddressSingle", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::wake_by_address_single(&mut context, a0)?;
-        Ok(0)
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "WakeByAddressAll", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let () = handlers::wake_by_address_all(&mut context, a0)?;
-        Ok(0)
-    });
-    let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetStartupInfoA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
@@ -10830,6 +11936,871 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_wide_winmain(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetProcessIdOfThread", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_process_id_of_thread(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetCurrentThreadStackLimits", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_current_thread_stack_limits(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetThreadGroupAffinity", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_thread_group_affinity(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetThreadGroupAffinity", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_thread_group_affinity(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetNumberOfConsoleInputEvents", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_number_of_console_input_events(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "PeekConsoleInputA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::peek_console_input(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "PeekConsoleInputW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::peek_console_input(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadConsoleInputA", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_console_input(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadConsoleInputW", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_console_input(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleCP", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_cp(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleOutputCP", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_output_cp(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleCtrlHandler", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_ctrl_handler(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GenerateConsoleCtrlEvent", ServiceStatus::Stub, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::generate_console_ctrl_event(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateConsoleScreenBuffer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_console_screen_buffer(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetConsoleScreenBufferInfo", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_console_screen_buffer_info(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleCursorPosition", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_cursor_position(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleTextAttribute", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_text_attribute(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleScreenBufferSize", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_screen_buffer_size(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetConsoleActiveScreenBuffer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_console_active_screen_buffer(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FillConsoleOutputCharacterA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fill_console_output_character(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FillConsoleOutputCharacterW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fill_console_output_character(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FillConsoleOutputAttribute", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fill_console_output_attribute(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetFilePointer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_file_pointer(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetFilePointerEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_file_pointer_ex(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetEndOfFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_end_of_file(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "PeekNamedPipe", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::peek_named_pipe(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "LockFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lock_file(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "UnlockFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unlock_file(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "LockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::lock_file_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "UnlockFileEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::unlock_file_ex(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateDirectoryW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_directory_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateDirectoryA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_directory_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "RemoveDirectoryW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::remove_directory_w(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "RemoveDirectoryA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::remove_directory_a(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "MoveFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::move_file_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "MoveFileA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::move_file_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "MoveFileExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::move_file_ex_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "MoveFileExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::move_file_ex_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "DeleteFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::delete_file_w(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_file_time(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetSystemTime", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_system_time(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindClose", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_close(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindVolumeClose", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_volume_close(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileAttributesW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_attributes_w(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileAttributesA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_attributes_a(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileAttributesExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_attributes_ex_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileAttributesExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_attributes_ex_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetFileAttributesW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_file_attributes_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetFileAttributesA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_file_attributes_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileSize", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_size(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileSizeEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_size_ex(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_time(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FlushFileBuffers", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::flush_file_buffers(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetLogicalDrives", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_logical_drives(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDriveTypeA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_drive_type(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDriveTypeW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_drive_type(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_disk_free_space_ex(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_disk_free_space_ex(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetHandleInformation", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_handle_information(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateMutexA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_mutex_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateMutexW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_mutex_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateMutexExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_mutex_ex_a(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateMutexExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_mutex_ex_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReleaseMutex", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::release_mutex(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateEventA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_event(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateEventW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_event(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateEventExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_event_ex(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateEventExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_event_ex(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetEvent", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_event(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ResetEvent", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::reset_event(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetSystemInfo", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_system_info(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetNativeSystemInfo", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_system_info(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GlobalMemoryStatusEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::global_memory_status_ex(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetSystemTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_system_time(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetLocalTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_system_time(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetSystemTimePreciseAsFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_system_time_precise_as_file_time(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetWindowsDirectoryA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_windows_directory_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetSystemDirectoryA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_system_directory_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVersionExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_version_ex_w(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVersionExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_version_ex_a(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetComputerNameW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_computer_name_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetComputerNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_computer_name_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetCurrentProcessorNumber", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_current_processor_number(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetActiveProcessorCount", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_active_processor_count(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetProcessAffinityMask", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_process_affinity_mask(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetThreadAffinityMask", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_thread_affinity_mask(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "IsProcessorFeaturePresent", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::is_processor_feature_present(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetLogicalProcessorInformation", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_logical_processor_information(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetLogicalProcessorInformationEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_logical_processor_information_ex(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FileTimeToSystemTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::filetime_to_system_time(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SystemTimeToFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::system_time_to_filetime(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "QueryUnbiasedInterruptTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::query_unbiased_interrupt_time(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -12175,6 +14146,53 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::wcsncpy_s(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "AreFileApisANSI", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::are_file_apis_ansi(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetFileApisToANSI", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_file_apis_to_ansi(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetFileApisToOEM", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_file_apis_to_oem(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "IsDBCSLeadByteEx", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::is_dbcs_lead_byte_ex(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "LocalFileTimeToFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::local_filetime_to_filetime(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetFileType", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_file_type(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

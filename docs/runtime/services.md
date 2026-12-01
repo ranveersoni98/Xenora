@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 769 |
+| Services with a declared ABI | 776 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 754 |
-| Unique handler implementations | 684 |
-| Implemented | 173 |
-| Partial | 592 |
+| Generated adapters | 761 |
+| Unique handler implementations | 691 |
+| Implemented | 178 |
+| Partial | 594 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 768 |
-| API-set aliases (not services) | 645 |
+| Conformance-tested through guest dispatch | 775 |
+| API-set aliases (not services) | 647 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -788,3 +788,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_putenv` | `(text: ptr) -> u32` | partial | -1 with errno EINVAL for a missing equals sign or an empty name; insertion copies the string into CRT-owned memory and rebuilds the _environ table |
 | `ucrtbase.dll!getenv_s` | `(size_at: ptr, buffer: ptr, buffer_size: u64, name: ptr) -> u32` | partial | EINVAL for a null size or name pointer; ERANGE honestly when the buffer cannot hold the value; undefined is the documented empty answer |
 | `ucrtbase.dll!rand_s` | `(output: ptr) -> u32` | partial | EINVAL for a null pointer with errno set, as when the invalid-parameter handler returns; an entropy failure zeroes the output before reporting EIO |
+| `vcruntime140.dll!wcsrchr` | `(input: ptr, wanted: u32) -> ptr` | partial | null when the character does not occur; stops the guest when the scan budget ends without a terminator, as the string is invalid |
+| `msvcrt.dll!__iob_func` | `() -> ptr` | implemented | stops the guest when the streams cannot be allocated |
+| `msvcrt.dll!_time64` | `(destination: ptr) -> u64` | implemented | never: the hosted clock is UTC and always readable |
+| `ucrtbase.dll!_time64` | `(destination: ptr) -> u64` | implemented | never: a time past the documented maximum clamps to -1 rather than failing |
+| `ucrtbase.dll!_mkgmtime64` | `(time: ptr) -> u64` | partial | -1 with errno EINVAL for a null pointer or an out-of-range field; the hosted clock is UTC so no zone conversion applies |
+| `msvcrt.dll!_tzset` | `() -> u64` | implemented | never: the hosted environment is UTC, so there is nothing to compute |
+| `msvcrt.dll!_getpid` | `() -> u64` | implemented | never: the process identity always exists |

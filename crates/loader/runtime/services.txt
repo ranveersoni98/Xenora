@@ -6423,3 +6423,64 @@ service ucrtbase.dll rand_s(output: ptr) -> u32
     ref Microsoft Learn, rand_s — operating-system cryptographic randomness independent of srand
     test runtime_crt_utils::rand_s_draws_os_entropy_and_refuses_null
 
+
+
+service vcruntime140.dll wcsrchr(input: ptr, wanted: u32) -> ptr
+    handler wcsrchr
+    status partial
+    fails null when the character does not occur; stops the guest when the scan budget ends without a terminator, as the string is invalid
+    ref cwchar wcsrchr
+    test guest_vcruntime_search::guest_resolves_and_calls_the_exact_vcruntime_wide_search_export
+    test guest_vcruntime_search::wide_search_accepts_the_last_unit_within_its_scan_budget
+
+
+service msvcrt.dll __iob_func() -> ptr
+    handler iob_func
+    status implemented
+    fails stops the guest when the streams cannot be allocated
+    ref stdio.h __iob_func; mingw-w64 _iobuf layout
+    test legacy_iob_array_carries_the_standard_descriptors
+
+
+service msvcrt.dll _time64(destination: ptr) -> u64
+    handler time64_legacy
+    status implemented
+    fails never: the hosted clock is UTC and always readable
+    ref time.h _time64
+    test legacy_time_pid_mask_and_random_services_run
+
+
+service ucrtbase.dll _time64(destination: ptr) -> u64
+    handler time64_ucrt
+    status implemented
+    alias api-ms-win-crt-time-l1-1-0.dll
+    fails never: a time past the documented maximum clamps to -1 rather than failing
+    ref time.h _time64
+    test runtime_ucrt_utility_time::original_guest_checks_ucrt_time64_width_optional_output_and_limits
+
+
+service ucrtbase.dll _mkgmtime64(time: ptr) -> u64
+    handler mkgmtime64
+    status partial
+    alias api-ms-win-crt-time-l1-1-0.dll
+    fails -1 with errno EINVAL for a null pointer or an out-of-range field; the hosted clock is UTC so no zone conversion applies
+    ref time.h _mkgmtime64
+    test guest_crt_mkgmtime64::original_guest_composes_and_normalizes_utc_calendar_values
+
+
+service msvcrt.dll _tzset() -> u64
+    handler tzset
+    status implemented
+    fails never: the hosted environment is UTC, so there is nothing to compute
+    ref time.h _tzset
+    test legacy_time_pid_mask_and_random_services_run
+
+
+service msvcrt.dll _getpid() -> u64
+    handler getpid
+    status implemented
+    fails never: the process identity always exists
+    ref process.h _getpid
+    test crt_getpid_matches_the_process_identity
+    test legacy_time_pid_mask_and_random_services_run
+

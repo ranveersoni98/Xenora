@@ -1646,6 +1646,42 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// wcsrchr: the last occurrence of the wide character, scanning the
+    /// string once within its unit budget.
+    pub fn wcsrchr(context: &mut ServiceContext<'_>, input: u64, wanted: u32) -> Outcome<u64> {
+        super::crt_legacy::wcsrchr_typed(context.memory, input, wanted)
+    }
+
+    /// __iob_func: the legacy CRT's array of three stream objects.
+    pub fn iob_func(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::iob_func_typed(context.state, context.memory)
+    }
+
+    /// _time64 (msvcrt): the seconds since the Unix epoch, optionally stored.
+    pub fn time64_legacy(context: &mut ServiceContext<'_>, destination: u64) -> Outcome<u64> {
+        super::crt_legacy::time64_legacy_typed(context.state, context.memory, destination)
+    }
+
+    /// _time64 (UCRT): the same read, clamped at the documented maximum.
+    pub fn time64_ucrt(context: &mut ServiceContext<'_>, destination: u64) -> Outcome<u64> {
+        super::crt_legacy::time64_ucrt_typed(context.state, context.memory, destination)
+    }
+
+    /// _mkgmtime64: compose a UTC calendar value from a caller-owned `tm`.
+    pub fn mkgmtime64(context: &mut ServiceContext<'_>, time: u64) -> Outcome<u64> {
+        super::crt_legacy::mkgmtime64_typed(context.state, context.memory, context.teb, time)
+    }
+
+    /// _tzset: nothing to compute in the hosted UTC environment.
+    pub fn tzset(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::tzset_typed()
+    }
+
+    /// _getpid: the same identifier as GetCurrentProcessId.
+    pub fn getpid(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::crt_legacy::getpid_typed(context.state)
+    }
+
     pub(crate) use super::static_cxx::{
         getenv_impl, getenv_s_impl, memchr_impl, putenv_impl, rand_s_impl, strchr_impl,
     };

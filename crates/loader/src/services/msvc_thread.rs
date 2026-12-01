@@ -20,11 +20,9 @@ use super::msvc_xtime::{Timespec64, timespec64_get_sys};
 use super::threads::{RunState, ThreadRequest};
 use super::{ServicesState, THREAD_QUERY_RIGHTS, process::ABORT_STATUS};
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::ImportRegistry;
 use crate::memory::{GuestMemory, MemoryError};
 use std::sync::Arc;
-
-const MODULE: &str = "msvcp140.dll";
 
 const THRD_SUCCESS: u64 = 0;
 const THRD_ERROR: u64 = 4;
@@ -127,141 +125,137 @@ fn sleep_chunk_ms(target: Timespec64, now: Timespec64) -> u32 {
         .min(i32::MAX as u128) as u32
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_start",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| thrd_start(&s, memory, cpu.gs_base, args.rcx, args.rdx, args.r8),
-    );
+pub(super) fn register(_registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {
+    // Every service in this module lives in the typed runtime-service
+    // catalog: the thread lifetime operations, the identification queries
+    // and the scheduling cooperation surface.
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_join",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| thrd_join(&s, memory, cpu.gs_base, args.rcx, args.rdx),
-    );
+// ---- typed implementations, one per catalog handler ----
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_detach",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            let (handle, _) = read_descriptor(memory, args.rcx)?;
-            Ok(if s.close_thread_waitable(handle) {
-                THRD_SUCCESS
-            } else {
-                THRD_ERROR
-            })
-        },
-    );
+/// `_Thrd_start`: launch the guest thread, publishing its descriptor exactly
+/// as the documented handoff requires.
+pub(super) fn thrd_start_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    out: u64,
+    function: u64,
+    argument: u64,
+) -> Result<u64, ExitReason> {
+    thrd_start(state, memory, teb, out, function, argument)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_exit",
-        ServiceStatus::Implemented,
-        move |args, cpu, _| {
-            let mut table = s.threads.lock().expect("guest thread table");
-            let Some(id) = table.id_of(cpu.gs_base) else {
-                return Err(ExitReason::IllegalInstruction(0xFE));
-            };
-            table.threads.get_mut(&id).expect("thread found above").exit = Some(args.rcx as u32);
-            Err(ExitReason::GuestThreadExited)
-        },
-    );
+/// `_Thrd_join`: wait for the thread and collect its exit code.
+pub(super) fn thrd_join_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    descriptor: u64,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    thrd_join(state, memory, teb, descriptor, out)
+}
 
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_equal",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            let (_, left) = read_descriptor(memory, args.rcx)?;
-            let (_, right) = read_descriptor(memory, args.rdx)?;
-            Ok(u64::from(left == right))
-        },
-    );
+/// `_Thrd_detach`: close the waitable handle without joining.
+pub(super) fn thrd_detach_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    descriptor: u64,
+) -> Result<u64, ExitReason> {
+    let (handle, _) = read_descriptor(memory, descriptor)?;
+    Ok(if state.close_thread_waitable(handle) {
+        THRD_SUCCESS
+    } else {
+        THRD_ERROR
+    })
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_current",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| {
-            // The aggregate return goes through the hidden return slot the
-            // Microsoft x64 ABI reserves for records wider than one word.
-            memory.write_u64(args.rcx, 0).map_err(fault)?;
-            memory
-                .write_u32(args.rcx + THRD_ID, s.thread_id_of(cpu.gs_base))
-                .map_err(fault)?;
-            Ok(args.rcx)
-        },
-    );
+/// `_Thrd_exit`: record the exit code and unwind the guest thread, exactly
+/// as the documented never-returning contract requires.
+pub(super) fn thrd_exit_typed(
+    state: &ServicesState,
+    teb: u64,
+    code: u32,
+) -> Result<u64, ExitReason> {
+    let mut table = state.threads.lock().expect("guest thread table");
+    let Some(id) = table.id_of(teb) else {
+        return Err(ExitReason::IllegalInstruction(0xFE));
+    };
+    table.threads.get_mut(&id).expect("thread found above").exit = Some(code);
+    Err(ExitReason::GuestThreadExited)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_id",
-        ServiceStatus::Implemented,
-        move |_, cpu, _| Ok(u64::from(s.thread_id_of(cpu.gs_base))),
-    );
+/// `_Thrd_equal`: the documented thread-identity comparison.
+pub(super) fn thrd_equal_typed(
+    memory: &mut GuestMemory,
+    left: u64,
+    right: u64,
+) -> Result<u64, ExitReason> {
+    let (_, left_id) = read_descriptor(memory, left)?;
+    let (_, right_id) = read_descriptor(memory, right)?;
+    Ok(u64::from(left_id == right_id))
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_yield",
-        ServiceStatus::Implemented,
-        move |_, cpu, _| {
-            let table = s.threads.lock().expect("guest thread table");
-            let current = table.id_of(cpu.gs_base);
-            let other = table.threads.iter().any(|(&id, thread)| {
-                Some(id) != current && thread.run == RunState::Ready && thread.suspend == 0
-            });
-            drop(table);
-            if other {
-                s.hooks.yield_turn();
-            }
-            Ok(0)
-        },
-    );
+/// `_Thrd_current`: write the calling thread's descriptor.
+pub(super) fn thrd_current_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    memory.write_u64(out, 0).map_err(fault)?;
+    memory
+        .write_u32(out + THRD_ID, state.thread_id_of(teb))
+        .map_err(fault)?;
+    Ok(out)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_sleep",
-        ServiceStatus::Implemented,
-        move |args, cpu, memory| {
-            let target = Timespec64::read(memory, args.rcx)?;
-            let remaining = || sleep_chunk_ms(target, timespec64_get_sys(s.clock.as_ref()));
-            // Retry the current wait even if its target is now due. If a
-            // finite chunk ended before the target, install the next one.
-            s.sleep_thread(cpu.gs_base, remaining())?;
-            let millis = remaining();
-            if millis != 0 {
-                s.sleep_thread(cpu.gs_base, millis)?;
-            }
-            Ok(0)
-        },
-    );
+/// `_Thrd_id`: the calling thread's identifier.
+pub(super) fn thrd_id_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    Ok(u64::from(state.thread_id_of(teb)))
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_abort",
-        ServiceStatus::Partial,
-        move |_, _, _| Err(ExitReason::ProcessExit(s.exit_process(ABORT_STATUS))),
-    );
+/// `_Thrd_yield`: offer the turn when another thread is ready, exactly as
+/// the documented cooperation hint behaves.
+pub(super) fn thrd_yield_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    let table = state.threads.lock().expect("guest thread table");
+    let current = table.id_of(teb);
+    let other = table.threads.iter().any(|(&id, thread)| {
+        Some(id) != current && thread.run == RunState::Ready && thread.suspend == 0
+    });
+    drop(table);
+    if other {
+        state.hooks.yield_turn();
+    }
+    Ok(0)
+}
 
-    let s = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "_Thrd_hardware_concurrency",
-        ServiceStatus::Partial,
-        move |_, _, _| Ok(u64::from(s.guest_profile.processors.clamp(1, 64))),
-    );
+/// `_Thrd_sleep`: park the calling thread for the requested duration.
+pub(super) fn thrd_sleep_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    duration: u64,
+) -> Result<u64, ExitReason> {
+    let target = Timespec64::read(memory, duration)?;
+    let remaining = || sleep_chunk_ms(target, timespec64_get_sys(state.clock.as_ref()));
+    state.sleep_thread(teb, remaining())?;
+    let millis = remaining();
+    if millis != 0 {
+        state.sleep_thread(teb, millis)?;
+    }
+    Ok(0)
+}
+
+/// `_Thrd_abort`: terminate the process with the documented abort status.
+pub(super) fn thrd_abort_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    Err(ExitReason::ProcessExit(state.exit_process(ABORT_STATUS)))
+}
+
+/// `_Thrd_hardware_concurrency`: the documented processor-count answer.
+pub(super) fn thrd_hardware_concurrency_typed(state: &ServicesState) -> Result<u64, ExitReason> {
+    Ok(u64::from(state.guest_profile.processors.clamp(1, 64)))
 }
 
 #[cfg(test)]

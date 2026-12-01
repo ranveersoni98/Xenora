@@ -836,7 +836,7 @@ impl ServicesState {
     /// one machine clock. The environment and the current directory copy at
     /// spawn time, as they do on Windows; either process changing its own
     /// afterwards does not move the other's.
-    pub(crate) fn child_for_spawn(self: &Arc<Self>) -> Arc<Self> {
+    pub(crate) fn child_for_spawn(&self) -> Arc<Self> {
         // The machine-wide filesystem and object table is the parent's own:
         // files the parent wrote are visible to the child and vice versa.
         Arc::new(ServicesState {
@@ -1317,7 +1317,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_conversions(registry);
     crt_float::register(registry);
     crt::register_conio(registry);
-    crt::register_spawn(registry, &state);
+
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
     crt_fpenv::register(registry);
@@ -1666,7 +1666,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     platform_fixture::register(registry, &state);
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
-    startup_info::register(registry, &state);
     process::register(registry, &state);
     threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
@@ -1681,6 +1680,13 @@ pub(crate) mod handlers {
     use crate::softfloat::{Control, F32, F64, square_root};
 
     type Outcome<T> = Result<T, ExitReason>;
+
+    // The startup-information forms live in `services/startup_info.rs` next
+    // to the command-line storage they expose.
+    pub(crate) use super::startup_info::{
+        get_command_line_a, get_command_line_w, get_narrow_winmain, get_startup_info_a,
+        get_startup_info_w, get_wide_winmain,
+    };
 
     // The COM base surface lives in `services/com.rs` so its state and its
     // handlers stay together; the generated adapters still reach them here.
@@ -1826,6 +1832,25 @@ pub(crate) mod handlers {
         )
     }
 
+    /// __std_smf_hypot3: the three-argument double-precision norm.
+    pub fn std_smf_hypot3(
+        context: &mut ServiceContext<'_>,
+        x: Float64,
+        y: Float64,
+        z: Float64,
+    ) -> Outcome<Float64> {
+        super::crt_math::hypot3(context, x, y, z)
+    }
+
+    /// __std_smf_hypot3f: the three-argument single-precision norm.
+    pub fn std_smf_hypot3f(
+        context: &mut ServiceContext<'_>,
+        x: Float32,
+        y: Float32,
+        z: Float32,
+    ) -> Outcome<Float32> {
+        super::crt_math::hypot3f(context, x, y, z)
+    }
     /// operator<< for a boolean value.
     pub fn ostream_insert_bool(
         context: &mut ServiceContext<'_>,
@@ -2022,6 +2047,18 @@ pub(crate) mod handlers {
     /// _Mtx_getconcrtcs: the critical-section storage address inside the object.
     pub fn mtx_getconcrtcs(context: &mut ServiceContext<'_>, mtx: u64) -> Outcome<u64> {
         super::msvc_mutex::mtx_getconcrtcs_typed(context.memory, mtx)
+    }
+
+    /// WerRegisterFile: bounded fail-safe success; no host WER integration
+    /// exists, so registration is accepted and forgotten exactly as the
+    /// handwritten service documented.
+    pub fn wer_register_file(
+        _context: &mut ServiceContext<'_>,
+        _file: u64,
+        _kind: u32,
+        _flags: u32,
+    ) -> Outcome<i32> {
+        Ok(0)
     }
 
     /// istream extraction operator, Ptr output form.
@@ -2452,6 +2489,79 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// _Thrd_start: launch the guest thread with the documented handoff.
+    pub fn thrd_start(
+        context: &mut ServiceContext<'_>,
+        out: u64,
+        function: u64,
+        argument: u64,
+    ) -> Outcome<u64> {
+        super::msvc_thread::thrd_start_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            out,
+            function,
+            argument,
+        )
+    }
+
+    /// _Thrd_join: wait for the thread and collect its exit code.
+    pub fn thrd_join(context: &mut ServiceContext<'_>, descriptor: u64, out: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_join_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            descriptor,
+            out,
+        )
+    }
+
+    /// _Thrd_detach: close the waitable handle without joining.
+    pub fn thrd_detach(context: &mut ServiceContext<'_>, descriptor: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_detach_typed(context.state, context.memory, descriptor)
+    }
+
+    /// _Thrd_exit: record the exit code and unwind the guest thread.
+    pub fn thrd_exit(context: &mut ServiceContext<'_>, code: u32) -> Outcome<u64> {
+        super::msvc_thread::thrd_exit_typed(context.state, context.teb, code)
+    }
+
+    /// _Thrd_equal: the documented thread-identity comparison.
+    pub fn thrd_equal(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_equal_typed(context.memory, left, right)
+    }
+
+    /// _Thrd_current: write the calling thread's descriptor.
+    pub fn thrd_current(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_current_typed(context.state, context.memory, context.teb, out)
+    }
+
+    /// _Thrd_id: the calling thread's identifier.
+    pub fn thrd_id(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_id_typed(context.state, context.teb)
+    }
+
+    /// _Thrd_yield: offer the turn when another thread is ready.
+    pub fn thrd_yield(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_yield_typed(context.state, context.teb)
+    }
+
+    /// _Thrd_sleep: park the calling thread for the requested duration.
+    pub fn thrd_sleep(context: &mut ServiceContext<'_>, duration: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_sleep_typed(context.state, context.memory, context.teb, duration)
+    }
+
+    /// _Thrd_abort: terminate the process with the documented abort status.
+    pub fn thrd_abort(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_abort_typed(context.state)
+    }
+
+    /// _Thrd_hardware_concurrency: the documented processor-count answer.
+    pub fn thrd_hardware_concurrency(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_hardware_concurrency_typed(context.state)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 
@@ -2502,6 +2612,79 @@ pub(crate) mod handlers {
         )
     }
 
+    /// WaitOnAddress: TRUE once the address no longer holds the compared
+    /// value; FALSE with the last error when the wait expires or never starts.
+    pub fn wait_on_address(
+        context: &mut ServiceContext<'_>,
+        address: u64,
+        compare: u64,
+        size: u64,
+        timeout: u32,
+    ) -> Outcome<bool> {
+        super::synch::wait_on_address(
+            context.state,
+            context.memory,
+            context.teb,
+            address,
+            compare,
+            size,
+            timeout,
+        )
+    }
+
+    /// WakeByAddressSingle: wake one wait parked on the address.
+    pub fn wake_by_address_single(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
+        super::synch::wake_by_address(context.state, address, false);
+        Ok(())
+    }
+
+    /// WakeByAddressAll: wake every wait parked on the address.
+    pub fn wake_by_address_all(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
+        super::synch::wake_by_address(context.state, address, true);
+        Ok(())
+    }
+
+    /// `_spawnve`: run the program's own image synchronously as the child,
+    /// narrow command line. Returns the child status or -1 with `errno`.
+    pub fn spawnve(
+        context: &mut ServiceContext<'_>,
+        mode: i32,
+        path: u64,
+        argv: u64,
+        envp: u64,
+    ) -> Outcome<u64> {
+        super::crt::spawnve(
+            context.state,
+            context.memory,
+            context.teb,
+            mode,
+            path,
+            argv,
+            envp,
+            false,
+        )
+    }
+
+    /// `_wspawnve`: the wide-character spelling of the same contract.
+    pub fn wspawnve(
+        context: &mut ServiceContext<'_>,
+        mode: i32,
+        path: u64,
+        argv: u64,
+        envp: u64,
+    ) -> Outcome<u64> {
+        super::crt::spawnve(
+            context.state,
+            context.memory,
+            context.teb,
+            mode,
+            path,
+            argv,
+            envp,
+            true,
+        )
+    }
+
     /// LocaleNameToLCID: the locale identifier of the wide-string name, or the
     /// one modeled user-default locale when the name is null.
     pub fn locale_name_to_lcid(
@@ -2519,6 +2702,38 @@ pub(crate) mod handlers {
         count: i32,
     ) -> Outcome<i32> {
         super::sysinfo::get_user_default_geo_name(context.memory, buffer, count)
+    }
+
+    /// WaitOnAddress: TRUE once the address no longer holds the compared
+    /// value; FALSE with the last error when the wait expires or never starts.
+    pub fn wait_on_address(
+        context: &mut ServiceContext<'_>,
+        address: u64,
+        compare: u64,
+        size: u64,
+        timeout: u32,
+    ) -> Outcome<bool> {
+        super::synch::wait_on_address(
+            context.state,
+            context.memory,
+            context.teb,
+            address,
+            compare,
+            size,
+            timeout,
+        )
+    }
+
+    /// WakeByAddressSingle: wake one wait parked on the address.
+    pub fn wake_by_address_single(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
+        super::synch::wake_by_address(context.state, address, false);
+        Ok(())
+    }
+
+    /// WakeByAddressAll: wake every wait parked on the address.
+    pub fn wake_by_address_all(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
+        super::synch::wake_by_address(context.state, address, true);
+        Ok(())
     }
 
     // Data-export providers for the legacy CRT variables a msvcrt.dll-linked
@@ -5645,7 +5860,7 @@ pub(crate) mod handlers {
         acos, asin, atan, atan2, atan2f, cbrt, ceil, ceilf, copysign, cos, cosf, cosh, erf, exp,
         exp2, expf, expm1, fdim, floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp,
         llround, log, log1p, log2, log10, logf, lround, lroundf, modf, modff, nearbyint,
-        nextafterf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf, sinh, tan,
-        tanf, tanh, tgamma, trunc,
+        nextafterf, nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf,
+        sinh, tan, tanf, tanh, tgamma, trunc,
     };
 }

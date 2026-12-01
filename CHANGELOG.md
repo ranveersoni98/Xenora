@@ -87,6 +87,8 @@ exact revision and known limitations.
 
 - Overlapped synthetic-file handles can now be permanently associated with a completion port. Explicit-offset read and write transfers complete immediately where possible without moving the synchronous file position, queue FIFO IOCP packets with the documented key and overlapped pointer, and keep pending operations, event signaling, `GetOverlappedResult`, pipes and non-file endpoints as explicit refusals (#2303).
 
+- Added native Metal regression coverage for software-masked binary32 sums and binary16 minimum and maximum (#654). The tests query the pipeline SIMD width and check full and alternating masks against exact CPU expectations. A segmented sum checks two separate logical groups within each physical SIMD group.
+
 - The translated graphics stages now accept the VOP3 `_e64` unary encodings
   (`v_cvt_f32_i32/u32/ubyte*`, `v_trunc/ceil/rndne/floor_f32` and the bitwise
   scans) through the existing unary expression and helper path. A new pixel

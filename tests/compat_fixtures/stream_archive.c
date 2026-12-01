@@ -23,7 +23,8 @@ typedef unsigned long long u64;
 #define INVALID_HANDLE_VALUE ((u64)-1)
 #define PAGE_READWRITE 4u
 #define FILE_MAP_WRITE 2u
-#define FNV_OFFSET 14695981039346656037ull /* 64-bit FNV-1a, RFC 9923 */
+// RFC 9923, 64-bit FNV-1a offset basis and prime.
+#define FNV_OFFSET 14695981039346656037ull
 #define FNV_PRIME 1099511628211ull
 
 typedef struct {
@@ -60,6 +61,7 @@ IMPORT u32 WaitForSingleObject(u64 object, u32 timeout);
 IMPORT int GetExitCodeThread(u64 thread, u32 *code);
 IMPORT int CloseHandle(u64 handle);
 IMPORT u64 GetTickCount64(void);
+IMPORT u32 GetLastError(void);
 
 static u8 header[HEADER_SIZE];
 static u8 header_in[HEADER_SIZE];
@@ -124,6 +126,8 @@ static u32 produce_chunk(u32 chunk, u8 *output) {
                 wanted = remaining;
             while (wanted != 0) {
                 u32 count = wanted < 128u ? wanted : 128u;
+                if (COMPRESSED_SLOT - out < count + 1u)
+                    return 0;
                 output[out++] = (u8)(0x80u | (count - 1u));
                 for (u32 index = 0; index < count; ++index) {
                     output[out++] = literal_byte(position, chunk);
@@ -135,6 +139,8 @@ static u32 produce_chunk(u32 chunk, u8 *output) {
             u32 count = 48u + ((chunk * 13u + block * 29u) % 79u);
             if (count > remaining)
                 count = remaining;
+            if (COMPRESSED_SLOT - out < 2u)
+                return 0;
             output[out++] = (u8)(count - 3u);
             output[out++] = (u8)(0x41u + chunk * 7u + block);
             position += count;
@@ -162,6 +168,18 @@ static int expect_packet(u64 port, u32 bytes, u64 key, u64 overlapped) {
     if (!GetQueuedCompletionStatus(port, &actual_bytes, &actual_key, &actual_overlapped, 0))
         return 0;
     return actual_bytes == bytes && actual_key == key && actual_overlapped == overlapped;
+}
+
+// The bounded service leaves outputs untouched when a zero-timeout poll
+// finds no packet. No Windows comparison is implied by this check.
+static int expect_empty_port(u64 port) {
+    u32 transferred = 0x12345678u;
+    u64 key = 0x123456789abcdef0ull;
+    u64 overlapped = 0xfedcba9876543210ull;
+    if (GetQueuedCompletionStatus(port, &transferred, &key, &overlapped, 0))
+        return 0;
+    return GetLastError() == 258u && transferred == 0x12345678u &&
+           key == 0x123456789abcdef0ull && overlapped == 0xfedcba9876543210ull;
 }
 
 static u32 decompress_worker(void *opaque) {
@@ -257,29 +275,42 @@ void entry(void) {
         !expect_packet(port, HEADER_SIZE, 0x5a17, (u64)&write_overlapped[0]))
         ExitProcess(40);
 
-    // Read all compressed chunks back before draining their packets. The
-    // operations complete immediately in the current service slice, which is a
-    // legal overlapped outcome, but packets still exercise FIFO completion.
-    for (u32 chunk = 0; chunk < CHUNKS; ++chunk) {
-        overlapped_at(&read_overlapped[chunk], chunk_file_offset(chunk));
-        if (!ReadFile(file, archive_in[chunk], compressed_sizes[chunk], 0,
-                      &read_overlapped[chunk]))
-            ExitProcess(50 + chunk);
-    }
+    if (!expect_empty_port(port))
+        ExitProcess(41);
+
+    // Read and validate the header first. The recovered lengths determine
+    // the subsequent chunk reads, rather than trusting the producer state.
     overlapped_at(&read_overlapped[CHUNKS], 0);
     if (!ReadFile(file, header_in, HEADER_SIZE, 0, &read_overlapped[CHUNKS]))
         ExitProcess(55);
-    for (u32 chunk = 0; chunk < CHUNKS; ++chunk) {
-        if (!expect_packet(port, compressed_sizes[chunk], 0x5a17,
-                           (u64)&read_overlapped[chunk]))
-            ExitProcess(60 + chunk);
-    }
     if (!expect_packet(port, HEADER_SIZE, 0x5a17, (u64)&read_overlapped[CHUNKS]))
         ExitProcess(65);
     if (header_in[0] != 'X' || header_in[1] != 'N' || header_in[2] != 'L' ||
         header_in[3] != 'Z' || header_in[4] != '0' || header_in[5] != '1' ||
         load32(header_in + 8) != CHUNKS || load32(header_in + 12) != COMPRESSED_SLOT)
         ExitProcess(66);
+
+    // Issue all four chunk reads before draining their completion packets.
+    // The current service completes each transfer immediately, while still
+    // queueing one FIFO packet per completed operation.
+    for (u32 chunk = 0; chunk < CHUNKS; ++chunk) {
+        u32 size = load32(header_in + 16 + chunk * 16);
+        if (size > COMPRESSED_SLOT || size != expected_compressed_sizes[chunk] ||
+            load32(header_in + 20 + chunk * 16) != RAW_CHUNK_SIZE ||
+            load64(header_in + 24 + chunk * 16) != expected_checksums[chunk])
+            ExitProcess(67);
+        compressed_sizes[chunk] = size;
+        overlapped_at(&read_overlapped[chunk], chunk_file_offset(chunk));
+        if (!ReadFile(file, archive_in[chunk], size, 0, &read_overlapped[chunk]))
+            ExitProcess(50 + chunk);
+    }
+    for (u32 chunk = 0; chunk < CHUNKS; ++chunk) {
+        if (!expect_packet(port, compressed_sizes[chunk], 0x5a17,
+                           (u64)&read_overlapped[chunk]))
+            ExitProcess(60 + chunk);
+    }
+    if (!expect_empty_port(port))
+        ExitProcess(68);
     if (!CloseHandle(file) || !CloseHandle(port))
         ExitProcess(70);
 
@@ -314,11 +345,10 @@ void entry(void) {
     }
 
     for (u32 chunk = 0; chunk < CHUNKS; ++chunk) {
-        if (checksum(output + chunk * RAW_CHUNK_SIZE, RAW_CHUNK_SIZE) != expected_checksums[chunk])
+        u64 actual = checksum(output + chunk * RAW_CHUNK_SIZE, RAW_CHUNK_SIZE);
+        if (actual != expected_checksums[chunk])
             ExitProcess(120 + chunk);
-        if (load32(header_in + 16 + chunk * 16) != compressed_sizes[chunk] ||
-            load32(header_in + 20 + chunk * 16) != RAW_CHUNK_SIZE ||
-            load64(header_in + 24 + chunk * 16) != expected_checksums[chunk])
+        if (actual != load64(header_in + 24 + chunk * 16))
             ExitProcess(130 + chunk);
     }
 

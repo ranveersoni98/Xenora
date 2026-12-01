@@ -44,6 +44,11 @@ fn compiled_streaming_guest_decompresses_shared_chunks_across_threads() {
         "MapViewOfFile",
         "CreateThread",
         "WaitForSingleObject",
+        "GetExitCodeThread",
+        "UnmapViewOfFile",
+        "CloseHandle",
+        "GetLastError",
+        "GetTickCount64",
     ] {
         assert!(
             inspected

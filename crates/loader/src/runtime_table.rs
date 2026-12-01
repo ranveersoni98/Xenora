@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 953] = [
+pub static SERVICES: [ServiceMetadata; 992] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3287,9 +3287,9 @@ pub static SERVICES: [ServiceMetadata; 953] = [
         result: "i32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-com-l1-1-0.dll", "ole32.dll"],
-        failure: "E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; a synthetic class exists only with explicit fixture registration",
+        failure: "E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; MMDeviceEnumerator supports local activation; a synthetic class exists only with explicit fixture registration",
         reference: "combaseapi.h CoCreateInstance",
-        tests: &["co_create_instance_reports_an_unregistered_class"],
+        tests: &["co_create_instance_reports_an_unregistered_class", "guest_wasapi::guest_wasapi_shared_mode_renders_via_com", "guest_audio_stream::guest_sustains_xaudio2_and_wasapi_for_twenty_four_quanta"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -10498,6 +10498,438 @@ pub static SERVICES: [ServiceMetadata; 953] = [
         failure: "0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented",
         reference: "fileapi.h GetTempFileNameA",
         tests: &["crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_findfirst64i32",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-filesystem-l1-1-0.dll"],
+        failure: "with -1 and EINVAL for an invalid pattern; unreadable guest memory can fault, ENOENT for a missing directory or no match, EACCES for an output the guest cannot write, and ENOMEM beyond the snapshot budget, exactly as the CRT error channel documents them",
+        reference: "corecrt_io.h _findfirst64i32",
+        tests: &["runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_findnext64i32",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-filesystem-l1-1-0.dll"],
+        failure: "with -1 and EINVAL for a handle that is not a search, ENOENT when the snapshot is exhausted, and EACCES for an output the guest cannot write, exactly as the CRT error channel documents them",
+        reference: "corecrt_io.h _findnext64i32",
+        tests: &["runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_findclose",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-filesystem-l1-1-0.dll"],
+        failure: "with -1 and EBADF for a handle that is not a search, exactly as the CRT error channel documents it",
+        reference: "corecrt_io.h _findclose",
+        tests: &["runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_fullpath",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-filesystem-l1-1-0.dll"],
+        failure: "null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated or the output cannot be written in this model; unreadable guest input can fault",
+        reference: "stdlib.h _fullpath",
+        tests: &["runtime_crtfullpath::the_crt_fullpath_resolves_with_the_errno_contract"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindFirstVolumeW",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model",
+        reference: "fileapi.h FindFirstVolumeW",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindFirstVolumeA",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model",
+        reference: "fileapi.h FindFirstVolumeA",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindNextVolumeW",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model",
+        reference: "fileapi.h FindNextVolumeW",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FindNextVolumeA",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model",
+        reference: "fileapi.h FindNextVolumeA",
+        tests: &["runtime_volumes::the_one_volume_enumerates_once_then_ends"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumeInformationW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "label", kind: "ptr" }, Parameter { name: "label_capacity", kind: "u64" }, Parameter { name: "serial_out", kind: "ptr" }, Parameter { name: "component_out", kind: "ptr" }, Parameter { name: "flags_out", kind: "ptr" }, Parameter { name: "fs", kind: "ptr" }, Parameter { name: "fs_capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model",
+        reference: "fileapi.h GetVolumeInformationW",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumeInformationA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "label", kind: "ptr" }, Parameter { name: "label_capacity", kind: "u64" }, Parameter { name: "serial_out", kind: "ptr" }, Parameter { name: "component_out", kind: "ptr" }, Parameter { name: "flags_out", kind: "ptr" }, Parameter { name: "fs", kind: "ptr" }, Parameter { name: "fs_capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model",
+        reference: "fileapi.h GetVolumeInformationA",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumeNameForVolumeMountPointW",
+        parameters: &[Parameter { name: "point", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model",
+        reference: "fileapi.h GetVolumeNameForVolumeMountPointW",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumeNameForVolumeMountPointA",
+        parameters: &[Parameter { name: "point", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model",
+        reference: "fileapi.h GetVolumeNameForVolumeMountPointA",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumePathNamesForVolumeNameW",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        // The legacy three-argument subset omits the returned length pointer and retains its existing buffer-capacity conventions.
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model",
+        reference: "fileapi.h GetVolumePathNamesForVolumeNameW",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetVolumePathNamesForVolumeNameA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "out", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        // The legacy three-argument subset omits the returned length pointer and retains its existing buffer-capacity conventions.
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model",
+        reference: "fileapi.h GetVolumePathNamesForVolumeNameA",
+        tests: &["runtime_volumes::the_volume_information_is_fixed_and_coherent"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDiskFreeSpaceA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "sectors_out", kind: "ptr" }, Parameter { name: "bytes_out", kind: "ptr" }, Parameter { name: "free_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter",
+        reference: "fileapi.h GetDiskFreeSpaceA",
+        tests: &["runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetDiskFreeSpaceW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "sectors_out", kind: "ptr" }, Parameter { name: "bytes_out", kind: "ptr" }, Parameter { name: "free_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter",
+        reference: "fileapi.h GetDiskFreeSpaceW",
+        tests: &["runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadFile",
+        parameters: &[Parameter { name: "file", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "transferred", kind: "ptr" }, Parameter { name: "overlapped", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "zero for unsupported transfer sizes, unsupported overlapped/pipe shapes or a blocking pipe read, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unwritable output or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled",
+        reference: "fileapi.h ReadFile",
+        tests: &["runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file", "crt_files::a_file_written_through_a_c_stream_is_read_through_win32", "runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp", "runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WriteFile",
+        parameters: &[Parameter { name: "file", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "transferred", kind: "ptr" }, Parameter { name: "overlapped", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "zero for unsupported transfer sizes or overlapped/pipe shapes, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unreadable input or unwritable count, disk or pipe budget exhaustion, a closed pipe reader or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled",
+        reference: "fileapi.h WriteFile",
+        tests: &["runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file", "crt_files::a_file_written_through_win32_is_read_through_a_c_stream", "runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp", "runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WriteConsoleOutputW",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest",
+        reference: "wincon.h WriteConsoleOutputW",
+        tests: &["runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WriteConsoleOutputA",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest",
+        reference: "wincon.h WriteConsoleOutputA",
+        tests: &["runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleOutputW",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest",
+        reference: "wincon.h ReadConsoleOutputW",
+        tests: &["runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleOutputA",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        // The synthetic model copies the existing 16-bit cell character unchanged on either read width.
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest",
+        reference: "wincon.h ReadConsoleOutputA",
+        tests: &["runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateFileW",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "access", kind: "u32" }, Parameter { name: "share", kind: "u32" }, Parameter { name: "security", kind: "u64" }, Parameter { name: "disposition", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "template", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
+        failure: "the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model",
+        reference: "fileapi.h CreateFileW",
+        tests: &["runtime_file_types::create_file_of_the_narrow_width_shares_the_drive", "runtime_file_types::create_file_opens_directories_only_with_backup_semantics", "crt_files::a_file_written_through_win32_is_read_through_a_c_stream", "runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateFileA",
+        parameters: &[Parameter { name: "path", kind: "ptr" }, Parameter { name: "access", kind: "u32" }, Parameter { name: "share", kind: "u32" }, Parameter { name: "security", kind: "u64" }, Parameter { name: "disposition", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "template", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model",
+        reference: "fileapi.h CreateFileA",
+        tests: &["runtime_file_types::create_file_of_the_narrow_width_shares_the_drive", "crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones", "runtime_overlapped_io::narrow_open_preserves_overlapped_completion"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "RegOpenKeyW",
+        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "subkey", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault",
+        reference: "winreg.h RegOpenKeyW",
+        tests: &["runtime_registry::reg_open_key_w_returns_the_predefined_handle_through_its_third_argument", "runtime_registry::reg_open_key_w_reports_synthetic_failures_without_writing_a_handle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "RegOpenKeyExW",
+        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "subkey", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "sam", kind: "u64" }, Parameter { name: "output", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-registry-l1-1-0.dll"],
+        failure: "ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault",
+        reference: "winreg.h RegOpenKeyExW",
+        tests: &["runtime_registry::opening_a_predefined_key_returns_the_same_handle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "RegOpenKeyExA",
+        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "subkey", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "sam", kind: "u64" }, Parameter { name: "output", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-registry-l1-1-0.dll"],
+        failure: "ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault",
+        reference: "winreg.h RegOpenKeyExA",
+        tests: &["runtime_registry::opening_a_predefined_key_returns_the_same_handle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "RegCreateKeyExW",
+        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "subkey", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "class", kind: "u64" }, Parameter { name: "options", kind: "u64" }, Parameter { name: "access", kind: "u64" }, Parameter { name: "security", kind: "u64" }, Parameter { name: "output", kind: "u64" }, Parameter { name: "disposition", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for a null subkey, a nonzero reserved argument or a null output, ERROR_ACCESS_DENIED outside the current-user hive, ERROR_NOT_SUPPORTED for security attributes or options beyond the volatile flag, and ERROR_NOT_ENOUGH_MEMORY at the machine's key or handle budget in the synthetic registry; invalid guest memory may fault",
+        reference: "winreg.h RegCreateKeyExW",
+        tests: &["runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "RegSetValueExW",
+        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "value_type", kind: "u64" }, Parameter { name: "data", kind: "u64" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_ACCESS_DENIED outside the current-user hive or without set access, ERROR_NOT_SUPPORTED for a type other than the dword, ERROR_INVALID_PARAMETER for a nonzero reserved argument, a null data pointer or a size other than four, and ERROR_NOT_ENOUGH_MEMORY at the machine's value budget in the synthetic registry; invalid guest memory may fault",
+        reference: "winreg.h RegSetValueExW",
+        tests: &["runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "RegQueryValueExW",
+        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "type_out", kind: "u64" }, Parameter { name: "data", kind: "u64" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-registry-l1-1-0.dll"],
+        failure: "ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault",
+        reference: "winreg.h RegQueryValueExW",
+        tests: &["runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "RegQueryValueExA",
+        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "type_out", kind: "u64" }, Parameter { name: "data", kind: "u64" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-registry-l1-1-0.dll"],
+        failure: "ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault",
+        reference: "winreg.h RegQueryValueExA",
+        tests: &["runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "RegCloseKey",
+        parameters: &[Parameter { name: "key", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-registry-l1-1-0.dll"],
+        failure: "ERROR_INVALID_HANDLE for a handle that is neither a predefined root nor an open key, answered directly without modifying last error",
+        reference: "winreg.h RegCloseKey",
+        tests: &["runtime_registry::registry_failures_return_the_selected_windows_status"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_key_create",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "destructor", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 when the key is minted, 11 (EAGAIN) when the bounded table of 1024 keys is full; destructors are accepted and never called; unwritable output can fault",
+        reference: "winpthreads pthread_key_create; statically linked mingw guests use keys for CRT and C++ thread-local state",
+        tests: &["pthread_services::keys_mint_in_order_and_thread_values_are_independent", "pthread_services::key_budget_returns_mingw_eagain_and_fresh_process_starts_empty"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_getspecific",
+        parameters: &[Parameter { name: "key", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never; a key never set answers zero",
+        reference: "winpthreads pthread_getspecific; the value belongs to the calling thread",
+        tests: &["pthread_services::keys_mint_in_order_and_thread_values_are_independent"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_setspecific",
+        parameters: &[Parameter { name: "key", kind: "u32" }, Parameter { name: "value", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "22 (EINVAL) for a key the table does not know",
+        reference: "winpthreads pthread_setspecific",
+        tests: &["pthread_services::keys_mint_in_order_and_thread_values_are_independent"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_init",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }, Parameter { name: "attributes", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "stops the guest for a non-null attribute pointer: recursive and error-checking types are not modelled",
+        reference: "winpthreads pthread_mutex_init",
+        tests: &["pthread_services::mutex_attributes_stop_the_guest", "pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_lock",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest",
+        reference: "winpthreads pthread_mutex_lock",
+        tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_unlock",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "1 (EPERM) when the calling thread does not own the mutex",
+        reference: "winpthreads pthread_mutex_unlock",
+        tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_destroy",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "16 (EBUSY) while the mutex is locked",
+        reference: "winpthreads pthread_mutex_destroy",
+        tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
     },
 ];
 
@@ -18917,6 +19349,426 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_temp_file_name_a(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_findfirst64i32", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_findfirst(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_findnext64i32", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_findnext(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_findclose", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_findclose(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_fullpath", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_fullpath(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindFirstVolumeW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_first_volume_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindFirstVolumeA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_first_volume_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindNextVolumeW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_next_volume(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FindNextVolumeA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::find_next_volume(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeInformationW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_information_w(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeInformationA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_information_a(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeNameForVolumeMountPointW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_name_for_mount_point_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumeNameForVolumeMountPointA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_name_for_mount_point_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumePathNamesForVolumeNameW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_path_names_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetVolumePathNamesForVolumeNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_volume_path_names_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_disk_free_space_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_disk_free_space_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_file(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WriteFile", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::write_file(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WriteConsoleOutputW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::write_console_output_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WriteConsoleOutputA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::write_console_output_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadConsoleOutputW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_console_output_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadConsoleOutputA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_console_output_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateFileW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u32(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_file_w(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateFileA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u32(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_file_a(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "RegOpenKeyW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::reg_open_key_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "RegOpenKeyExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::reg_open_key_ex_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "RegOpenKeyExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::reg_open_key_ex_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "RegCreateKeyExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let a8 = call.u64(8)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::reg_create_key_ex_w(&mut context, a0, a1, a2, a3, a4, a5, a6, a7, a8)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "RegSetValueExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::reg_set_value_ex_w(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "RegQueryValueExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::reg_query_value_ex_w(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "RegQueryValueExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::reg_query_value_ex_a(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "RegCloseKey", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::reg_close_key(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_key_create", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_key_create(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_getspecific", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::pthread_getspecific(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_setspecific", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_setspecific(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_init", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_init(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_lock", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_lock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_unlock", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_unlock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_destroy", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_destroy(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

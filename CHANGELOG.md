@@ -84,6 +84,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- The eleven Wave32 scalar unary integer operations again reject VCC_LO and VCC_HI sources at the instruction offset, even when initialized. This restores their documented decoder subset without changing the VCC-based SAVEEXEC path (#2404).
+
 - `XAsyncGetStatus` with `wait=TRUE` now blocks only the calling guest thread. A waiting query returns `GuestBlocked` and the scheduler retries it when `XAsyncComplete` signals, allowing another guest thread to complete the operation. The synthetic two-thread fixture exercises this path at three scheduler quanta (#2156).
 
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).

@@ -12,6 +12,7 @@ exact revision and known limitations.
 
 ### Added
 
+- A freestanding AES-NI/PCLMULQDQ acceptance guest now executes exact AES round, final-round, inverse, inverse-final, inverse-mix and key-generation vectors plus representative carry-less qword-selector products through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance are unchanged (#2272).
 - A freestanding BMI acceptance guest now executes exact 32- and 64-bit vectors for ANDN, BEXTR, BLSI, BLSMSK, BLSR, TZCNT, LZCNT, MULX, PDEP, PEXT, RORX, SARX, SHLX and SHRX through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance are unchanged (#2255).
 - A freestanding compiled guest now exercises CRC32 byte/word/dword/qword forms, PCMPGTQ and representative SSE4.2 string compare index forms through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance remain unchanged (#2261).
 

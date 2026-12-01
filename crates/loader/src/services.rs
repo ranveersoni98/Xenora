@@ -2553,6 +2553,38 @@ pub(crate) mod handlers {
         super::sysinfo::get_user_default_geo_name(context.memory, buffer, count)
     }
 
+    /// WaitOnAddress: TRUE once the address no longer holds the compared
+    /// value; FALSE with the last error when the wait expires or never starts.
+    pub fn wait_on_address(
+        context: &mut ServiceContext<'_>,
+        address: u64,
+        compare: u64,
+        size: u64,
+        timeout: u32,
+    ) -> Outcome<bool> {
+        super::synch::wait_on_address(
+            context.state,
+            context.memory,
+            context.teb,
+            address,
+            compare,
+            size,
+            timeout,
+        )
+    }
+
+    /// WakeByAddressSingle: wake one wait parked on the address.
+    pub fn wake_by_address_single(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
+        super::synch::wake_by_address(context.state, address, false);
+        Ok(())
+    }
+
+    /// WakeByAddressAll: wake every wait parked on the address.
+    pub fn wake_by_address_all(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
+        super::synch::wake_by_address(context.state, address, true);
+        Ok(())
+    }
+
     // Data-export providers for the legacy CRT variables a msvcrt.dll-linked
     // image imports as data (#643). Each cell is the one the modern accessors
     // maintain, so the legacy data view and the function view cannot
@@ -5677,7 +5709,7 @@ pub(crate) mod handlers {
         acos, asin, atan, atan2, atan2f, cbrt, ceil, ceilf, copysign, cos, cosf, cosh, erf, exp,
         exp2, expf, expm1, fdim, floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp,
         llround, log, log1p, log2, log10, logf, lround, lroundf, modf, modff, nearbyint,
-        nextafterf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf, sinh, tan,
-        tanf, tanh, tgamma, trunc,
+        nextafterf, nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf,
+        sinh, tan, tanf, tanh, tgamma, trunc,
     };
 }

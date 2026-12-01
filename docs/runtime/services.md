@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 451 |
+| Services with a declared ABI | 455 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 436 |
-| Unique handler implementations | 392 |
+| Generated adapters | 440 |
+| Unique handler implementations | 396 |
 | Implemented | 141 |
-| Partial | 310 |
+| Partial | 314 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 451 |
-| API-set aliases (not services) | 398 |
+| Conformance-tested through guest dispatch | 455 |
+| API-set aliases (not services) | 402 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -470,3 +470,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `kernel32.dll!GetFileInformationByHandle` | `(handle: ptr, out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not an open file, the file-gone error for a file no longer on the drive, and ERROR_NOACCESS for an output the guest cannot write, exactly as documented |
 | `kernel32.dll!GetCompressedFileSizeA` | `(name: ptr, high_out: ptr) -> u64` | partial | with the low-word-no-error form of the documented contract: the invalid-name error for an unreadable input, the file-gone error for a path not on the drive, and ERROR_NOACCESS for a high-word output the guest cannot write, exactly as documented; nothing on the drive is compressed, so the compressed size is the size |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

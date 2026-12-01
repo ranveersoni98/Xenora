@@ -8989,4 +8989,41 @@ pub(crate) mod handlers {
             context_out,
         )
     }
+
+    /// InitializeSListHead resets the header.
+    pub fn initialize_slist_head(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
+        super::synch::initialize_slist_head_typed(context.memory, header)
+    }
+
+    /// QueryDepthSList answers the depth field.
+    pub fn query_depth_slist(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
+        super::synch::query_depth_slist_typed(context.memory, header)
+    }
+
+    /// InterlockedPushEntrySList pushes one entry.
+    pub fn interlocked_push_entry_slist(
+        context: &mut ServiceContext<'_>,
+        header: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        super::synch::interlocked_push_entry_slist_typed(
+            context.state,
+            context.memory,
+            header,
+            entry,
+        )
+    }
+
+    /// InterlockedPopEntrySList pops one entry, answering null when empty.
+    pub fn interlocked_pop_entry_slist(
+        context: &mut ServiceContext<'_>,
+        header: u64,
+    ) -> Outcome<u64> {
+        super::synch::interlocked_pop_entry_slist_typed(context.state, context.memory, header)
+    }
+
+    /// InterlockedFlushSList removes every entry.
+    pub fn interlocked_flush_slist(context: &mut ServiceContext<'_>, header: u64) -> Outcome<u64> {
+        super::synch::interlocked_flush_slist_typed(context.state, context.memory, header)
+    }
 }

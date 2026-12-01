@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- `kernel32.dll` now generates the singly-linked-list surface from the typed runtime-service catalog: `InitializeSListHead`, `QueryDepthSList` and the three interlocked operations with their interlocked API-set forwarders (#2103).
+
 - The four one-time initialization services (`InitOnceInitialize`, `InitOnceBeginInitialize`, `InitOnceComplete`, `InitOnceExecuteOnce`) moved from hand-written registration into the typed runtime-service catalog with `InitOnceExecuteOnce` entering guest initializers via generated callback-task dispatch (#1988).
 
 - The five condition-variable services (`InitializeConditionVariable`, `WakeConditionVariable`, `WakeAllConditionVariable`, `SleepConditionVariableCS`, `SleepConditionVariableSRW`) moved from hand-written registration into the typed runtime-service catalog as canonical `kernel32.dll` entries with generated `api-ms-win-core-synch-l1-2-0.dll` aliases (#1979).

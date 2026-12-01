@@ -12522,7 +12522,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ExpandEnvironmentStringsA"
@@ -12532,7 +12532,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ExpandEnvironmentStringsW"
@@ -12802,7 +12802,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FreeEnvironmentStringsA"
@@ -12812,7 +12812,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FreeEnvironmentStringsW"
@@ -13122,7 +13122,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetEnvironmentStrings"
@@ -13132,7 +13132,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetEnvironmentStringsA"
@@ -13142,7 +13142,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetEnvironmentStringsW"
@@ -14942,7 +14942,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEnvironmentVariableA"
@@ -14952,7 +14952,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetEnvironmentVariableW"
@@ -25297,13 +25297,13 @@
     "implemented": 301,
     "implicit_status_services": 33,
     "libraries": 31,
-    "manual_services": 464,
+    "manual_services": 455,
     "ordinal_aliases": 35,
     "partial": 1072,
     "structural_consistency_findings": 4,
     "stub": 4,
-    "typed_registry_entries": 913,
-    "typed_services": 913,
+    "typed_registry_entries": 922,
+    "typed_services": 922,
     "wanted_imports": null,
     "wanted_missing": null
   },

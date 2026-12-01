@@ -33,6 +33,7 @@ EXPORTS
     CreateThread
     ExitProcess
     GetExitCodeThread
+    GetLastError
     GetQueuedCompletionStatus
     GetTickCount64
     MapViewOfFile

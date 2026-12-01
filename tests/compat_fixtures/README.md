@@ -33,11 +33,12 @@ fails when the compiler is missing. No executable is committed.
 ## Streaming archive program
 
 `stream_archive.c` is an original freestanding C program with no external
-archive input. It writes and rereads a 1,600,500-byte chunked archive through
-explicit-offset overlapped file operations, drains completion packets, and
+archive input. It writes and rereads 1,600,500 compressed payload bytes and
+the archive header through explicit-offset overlapped file operations,
+checks that the completion queue is drained, and
 decompresses four disjoint 512 KiB chunks into a paging-backed shared mapping
 on four guest threads before checking independent FNV-1a checksums.
-`build-stream-archive.sh [output directory]` builds it with native ARM64
+`build-stream-archive.sh <output directory>` builds it with native ARM64
 clang/LLD. `cargo test -p xenora-loader --test guest_stream_archive` builds and
 runs it at scheduler quanta 1 and 64. No executable is committed.
 

@@ -15,7 +15,12 @@
 /// that merely starts like a known family is not assumed to forward anywhere.
 pub fn resolve_api_set_canonical(module: &str) -> &'static str {
     let lower = module.to_ascii_lowercase();
-    for canonical in ["kernel32.dll", "ucrtbase.dll", "combase.dll"] {
+    for canonical in [
+        "kernel32.dll",
+        "ucrtbase.dll",
+        "combase.dll",
+        "advapi32.dll",
+    ] {
         if get_api_sets_for_canonical(canonical).contains(&lower.as_str()) {
             return canonical;
         }
@@ -130,6 +135,11 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             // forwarders. No document naming this set was found.
             "api-ms-win-crt-private-l1-1-0.dll",
         ],
+        "advapi32.dll" => &[
+            // On Microsoft's "Windows API sets" page: the registry set
+            // carries the current-user hive services of winreg.h.
+            "api-ms-win-core-registry-l1-1-0.dll",
+        ],
         // Microsoft's "Windows API sets" page lists the COM base set as
         // forwarding to combase.dll, the module that has carried the COM base
         // entry points since Windows 8.
@@ -177,6 +187,7 @@ mod tests {
             "api-ms-win-core-processthreads",
             "api-ms-win-core-filesomething.dll",
             "api-ms-win-crt-unknown-l1-1-0.dll",
+            "api-ms-win-core-registry-l9-9-9.dll",
         ] {
             assert_eq!(
                 resolve_api_set_canonical(unknown),
@@ -187,6 +198,10 @@ mod tests {
         assert_eq!(
             resolve_api_set_canonical("API-MS-Win-Core-Memory-L1-1-0.DLL"),
             "kernel32.dll"
+        );
+        assert_eq!(
+            resolve_api_set_canonical("API-MS-Win-Core-Registry-L1-1-0.DLL"),
+            "advapi32.dll"
         );
     }
 

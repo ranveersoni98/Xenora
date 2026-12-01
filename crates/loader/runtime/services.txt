@@ -7961,3 +7961,25 @@ service ucrtbase.dll _fullpath(buffer: ptr, input: ptr, size: u64) -> u64
     ref stdlib.h _fullpath
     alias api-ms-win-crt-filesystem-l1-1-0.dll
     test runtime_crtfullpath::the_crt_fullpath_resolves_with_the_errno_contract
+
+service kernel32.dll ReadFile(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64
+    handler read_file
+    status partial
+    fails zero for unsupported transfer sizes, unsupported overlapped/pipe shapes or a blocking pipe read, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unwritable output or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled
+    alias api-ms-win-core-file-l1-1-0.dll
+    ref fileapi.h ReadFile
+    test runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file
+    test crt_files::a_file_written_through_a_c_stream_is_read_through_win32
+    test runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp
+    test runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors
+
+service kernel32.dll WriteFile(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64
+    handler write_file
+    status partial
+    fails zero for unsupported transfer sizes or overlapped/pipe shapes, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unreadable input or unwritable count, disk or pipe budget exhaustion, a closed pipe reader or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled
+    alias api-ms-win-core-file-l1-1-0.dll
+    ref fileapi.h WriteFile
+    test runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file
+    test crt_files::a_file_written_through_win32_is_read_through_a_c_stream
+    test runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp
+    test runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors

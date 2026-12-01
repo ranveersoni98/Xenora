@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 957 |
+| Services with a declared ABI | 959 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 942 |
-| Unique handler implementations | 868 |
+| Generated adapters | 944 |
+| Unique handler implementations | 870 |
 | Implemented | 208 |
-| Partial | 742 |
+| Partial | 744 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 957 |
-| API-set aliases (not services) | 809 |
+| Conformance-tested through guest dispatch | 959 |
+| API-set aliases (not services) | 811 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -976,3 +976,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_findnext64i32` | `(handle: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for a handle that is not a search, ENOENT when the snapshot is exhausted, and EACCES for an output the guest cannot write, exactly as the CRT error channel documents them |
 | `ucrtbase.dll!_findclose` | `(handle: ptr) -> u64` | partial | with -1 and EBADF for a handle that is not a search, exactly as the CRT error channel documents it |
 | `ucrtbase.dll!_fullpath` | `(buffer: ptr, input: ptr, size: u64) -> u64` | partial | null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated or the output cannot be written in this model; unreadable guest input can fault |
+| `kernel32.dll!ReadFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero for unsupported transfer sizes, unsupported overlapped/pipe shapes or a blocking pipe read, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unwritable output or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled |
+| `kernel32.dll!WriteFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero for unsupported transfer sizes or overlapped/pipe shapes, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unreadable input or unwritable count, disk or pipe budget exhaustion, a closed pipe reader or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled |

@@ -284,6 +284,13 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
                 | Insn::AtomicCmpSwap { .. }
         )
     });
+    if flat_mode
+        && program
+            .iter()
+            .any(|(_, insn)| matches!(insn, Insn::ImageSample { .. }))
+    {
+        return Err("flat and image memory cannot be mixed".to_string());
+    }
     if flat_mode && mubuf_mode {
         return Err("flat and buffer vector memory cannot be mixed".to_string());
     }

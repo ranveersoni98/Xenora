@@ -11,6 +11,7 @@ exact revision and known limitations.
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-isa` and `xenora-decoder` (#2265): interleaved conflict resolutions had duplicated or shadowed validator statements, eaten enum derives, shredded import blocks and unclosed decode blocks, so neither crate compiled. The semantic validator is regenerated consistent (284 forms), and both crates compile and pass their test suites again. The binary16 MSL helper corruption in `xenora-shader` is documented in the issue for the f16 PR owners.
 
 ### Added
+- An original freestanding message-passing litmus guest now stress-tests ordinary payload accesses ordered by locked publication and acknowledgement flags across four threads and 64 rounds at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2278).
 
 - A freestanding AES-NI/PCLMULQDQ acceptance guest now executes exact AES round, final-round, inverse, inverse-final, inverse-mix and key-generation vectors plus representative carry-less qword-selector products through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance are unchanged (#2272).
 - A freestanding BMI acceptance guest now executes exact 32- and 64-bit vectors for ANDN, BEXTR, BLSI, BLSMSK, BLSR, TZCNT, LZCNT, MULX, PDEP, PEXT, RORX, SARX, SHLX and SHRX through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance are unchanged (#2255).

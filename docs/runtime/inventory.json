@@ -1307,7 +1307,7 @@
       "canonical_symbol": "MoveFileExW",
       "kind": "name",
       "library": "api-ms-win-core-file-l2-1-0.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "MoveFileExW"
     },
     {
@@ -11338,20 +11338,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "MoveFileExA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "MoveFileExW"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "PeekNamedPipe"
       },
       {
@@ -11736,15 +11722,7 @@
     "source_mismatches": [],
     "typed_aliases_missing": [],
     "typed_entries_missing_live": [],
-    "typed_status_mismatches": [
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "live_status": "partial",
-        "symbol": "SetSystemTime",
-        "typed_status": "implemented"
-      }
-    ]
+    "typed_status_mismatches": []
   },
   "schema": 1,
   "services": [
@@ -12363,7 +12341,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateDirectoryA"
@@ -12373,7 +12351,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateDirectoryW"
@@ -12713,7 +12691,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DeleteFileW"
@@ -12853,7 +12831,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindClose"
@@ -12963,7 +12941,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FindVolumeClose"
@@ -14603,7 +14581,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "MoveFileA"
@@ -14613,9 +14591,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "MoveFileExA"
     },
     {
@@ -14623,9 +14601,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "MoveFileExW"
     },
     {
@@ -14633,7 +14611,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "MoveFileW"
@@ -14953,7 +14931,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RemoveDirectoryA"
@@ -14963,7 +14941,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RemoveDirectoryW"
@@ -15273,7 +15251,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileTime"
@@ -15323,7 +15301,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetSystemTime"
@@ -25675,16 +25653,16 @@
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 322,
-    "implicit_status_services": 78,
+    "implemented": 320,
+    "implicit_status_services": 76,
     "libraries": 33,
-    "manual_services": 935,
+    "manual_services": 930,
     "ordinal_aliases": 35,
-    "partial": 1070,
-    "structural_consistency_findings": 9,
+    "partial": 1072,
+    "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 457,
-    "typed_services": 457,
+    "typed_registry_entries": 462,
+    "typed_services": 462,
     "wanted_imports": null,
     "wanted_missing": null
   },

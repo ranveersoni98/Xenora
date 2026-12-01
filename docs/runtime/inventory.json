@@ -997,7 +997,7 @@
       "canonical_symbol": "GetFileTime",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "GetFileTime"
     },
     {
@@ -11254,14 +11254,28 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetFileSize"
+        "symbol": "GetDiskFreeSpaceExA"
       },
       {
         "kind": "name",
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetFileTime"
+        "symbol": "GetDriveTypeA"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "GetDriveTypeW"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "GetLogicalDrives"
       },
       {
         "kind": "name",
@@ -11374,6 +11388,13 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "SetFileAttributesA"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "SetHandleInformation"
       },
       {
         "kind": "name",
@@ -12970,7 +12991,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlushFileBuffers"
@@ -13290,9 +13311,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "GetDiskFreeSpaceExA"
     },
     {
@@ -13300,7 +13321,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetDiskFreeSpaceExW"
@@ -13320,9 +13341,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "GetDriveTypeA"
     },
     {
@@ -13330,9 +13351,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "GetDriveTypeW"
     },
     {
@@ -13460,9 +13481,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetFileSize"
     },
     {
@@ -13470,7 +13491,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileSizeEx"
@@ -13480,9 +13501,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetFileTime"
     },
     {
@@ -13570,9 +13591,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "GetLogicalDrives"
     },
     {
@@ -15240,9 +15261,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "SetHandleInformation"
     },
     {
@@ -25632,16 +25653,16 @@
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 317,
-    "implicit_status_services": 73,
+    "implemented": 320,
+    "implicit_status_services": 76,
     "libraries": 33,
-    "manual_services": 933,
+    "manual_services": 935,
     "ordinal_aliases": 35,
-    "partial": 1075,
+    "partial": 1072,
     "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 459,
-    "typed_services": 459,
+    "typed_registry_entries": 457,
+    "typed_services": 457,
     "wanted_imports": null,
     "wanted_missing": null
   },

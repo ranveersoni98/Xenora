@@ -6976,4 +6976,46 @@ pub(crate) mod handlers {
         let _ = context;
         super::files::get_drive_type_typed()
     }
+
+    pub fn get_file_size(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        high_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_size_typed(context.state, context.memory, teb, handle, high_out)
+    }
+
+    pub fn flush_file_buffers(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::flush_file_buffers_typed(context.state, teb, handle)
+    }
+
+    pub fn get_file_size_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_size_ex_typed(context.state, context.memory, teb, handle, output)
+    }
+
+    pub fn get_file_time(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        creation_out: u64,
+        access_out: u64,
+        write_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_time_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            creation_out,
+            access_out,
+            write_out,
+        )
+    }
 }

@@ -3978,3 +3978,104 @@ pub(super) fn set_handle_information_typed(
         state.fail(teb, ERROR_INVALID_HANDLE, 0)
     }
 }
+
+pub(super) fn get_file_size_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    high_out: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0xFFFF_FFFF);
+    };
+    let length = objects
+        .files
+        .get(&file.path)
+        .map(Vec::len)
+        .unwrap_or_default() as u64;
+    if high_out != 0 {
+        if memory.check_write(high_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
+        }
+        memory
+            .write_u32(high_out, (length >> 32) as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(length & 0xFFFF_FFFF)
+}
+
+pub(super) fn get_file_size_ex_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let bytes = objects
+        .files
+        .get(&file.path)
+        .expect("open file exists")
+        .len();
+    if output == 0 || memory.write_u64(output, bytes as u64).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn flush_file_buffers_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let file = match objects.handles.get(&handle) {
+        Some(GuestObject::File(file)) => file,
+        _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+    };
+    if file.access & WRITE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn get_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation_out: u64,
+    access_out: u64,
+    write_out: u64,
+) -> Result<u64, ExitReason> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let path = file.path.clone();
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str)
+        .to_owned();
+    let times = objects
+        .file_times
+        .get(&times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    drop(objects);
+    for (index, pointer) in [creation_out, access_out, write_out]
+        .into_iter()
+        .enumerate()
+    {
+        if pointer != 0 && memory.write_u64(pointer, times[index]).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+    }
+    Ok(1)
+}

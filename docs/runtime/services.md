@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 939 |
+| Services with a declared ABI | 941 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 924 |
-| Unique handler implementations | 850 |
+| Generated adapters | 926 |
+| Unique handler implementations | 852 |
 | Implemented | 208 |
-| Partial | 723 |
-| Stub | 8 |
-| Conformance-tested through guest dispatch | 939 |
-| API-set aliases (not services) | 791 |
+| Partial | 726 |
+| Stub | 7 |
+| Conformance-tested through guest dispatch | 941 |
+| API-set aliases (not services) | 793 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -500,6 +500,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `advapi32.dll!GetSecurityInfo` | `(handle: ptr, object_type: u64, requested: u64, owner_out: ptr, group_out: ptr, dacl_out: ptr, sacl_out: ptr, descriptor_out: ptr) -> u64` | partial | with the error code itself rather than zero: ERROR_INVALID_PARAMETER for a null handle, unknown information bits or a missing output, ERROR_NOT_SUPPORTED for the ACL and full-descriptor shapes, and ERROR_NOT_ENOUGH_MEMORY when the process heap cannot hold the SID copy, exactly as documented |
+| `kernel32.dll!GetFullPathNameW` | `(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64` | partial | 0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service |
+| `kernel32.dll!GetFullPathNameA` | `(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64` | partial | 0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
@@ -763,7 +765,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Thrd_sleep` | `(duration: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |
 | `msvcp140.dll!_Thrd_abort` | `() -> u64` | partial | never of its own: the service never returns, ending the process exactly as the contract requires |
 | `msvcp140.dll!_Thrd_hardware_concurrency` | `() -> u64` | partial | never: the clamped processor count is always available |
-| `kernel32.dll!WerRegisterFile` | `(file: ptr, kind: u32, flags: u32) -> i32` | stub | never: registration is accepted and forgotten, since no host WER integration exists |
+| `kernel32.dll!WerRegisterFile` | `(file: ptr, kind: u32, flags: u32) -> i32` | partial | never: registration is accepted and forgotten, since no host WER integration exists |
 | `ucrtbase.dll!_spawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
 | `ucrtbase.dll!_wspawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
 | `ucrtbase.dll!atoll` | `(input: ptr) -> u64` | implemented | never of its own: a non-numeric input answers zero; stops the guest for memory it cannot read |

@@ -785,6 +785,7 @@ fn update_range_lock(
 /// fixed: there is no mount manager to generate one.
 pub(super) const VOLUME_GUID: &str = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\";
 pub(super) const VOLUME_LABEL: &str = "XENORA";
+const VOLUME_SERIAL: u32 = 0x58414E4F;
 pub(super) const VOLUME_FS: &str = "XENORA-FS";
 pub(super) const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_MORE_DATA: u32 = 234;
@@ -827,6 +828,93 @@ fn read_filetime(memory: &GuestMemory, ptr: u64) -> Option<u64> {
         return None;
     }
     memory.read_u64(ptr).ok()
+}
+
+// ---- typed file information queries, one per catalog handler ----
+
+/// GetFileInformationByHandle: the attributes, size, link count, index and
+/// times of an open file in the fixed BY_HANDLE_FILE_INFORMATION layout —
+/// creation, access and write at offsets 4, 12 and 20, exactly as the
+/// layout orders them.
+pub(super) fn get_file_information_by_handle_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    out: u64,
+) -> Result<u64, ExitReason> {
+    let mut bytes = [0u8; 52];
+    {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        let Some(data) = objects.files.get(&file.path) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0);
+        };
+        let link_count = 1 + objects
+            .hardlinks
+            .values()
+            .filter(|canonical| canonical.as_str() == file.path)
+            .count() as u32;
+        let times_key = objects
+            .hardlinks
+            .get(&file.path)
+            .map_or(file.path.as_str(), String::as_str);
+        let times = objects
+            .file_times
+            .get(times_key)
+            .copied()
+            .unwrap_or(EPOCH_FILETIME3);
+        bytes[..4].copy_from_slice(&0x80u32.to_le_bytes()); // FILE_ATTRIBUTE_NORMAL
+        for (slot, offset) in [(0, 4), (1, 12), (2, 20)] {
+            bytes[offset..offset + 8].copy_from_slice(&times[slot].to_le_bytes());
+        }
+        bytes[28..32].copy_from_slice(&VOLUME_SERIAL.to_le_bytes());
+        bytes[32..36].copy_from_slice(&((data.len() >> 32) as u32).to_le_bytes());
+        bytes[36..40].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes[40..44].copy_from_slice(&link_count.to_le_bytes());
+    }
+    if out == 0 || memory.write_bytes(out, &bytes).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
+/// GetCompressedFileSizeA: nothing on the drive is compressed, so the
+/// compressed size is the size, and the high word of a memory drive's file
+/// is always zero.
+pub(super) fn get_compressed_file_size_a_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    name: u64,
+    high_out: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = guest_path_a(memory, name).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let length = {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(data) = objects.files.get(
+            objects
+                .hardlinks
+                .get(&path)
+                .map_or(path.as_str(), String::as_str),
+        ) else {
+            return state.fail(teb, FILE_NOT_FOUND, 0xFFFF_FFFF);
+        };
+        data.len() as u64
+    };
+    if high_out != 0 {
+        if memory.check_write(high_out, 4).is_err() {
+            return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
+        }
+        memory
+            .write_u32(high_out, (length >> 32) as u32)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(length & 0xFFFF_FFFF)
 }
 
 // ---- typed full-path resolution services, one per catalog handler ----
@@ -1510,7 +1598,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             }
             if serial_out != 0 {
                 memory
-                    .write_u32(serial_out, 0x58414E4F)
+                    .write_u32(serial_out, VOLUME_SERIAL)
                     .map_err(ExitReason::MemoryFault)?;
             }
             if component_out != 0 {
@@ -1849,51 +1937,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let seek = Arc::clone(state);
 
     let truncate = Arc::clone(state);
-
-    // GetFileInformationByHandle: the attributes, size and index of an open
-    // file in the fixed BY_HANDLE_FILE_INFORMATION layout, times included:
-    // creation, access and write at offsets 4, 12 and 20, exactly as the
-    // layout orders them.
-    let information = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetFileInformationByHandle",
-        move |args, cpu, memory| {
-            let objects = information.objects.lock().expect("guest object state");
-            let Some(GuestObject::File(file)) = objects.handles.get(&args.rcx) else {
-                return information.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            let Some(data) = objects.files.get(&file.path) else {
-                return information.fail(cpu.gs_base, FILE_NOT_FOUND, 0);
-            };
-            let link_count = 1 + objects
-                .hardlinks
-                .values()
-                .filter(|canonical| canonical.as_str() == file.path)
-                .count() as u32;
-            let times_key = objects
-                .hardlinks
-                .get(&file.path)
-                .map_or(file.path.as_str(), String::as_str);
-            let times = objects
-                .file_times
-                .get(times_key)
-                .copied()
-                .unwrap_or(EPOCH_FILETIME3);
-            let mut bytes = [0u8; 52];
-            bytes[..4].copy_from_slice(&0x80u32.to_le_bytes()); // FILE_ATTRIBUTE_NORMAL
-            for (slot, offset) in [(0, 4), (1, 12), (2, 20)] {
-                bytes[offset..offset + 8].copy_from_slice(&times[slot].to_le_bytes());
-            }
-            bytes[28..32].copy_from_slice(&link_count.to_le_bytes());
-            bytes[32..36].copy_from_slice(&((data.len() >> 32) as u32).to_le_bytes());
-            bytes[36..40].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            if args.rdx == 0 || memory.write_bytes(args.rdx, &bytes).is_err() {
-                return information.fail(cpu.gs_base, ERROR_NOACCESS, 0);
-            }
-            Ok(1)
-        },
-    );
 
     // SetFileAttributesW: only the normal/archive bit is modelled - the
     // drive keeps no attribute state yet, so setting normal succeeds and
@@ -2297,39 +2340,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
 
     let size = Arc::clone(state);
 
-    let compressed = Arc::clone(state);
-    registry.register(
-        KERNEL32,
-        "GetCompressedFileSizeA",
-        move |args, cpu, memory| {
-            // Nothing on the drive is compressed: the compressed size is the
-            // size, and the high word of a memory drive's file is always zero.
-            let Some(path) = guest_path_a(memory, args.rcx).map_err(ExitReason::MemoryFault)?
-            else {
-                return compressed.fail(cpu.gs_base, INVALID_NAME, 0);
-            };
-            let objects = compressed.objects.lock().expect("guest object state");
-            let Some(data) = objects.files.get(
-                objects
-                    .hardlinks
-                    .get(&path)
-                    .map_or(path.as_str(), String::as_str),
-            ) else {
-                return compressed.fail(cpu.gs_base, FILE_NOT_FOUND, 0xFFFF_FFFF);
-            };
-            let length = data.len() as u64;
-            if args.rdx != 0 {
-                if memory.check_write(args.rdx, 4).is_err() {
-                    return compressed.fail(cpu.gs_base, ERROR_NOACCESS, 0xFFFF_FFFF);
-                }
-                memory
-                    .write_u32(args.rdx, (length >> 32) as u32)
-                    .map_err(ExitReason::MemoryFault)?;
-            }
-            Ok(length & 0xFFFF_FFFF)
-        },
-    );
-
     let flush = Arc::clone(state);
 
     // GetFileAttributesEx packs the attributes with the times and size.
@@ -2378,7 +2388,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "CopyFileA",
         "FindFirstFileA",
         "FindNextFileA",
-        "GetFileInformationByHandle",
         "SetFileAttributesW",
         "SetFilePointer",
         "GetTempFileNameA",

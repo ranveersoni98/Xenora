@@ -7018,4 +7018,82 @@ pub(crate) mod handlers {
             write_out,
         )
     }
+
+    pub fn set_file_attributes_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        attributes: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_attributes_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            attributes,
+            false,
+        )
+    }
+
+    pub fn get_file_attributes_w(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_attributes_typed(context.state, context.memory, teb, path, false)
+    }
+
+    pub fn get_file_attributes_a(context: &mut ServiceContext<'_>, path: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_attributes_typed(context.state, context.memory, teb, path, true)
+    }
+
+    pub fn get_file_attributes_ex_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        class: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_attributes_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            class,
+            output,
+            false,
+        )
+    }
+
+    pub fn set_file_attributes_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        attributes: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_attributes_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            attributes,
+            true,
+        )
+    }
+
+    pub fn get_file_attributes_ex_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        class: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_attributes_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            path,
+            class,
+            output,
+            true,
+        )
+    }
 }

@@ -3830,37 +3830,59 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The file-metadata queries of kernel32. The drive is memory, so the size
-# and time of a file are what the bytes and the tracked times truly are,
-# and a flush has nowhere further to go.
+# The file-attribute services of kernel32. The memory drive knows exactly
+# what each path is, so the attribute bits are the truth of the object:
+# directory, reparse point over the normal bits for a symlink, normal for a
+# file, and the documented failure value with the error telling missing
+# parents apart.
 
-service kernel32.dll GetFileSize(handle: ptr, high_out: ptr) -> u64
-    handler get_file_size
+service kernel32.dll GetFileAttributesW(path: ptr) -> u64
+    handler get_file_attributes_w
     status partial
-    fails with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable high word, answering the documented 0xFFFFFFFF failure value exactly as documented
-    ref fileapi.h GetFileSize
-    test runtime_file_types::handle_information_and_the_size_form
+    fails with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented
+    ref fileapi.h GetFileAttributesW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::api_set_aliases_reach_the_existing_file_handlers
 
-service kernel32.dll GetFileSizeEx(handle: ptr, output: ptr) -> u64
-    handler get_file_size_ex
+service kernel32.dll GetFileAttributesA(path: ptr) -> u64
+    handler get_file_attributes_a
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for a null or unwritable output, exactly as documented
-    ref fileapi.h GetFileSizeEx
-    test runtime_file_types::handle_information_and_the_size_form
+    fails with the documented 0xFFFFFFFF failure value: ERROR_INVALID_NAME for an unreadable path, ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND telling missing parents apart, exactly as documented
+    ref fileapi.h GetFileAttributesA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::api_set_aliases_reach_the_existing_file_handlers
 
-service kernel32.dll GetFileTime(handle: ptr, creation_out: ptr, access_out: ptr, write_out: ptr) -> u64
-    handler get_file_time
+service kernel32.dll GetFileAttributesExW(path: ptr, class: u64, output: ptr) -> u64
+    handler get_file_attributes_ex_w
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable output, exactly as documented; the times are the tracked ones, defaulting to the Unix epoch rather than an invented time
-    ref fileapi.h GetFileTime
-    test runtime_file_types::the_find_data_carries_real_times_at_the_documented_offsets
+    fails 0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented
+    ref fileapi.h GetFileAttributesExW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::the_extended_attributes_pack_attributes_times_and_size
 
-service kernel32.dll FlushFileBuffers(handle: ptr) -> u64
-    handler flush_file_buffers
+service kernel32.dll GetFileAttributesExA(path: ptr, class: u64, output: ptr) -> u64
+    handler get_file_attributes_ex_a
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_ACCESS_DENIED for a file without write access, exactly as documented
-    ref fileapi.h FlushFileBuffers
-    test runtime_file_types::flush_file_buffers_accepts_a_written_file_and_refuses_the_rest
+    fails 0 with ERROR_INVALID_PARAMETER for a class other than GetFileExInfoStandard, ERROR_INVALID_NAME for an unreadable or unresolvable path, ERROR_NOACCESS for a null output, and the file or path not found errors telling missing parents apart, exactly as documented
+    ref fileapi.h GetFileAttributesExA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::the_extended_attributes_pack_attributes_times_and_size
+
+service kernel32.dll SetFileAttributesW(path: ptr, attributes: u64) -> u64
+    handler set_file_attributes_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented
+    ref fileapi.h SetFileAttributesW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::narrow_attributes_round_trip
+
+service kernel32.dll SetFileAttributesA(path: ptr, attributes: u64) -> u64
+    handler set_file_attributes_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_NOT_SUPPORTED for attributes other than the normal and archive bits, and ERROR_FILE_NOT_FOUND for a path the machine does not know, exactly as documented
+    ref fileapi.h SetFileAttributesA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::narrow_attributes_round_trip
 
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
@@ -3897,6 +3919,34 @@ service kernel32.dll WakeByAddressAll(address: ptr) -> void
 # process: there is no loader for a child and no kernel to schedule it, so
 # the child runs synchronously inside the call. Only the program's own image
 # can run; anything else is honestly ENOENT.
+
+service kernel32.dll GetFileSize(handle: ptr, high_out: ptr) -> u64
+    handler get_file_size
+    status partial
+    fails with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable high word, answering the documented 0xFFFFFFFF failure value exactly as documented
+    ref fileapi.h GetFileSize
+    test runtime_file_types::handle_information_and_the_size_form
+
+service kernel32.dll GetFileSizeEx(handle: ptr, output: ptr) -> u64
+    handler get_file_size_ex
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for a null or unwritable output, exactly as documented
+    ref fileapi.h GetFileSizeEx
+    test runtime_file_types::handle_information_and_the_size_form
+
+service kernel32.dll GetFileTime(handle: ptr, creation_out: ptr, access_out: ptr, write_out: ptr) -> u64
+    handler get_file_time
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable output, exactly as documented; the times are the tracked ones, defaulting to the Unix epoch rather than an invented time
+    ref fileapi.h GetFileTime
+    test runtime_file_types::the_find_data_carries_real_times_at_the_documented_offsets
+
+service kernel32.dll FlushFileBuffers(handle: ptr) -> u64
+    handler flush_file_buffers
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_ACCESS_DENIED for a file without write access, exactly as documented
+    ref fileapi.h FlushFileBuffers
+    test runtime_file_types::flush_file_buffers_accepts_a_written_file_and_refuses_the_rest
 
 service kernel32.dll GetLogicalDrives() -> u64
     handler get_logical_drives

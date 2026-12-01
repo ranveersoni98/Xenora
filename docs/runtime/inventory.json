@@ -997,7 +997,7 @@
       "canonical_symbol": "GetFileTime",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
-      "status": "partial",
+      "status": "implemented",
       "symbol": "GetFileTime"
     },
     {
@@ -1219,6 +1219,16 @@
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "SetFileApisToOEM"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetFileAttributesA",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetFileAttributesA"
     },
     {
       "api_set": true,
@@ -11275,6 +11285,20 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
+        "symbol": "GetFileSize"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "GetFileTime"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
         "symbol": "GetLogicalDrives"
       },
       {
@@ -11381,13 +11405,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "QueryPerformanceFrequency"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "SetFileAttributesA"
       },
       {
         "kind": "name",
@@ -12991,7 +13008,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlushFileBuffers"
@@ -13431,7 +13448,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileAttributesA"
@@ -13441,7 +13458,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileAttributesExA"
@@ -13451,7 +13468,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileAttributesExW"
@@ -13461,7 +13478,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileAttributesW"
@@ -13481,9 +13498,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "GetFileSize"
     },
     {
@@ -13491,7 +13508,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileSizeEx"
@@ -13501,9 +13518,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "GetFileTime"
     },
     {
@@ -15211,9 +15228,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "SetFileAttributesA"
     },
     {
@@ -15221,7 +15238,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetFileAttributesW"
@@ -25648,21 +25665,21 @@
     }
   ],
   "summary": {
-    "aliases": 1112,
-    "api_set_aliases": 897,
+    "aliases": 1113,
+    "api_set_aliases": 898,
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 320,
-    "implicit_status_services": 76,
+    "implemented": 321,
+    "implicit_status_services": 77,
     "libraries": 33,
-    "manual_services": 935,
+    "manual_services": 933,
     "ordinal_aliases": 35,
-    "partial": 1072,
+    "partial": 1071,
     "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 457,
-    "typed_services": 457,
+    "typed_registry_entries": 459,
+    "typed_services": 459,
     "wanted_imports": null,
     "wanted_missing": null
   },

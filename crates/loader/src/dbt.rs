@@ -1602,7 +1602,10 @@ pub fn is_native(insn: &Insn) -> bool {
         || (insn.vex.is_some()
             && !matches!(
                 insn.op,
-                Op::Andn
+                Op::Blsi
+                    | Op::Blsmsk
+                    | Op::Blsr
+                    | Op::Andn
                     | Op::Shlx
                     | Op::Shrx
                     | Op::Sarx
@@ -1630,6 +1633,9 @@ pub fn is_native(insn: &Insn) -> bool {
         // group form takes an immediate index and may write memory, so it
         // stays on the shared semantics.
         Op::Bt => scanned && insn.encoding == Encoding::RmReg,
+        Op::Blsi | Op::Blsmsk | Op::Blsr => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::VvvvRm
+        }
         Op::Andn => wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm,
         Op::Shlx | Op::Shrx | Op::Sarx => {
             wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
@@ -2604,6 +2610,66 @@ impl Emitter<'_> {
         self.store_reg(insn.reg, insn.size, X11);
     }
 
+    /// Lower BLSI, BLSMSK or BLSR. Unlike the other BMI forms here, the
+    /// destination is VEX.vvvv; the ModRM operand is the only source.
+    fn bls(&mut self, insn: &Insn, completed: usize) {
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        match insn.op {
+            Op::Blsi => {
+                self.asm.sub_reg_64(X10, XZR, X9);
+                self.asm.and_reg_64(X11, X9, X10);
+            }
+            Op::Blsmsk => {
+                self.asm.load_imm_64(X10, 1);
+                self.asm.sub_reg_64(X10, X9, X10);
+                self.asm.eor_reg_64(X11, X10, X9);
+            }
+            _ => {
+                self.asm.load_imm_64(X10, 1);
+                self.asm.sub_reg_64(X10, X9, X10);
+                self.asm.and_reg_64(X11, X10, X9);
+            }
+        }
+        if insn.size == 4 {
+            self.asm.mov_reg_32(X11, X11);
+            self.asm.tst_reg_32(X11, X11);
+        } else {
+            self.asm.tst_reg_64(X11, X11);
+        }
+
+        self.asm.strb_uoff(XZR, X19, OF);
+        if insn.op == Op::Blsmsk {
+            self.asm.strb_uoff(XZR, X19, ZF);
+        } else {
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, ZF);
+        }
+        self.asm.cset_32(X12, Condition::Mi);
+        self.asm.strb_uoff(X12, X19, SF);
+
+        // CF comes from the source, not from the result: nonzero for BLSI,
+        // zero for BLSMSK and BLSR (Intel SDM Vol. 2A).
+        self.asm.cmp_reg_64(X9, XZR);
+        self.asm.cset_32(
+            X12,
+            if insn.op == Op::Blsi {
+                Condition::Ne
+            } else {
+                Condition::Eq
+            },
+        );
+        self.asm.strb_uoff(X12, X19, CF);
+        self.store_reg(
+            RegOperand {
+                index: insn.vex.unwrap().source.unwrap(),
+                high: false,
+            },
+            insn.size,
+            X11,
+        );
+    }
+
     /// Lower RORX. AArch64 uses the same operand-width count mask as x86.
     fn rorx(&mut self, insn: &Insn, completed: usize) {
         self.load_rm(X9, insn, completed);
@@ -2752,6 +2818,7 @@ impl Emitter<'_> {
                 self.store_rm(insn, X12, completed);
             }
             Op::Shlx | Op::Shrx | Op::Sarx => self.bmi_variable_shift(insn, completed),
+            Op::Blsi | Op::Blsmsk | Op::Blsr => self.bls(insn, completed),
             Op::Andn => self.andn(insn, completed),
             Op::Rorx => self.rorx(insn, completed),
             Op::Mulx => self.mulx(insn, completed),
@@ -4706,6 +4773,63 @@ mod tests {
         );
         assert_eq!(state.get(Register::R10), 0x8000_0000_F000_F000);
         assert!(state.flags.sf && !state.flags.zf);
+    }
+
+    #[test]
+    fn bls_operations_flags_widths_alias_and_memory_are_native() {
+        // blsi ebx, r9d isolates bit 3 of 0x18 and sets CF for nonzero input.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x60, 0xF3, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x18);
+        });
+        assert_eq!(state.get(Register::Rbx), 8);
+        assert!(state.flags.cf && !state.flags.zf && !state.flags.sf && !state.flags.of);
+
+        // blsmsk ebx, r9d forms (source-1)^source. Its ZF is architecturally
+        // clear even though the operation is in the same group.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x60, 0xF3, 0xD1, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 8);
+            cpu.flags.cf = false;
+            cpu.flags.zf = true;
+        });
+        assert_eq!(state.get(Register::Rbx), 15);
+        assert!(!state.flags.cf && !state.flags.zf && !state.flags.sf);
+
+        // blsr ebx, r9d with a zero input produces zero, sets both CF and ZF,
+        // and respects the low 32 input bits rather than high register bits.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x60, 0xF3, 0xC9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 32);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(state.flags.cf && state.flags.zf && !state.flags.sf);
+
+        // blsi rbx, r9 keeps the full 64-bit high bit and reports it in SF.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xE0, 0xF3, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 63);
+        });
+        assert_eq!(state.get(Register::Rbx), 1u64 << 63);
+        assert!(state.flags.cf && !state.flags.zf && state.flags.sf);
+
+        // blsr edx, edx reads its source before overwriting the same register.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x68, 0xF3, 0xCA, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 8);
+        });
+        assert_eq!(state.get(Register::Rdx), 0);
+        assert!(!state.flags.cf && state.flags.zf);
+
+        // blsi r10, qword [rsi + rdi*4 + 16] uses the checked memory source.
+        let state = assert_native_bmi(
+            &[0xC4, 0xE2, 0xA8, 0xF3, 0x5C, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x30).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x10);
+        assert!(state.flags.cf && !state.flags.zf);
     }
 
     #[test]

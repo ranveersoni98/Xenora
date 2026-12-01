@@ -96,7 +96,7 @@ fn every_leaf_returns_its_documented_values() {
         (4, 0, [0; 4]),
         (5, 0, [0; 4]),
         (6, 0, [0; 4]),
-        (7, 0, [0, CPUID_BMI1 | CPUID_BMI2, 0, 0]),
+        (7, 0, [0, 0x0000_0108, 0, 0]),
         (7, 1, [0; 4]),
         (7, 0xFFFF_FFFF, [0; 4]),
         (0xB, 0, [0; 4]),

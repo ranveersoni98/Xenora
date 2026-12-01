@@ -13,19 +13,19 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1392 |
-| Typed registry services | 459 |
-| Manual code registrations | 933 |
+| Typed registry services | 457 |
+| Manual code registrations | 935 |
 | Canonical libraries | 33 |
-| Implemented | 321 |
-| Partial | 1071 |
+| Implemented | 322 |
+| Partial | 1070 |
 | Stub | 0 |
 | Data-import services | 20 |
-| Aliases of every kind | 1113 |
-| API-set aliases | 898 |
+| Aliases of every kind | 1112 |
+| API-set aliases | 897 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 77 |
+| Statuses never explicitly set | 78 |
 | Duplicate canonical registrations | 0 |
-| Structural consistency findings | 8 |
+| Structural consistency findings | 9 |
 
 ## Canonical services by library
 
@@ -38,7 +38,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 368 | 81 | 287 | 0 | 45 | 323 | 0 | 31 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 368 | 79 | 289 | 0 | 46 | 322 | 0 | 32 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -72,7 +72,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 898 |
+| API-set | 897 |
 | Ordinal | 35 |
 | Other module | 180 |
 
@@ -118,6 +118,7 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!Process32NextW (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceFrequency (name)</code> | implemented | manual |
+| <code>kernel32.dll!SetFileAttributesA (name)</code> | implemented | manual |
 | <code>kernel32.dll!SetHandleInformation (name)</code> | implemented | manual |
 | <code>msvcrt.dll!__iob_func (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_getpid (name)</code> | implemented | manual |
@@ -192,7 +193,9 @@ None.
 
 ### Typed/live status mismatches
 
-None.
+| Row | Detail |
+| --- | --- |
+| 1 | <code>{"kind": "name", "library": "kernel32.dll", "live_status": "partial", "symbol": "SetSystemTime", "typed_status": "implemented"}</code> |
 
 ### Typed aliases absent from the live registry
 

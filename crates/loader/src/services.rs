@@ -7096,4 +7096,38 @@ pub(crate) mod handlers {
             true,
         )
     }
+
+    pub fn find_volume_close(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_close_typed(context.state, teb, handle)
+    }
+
+    pub fn find_close(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_close_typed(context.state, teb, handle)
+    }
+
+    pub fn set_file_time(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        creation: u64,
+        access: u64,
+        write: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_file_time_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            creation,
+            access,
+            write,
+        )
+    }
+
+    pub fn set_system_time(context: &mut ServiceContext<'_>, _time: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::set_system_time_typed(context.state, teb)
+    }
 }

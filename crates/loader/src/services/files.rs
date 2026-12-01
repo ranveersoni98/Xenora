@@ -4216,3 +4216,65 @@ pub(super) fn get_file_attributes_typed(
     };
     state.fail(teb, error, INVALID_ATTRIBUTES)
 }
+
+pub(super) fn set_file_time_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    creation: u64,
+    access: u64,
+    write: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::File(file)) = objects.handles.get(&handle) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if file.open_access & (WRITE | WRITE_ATTRIBUTES) == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let path = file.path.clone();
+    let times_key = objects
+        .hardlinks
+        .get(&path)
+        .map_or(path.as_str(), String::as_str)
+        .to_owned();
+    let mut times = objects
+        .file_times
+        .get(&times_key)
+        .copied()
+        .unwrap_or(EPOCH_FILETIME3);
+    let mut read_error = false;
+    for (index, pointer) in [creation, access, write].into_iter().enumerate() {
+        if pointer == 0 {
+            continue;
+        }
+        match memory.read_u64(pointer) {
+            Ok(value) => times[index] = value,
+            Err(_) => read_error = true,
+        }
+    }
+    if read_error {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    objects.file_times.insert(times_key, times);
+    drop(objects);
+    Ok(1)
+}
+
+pub(super) fn set_system_time_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    state.fail(teb, ERROR_NOT_SUPPORTED, 0)
+}
+
+pub(super) fn find_close_typed(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+) -> Result<u64, ExitReason> {
+    let mut objects = state.objects.lock().expect("guest object state");
+    if !matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    objects.handles.remove(&handle);
+    Ok(1)
+}

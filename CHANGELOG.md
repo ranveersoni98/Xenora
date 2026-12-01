@@ -6,6 +6,13 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Added
+
+- Statically resolved `s_cbranch_execnz` across the ISA registry, decoder, typed instruction model, both CPU interpreters and the shader lifter, with the original assembled `sopp-execnz` fixture covering the form in the semantic-fixture matrix (#2254).
+- Structured dynamic Wave32 EXEC divergence contract in `docs/shaders/exec-divergence.md`: unconditional evaluation with per-lane merge selects, wave-uniform recomputed masks, forward-only branches and unchanged memory restrictions, referenced from `docs/interfaces.md` (#2254).
+
+- First dynamic Wave32 EXEC divergence slice (#2254): `s_and_saveexec_b32`, `s_or_saveexec_b32` and `s_xor_saveexec_b32` accept a lane-derived VCC_LO source (or an already run-time mask) and produce a run-time wave-uniform EXEC, `s_mov_b32 exec_lo, sD` restores a saved run-time mask, integer vector writes under a run-time EXEC are predicated per lane through the new `MergeRuntime` IR operation, and forward `s_cbranch_execz`/`s_cbranch_execnz` on a run-time EXEC enter the structured-region contract with wave-uniform join selects. Lane-by-lane validation covers alternating, boundary, empty and full masks on both CPU interpreters and on native Metal with shader validation. Lane-mask production under a run-time EXEC, backward branches and scalar arithmetic on run-time masks remain refused.
+
 ### Fixed
 
 - The runtime catalog generation validates again: the kernel32 heap API sets (`api-ms-win-core-heap-l1-1-0` and the obsolete heap set) are registered as kernel32 compatibility targets, and the generated runtime table is regenerated to match the current catalog.

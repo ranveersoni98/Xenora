@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 715 |
+| Services with a declared ABI | 718 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 700 |
-| Unique handler implementations | 630 |
+| Generated adapters | 703 |
+| Unique handler implementations | 633 |
 | Implemented | 163 |
-| Partial | 548 |
+| Partial | 551 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 714 |
+| Conformance-tested through guest dispatch | 717 |
 | API-set aliases (not services) | 586 |
 | Independently accepted | 0 |
 
@@ -734,3 +734,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!IsDBCSLeadByteEx` | `(test_char: u64, codepage: u64) -> u64` | implemented | never of its own: every code page the machine serves is single-byte or UTF-8, so false is the correct answer for every byte rather than a stub |
 | `kernel32.dll!LocalFileTimeToFileTime` | `(input: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for an unreadable input pointer and ERROR_NOACCESS for an unwritable output, exactly as documented |
 | `kernel32.dll!GetFileType` | `(handle: ptr) -> u64` | partial | with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented |
+| `advapi32.dll!SaferCreateLevel` | `(scope: u64, level: u64, flags: u64, output: ptr, reserved: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a scope outside user and machine, a level outside the five documented trust steps, unknown flags, a nonzero reserved parameter or a null output, and with ERROR_NOT_SUPPORTED beyond the process table, exactly as documented |
+| `advapi32.dll!SaferComputeTokenFromLevel` | `(level: ptr, token: ptr, output: ptr, flags: u64, reserved: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null output and ERROR_INVALID_HANDLE for a foreign level handle or an input token other than the machine's one, exactly as documented |
+| `advapi32.dll!SaferCloseLevel` | `(level: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle this process never opened or already closed, exactly as documented |

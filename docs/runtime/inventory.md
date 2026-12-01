@@ -13,17 +13,17 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1392 |
-| Typed registry services | 463 |
-| Manual code registrations | 929 |
+| Typed registry services | 456 |
+| Manual code registrations | 936 |
 | Canonical libraries | 33 |
-| Implemented | 320 |
-| Partial | 1072 |
+| Implemented | 322 |
+| Partial | 1070 |
 | Stub | 0 |
 | Data-import services | 20 |
 | Aliases of every kind | 1112 |
 | API-set aliases | 897 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 76 |
+| Statuses never explicitly set | 78 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 8 |
 
@@ -31,14 +31,14 @@ independent acceptance or compatibility claims.
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
+| <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 3 | 21 | 0 | 1 | 23 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-windowserrorreporting-l1-1-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>api-ms-win-crt-process-l1-1-0.dll</code> | <code>c-runtime</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 368 | 83 | 285 | 0 | 44 | 324 | 0 | 30 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 368 | 75 | 293 | 0 | 46 | 322 | 0 | 32 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -48,7 +48,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 41 | 20 | 21 | 7 | 14 | 27 | 0 | 14 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 220 | 131 | 0 | 120 | 231 | 0 | 6 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 218 | 133 | 0 | 120 | 231 | 0 | 6 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -103,8 +103,10 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!GetFileSize (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetLogicalDrives (name)</code> | implemented | manual |
+| <code>kernel32.dll!GetProcessTimes (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
+| <code>kernel32.dll!IsWow64Process (name)</code> | implemented | manual |
 | <code>kernel32.dll!LocalFileTimeToFileTime (name)</code> | implemented | manual |
 | <code>kernel32.dll!MapViewOfFileEx (name)</code> | implemented | manual |
 | <code>kernel32.dll!MoveFileExA (name)</code> | implemented | manual |

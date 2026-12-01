@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 715] = [
+pub static SERVICES: [ServiceMetadata; 718] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -7880,6 +7880,39 @@ pub static SERVICES: [ServiceMetadata; 715] = [
         reference: "fileapi.h GetFileType",
         tests: &["runtime_file_types::the_file_type_distinguishes_disks_consoles_and_other_objects"],
     },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "SaferCreateLevel",
+        parameters: &[Parameter { name: "scope", kind: "u64" }, Parameter { name: "level", kind: "u64" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a scope outside user and machine, a level outside the five documented trust steps, unknown flags, a nonzero reserved parameter or a null output, and with ERROR_NOT_SUPPORTED beyond the process table, exactly as documented",
+        reference: "winsafer.h SaferCreateLevel",
+        tests: &["advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "SaferComputeTokenFromLevel",
+        parameters: &[Parameter { name: "level", kind: "ptr" }, Parameter { name: "token", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "reserved", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null output and ERROR_INVALID_HANDLE for a foreign level handle or an input token other than the machine's one, exactly as documented",
+        reference: "winsafer.h SaferComputeTokenFromLevel",
+        tests: &["advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "SaferCloseLevel",
+        parameters: &[Parameter { name: "level", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle this process never opened or already closed, exactly as documented",
+        reference: "winsafer.h SaferCloseLevel",
+        tests: &["advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -14116,6 +14149,38 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_file_type(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "SaferCreateLevel", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::safer_create_level(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "SaferComputeTokenFromLevel", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::safer_compute_token_from_level(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "SaferCloseLevel", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::safer_close_level(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

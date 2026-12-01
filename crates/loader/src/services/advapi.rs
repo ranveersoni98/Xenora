@@ -397,7 +397,7 @@ const MACHINE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 0xE8, 0x03, 0, 0];
 
 /// The live SAFER level handles and the level each was opened for.
 #[derive(Default)]
-pub(super) struct SaferLevels {
+pub(crate) struct SaferLevels {
     next: u64,
     live: std::collections::BTreeMap<u64, u32>,
 }
@@ -480,93 +480,91 @@ pub(super) fn register_security_query(registry: &mut ImportRegistry, state: &Arc
     );
 }
 
-pub(super) fn register_safer(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let levels = Arc::new(Mutex::new(SaferLevels::default()));
+// ---- typed SAFER level services, one per catalog handler ----
 
+const SAFER_LEVELS: [u32; 5] = [0, 0x1000, 0x10000, 0x20000, 0x40000];
+
+/// SaferCreateLevel validates its scope and level and remembers the level
+/// under the handle it hands out exactly as documented. The scope ids are
+/// USER (1) and MACHINE (2); the levels are the five documented trust steps.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn safer_create_level_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    scope: u64,
+    level: u64,
+    flags: u64,
+    output: u64,
+    reserved: u64,
+) -> Result<u64, ExitReason> {
+    if !(1..=2).contains(&(scope as u32))
+        || !SAFER_LEVELS.contains(&(level as u32))
+        || flags & !1 != 0
+        || reserved != 0
+        || output == 0
+    {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut live = state.safer_levels.lock().expect("SAFER level state");
+    if live.live.len() >= 64 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    live.next += 4;
+    let handle = 0x5AFE_0000 + live.next;
+    live.live.insert(handle, level as u32);
+    memory
+        .write_u64(output, handle)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// SaferComputeTokenFromLevel answers the machine's one token for a valid
+/// level handle exactly as documented: there is no privilege separation to
+/// compute into, so the machine token is what restriction truthfully
+/// computes to here. The input token, when given, must be that same token.
+pub(super) fn safer_compute_token_from_level_typed(
+    state: &ServicesState,
+    memory: &mut crate::memory::GuestMemory,
+    teb: u64,
+    level: u64,
+    token: u64,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    if output == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let live = state.safer_levels.lock().expect("SAFER level state");
+    if !live.live.contains_key(&level) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if token != 0 && token != MACHINE_TOKEN {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    memory
+        .write_u64(output, MACHINE_TOKEN)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(1)
+}
+
+/// SaferCloseLevel ends the handle's life exactly as documented; a second
+/// close is the documented invalid handle.
+pub(super) fn safer_close_level_typed(
+    state: &ServicesState,
+    teb: u64,
+    level: u64,
+) -> Result<u64, ExitReason> {
+    let mut live = state.safer_levels.lock().expect("SAFER level state");
+    if live.live.remove(&level).is_none() {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    Ok(1)
+}
+
+pub(super) fn register_safer(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     // SaferCreateLevel validates its scope and level and remembers the
     // level under the handle it hands out. The scope ids are USER (1) and
     // MACHINE (2); the levels are the five documented trust steps.
-    let create = Arc::clone(&levels);
-    let create_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "SaferCreateLevel",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let scope = args.rcx as u32;
-            let level = args.rdx as u32;
-            let flags = args.r8;
-            let output = args.r9;
-            let reserved = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            const LEVELS: [u32; 5] = [0, 0x1000, 0x10000, 0x20000, 0x40000];
-            if !(1..=2).contains(&scope)
-                || !LEVELS.contains(&level)
-                || flags & !1 != 0
-                || reserved != 0
-                || output == 0
-            {
-                return create_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let mut live = create.lock().expect("SAFER level state");
-            if live.live.len() >= 64 {
-                return create_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            live.next += 4;
-            let handle = 0x5AFE_0000 + live.next;
-            live.live.insert(handle, level);
-            memory
-                .write_u64(output, handle)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
-
-    // SaferComputeTokenFromLevel answers the machine's one token for a
-    // valid level handle: there is no privilege separation to compute
-    // into, so the machine token is what restriction truthfully computes
-    // to here. The input token, when given, must be that same token.
-    let compute = Arc::clone(&levels);
-    let compute_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "SaferComputeTokenFromLevel",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let output = args.r8;
-            if output == 0 {
-                return compute_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let live = compute.lock().expect("SAFER level state");
-            if !live.live.contains_key(&args.rcx) {
-                return compute_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            if args.rdx != 0 && args.rdx != MACHINE_TOKEN {
-                return compute_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            memory
-                .write_u64(output, MACHINE_TOKEN)
-                .map_err(ExitReason::MemoryFault)?;
-            Ok(1)
-        },
-    );
-
-    // SaferCloseLevel ends the handle's life; a second close is the
-    // documented invalid handle.
-    let close = Arc::clone(&levels);
-    let close_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "SaferCloseLevel",
-        ServiceStatus::Partial,
-        move |args, cpu, _| {
-            let mut live = close.lock().expect("SAFER level state");
-            if live.live.remove(&args.rcx).is_none() {
-                return close_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            }
-            Ok(1)
-        },
-    );
-
     // CheckTokenMembership answers honestly on a machine with one
     // identity: the machine user's own SID is a member of the machine
     // token, every other SID is not. A null token means the thread's
@@ -695,8 +693,7 @@ fn the_fixed_identity_token_answers_its_information_classes() {
 
     let mut registry = ImportRegistry::new();
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-    register(&mut registry, &state);
-    register_tokens(&mut registry, &state);
+    super::super::register_standard_services(&mut registry, state.clone());
     let mut memory = GuestMemory::new();
     memory
         .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)
@@ -802,9 +799,7 @@ fn the_safer_levels_validate_and_compute_the_one_token() {
 
     let mut registry = ImportRegistry::new();
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-    register(&mut registry, &state);
-    register_tokens(&mut registry, &state);
-    register_safer(&mut registry, &state);
+    super::super::register_standard_services(&mut registry, state.clone());
     let mut memory = GuestMemory::new();
     memory
         .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)

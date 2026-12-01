@@ -2876,7 +2876,7 @@ the guest-run lifetime. Custom security descriptors and additional value types
 are unsupported. An original AMD64 PE verifies creation, reopening, queries,
 handle lifetime and fresh-session isolation locally on Apple Silicon.
 
-### Memory mappings and process creation
+### Memory mappings
 
 `CreateFileMappingA/W` support paging-file-backed shared memory only:
 `INVALID_HANDLE_VALUE` creates an object tracked in the central handle
@@ -2884,6 +2884,26 @@ table, a real file fails honestly with ERROR_NOT_SUPPORTED rather than
 serving content writes could not reach. `MapViewOfFile` allocates the
 zero-filled view fresh pages document; views from offsets or at chosen
 addresses are not modelled. `UnmapViewOfFile` releases the view.
+
+### Chunked streaming acceptance guest
+
+`tests/compat_fixtures/stream_archive.c` is an original freestanding witness
+for the bounded overlapped-I/O and paging-backed mapping services. It creates
+a synthetic archive in the guest file system, associates the overlapped file
+with a completion port, writes four compressed chunks and then the header at
+explicit offsets, rereads and validates the header to obtain chunk lengths,
+reads the chunks back and drains the completion packets FIFO. It decompresses
+1,600,500 compressed payload bytes into a shared 2 MiB paging-backed view
+on four guest threads and verifies independently derived 64-bit FNV-1a
+checksums ([RFC 9923](https://www.rfc-editor.org/rfc/rfc9923.html)).
+`crates/loader/tests/guest_stream_archive.rs` builds the witness from source
+and runs it under scheduler quanta 1 and 64. The current service slice
+completes these overlapped transfers immediately before queueing their
+packets; the witness exercises the asynchronous completion contract and
+cooperative multi-thread interleaving, not deferred device I/O, host-parallel
+execution or host file-system access.
+
+### Process creation
 
 `CreateProcessA/W` support one bounded re-execution shape. The child image
 must name the retained root executable; another image fails honestly rather

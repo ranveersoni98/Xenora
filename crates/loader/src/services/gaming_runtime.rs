@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 
 const ACTIVE_OBJECTS: u64 = 0x8924_0105;
 
+/// Distinct identity for original fixtures exercising runtime export lookup.
+pub const FIXTURE_MODULE: &str = "xenora_gaming_runtime_fixture.dll";
+
 #[derive(Default)]
 struct Lifecycle {
     initialized: bool,
@@ -38,16 +41,27 @@ impl Lifecycle {
 /// calls are idempotent. No runtime DLL or platform capabilities are supplied.
 /// Call once per registry, with its matching service state.
 pub fn register_synthetic_lifecycle(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
+    register_lifecycle(registry, state, "xgameruntime.dll");
+}
+
+/// Register an independent synthetic runtime fixture. Call before
+/// register_standard_services so the closed-world module catalog captures
+/// its exports. This does not provide a commercial GDK runtime DLL.
+pub fn register_fixture_lifecycle(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
+    register_lifecycle(registry, state, FIXTURE_MODULE);
+}
+
+fn register_lifecycle(registry: &mut ImportRegistry, state: Arc<ServicesState>, module: &str) {
     let lifecycle = Arc::new(Mutex::new(Lifecycle::default()));
     let init = lifecycle.clone();
     registry.register_with_status(
-        "xgameruntime.dll",
+        module,
         "XGameRuntimeInitialize",
         ServiceStatus::Partial,
         move |_, _, _| Ok(init.lock().unwrap().initialize()),
     );
     registry.register_with_status(
-        "xgameruntime.dll",
+        module,
         "XGameRuntimeUninitialize",
         ServiceStatus::Partial,
         move |_, _, _| {

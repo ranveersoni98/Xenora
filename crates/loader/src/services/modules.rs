@@ -89,6 +89,7 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const MODULE_BASE: u64 = 0x0000_0007_e000_0000;
 const UCRT_HANDLE: u64 = MODULE_BASE + 0x10000;
 const KERNELBASE_HANDLE: u64 = MODULE_BASE + 0x20000;
+const RUNTIME_FIXTURE_HANDLE: u64 = MODULE_BASE + 0x30000;
 
 /// `GET_MODULE_HANDLE_EX_FLAG_*`.
 const PIN: u32 = 1;
@@ -1226,6 +1227,21 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             .map(|(key, index)| (key.clone(), index))
             .collect(),
     );
+    // An original test harness can explicitly register the synthetic runtime
+    // before the catalog is finalized. Never substitute it for a real DLL.
+    let fixture_name = super::gaming_runtime::FIXTURE_MODULE;
+    let fixture_exports: HashMap<ImportName, usize> = registry
+        .canonical_exports(fixture_name)
+        .map(|(key, index)| (key.clone(), index))
+        .collect();
+    if !fixture_exports.is_empty() {
+        built_in
+            .names
+            .insert(fixture_name.to_owned(), RUNTIME_FIXTURE_HANDLE);
+        built_in
+            .exports
+            .insert(RUNTIME_FIXTURE_HANDLE, fixture_exports);
+    }
     built_in.runtime_keys = Some(crate::module_runtime::RuntimeServiceKeys::capture(registry));
     assert!(modules.inner.set(built_in).is_ok());
 }
@@ -1266,6 +1282,73 @@ mod tests {
                 .as_deref(),
             Some("test.dll")
         );
+    }
+
+    #[test]
+    fn wave59_runtime_fixture_is_explicit_and_not_a_real_runtime_alias() {
+        for enabled in [false, true] {
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            let mut registry = ImportRegistry::new();
+            if enabled {
+                super::super::gaming_runtime::register_fixture_lifecycle(
+                    &mut registry,
+                    Arc::clone(&state),
+                );
+            }
+            register_standard_services(&mut registry, Arc::clone(&state));
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory
+                .write_bytes(0x30000, b"xenora_gaming_runtime_fixture.dll\0")
+                .unwrap();
+            memory.write_bytes(0x30100, b"xgameruntime.dll\0").unwrap();
+            memory
+                .write_bytes(0x30200, b"XGameRuntimeInitialize\0")
+                .unwrap();
+            memory
+                .write_bytes(0x30300, b"XGameRuntimeUninitialize\0")
+                .unwrap();
+            memory.write_bytes(0x30400, b"UnsupportedExport\0").unwrap();
+            assert_eq!(
+                call_service(&registry, &mut memory, "LoadLibraryExA", 0x30100, 0, 0),
+                0
+            );
+            assert_eq!(
+                call_service(&registry, &mut memory, "GetModuleHandleA", 0x30000, 0, 0),
+                0
+            );
+            let handle = call_service(&registry, &mut memory, "LoadLibraryExA", 0x30000, 0, 0);
+            if !enabled {
+                assert_eq!(handle, 0);
+                continue;
+            }
+            assert_eq!(handle, RUNTIME_FIXTURE_HANDLE);
+            assert_eq!(
+                call_service(&registry, &mut memory, "GetModuleHandleA", 0x30000, 0, 0),
+                handle
+            );
+            for ptr in [0x30200, 0x30300] {
+                let address =
+                    call_service(&registry, &mut memory, "GetProcAddress", handle, ptr, 0);
+                assert_ne!(address, 0);
+                assert!(registry.is_service_trampoline(address));
+            }
+            assert_eq!(
+                call_service(&registry, &mut memory, "GetProcAddress", handle, 0x30400, 0),
+                0
+            );
+            assert_eq!(free_library_service(&registry, &mut memory, handle), 1);
+            assert_eq!(
+                call_service(&registry, &mut memory, "GetModuleHandleA", 0x30000, 0, 0),
+                0
+            );
+            assert_eq!(
+                call_service(&registry, &mut memory, "GetProcAddress", handle, 0x30200, 0),
+                0
+            );
+        }
     }
 
     const OPTIONAL: usize = 0x98;

@@ -7993,3 +7993,124 @@ enc = "xmm_rm"
 length = "any"
 src = "d"
 nds = true
+
+# Wave 56: AVX2 widening (Intel SDM PMOVSX / PMOVZX).
+
+[[vex]]
+op = "pmovsxbw"
+map = "0f38"
+prefix = "66"
+opcode = 0x20
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+
+[[vex]]
+op = "pmovsxbd"
+map = "0f38"
+prefix = "66"
+opcode = 0x21
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+
+[[vex]]
+op = "pmovsxbq"
+map = "0f38"
+prefix = "66"
+opcode = 0x22
+enc = "xmm_rm"
+length = "256"
+src = "d"
+
+
+[[vex]]
+op = "pmovsxwd"
+map = "0f38"
+prefix = "66"
+opcode = 0x23
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+
+[[vex]]
+op = "pmovsxwq"
+map = "0f38"
+prefix = "66"
+opcode = 0x24
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+
+[[vex]]
+op = "pmovsxdq"
+map = "0f38"
+prefix = "66"
+opcode = 0x25
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+
+[[vex]]
+op = "pmovzxbw"
+map = "0f38"
+prefix = "66"
+opcode = 0x30
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+
+[[vex]]
+op = "pmovzxbd"
+map = "0f38"
+prefix = "66"
+opcode = 0x31
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+
+[[vex]]
+op = "pmovzxbq"
+map = "0f38"
+prefix = "66"
+opcode = 0x32
+enc = "xmm_rm"
+length = "256"
+src = "d"
+
+
+[[vex]]
+op = "pmovzxwd"
+map = "0f38"
+prefix = "66"
+opcode = 0x33
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+
+[[vex]]
+op = "pmovzxwq"
+map = "0f38"
+prefix = "66"
+opcode = 0x34
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+
+[[vex]]
+op = "pmovzxdq"
+map = "0f38"
+prefix = "66"
+opcode = 0x35
+enc = "xmm_rm"
+length = "256"
+src = "x"

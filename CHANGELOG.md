@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Added
 
+- The MSVCP atomic-wait deadline arithmetic (`__std_atomic_wait_get_deadline` and `__std_atomic_wait_get_remaining_timeout`) moved into the typed runtime-service catalog as partial-status entries, the uptime conversion and saturating clamp moving verbatim — the first catalog surface for the msvcp140_atomic_wait module (#2022).
+
+- `kernel32.dll` now generates the singly-linked-list surface from the typed runtime-service catalog: `InitializeSListHead`, `QueryDepthSList` and the three interlocked operations with their interlocked API-set forwarders (#2103).
+
 - The four one-time initialization services (`InitOnceInitialize`, `InitOnceBeginInitialize`, `InitOnceComplete`, `InitOnceExecuteOnce`) moved from hand-written registration into the typed runtime-service catalog with `InitOnceExecuteOnce` entering guest initializers via generated callback-task dispatch (#1988).
 
 - The five condition-variable services (`InitializeConditionVariable`, `WakeConditionVariable`, `WakeAllConditionVariable`, `SleepConditionVariableCS`, `SleepConditionVariableSRW`) moved from hand-written registration into the typed runtime-service catalog as canonical `kernel32.dll` entries with generated `api-ms-win-core-synch-l1-2-0.dll` aliases (#1979).
@@ -684,6 +688,7 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Shader planning now marks forms with no single eligible operand layout as needing operand rules, making that unsupported planning case explicit (#2245).
 - The DBT now treats `PUSHFQ` and `POPFQ` as stack instructions that can leave a block, like `PUSH` and `POP`. A `POPFQ` that faulted on an unmapped stack had let dead-flag elimination drop the previous instruction's flags, so the DBT and the interpreter stopped with different RFLAGS. The x86 integer fixture now executes both forms against an independent reference, which restores `every_declared_form_is_executed_by_a_fixture` on `main` (#2049).
 - The VOP3 registry dispatch test now checks binary16 arithmetic, ternary,
   exponent scaling and packing alongside the forms it already covers.

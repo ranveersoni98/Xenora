@@ -14092,7 +14092,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InitializeSListHead"
@@ -14112,7 +14112,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InterlockedFlushSList"
@@ -14122,7 +14122,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InterlockedPopEntrySList"
@@ -14132,7 +14132,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "InterlockedPushEntrySList"
@@ -14592,7 +14592,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "QueryDepthSList"
@@ -18602,7 +18602,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_atomic_wait.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "__std_atomic_wait_get_deadline"
@@ -18612,7 +18612,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140_atomic_wait.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "__std_atomic_wait_get_remaining_timeout"
@@ -25337,13 +25337,13 @@
     "implemented": 309,
     "implicit_status_services": 43,
     "libraries": 31,
-    "manual_services": 535,
+    "manual_services": 528,
     "ordinal_aliases": 35,
     "partial": 1065,
     "structural_consistency_findings": 4,
     "stub": 3,
-    "typed_registry_entries": 842,
-    "typed_services": 842,
+    "typed_registry_entries": 849,
+    "typed_services": 849,
     "wanted_imports": null,
     "wanted_missing": null
   },

@@ -159,5 +159,62 @@ class Rdna2Plan(unittest.TestCase):
         self.assertIsInstance(discrepancies(self.data), list)
 
 
+class Rdna2PlanLayoutFocusedRegression(unittest.TestCase):
+    def test_operand_layout_eligibility(self):
+        base_rules = {"variant_rule": ("VOP3", "v")}
+        base_registry = {
+            "operand_rules": {"variant_rule": {"variant_only": True}},
+            "form": [{"family": "VOP3", "operation": "add", "operands": "variant_rule"}],
+        }
+        base = {
+            "identified": {("VOP3", "V_ADD_F64"): 1},
+            "declared": set(),
+            "registry": base_registry,
+        }
+        cases = [
+            ("zero", {}, None, "needs-operand-rules", 2, ["no operand_rules for family VOP3"]),
+            ("one", {"nv_a": ("VOP3", "a")}, "nv_a", "reuse-primitives", 0, []),
+            (
+                "two",
+                {"nv_b": ("VOP3", "b"), "nv_a": ("VOP3", "a")},
+                None,
+                "needs-operand-rules",
+                2,
+                ["ambiguous operand_rules for family VOP3: nv_a, nv_b"],
+            ),
+        ]
+        for label, extra, layout, status, rank, missing in cases:
+            with self.subTest(label=label):
+                rules = dict(base_rules)
+                rules.update(extra)
+                registry = {
+                    "operand_rules": dict(base_registry["operand_rules"]),
+                    "form": list(base_registry["form"]),
+                }
+                for name in extra:
+                    registry["operand_rules"][name] = {}
+                data = dict(base, registry=registry, rules=rules)
+                cands = classify_unsupported(data)
+                self.assertEqual(len(cands), 1)
+                cand = cands[0]
+                self.assertEqual(cand.operand_layout, layout)
+                self.assertEqual(cand.status, status)
+                self.assertEqual(cand.priority_rank, rank)
+                self.assertEqual(cand.missing_operand_rules, missing)
+
+    def test_single_layout_without_primitives_needs_primitives(self):
+        data = {
+            "identified": {("VOP3", "V_ADD_F64"): 1},
+            "declared": set(),
+            "registry": {"operand_rules": {"layout": {}}, "form": []},
+            "rules": {"layout": ("VOP3", "a")},
+        }
+        cand, = classify_unsupported(data)
+        self.assertEqual(cand.operand_layout, "layout")
+        self.assertEqual(cand.status, "needs-primitives")
+        self.assertEqual(cand.priority_rank, 1)
+        self.assertEqual(cand.missing_operand_rules, [])
+
+
 if __name__ == "__main__":
     unittest.main()

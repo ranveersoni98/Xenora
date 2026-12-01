@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 913] = [
+pub static SERVICES: [ServiceMetadata; 922] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10059,6 +10059,105 @@ pub static SERVICES: [ServiceMetadata; 913] = [
         reference: "tlhelp32.h Process32Next",
         tests: &["runtime_snapshot::the_snapshot_enumerates_the_one_process"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ExpandEnvironmentStringsW",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented",
+        reference: "processenv.h ExpandEnvironmentStringsW",
+        tests: &["guest_environment_expansion_utf8::compiled_environment_expansion_preserves_both_encodings"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ExpandEnvironmentStringsA",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "target", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 only when the source cannot be read or the target cannot be written, which stops the copy in a memory fault; a small buffer answers the required size with nothing written, exactly as documented",
+        reference: "processenv.h ExpandEnvironmentStringsA",
+        tests: &["guest_environment_ansi_limit::ansi_environment_value_limit_preserves_existing_values"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetEnvironmentStringsW",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 when the process heap cannot hold the copy or the copy cannot be written, exactly as documented",
+        reference: "processenv.h GetEnvironmentStringsW",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetEnvironmentStrings",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented",
+        reference: "processenv.h GetEnvironmentStrings",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetEnvironmentStringsA",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_NOT_ENOUGH_MEMORY when the narrow owner or the copy cannot be allocated, exactly as documented",
+        reference: "processenv.h GetEnvironmentStringsA",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FreeEnvironmentStringsW",
+        parameters: &[Parameter { name: "block", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a block the process heap does not own, exactly as documented",
+        reference: "processenv.h FreeEnvironmentStringsW",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "FreeEnvironmentStringsA",
+        parameters: &[Parameter { name: "block", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a block the narrow copies owner does not own, exactly as documented",
+        reference: "processenv.h FreeEnvironmentStringsA",
+        tests: &["environment_strings_oem::compiler_linked_guests_use_oem_environment_blocks_and_preserve_wide_blocks"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetEnvironmentVariableW",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "value", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented",
+        reference: "processenv.h SetEnvironmentVariableW",
+        tests: &["guest_environment_expansion_utf8::compiled_environment_expansion_preserves_both_encodings"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetEnvironmentVariableA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "value", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processenvironment-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented",
+        reference: "processenv.h SetEnvironmentVariableA",
+        tests: &["guest_environment_ansi_limit::ansi_environment_value_limit_preserves_existing_values"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -18063,6 +18162,81 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::process32_next(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ExpandEnvironmentStringsW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::expand_environment_strings_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ExpandEnvironmentStringsA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::expand_environment_strings_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetEnvironmentStringsW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_environment_strings_w(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetEnvironmentStrings", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_environment_strings_narrow(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetEnvironmentStringsA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_environment_strings_narrow(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FreeEnvironmentStringsW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::free_environment_strings_w(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "FreeEnvironmentStringsA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::free_environment_strings_a(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetEnvironmentVariableW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_environment_variable_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetEnvironmentVariableA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_environment_variable_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

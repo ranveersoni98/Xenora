@@ -59,6 +59,22 @@ fn translated_half_precision_shader() {
 }
 
 #[test]
+fn translated_vop3_floor_rpi_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-varying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-vop3-flr-rpi-ps.bin"),
+    )
+    .expect("compile VOP3 floor/RPI graphics fixture");
+    let colors = [[0.75, 0.75, 0.75, 1.0]; 3];
+    let gpu = context();
+    let actual = gpu
+        .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
+        .expect("draw translated VOP3 floor/RPI shader");
+    assert_eq!(actual, [255, 0, 255, 255].repeat(16));
+}
+
+#[test]
 fn translated_vop3_rounding_pixel_shader() {
     let compiled = compile_graphics(
         Architecture::Gfx1030,

@@ -3819,29 +3819,160 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The file-time conversion pair and the unbiased interrupt-time query.
+# The machine, memory, time, version, name and processor query surface of
+# kernel32, each answering for the one simulated machine documented in
+# docs/interfaces.md.
 
-service kernel32.dll FileTimeToSystemTime(filetime: ptr, system_time: ptr) -> u64
-    handler filetime_to_system_time
+service kernel32.dll GetSystemInfo(out: ptr) -> u64
+    handler get_system_info
     status partial
-    fails 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented
-    ref timezoneapi.h FileTimeToSystemTime
-    test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
+    fails never of its own: the system-information structure of the simulated guest machine is written exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetSystemInfo
+    test runtime_sysinfo::system_info_reports_the_simulated_guest_machine
 
-service kernel32.dll SystemTimeToFileTime(system_time: ptr, filetime: ptr) -> u64
-    handler system_time_to_filetime
+service kernel32.dll GetNativeSystemInfo(out: ptr) -> u64
+    handler get_system_info
     status partial
-    fails 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented
-    ref timezoneapi.h SystemTimeToFileTime
-    test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
+    fails never of its own: the native structure equals the emulated one on the simulated machine exactly as documented
+    alias api-ms-win-core-sysinfo-l1-2-0.dll
+    ref sysinfoapi.h GetNativeSystemInfo
+    test runtime_sysinfo::system_info_reports_the_simulated_guest_machine
 
-service kernel32.dll QueryUnbiasedInterruptTime(out: ptr) -> u64
-    handler query_unbiased_interrupt_time
+service kernel32.dll GlobalMemoryStatusEx(status: ptr) -> u64
+    handler global_memory_status_ex
     status partial
-    fails never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented
-    ref realtimeapiset.h QueryUnbiasedInterruptTime
-    test runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit
-    test runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock
+    fails 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GlobalMemoryStatusEx
+    test runtime_sysinfo::memory_status_tracks_guest_allocations_against_the_budget
+
+service kernel32.dll GetSystemTime(out: ptr) -> u64
+    handler get_system_time
+    status partial
+    fails never of its own: the injected clock system-time fields are written exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetSystemTime
+    test runtime_sysinfo::calendar_time_comes_from_the_injected_clock
+
+service kernel32.dll GetLocalTime(out: ptr) -> u64
+    handler get_system_time
+    status partial
+    fails never of its own: the guest time zone is UTC, so local time equals system time exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetLocalTime
+    test runtime_sysinfo::calendar_time_comes_from_the_injected_clock
+
+service kernel32.dll GetSystemTimePreciseAsFileTime(out: ptr) -> u64
+    handler get_system_time_precise_as_file_time
+    status partial
+    fails never of its own: the injected clock file time is written exactly as documented
+    alias api-ms-win-core-sysinfo-l1-2-0.dll
+    ref sysinfoapi.h GetSystemTimePreciseAsFileTime
+    test runtime_sysinfo::calendar_time_comes_from_the_injected_clock
+
+service kernel32.dll GetWindowsDirectoryA(buffer: ptr, size: u32) -> u64
+    handler get_windows_directory_a
+    status partial
+    fails never of its own: a small buffer answers the required size, terminator included, exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetWindowsDirectoryA
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
+
+service kernel32.dll GetSystemDirectoryA(buffer: ptr, size: u32) -> u64
+    handler get_system_directory_a
+    status partial
+    fails never of its own: a small buffer answers the required size, terminator included, exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetSystemDirectoryA
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
+
+service kernel32.dll GetVersionExW(info: ptr) -> u64
+    handler get_version_ex_w
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented
+    alias api-ms-win-core-version-l1-1-0.dll
+    ref sysinfoapi.h GetVersionExW
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
+
+service kernel32.dll GetVersionExA(info: ptr) -> u64
+    handler get_version_ex_a
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented
+    alias api-ms-win-core-version-l1-1-0.dll
+    ref sysinfoapi.h GetVersionExA
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
+
+service kernel32.dll GetComputerNameW(buffer: ptr, size: ptr) -> u64
+    handler get_computer_name_w
+    status partial
+    fails 0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetComputerNameW
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
+
+service kernel32.dll GetComputerNameA(buffer: ptr, size: ptr) -> u64
+    handler get_computer_name_a
+    status partial
+    fails 0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetComputerNameA
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
+
+service kernel32.dll GetCurrentProcessorNumber() -> u64
+    handler get_current_processor_number
+    status partial
+    fails never of its own: the answer is zero, the one virtual processor of the simulated machine
+    ref sysinfoapi.h GetCurrentProcessorNumber
+    test kernel32_processor_number::the_current_processor_number_is_always_zero_on_the_simulated_machine
+
+service kernel32.dll GetActiveProcessorCount(group: u32) -> u64
+    handler get_active_processor_count
+    status partial
+    fails never of its own: the answer is one for the one group and the all-groups selector, zero otherwise, exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetActiveProcessorCount
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
+
+service kernel32.dll GetProcessAffinityMask(process: ptr, process_mask: ptr, system_mask: ptr) -> u64
+    handler get_process_affinity_mask
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for any process but the current one exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetProcessAffinityMask
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
+
+service kernel32.dll SetThreadAffinityMask(thread: ptr, mask: u64) -> u64
+    handler set_thread_affinity_mask
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a zero mask or bits outside the one processor exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h SetThreadAffinityMask
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
+
+service kernel32.dll IsProcessorFeaturePresent(feature: u32) -> u64
+    handler is_processor_feature_present
+    status partial
+    fails never of its own: the answer reflects the guest CPUID table, never the Apple host, exactly as documented
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    ref processthreadsapi.h IsProcessorFeaturePresent
+    test runtime_sysinfo::processor_features_follow_the_guest_cpuid_table
+
+service kernel32.dll GetLogicalProcessorInformation(buffer: ptr, size: ptr) -> u64
+    handler get_logical_processor_information
+    status partial
+    fails 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetLogicalProcessorInformation
+    test runtime_sysinfo::legacy_processor_topology_reports_one_node_core_and_package
+
+service kernel32.dll GetLogicalProcessorInformationEx(relation: u32, buffer: ptr, size: ptr) -> u64
+    handler get_logical_processor_information_ex
+    status partial
+    fails 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented
+    alias api-ms-win-core-sysinfo-l1-1-0.dll
+    ref sysinfoapi.h GetLogicalProcessorInformationEx
+    test runtime_sysinfo::version_directories_name_and_processors_describe_the_simulated_machine
 
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
@@ -3962,6 +4093,28 @@ service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
     fails never; the argument tail of the wide command line
     ref Microsoft CRT startup source, _get_wide_winmain_command_line
     test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service kernel32.dll FileTimeToSystemTime(filetime: ptr, system_time: ptr) -> u64
+    handler filetime_to_system_time
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented
+    ref timezoneapi.h FileTimeToSystemTime
+    test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
+
+service kernel32.dll SystemTimeToFileTime(system_time: ptr, filetime: ptr) -> u64
+    handler system_time_to_filetime
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented
+    ref timezoneapi.h SystemTimeToFileTime
+    test runtime_sysinfo::filetime_and_system_time_convert_in_both_directions
+
+service kernel32.dll QueryUnbiasedInterruptTime(out: ptr) -> u64
+    handler query_unbiased_interrupt_time
+    status partial
+    fails never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented
+    ref realtimeapiset.h QueryUnbiasedInterruptTime
+    test runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit
+    test runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock
 
 service ucrtbase.dll malloc(size: u64) -> u64
     handler crt_malloc

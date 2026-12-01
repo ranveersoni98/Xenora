@@ -67,6 +67,7 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
             "api-ms-win-core-synch-l1-2-1.dll",
             "api-ms-win-core-sysinfo-l1-1-0.dll",
             "api-ms-win-core-sysinfo-l1-2-0.dll",
+            "api-ms-win-core-version-l1-1-0.dll",
             "api-ms-win-core-profile-l1-1-0.dll",
             "api-ms-win-core-libraryloader-l1-2-0.dll",
             "api-ms-win-core-libraryloader-l1-2-1.dll",

@@ -466,6 +466,77 @@ mod review {
         assert_eq!(xenora_ref::execute(FIXTURE, input).unwrap(), expected);
     }
 
+    const DATA_SHARE_FIXTURE: &[u8] = include_bytes!("../../fixtures/rdna2/data-share.bin");
+    const DATA_SHARE_ATOMIC_FIXTURE: &[u8] =
+        include_bytes!("../../fixtures/rdna2/data-share-atomic.bin");
+    const DATA_SHARE_PAIR_FIXTURE: &[u8] =
+        include_bytes!("../../fixtures/rdna2/data-share-pair.bin");
+
+    fn data_share_input() -> Vec<u32> {
+        (0..64).map(|lane| lane * 4).collect()
+    }
+
+    fn data_share_expected() -> Vec<u32> {
+        data_share_input()
+            .iter()
+            .map(|x| if x % 8 == 0 { x + 5 } else { x - 3 })
+            .collect()
+    }
+
+    fn data_share_pair_input() -> Vec<u32> {
+        (0..64).map(|lane| lane * 8).collect()
+    }
+
+    fn data_share_pair_expected() -> Vec<u32> {
+        data_share_pair_input().iter().map(|x| 2 * x + 3).collect()
+    }
+
+    #[test]
+    fn data_share_fixtures_match_known_answers_on_both_interpreters() {
+        let input = data_share_input();
+        let pair_input = data_share_pair_input();
+        verify(DATA_SHARE_FIXTURE, &input, Some(&data_share_expected()));
+        verify(DATA_SHARE_ATOMIC_FIXTURE, &[0; 64], Some(&[64; 64]));
+        verify(
+            DATA_SHARE_PAIR_FIXTURE,
+            &pair_input,
+            Some(&data_share_pair_expected()),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn data_share_fixtures_match_known_answers_on_native_metal() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let metal = xenora_metal::NativeCompute::new().unwrap();
+        let input = data_share_input();
+        let expected = data_share_expected();
+        let atomic_input = [0; 64];
+        let atomic_expected = [64; 64];
+        let pair_input = data_share_pair_input();
+        let pair_expected = data_share_pair_expected();
+        for (code, input, expected) in [
+            (DATA_SHARE_FIXTURE, input.as_slice(), expected.as_slice()),
+            (
+                DATA_SHARE_ATOMIC_FIXTURE,
+                atomic_input.as_slice(),
+                atomic_expected.as_slice(),
+            ),
+            (
+                DATA_SHARE_PAIR_FIXTURE,
+                pair_input.as_slice(),
+                pair_expected.as_slice(),
+            ),
+        ] {
+            let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            let actual = metal
+                .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
     const IMAGE_SAMPLE_LZ_DMASK1: &[u8] =
         include_bytes!("../../fixtures/rdna2/image-sample-lz-dmask1.bin");
     const IMAGE_SAMPLE_LZ_DMASK8: &[u8] =

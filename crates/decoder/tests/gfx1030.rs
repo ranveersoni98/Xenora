@@ -643,6 +643,8 @@ fn reference_op(instruction: Instruction) -> Op {
                 BufferLoadWidth::U16 => RefLoadWidth::U16,
                 BufferLoadWidth::S16 => RefLoadWidth::S16,
                 BufferLoadWidth::Dword => RefLoadWidth::Dword,
+                BufferLoadWidth::Dwordx2 => RefLoadWidth::Dwordx2,
+                BufferLoadWidth::Dwordx4 => RefLoadWidth::Dwordx4,
             },
         },
         Instruction::BufferStore {
@@ -658,7 +660,32 @@ fn reference_op(instruction: Instruction) -> Op {
                 BufferStoreWidth::Byte => RefStoreWidth::Byte,
                 BufferStoreWidth::Short => RefStoreWidth::Short,
                 BufferStoreWidth::Dword => RefStoreWidth::Dword,
+                BufferStoreWidth::Dwordx2 => RefStoreWidth::Dwordx2,
+                BufferStoreWidth::Dwordx4 => RefStoreWidth::Dwordx4,
             },
+        },
+        Instruction::BufferAtomicAdd {
+            data,
+            index,
+            resource,
+            returning,
+        } => Op::AtomicAdd {
+            data,
+            index,
+            resource,
+            returning,
+        },
+        Instruction::BufferAtomicCmpSwap {
+            data,
+            index,
+            resource,
+            returning,
+        } => Op::AtomicCmpSwap {
+            data,
+            index,
+            resource,
+            returning,
+        },
         },
         Instruction::WaitLoad => Op::WaitRead,
         Instruction::WaitScalarLoad => Op::WaitScalar,
@@ -1662,16 +1689,17 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b32.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b64.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-wide-compare.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-atomic.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-load-x2.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-load-x4.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-store-x2.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-store-x4.bin"),
         high_registers,
         &matrix,
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    assert_eq!(forms.len(), 241, "forms compared: {forms:?}");
-    assert_eq!(forms.len(), 216, "forms compared: {forms:?}");
     assert_eq!(forms.len(), 222, "forms compared: {forms:?}");
-    assert_eq!(forms.len(), 282, "forms compared: {forms:?}");
-    assert_eq!(forms.len(), 383, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()

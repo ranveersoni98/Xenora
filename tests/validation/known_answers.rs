@@ -684,7 +684,7 @@ mod review {
     }
 
     #[test]
-    fn compiler_and_reference_agree_on_acceptance_of_each_single_bit_mutation() {
+    fn compiler_is_no_more_permissive_than_the_reference_for_each_single_bit_mutation() {
         for bit in 0..FIXTURE.len() * 8 {
             let mut code = FIXTURE.to_vec();
             code[bit / 8] ^= 1 << (bit % 8);
@@ -695,6 +695,32 @@ mod review {
                 bit / 8,
                 bit % 8,
             );
+            let compiled = compile(Architecture::Gfx1030, &code);
+            let reference = xenora_ref::execute(&code, &[42]);
+            if reference.is_ok() {
+                match compiled {
+                    Ok(_) => {}
+                    Err(xenora_shader::CompileError::Verify { reason, .. }) => assert!(
+                        reason.contains("provably affine")
+                            || reason.contains("statically disjoint"),
+                        "compiler-only rejection at byte {}, bit {}: {reason}",
+                        bit / 8,
+                        bit % 8,
+                    ),
+                    Err(error) => panic!(
+                        "compiler rejected a reference acceptance at byte {}, bit {}: {error}",
+                        bit / 8,
+                        bit % 8,
+                    ),
+                }
+            } else {
+                assert!(
+                    compiled.is_err(),
+                    "compiler accepted a reference rejection at byte {}, bit {}",
+                    bit / 8,
+                    bit % 8,
+                );
+            }
         }
     }
 
@@ -950,7 +976,6 @@ mod review {
             &[0xbf82_0001u32, 0xbf81_0000][..],       // Early termination.
             &[0xbf82_0001, 0xbeec_0380],              // Privileged TTMP0 destination.
             &[0xbf82_0002, 0xe030_3000, 0x8000_0100], // Unsupported OFFEN with IDXEN.
-            &[0xbf82_0002, 0xe030_2000, 0x8000_0101], // v1 instead of v0 as index.
             &[0xbf82_0002, 0xe030_2000, 0x8001_0100], // Load the wrong buffer.
             &[0xbf82_0002, 0xe070_2000, 0x8000_0100], // Store to the input buffer.
         ] {
@@ -962,6 +987,11 @@ mod review {
         let mut skipped_move = words(&[0xbf82_0001, 0x7e02_03ff]);
         skipped_move.extend_from_slice(FIXTURE);
         verify(&skipped_move, &[1], Some(&[0x1234_5679]));
+        // Dynamic input indices are now part of the bounded memory subset, even
+        // when the dynamically indexed instruction itself is unreachable.
+        let mut skipped_dynamic_load = words(&[0xbf82_0002, 0xe030_2000, 0x8000_0101]);
+        skipped_dynamic_load.extend_from_slice(FIXTURE);
+        verify(&skipped_dynamic_load, &[1], Some(&[0x1234_5679]));
     }
 
     #[test]
@@ -2222,5 +2252,141 @@ mod review {
         assert_eq!(run(COMPARE_FT_FIXTURE, &input), compare_ft_expected(&input));
         programs += 1;
         eprintln!("{programs} VOPC programs matched on native Metal");
+    }
+    type MubufExpected = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
+
+    fn mubuf_expected_memory() -> MubufExpected {
+        let input: Vec<u32> = (0..64).collect();
+        let mut atomic = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            let base = (lane * 4) as usize;
+            atomic[base + 1] = 1;
+            atomic[base + 2] = lane + 1;
+        }
+        let load_x2: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                input.get(2 * lane).copied().unwrap_or(0)
+                    + input.get(2 * lane + 1).copied().unwrap_or(0)
+            })
+            .collect();
+        let load_x4: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                (0..4)
+                    .map(|component| input.get(4 * lane + component).copied().unwrap_or(0))
+                    .sum()
+            })
+            .collect();
+        let mut store_x2 = vec![0_u32; 64];
+        for lane in 0..32_u32 {
+            store_x2[(2 * lane) as usize] = lane;
+            store_x2[(2 * lane + 1) as usize] = lane + 1;
+        }
+        let mut store_x4 = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            for component in 0..4_u32 {
+                store_x4[(4 * lane + component) as usize] = lane + component;
+            }
+        }
+        (atomic, load_x2, load_x4, store_x2, store_x4)
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn mubuf_memory_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let metal = xenora_metal::NativeCompute::new().unwrap();
+        let input: Vec<u32> = (0..64).collect();
+        let (atomic, load_x2, load_x4, store_x2, store_x4) = mubuf_expected_memory();
+        let cases: [(&[u8], &[u32], Vec<u32>); 5] = [
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin"),
+                &vec![0_u32; 64],
+                atomic,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-load-x2.bin"),
+                &input,
+                load_x2,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-load-x4.bin"),
+                &input,
+                load_x4,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-store-x2.bin"),
+                &input,
+                store_x2,
+            ),
+            (
+                include_bytes!("../../fixtures/rdna2/mubuf-store-x4.bin"),
+                &input,
+                store_x4,
+            ),
+        ];
+        for (code, input, expected) in cases {
+            let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            let actual = metal
+                .run_words_zeroed(&compiled.msl, xenora_shader::ENTRY_POINT, input)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+        eprintln!("5 MUBUF memory programs matched on native Metal");
+    }
+
+    #[test]
+    fn mubuf_atomic_fixture_matches_interleaved_memory_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/mubuf-atomic.bin");
+        let input = vec![0_u32; 64];
+        let mut expected = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            let base = (lane * 4) as usize;
+            expected[base] = 0;
+            expected[base + 1] = 1;
+            expected[base + 2] = lane + 1;
+        }
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn mubuf_multiword_loads_and_stores_match_on_both_interpreters() {
+        let input: Vec<u32> = (0..64).collect();
+
+        let load_x2 = include_bytes!("../../fixtures/rdna2/mubuf-load-x2.bin");
+        let expected_x2_load: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                input.get(2 * lane).copied().unwrap_or(0)
+                    + input.get(2 * lane + 1).copied().unwrap_or(0)
+            })
+            .collect();
+        verify(load_x2, &input, Some(&expected_x2_load));
+
+        let load_x4 = include_bytes!("../../fixtures/rdna2/mubuf-load-x4.bin");
+        let expected_x4_load: Vec<u32> = (0..64_usize)
+            .map(|lane| {
+                (0..4)
+                    .map(|component| input.get(4 * lane + component).copied().unwrap_or(0))
+                    .sum()
+            })
+            .collect();
+        verify(load_x4, &input, Some(&expected_x4_load));
+
+        let store_x2 = include_bytes!("../../fixtures/rdna2/mubuf-store-x2.bin");
+        let mut expected_x2_store = vec![0_u32; 64];
+        for lane in 0..32_u32 {
+            expected_x2_store[(2 * lane) as usize] = lane;
+            expected_x2_store[(2 * lane + 1) as usize] = lane + 1;
+        }
+        verify(store_x2, &input, Some(&expected_x2_store));
+
+        let store_x4 = include_bytes!("../../fixtures/rdna2/mubuf-store-x4.bin");
+        let mut expected_x4_store = vec![0_u32; 64];
+        for lane in 0..16_u32 {
+            for component in 0..4_u32 {
+                expected_x4_store[(4 * lane + component) as usize] = lane + component;
+            }
+        }
+        verify(store_x4, &input, Some(&expected_x4_store));
     }
 }

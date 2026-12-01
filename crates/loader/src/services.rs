@@ -1746,7 +1746,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     );
     winsock::register(registry, &state);
     winhttp::register(registry, &state);
-    task_fixture::register(registry, &state);
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
     process::register(registry, &state);
@@ -4476,6 +4475,43 @@ pub(crate) mod handlers {
     /// RegCloseKey releases the handle and answers the error directly.
     pub fn reg_close_key(context: &mut ServiceContext<'_>, key: u64) -> Outcome<u64> {
         Ok(super::registry::reg_close_typed(context.state, key))
+    }
+
+    /// SubmitFixtureTask: queue the squaring fixture task.
+    pub fn submit_fixture_task(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        deadline_ms: u64,
+    ) -> Outcome<u64> {
+        super::task_fixture::submit_fixture_task(context.state, context.teb, input, deadline_ms)
+    }
+
+    /// CancelFixtureTask: cancel the fixture task.
+    pub fn cancel_fixture_task(context: &mut ServiceContext<'_>, id: u64) -> Outcome<u64> {
+        super::task_fixture::cancel_fixture_task(context.state, id)
+    }
+
+    /// DispatchFixtureWork: run the due fixture work items.
+    pub fn dispatch_fixture_work(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_work(context.state)
+    }
+
+    /// DispatchFixtureBackground: start the due fixture background items.
+    pub fn dispatch_fixture_background(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_background(context.state, context.teb)
+    }
+
+    /// DispatchFixtureCompletion: deliver one fixture completion record.
+    pub fn dispatch_fixture_completion(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_completion(
+            context.state,
+            context.memory,
+            context.teb,
+            output,
+        )
     }
 
     /// ReadFile transfers bytes from the file or pipe at its position.

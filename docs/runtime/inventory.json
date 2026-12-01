@@ -11490,41 +11490,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "ntohs"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "CancelFixtureTask"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DispatchFixtureBackground"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DispatchFixtureCompletion"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DispatchFixtureWork"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "SubmitFixtureTask"
       }
     ],
     "source_mismatches": [],
@@ -23619,9 +23584,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "CancelFixtureTask"
     },
     {
@@ -23669,9 +23634,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DispatchFixtureBackground"
     },
     {
@@ -23679,9 +23644,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DispatchFixtureCompletion"
     },
     {
@@ -23689,9 +23654,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DispatchFixtureWork"
     },
     {
@@ -23809,9 +23774,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "SubmitFixtureTask"
     },
     {
@@ -25312,15 +25277,15 @@
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 292,
-    "implicit_status_services": 24,
+    "implicit_status_services": 19,
     "libraries": 31,
-    "manual_services": 385,
+    "manual_services": 380,
     "ordinal_aliases": 35,
     "partial": 1078,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 992,
-    "typed_services": 992,
+    "typed_registry_entries": 997,
+    "typed_services": 997,
     "wanted_imports": null,
     "wanted_missing": null
   },

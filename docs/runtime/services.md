@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 908 |
+| Services with a declared ABI | 913 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 893 |
-| Unique handler implementations | 820 |
+| Generated adapters | 898 |
+| Unique handler implementations | 825 |
 | Implemented | 208 |
-| Partial | 696 |
+| Partial | 701 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 908 |
+| Conformance-tested through guest dispatch | 913 |
 | API-set aliases (not services) | 767 |
 | Independently accepted | 0 |
 
@@ -927,3 +927,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `bcrypt.dll!BCryptOpenAlgorithmProvider` | `(output: ptr, algorithm: ptr, implementation: ptr, flags: u64) -> u64` | partial | with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented |
 | `bcrypt.dll!BCryptGenRandom` | `(provider: ptr, buffer: ptr, length: u64, flags: u64) -> u64` | partial | with STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable buffer or a system-preferred misuse, STATUS_INVALID_HANDLE for a foreign provider and STATUS_UNSUCCESSFUL when the host entropy source fails, exactly as documented |
 | `bcrypt.dll!BCryptCloseAlgorithmProvider` | `(provider: ptr, flags: u64) -> u64` | partial | with STATUS_INVALID_PARAMETER for nonzero flags and STATUS_INVALID_HANDLE for a foreign or already-closed provider, exactly as documented |
+| `kernel32.dll!CreateToolhelp32Snapshot` | `(flags: u64, pid: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for a snapshot kind other than the process enumeration, ERROR_INVALID_PARAMETER for a process id that is neither zero nor the one process, and ERROR_NOT_ENOUGH_MEMORY when no handle remains, exactly as documented |
+| `kernel32.dll!Process32FirstW` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented |
+| `kernel32.dll!Process32NextW` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented |
+| `kernel32.dll!Process32First` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot, ERROR_NOACCESS for an unwritable entry and ERROR_BUFFER_OVERFLOW for a size field below the entry, exactly as documented |
+| `kernel32.dll!Process32Next` | `(handle: ptr, entry: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a snapshot and ERROR_NO_MORE_FILES always, since the machine's one process is the whole list, exactly as documented |

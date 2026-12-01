@@ -2937,6 +2937,88 @@ pub(crate) mod handlers {
         super::advapi::bcrypt_close_algorithm_provider_typed(context.state, provider, flags)
     }
 
+    /// CreateToolhelp32Snapshot opens the process enumeration.
+    pub fn create_toolhelp32_snapshot(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        pid: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::create_toolhelp32_snapshot_typed(context.state, teb, flags, pid)
+    }
+
+    /// Process32FirstW packs the one process entry in the wide width.
+    pub fn process32_first_w(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            true,
+            true,
+        )
+    }
+
+    /// Process32NextW ends the one-process enumeration in the wide width.
+    pub fn process32_next_w(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            false,
+            true,
+        )
+    }
+
+    /// Process32First packs the one process entry in the narrow width.
+    pub fn process32_first(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            true,
+            false,
+        )
+    }
+
+    /// Process32Next ends the one-process enumeration in the narrow width.
+    pub fn process32_next(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        entry: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::process32_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            entry,
+            false,
+            false,
+        )
+    }
+
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
     pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::synch::tls_alloc(context.state, context.teb)

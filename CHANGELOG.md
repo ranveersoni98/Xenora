@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Runtime module loading shares already-resident provisioned dependencies across independent acyclic load roots. Import binding uses the provider's existing address, and each consumer owns its direct dependency references until its own detach completes. Failed initialization releases the fresh images and their acquired references while retaining providers still used by another root. An original C++ fixture checks identity, attach/detach counts, both release orders, forwarded imports, transition refusal and reload. Circular batches retain root-owned lifetime and reject resident sharing. Independent acceptance remains pending (#2079).
+
 - Added an original LLVM-linked PE32+ delay-import witness for named and ordinal exports through the existing provisioned-module runtime. The guest-owned helper checks first-use loading and import address table caching, with unused and missing dependency controls and a missing-export control. The synthetic fixture runs under scheduled DBT and interpreter execution at three quanta. Stock Microsoft helper compatibility, Windows and Xbox execution, and independent acceptance remain unverified (#2368).
 
 - The cooperative guest scheduler exposes an interpreter entry point using the same import registry, thread lifecycle, wait handling and scheduler reports as the ARM64 dynamic binary translator. Interpreted turns have exact instruction budgets and require no native translation cache (#2375).
@@ -111,6 +113,8 @@ exact revision and known limitations.
 - An original freestanding streaming-archive guest now exercises multi-megabyte chunked I/O end to end: explicit-offset overlapped writes and reads, FIFO completion packets, a paging-backed shared memory view, four cooperative guest threads decompressing disjoint chunks, and independently derived RFC 9923 64-bit FNV-1a checksum validation at scheduler quanta 1 and 64. The reader validates the archive header before using its chunk lengths and checks for extra completion packets after each transfer batch. Both quanta passed locally on Apple Silicon, along with the file, completion-port, mapping and thread regressions. The current overlapped service completes transfers immediately before queueing packets, so this is API/completion integration evidence rather than deferred device-I/O or host-parallel proof (#2331).
 
 ### Fixed
+
+- A runtime DLL that refuses process attachment receives the documented process-detach notification before unload. The failure status remains `ERROR_DLL_INIT_FAILED` after unwind callbacks.
 
 - Temporary heap readback buffers no longer claim a synthetic guest address. A caller may use that address without breaking texture readback; temporary placements still consume the heap’s byte and resource limits (#2423).
 

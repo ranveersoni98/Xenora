@@ -40,7 +40,7 @@ FS and GS overrides together are architecturally undefined; GS applies, in both 
 
 Legacy RCPPS, RCPSS, RSQRTPS and RSQRTSS run in both engines. Intel specifies a relative-error bound of at most `1.5 * 2^-12`, not a bit pattern: the implementation uses round-to-nearest IEEE division and reciprocal square root, which stay inside that bound but are not bit-identical to any particular x86 implementation. MXCSR rounding is ignored and no SIMD floating-point exception is raised. Zero and denormal sources answer signed infinity, tiny results flush to signed zero, NaNs are quieted, and a negative finite source other than `-0.0` answers the indefinite encoding for RSQRT. The VEX forms remain refused.
 
-XMM registers live in `CpuState::xmm`, lane 0 in the low bits, and MXCSR in `CpuState::mxcsr`. A mandatory 0x66, F3 or F2 prefix selects a form; in the 0F 38 and 0F 3A opcode maps every form needs 0x66, over which F3 and F2 take precedence, except CRC32, which needs F2 and takes 0x66 as an operand size; the generator rejects an opcode where 0x66 could be both a mandatory prefix and an operand size. A 16-byte memory operand must be aligned unless its form says otherwise, and a violation exits with `GeneralProtection` before any memory access. Non-temporal stores are ordinary stores. PREFETCHNTA, PREFETCHT0, PREFETCHT1 and PREFETCHT2 decode their memory operand but access no guest memory, change no architectural state and fault on no address; the cache-locality hints themselves are not simulated. Register operands and LOCK are #UD. Hardware ignores operand-size and repeat prefixes here, while Xenora's decoder keeps its conservative rule and refuses legacy prefixes on forms that do not declare them.
+XMM registers live in `CpuState::xmm`, lane 0 in the low bits, and MXCSR in `CpuState::mxcsr`. A mandatory 0x66, F3 or F2 prefix selects a form. In the 0F 38 and 0F 3A opcode maps a declared 0x66 form takes that prefix as mandatory; where no such form exists in 0F 38, 0x66 remains an operand-size override for an unprefixed general form such as MOVBE. F2 selects CRC32 and takes precedence over 0x66, which remains an operand size there. A 16-byte memory operand must be aligned unless its form says otherwise, and a violation exits with `GeneralProtection` before any memory access. Non-temporal stores are ordinary stores. PREFETCHNTA, PREFETCHT0, PREFETCHT1 and PREFETCHT2 decode their memory operand but access no guest memory, change no architectural state and fault on no address; the cache-locality hints themselves are not simulated. Register operands and LOCK are #UD. Hardware ignores operand-size and repeat prefixes here, while Xenora's decoder keeps its conservative rule and refuses legacy prefixes on forms that do not declare them.
 
 ## VEX-encoded instructions
 
@@ -84,6 +84,12 @@ An unmasked overflow records precision only when rounding with an unbounded expo
 DPPS and DPPD raise the exceptions of all multiplications, then those of each addition before the next, which is where the operation sections of the Intel SDM call the handler, so an intermediate result can raise a denormal-operand exception or be zeroed by DAZ. `tests/x86/dot_vectors.txt` covers all 256 immediates of both from exact fractions. An addition of two different NaNs, and multiplications that would stop differently one by one, are not asserted.
 
 None of it has been compared with x86 hardware.
+
+## Byte-order memory moves
+
+MOVBE loads or stores a 16-, 32- or 64-bit general register with the byte order of the memory operand reversed. Both documented forms run in both engines: `0F 38 F0 /r` loads and `0F 38 F1 /r` stores. They are memory-only, so a register r/m operand and LOCK are illegal. The operand-size prefix selects 16 bits and REX.W selects 64 bits; a 32-bit register write clears its upper half. No flags change. CPUID leaf 1 ECX bit 22 is set because the complete documented instruction is implemented.
+
+The DBT lowers MOVBE to ARM64 byte-reverse instructions after the memory access or before the store, with the same fault boundaries as the shared semantics. `tests/x86_integer.rs` covers loads and stores at all three widths against its text-only independent reference, but the implementer also wrote those expectations. Nothing has been compared with x86 hardware.
 
 ## Locked instructions
 
@@ -198,7 +204,7 @@ The counter is Xenora's own. It is neither a host timer nor derived from one, so
 
 ## Rejected on purpose
 
-LOCK except as described above, F2 or F3 where it is neither PAUSE nor part of a declared form, F2 combined with F3, an ignored segment override after FS or GS, 16-bit stack and branch forms, 16-bit BSWAP and MOVSXD, bit tests of memory by a register index, REPNE on MOVS, STOS and LODS, every x87 instruction except FNINIT, MMX, the VEX RCP and RSQRT forms, FISTTP, MONITOR, MWAIT, and the legacy LDDQU, MOVDDUP, MOVSLDUP and MOVSHDUP forms from SSE3, the MMX forms of SSSE3, SSE4a, VEX/EVEX AES, SHA, MOVBE, VEX except as described above, EVEX and XOP. The legacy PCLMULQDQ accepts every imm8 because SDM Table 4-13 ignores all bits except 0 and 4; its VEX form executes as the same carry-less product with the first source in VEX.vvvv. The DBT also refuses raw SYSCALL.
+LOCK except as described above, F2 or F3 where it is neither PAUSE nor part of a declared form, F2 combined with F3, an ignored segment override after FS or GS, 16-bit stack and branch forms, 16-bit BSWAP and MOVSXD, bit tests of memory by a register index, REPNE on MOVS, STOS and LODS, every x87 instruction except FNINIT, MMX, the VEX RCP and RSQRT forms, FISTTP, MONITOR, MWAIT, and the legacy LDDQU, MOVDDUP, MOVSLDUP and MOVSHDUP forms from SSE3, the MMX forms of SSSE3, SSE4a, VEX/EVEX AES, SHA, VEX except as described above, EVEX and XOP. The legacy PCLMULQDQ accepts every imm8 because SDM Table 4-13 ignores all bits except 0 and 4; its VEX form executes as the same carry-less product with the first source in VEX.vvvv. The DBT also refuses raw SYSCALL.
 
 
 ## CPU semantic expansion audit

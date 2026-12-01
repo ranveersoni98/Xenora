@@ -726,6 +726,169 @@ mod tests {
     use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
     use crate::x86_exec::execute;
 
+    // Independently authored instruction fixtures; compare the architectural
+    // accuracy bound rather than requiring one particular CPU's estimate bits.
+    fn wave54_pack(values: [f32; 4]) -> u128 {
+        values
+            .into_iter()
+            .enumerate()
+            .fold(0u128, |out, (i, value)| {
+                out | (u128::from(value.to_bits()) << (32 * i))
+            })
+    }
+
+    fn wave54_lane(value: u128, index: usize) -> f32 {
+        f32::from_bits((value >> (32 * index)) as u32)
+    }
+
+    fn wave54_near(actual: f32, expected: f32) {
+        assert!(actual.is_finite());
+        assert!(
+            (actual - expected).abs() / expected.abs() <= 1.5 / 4096.0,
+            "{actual} outside estimate bound for {expected}"
+        );
+    }
+
+    #[test]
+    fn wave54_packed_estimates_and_upper_zeroing() {
+        for (opcode, rsqrt) in [(0x52, true), (0x53, false)] {
+            for (prefix, wide) in [(0xf8, false), (0xfc, true)] {
+                // vrsqrtps/vrcpps xmm/ymm2, xmm/ymm3
+                let code = [0xc5, prefix, opcode, 0xd3];
+                let insn =
+                    crate::x86_decode::decode(0, |addr| code.get(addr as usize).copied().ok_or(()))
+                        .unwrap();
+                let mut cpu = CpuState::new(0, 0);
+                let mut memory = GuestMemory::new();
+                cpu.xmm[3] = wave54_pack([1.0, 4.0, 16.0, 25.0]);
+                cpu.ymm_high[3] = wave54_pack([0.25, 9.0, 64.0, 100.0]);
+                cpu.ymm_high[2] = u128::MAX;
+                let mxcsr = cpu.mxcsr.0;
+                let flags = cpu.flags;
+                execute(&mut cpu, &mut memory, &insn).unwrap();
+                for (i, input) in [1.0f32, 4.0, 16.0, 25.0].into_iter().enumerate() {
+                    wave54_near(
+                        wave54_lane(cpu.xmm[2], i),
+                        if rsqrt {
+                            1.0 / input.sqrt()
+                        } else {
+                            1.0 / input
+                        },
+                    );
+                }
+                if wide {
+                    for (i, input) in [0.25f32, 9.0, 64.0, 100.0].into_iter().enumerate() {
+                        wave54_near(
+                            wave54_lane(cpu.ymm_high[2], i),
+                            if rsqrt {
+                                1.0 / input.sqrt()
+                            } else {
+                                1.0 / input
+                            },
+                        );
+                    }
+                } else {
+                    assert_eq!(cpu.ymm_high[2], 0);
+                }
+                assert_eq!(cpu.mxcsr.0, mxcsr);
+                assert_eq!(cpu.flags, flags);
+            }
+        }
+        // Packed forms reserve the encoded vvvv field (must be all ones).
+        let bad = [0xc5, 0xf0, 0x52, 0xd3];
+        assert!(
+            crate::x86_decode::decode(0, |addr| bad.get(addr as usize).copied().ok_or(())).is_err()
+        );
+    }
+
+    #[test]
+    fn wave54_scalar_merge_and_memory_fault_atomicity() {
+        for (opcode, expected) in [(0x52, 0.25f32), (0x53, 0.0625f32)] {
+            // vrsqrtss/vrcpss xmm2, xmm3, dword ptr [rax]
+            let code = [0xc5, 0xe2, opcode, 0x10];
+            let insn =
+                crate::x86_decode::decode(0, |addr| code.get(addr as usize).copied().ok_or(()))
+                    .unwrap();
+            let mut memory = GuestMemory::new();
+            let mut cpu = CpuState::new(0, 0);
+            cpu.xmm[3] = wave54_pack([99.0, 7.0, 8.0, 9.0]);
+            cpu.xmm[2] = u128::MAX;
+            cpu.ymm_high[2] = u128::MAX;
+            cpu.set(Register::Rax, 0x2001);
+            let old = cpu.clone();
+            assert!(execute(&mut cpu, &mut memory, &insn).is_err());
+            assert_eq!(cpu, old);
+            memory
+                .map_region(0x2000, 8, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory.write_u32(0x2001, 16.0f32.to_bits()).unwrap();
+            execute(&mut cpu, &mut memory, &insn).unwrap();
+            wave54_near(wave54_lane(cpu.xmm[2], 0), expected);
+            assert_eq!(cpu.xmm[2] >> 32, cpu.xmm[3] >> 32);
+            assert_eq!(cpu.ymm_high[2], 0);
+            assert_eq!(cpu.mxcsr.0, old.mxcsr.0);
+        }
+    }
+
+    #[test]
+    fn wave54_rsqrt_special_values() {
+        let code = [0xc5, 0xf8, 0x52, 0xd3];
+        let insn = crate::x86_decode::decode(0, |addr| code.get(addr as usize).copied().ok_or(()))
+            .unwrap();
+        let mut memory = GuestMemory::new();
+        let mut cpu = CpuState::new(0, 0);
+        cpu.xmm[3] = wave54_pack([0.0, -0.0, f32::INFINITY, -4.0]);
+        let mxcsr = cpu.mxcsr.0;
+        execute(&mut cpu, &mut memory, &insn).unwrap();
+        assert_eq!(
+            wave54_lane(cpu.xmm[2], 0).to_bits(),
+            f32::INFINITY.to_bits()
+        );
+        assert_eq!(
+            wave54_lane(cpu.xmm[2], 1).to_bits(),
+            f32::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(wave54_lane(cpu.xmm[2], 2).to_bits(), 0);
+        assert!(wave54_lane(cpu.xmm[2], 3).is_nan());
+        assert_eq!(cpu.mxcsr.0, mxcsr);
+        cpu.xmm[3] = wave54_pack([f32::from_bits(1), f32::from_bits(0x80000001), f32::NAN, 1.0]);
+        execute(&mut cpu, &mut memory, &insn).unwrap();
+        assert_eq!(wave54_lane(cpu.xmm[2], 0), f32::INFINITY);
+        assert_eq!(wave54_lane(cpu.xmm[2], 1), f32::NEG_INFINITY);
+        assert!(wave54_lane(cpu.xmm[2], 2).is_nan());
+        assert_eq!(cpu.mxcsr.0, mxcsr);
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn wave54_dbt_packed_memory_estimate() {
+        const ENTRY: u64 = 0x400000;
+        // vrsqrtps ymm2, ymmword ptr [rax]; hlt
+        let code = [0xc5, 0xfc, 0x52, 0x10, 0xf4];
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region(0x2000, 64, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let values = [1.0f32, 4.0, 9.0, 16.0, 25.0, 36.0, 49.0, 64.0];
+        for (i, value) in values.into_iter().enumerate() {
+            memory
+                .write_u32(0x2001 + 4 * i as u64, value.to_bits())
+                .unwrap();
+        }
+        let mut cpu = CpuState::new(ENTRY, 0);
+        cpu.set(Register::Rax, 0x2001);
+        let mut dbt = DbtEngine::new(64 * 1024).unwrap();
+        let result = dbt.run(&mut cpu, &mut memory, 16);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        for (i, value) in values.into_iter().enumerate() {
+            let half = if i < 4 { cpu.xmm[2] } else { cpu.ymm_high[2] };
+            wave54_near(wave54_lane(half, i % 4), 1.0 / value.sqrt());
+        }
+    }
+
     #[test]
     fn vex_masked_moves_reject_element_address_overflow() {
         const ENTRY: u64 = 0x40_0000;

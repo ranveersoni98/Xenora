@@ -3710,7 +3710,7 @@ pub const fn lane_binary_rule(op: Op) -> Option<LaneBinaryRule> {
     }
 }
 
-pub static FORMS: [Form; 897] = [
+pub static FORMS: [Form; 901] = [
     Form { op: Op::Movsxd, encoding: Encoding::RegRm, size: OperandSize::Wide, immediate: Immediate::None, source: 4, has_modrm: true, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: false, lockable: false },
     Form { op: Op::Push, encoding: Encoding::OpReg, size: OperandSize::Quad, immediate: Immediate::None, source: 0, has_modrm: false, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: false, lockable: false },
     Form { op: Op::Pop, encoding: Encoding::OpReg, size: OperandSize::Quad, immediate: Immediate::None, source: 0, has_modrm: false, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: false, lockable: false },
@@ -4608,6 +4608,10 @@ pub static FORMS: [Form; 897] = [
     Form { op: Op::Vcvtph2ps, encoding: Encoding::XmmRm, size: OperandSize::Xmm, immediate: Immediate::None, source: 0, has_modrm: true, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: true, lockable: false },
     Form { op: Op::Vcvtps2ph, encoding: Encoding::RmXmmImm, size: OperandSize::Xmm, immediate: Immediate::Byte, source: 0, has_modrm: true, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: true, lockable: false },
     Form { op: Op::Vcvtps2ph, encoding: Encoding::RmXmmImm, size: OperandSize::Xmm, immediate: Immediate::Byte, source: 0, has_modrm: true, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: true, lockable: false },
+    Form { op: Op::Rsqrtps, encoding: Encoding::XmmRm, size: OperandSize::Xmm, immediate: Immediate::None, source: 0, has_modrm: true, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: true, lockable: false },
+    Form { op: Op::Rsqrtss, encoding: Encoding::XmmRm, size: OperandSize::Xmm, immediate: Immediate::None, source: 0, has_modrm: true, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: true, lockable: false },
+    Form { op: Op::Rcpps, encoding: Encoding::XmmRm, size: OperandSize::Xmm, immediate: Immediate::None, source: 0, has_modrm: true, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: true, lockable: false },
+    Form { op: Op::Rcpss, encoding: Encoding::XmmRm, size: OperandSize::Xmm, immediate: Immediate::None, source: 0, has_modrm: true, memory_only: false, register_only: false, fixed_rm: None, no_rex_b: false, unaligned: true, lockable: false },
 ];
 
 /// Form per ModRM digit; 65535 marks an unsupported digit.
@@ -4640,7 +4644,7 @@ pub static GROUPS: [[u16; 8]; 25] = [
 ];
 
 /// VEX-encoded forms by opcode map, mandatory prefix and opcode.
-pub static VEX_FORMS: [VexForm; 390] = [
+pub static VEX_FORMS: [VexForm; 394] = [
     VexForm { key: 0x410, form: 518, digit: None, length: None, wide: None, memory: 0, nds: false, vsib: false },
     VexForm { key: 0x411, form: 519, digit: None, length: None, wide: None, memory: 0, nds: false, vsib: false },
     VexForm { key: 0x412, form: 543, digit: None, length: Some(false), wide: None, memory: 8, nds: true, vsib: false },
@@ -4656,6 +4660,8 @@ pub static VEX_FORMS: [VexForm; 390] = [
     VexForm { key: 0x42f, form: 781, digit: None, length: None, wide: None, memory: 4, nds: false, vsib: false },
     VexForm { key: 0x450, form: 551, digit: None, length: None, wide: None, memory: 0, nds: false, vsib: false },
     VexForm { key: 0x451, form: 734, digit: None, length: None, wide: None, memory: 0, nds: false, vsib: false },
+    VexForm { key: 0x452, form: 897, digit: None, length: None, wide: None, memory: 0, nds: false, vsib: false },
+    VexForm { key: 0x453, form: 899, digit: None, length: None, wide: None, memory: 0, nds: false, vsib: false },
     VexForm { key: 0x454, form: 561, digit: None, length: None, wide: None, memory: 0, nds: true, vsib: false },
     VexForm { key: 0x455, form: 563, digit: None, length: None, wide: None, memory: 0, nds: true, vsib: false },
     VexForm { key: 0x456, form: 565, digit: None, length: None, wide: None, memory: 0, nds: true, vsib: false },
@@ -4796,6 +4802,8 @@ pub static VEX_FORMS: [VexForm; 390] = [
     VexForm { key: 0x62c, form: 797, digit: None, length: None, wide: None, memory: 4, nds: false, vsib: false },
     VexForm { key: 0x62d, form: 798, digit: None, length: None, wide: None, memory: 4, nds: false, vsib: false },
     VexForm { key: 0x651, form: 736, digit: None, length: None, wide: None, memory: 4, nds: true, vsib: false },
+    VexForm { key: 0x652, form: 898, digit: None, length: None, wide: None, memory: 4, nds: true, vsib: false },
+    VexForm { key: 0x653, form: 900, digit: None, length: None, wide: None, memory: 4, nds: true, vsib: false },
     VexForm { key: 0x658, form: 754, digit: None, length: None, wide: None, memory: 4, nds: true, vsib: false },
     VexForm { key: 0x659, form: 758, digit: None, length: None, wide: None, memory: 4, nds: true, vsib: false },
     VexForm { key: 0x65a, form: 787, digit: None, length: None, wide: None, memory: 4, nds: true, vsib: false },

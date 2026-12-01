@@ -7956,3 +7956,40 @@ op = "pmulld"
 bits = 32
 kind = "multiply_low"
 neon = 0x4ea09c00
+
+# Wave 54: VEX reciprocal estimates, Intel SDM RCPPS/RCPSS/RSQRTPS/RSQRTSS.
+[[vex]]
+op = "rsqrtps"
+map = "0f"
+opcode = 0x52
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "rsqrtss"
+map = "0f"
+prefix = "f3"
+opcode = 0x52
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "rcpps"
+map = "0f"
+opcode = 0x53
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "rcpss"
+map = "0f"
+prefix = "f3"
+opcode = 0x53
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true

@@ -2660,26 +2660,12 @@ impl GraphicsContext {
                         ));
                     }
                     if let Some(signature) = textured {
-                        let srv = self.resolve_table(
+                        self.validate_sampled_texture_binding(
                             &bindings,
-                            signature.srv_parameter,
-                            bindings.srv_heap,
+                            signature,
+                            device,
+                            target_handle,
                         )?;
-                        let Descriptor::Srv { resource, .. } = srv else {
-                            return Err(GraphicsError::InvalidDescriptor);
-                        };
-                        if target_handle == Some(resource) {
-                            return Err(GraphicsError::InvalidDescriptor);
-                        }
-                        let texture = self
-                            .resources
-                            .get(&resource)
-                            .ok_or(GraphicsError::InvalidResourceHandle)?;
-                        if texture.device != device {
-                            return Err(GraphicsError::Unsupported(
-                                "indexed texture belongs to another device",
-                            ));
-                        }
                     }
                     let vertex_view = (vertex_resource, vertex_offset, vertex_stride);
                     let triangle_count = *index_count_per_instance / 3;
@@ -2707,24 +2693,13 @@ impl GraphicsContext {
                         let view = (index_resource, index_offset, format);
                         if textured.is_some() {
                             let indices = Self::resolve_triangle_indices(memory, view, range)?;
-                            let (positions, texcoords) =
-                                self.fetch_textured_vertices(memory, vertex_view, indices)?;
-                            if positions
-                                .iter()
-                                .chain(&texcoords)
-                                .flatten()
-                                .any(|value| !value.is_finite())
-                            {
-                                return Err(GraphicsError::InvalidDescriptor);
-                            }
-                            if textured_renderer.is_none()
-                                && backend_id != GraphicsBackendId::MetalNative
-                                && positions.iter().any(|position| position[3] != 1.0)
-                            {
-                                return Err(GraphicsError::Unsupported(
-                                    "software textured draw with w other than 1",
-                                ));
-                            }
+                            self.preflight_textured_vertices(
+                                memory,
+                                vertex_view,
+                                indices,
+                                textured_renderer.is_none()
+                                    && backend_id != GraphicsBackendId::MetalNative,
+                            )?;
                         } else {
                             let positions =
                                 self.fetch_indexed_positions(memory, vertex_view, view, range)?;
@@ -2779,29 +2754,79 @@ impl GraphicsContext {
                     start_instance_location,
                 } => {
                     if let Some((_, root_signature)) = bindings.root_signature {
-                        if *vertex_count_per_instance == 0 || *instance_count == 0 {
+                        // A textured triangle list: every complete triangle
+                        // from the start vertex is drawn in order, and a
+                        // trailing partial triangle is discarded. Fewer than
+                        // three vertices, or no instance, draws nothing.
+                        if *vertex_count_per_instance < 3 || *instance_count == 0 {
                             continue;
                         }
-                        if *vertex_count_per_instance != 3
-                            || *instance_count != 1
-                            || *start_instance_location != 0
-                        {
+                        if *instance_count != 1 || *start_instance_location != 0 {
                             return Err(GraphicsError::Unsupported(
-                                "textured draw other than one instance of three vertices",
+                                "textured draw other than one instance",
                             ));
                         }
-                        let first = *start_vertex_location as usize;
-                        let (pixels, coverage) = self.textured_draw(
-                            memory,
+                        let vertex_handle =
+                            vertex_resource.ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let vertex_res = self
+                            .resources
+                            .get(&vertex_handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                        let device = cmd_list.device;
+                        if vertex_stride < 32 || target_handle == Some(vertex_handle) {
+                            return Err(GraphicsError::InvalidDescriptor);
+                        }
+                        if vertex_res.device != device || self.queues[&queue].device != device {
+                            return Err(GraphicsError::Unsupported(
+                                "textured vertex buffer belongs to another device",
+                            ));
+                        }
+                        self.validate_sampled_texture_binding(
                             &bindings,
                             root_signature,
-                            (vertex_resource, vertex_offset, vertex_stride),
-                            [first, first + 1, first + 2],
-                            (viewport, clear_color),
-                            (textured_renderer, backend_id),
+                            device,
+                            target_handle,
                         )?;
+                        let triangle_count = *vertex_count_per_instance / 3;
+                        let first = u64::from(*start_vertex_location);
+                        let last = first + u64::from(triangle_count) * 3 - 1;
+                        let end = usize::try_from(last)
+                            .ok()
+                            .and_then(|index| index.checked_mul(vertex_stride))
+                            .and_then(|bytes| bytes.checked_add(vertex_offset))
+                            .and_then(|bytes| bytes.checked_add(32))
+                            .ok_or(GraphicsError::IndexOutOfRange)?;
+                        if end > vertex_res.data.len() {
+                            return Err(GraphicsError::IndexOutOfRange);
+                        }
+                        let indices_for = |triangle: u32| {
+                            let first = first + u64::from(triangle) * 3;
+                            [first as usize, (first + 1) as usize, (first + 2) as usize]
+                        };
+                        let vertex_view = (vertex_resource, vertex_offset, vertex_stride);
+                        // Check every complete vertex before the first backend call.
+                        for triangle in 0..triangle_count {
+                            self.preflight_textured_vertices(
+                                memory,
+                                vertex_view,
+                                indices_for(triangle),
+                                textured_renderer.is_none()
+                                    && backend_id != GraphicsBackendId::MetalNative,
+                            )?;
+                        }
                         draw_count += 1;
-                        commit_draw!(pixels, coverage);
+                        for triangle in 0..triangle_count {
+                            let (pixels, coverage) = self.textured_draw(
+                                memory,
+                                &bindings,
+                                root_signature,
+                                vertex_view,
+                                indices_for(triangle),
+                                (viewport, clear_color),
+                                (textured_renderer, backend_id),
+                            )?;
+                            commit_draw!(pixels, coverage);
+                        }
                         continue;
                     }
                     // Zero instances, or fewer vertices than one triangle,
@@ -3000,6 +3025,58 @@ impl GraphicsContext {
             }
         }
         Ok(vertices)
+    }
+
+    /// Reject a sampled texture on another device or bound as the target.
+    fn validate_sampled_texture_binding(
+        &self,
+        bindings: &TableBindings,
+        signature: RootSignature,
+        device: GraphicsHandle,
+        target: Option<GraphicsHandle>,
+    ) -> Result<(), GraphicsError> {
+        let srv = self.resolve_table(bindings, signature.srv_parameter, bindings.srv_heap)?;
+        let Descriptor::Srv { resource, .. } = srv else {
+            return Err(GraphicsError::InvalidDescriptor);
+        };
+        if target == Some(resource) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let texture = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if texture.device != device {
+            return Err(GraphicsError::Unsupported(
+                "sampled texture belongs to another device",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate every position and texture coordinate before a list renders.
+    fn preflight_textured_vertices(
+        &self,
+        memory: &GuestMemory,
+        vertex_view: (Option<GraphicsHandle>, usize, usize),
+        indices: [usize; 3],
+        software: bool,
+    ) -> Result<(), GraphicsError> {
+        let (positions, texcoords) = self.fetch_textured_vertices(memory, vertex_view, indices)?;
+        if positions
+            .iter()
+            .chain(&texcoords)
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if software && positions.iter().any(|position| position[3] != 1.0) {
+            return Err(GraphicsError::Unsupported(
+                "software textured draw with w other than 1",
+            ));
+        }
+        Ok(())
     }
 
     /// Read the position and texture coordinate for each selected vertex.

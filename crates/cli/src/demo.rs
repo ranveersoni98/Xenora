@@ -65,6 +65,9 @@ fn run_fixture(metal: &NativeCompute, fixture: Fixture) -> Result<(), Box<dyn Er
         Some(ComputeOutputMemory::SharedIndexed) => {
             metal.run_words_zeroed(&compiled.msl, ENTRY_POINT, &INPUT)?
         }
+        Some(ComputeOutputMemory::FlatAperture) => {
+            metal.run_words_flat(&compiled.msl, ENTRY_POINT, &INPUT)?
+        }
         None => return Err("graphics pipeline returned for a compute fixture".into()),
     };
     if actual != reference || actual != expected {

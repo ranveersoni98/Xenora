@@ -17,7 +17,11 @@ Empty EXEC suppresses vector arithmetic and moves. Reachable vector memory
 operations require full EXEC. Forward branches on EXEC or the vector condition
 code (VCC) test only their low halves. VCC must be initialized before use.
 
-The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. The output is poison-filled in that legacy path as a write-coverage diagnostic. Compute translation exposes `CompiledShader::compute_output`: `LaneLocal` uses `run_words`, while `SharedIndexed` requires `run_words_zeroed` to initialize the shared MUBUF output. Graphics translation has no compute output contract. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
+The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. The output is poison-filled in that legacy path as a write-coverage diagnostic. Compute translation exposes `CompiledShader::compute_output`: `LaneLocal` uses `run_words`, `SharedIndexed` requires `run_words_zeroed` to initialize the shared MUBUF output, and `FlatAperture` requires `run_words_flat` for a four-word-per-invocation output. Graphics translation has no compute output contract. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
+
+## Flat memory contract
+
+Compute fixtures using FLAT or GLOBAL memory forms address a synthetic flat space through the 64-bit per-lane VGPR pair. The high word selects an aperture: zero is the dispatch input, one is the output. The output aperture holds `4 * grid` words, zero-initialized before dispatch; input reads past the input words return zero. The low word must be a compile-time lane-affine byte offset proven aligned to the access width, in range for every dispatch size, and lane-disjoint for stores; anything else is rejected at compile time. Both CPU references fault explicitly on aperture, alignment, range and overlap violations, the Metal lowering carries the same bounds, v0 is the immutable dispatch lane index in these programs, and FLAT forms cannot be mixed with MUBUF or sampled-texture contracts in one program.
 
 ## Synthetic guest experiment
 
@@ -2521,13 +2525,14 @@ run.
 Descriptor handles follow D3D12 pointer arithmetic: the heap start plus
 `index × GetDescriptorHandleIncrementSize` (32 here; guests must query the
 value). `offset` returns `None` rather than carry into the next heap. CPU and
-GPU handles are separate spaces. A textured draw is a `DrawInstanced` of
-one instance of three vertices with start instance 0, starting at any vertex. Zero vertices or
-instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
+GPU handles are separate spaces. A textured non-indexed `DrawInstanced`
+draws one instance of a triangle list with start instance 0, starting at any
+vertex. Fewer than three vertices or zero instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
 `PIXEL_SHADER_RESOURCE`. The software reference draws at most 4096 pixels. Each vertex record holds a float4 position
 at byte 0 and a float4 texture coordinate at byte 16, with a stride of at
 least 32. A textured indexed draw uses the resolved index and base vertex
-for both position and texture coordinate and renders every complete triangle.
+for both position and texture coordinate. Both paths render every complete
+triangle and discard a trailing partial triangle.
 
 The native backend receives a `TexturedDraw` with the bound level and must
 bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` arguments of
@@ -2629,8 +2634,9 @@ that every backend performs every check in the same place.
   `DrawInstanced` is a triangle list that starts at `startVertex`, reads every
   vertex at the bound vertex buffer view's stride (at least 16 bytes) and
   draws each complete triangle in order, discarding a trailing partial
-  triangle. A textured `DrawInstanced` accepts three vertices.
-  `DrawIndexedInstanced` draws complete triangles from the start index,
+  triangle. A textured `DrawInstanced` draws complete triangles using the
+  texture coordinates in each vertex record. `DrawIndexedInstanced` draws
+  complete triangles from the start index,
   applying the signed base vertex, and discards a trailing partial triangle.
   A flat non-indexed draw accepts any
   instance count. Each positive count draws the image of one instance, since
@@ -2638,13 +2644,15 @@ that every backend performs every check in the same place.
   behavior. The host command API accepts any `startInstance` for a flat draw;
   the guest `XenoraDraw` service provides zero. A textured or indexed draw
   accepts one instance with zero `startInstance`; a textured draw allows any
-  `startVertex`. Flat draws with fewer than three vertices and non-indexed
-  draws with zero instances draw nothing. Before the first flat triangle,
+  `startVertex`. Non-indexed draws with fewer than three vertices or zero
+  instances draw nothing. Before the first flat triangle,
   the complete vertices must fit in a buffer on the command list and queue
   device and contain readable, finite `float4` positions. A flat draw
-  refuses a vertex buffer also bound as its render target. Indexed draws
-  preflight the complete index and vertex ranges and finite position and
-  texture-coordinate inputs, and refuse a target aliased with an input.
+  refuses a vertex buffer also bound as its render target. Textured and
+  indexed draws preflight the complete vertex ranges and finite attributes,
+  refuse an input aliased with the target, and require the input resources
+  to belong to the command list and queue device. Indexed draws also
+  preflight the complete index range.
   Indexed draws with fewer than three indices or zero instances draw
   nothing after rejecting an instance count above one or nonzero start
   instance. Each

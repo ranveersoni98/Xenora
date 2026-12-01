@@ -14,7 +14,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | Partial | 322 |
 | Stub | 0 |
 | Conformance-tested through guest dispatch | 463 |
-| API-set aliases (not services) | 445 |
+| API-set aliases (not services) | 444 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,10 +443,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
-| `kernel32.dll!GetProcessIdOfThread` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread and ERROR_ACCESS_DENIED without the query rights, exactly as documented |
-| `kernel32.dll!GetCurrentThreadStackLimits` | `(low_out: ptr, high_out: ptr) -> u64` | partial | never with a last error: the bounds come from the calling thread's own TEB, and an output the guest cannot write stops it with a memory fault instead, exactly as documented for a service that returns nothing |
-| `kernel32.dll!GetThreadGroupAffinity` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the query rights and ERROR_NOACCESS for an unwritable output, exactly as documented |
-| `kernel32.dll!SetThreadGroupAffinity` | `(handle: ptr, requested: ptr, previous: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the set and query rights, ERROR_NOACCESS for an unreadable request or unwritable previous, ERROR_INVALID_PARAMETER for a mask outside the one group or nonzero reserved words, and ERROR_NOT_SUPPORTED for a restriction that has no meaning when guest threads take turns on one host thread, exactly as documented |
+| `kernel32.dll!OpenProcess` | `(access: u64, inherit: u64, pid: u64) -> u64` | partial | 0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented |
+| `kernel32.dll!ReadProcessMemory` | `(handle: ptr, source: ptr, dest: ptr, count: u64, read_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented |
+| `kernel32.dll!IsWow64Process` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout |
+| `kernel32.dll!GetProcessTimes` | `(handle: ptr, creation_out: ptr, exit_out: ptr, kernel_out: ptr, user_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

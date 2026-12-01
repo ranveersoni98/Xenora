@@ -11296,13 +11296,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetProcessTimes"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetTickCount"
       },
       {
@@ -11311,13 +11304,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "GetTickCount64"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "IsWow64Process"
       },
       {
         "kind": "name",
@@ -13785,9 +13771,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetProcessTimes"
     },
     {
@@ -14375,9 +14361,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "IsWow64Process"
     },
     {
@@ -14645,7 +14631,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenProcess"
@@ -14895,7 +14881,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReadProcessMemory"
@@ -25667,12 +25653,12 @@
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 322,
-    "implicit_status_services": 78,
+    "implemented": 320,
+    "implicit_status_services": 76,
     "libraries": 33,
     "manual_services": 929,
     "ordinal_aliases": 35,
-    "partial": 1070,
+    "partial": 1072,
     "structural_consistency_findings": 8,
     "stub": 0,
     "typed_registry_entries": 463,

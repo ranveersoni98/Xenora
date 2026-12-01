@@ -7612,4 +7612,67 @@ pub(crate) mod handlers {
             high_out,
         )
     }
+
+    pub fn open_process(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        inherit: u64,
+        pid: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (access, inherit);
+        super::process::open_process_typed(context.state, teb, pid)
+    }
+
+    pub fn get_process_times(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        creation_out: u64,
+        exit_out: u64,
+        kernel_out: u64,
+        user_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::get_process_times_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            creation_out,
+            exit_out,
+            kernel_out,
+            user_out,
+        )
+    }
+
+    pub fn read_process_memory(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        source: u64,
+        dest: u64,
+        count: u64,
+        read_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::process::read_process_memory_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            source,
+            dest,
+            count,
+            read_out,
+        )
+    }
+
+    pub fn is_wow64_process(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = handle;
+        super::process::is_wow64_process_typed(context.state, context.memory, teb, output)
+    }
 }

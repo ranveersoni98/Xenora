@@ -12,6 +12,10 @@ exact revision and known limitations.
 
 ### Added
 
+- Added standalone Metal kernels and an ARM64 Swift launcher for comparing safe
+  and fast binary32 division and direct and expanded power on synthetic inputs
+  (#660).
+
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 
 ### Added

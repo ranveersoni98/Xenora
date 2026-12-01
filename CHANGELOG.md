@@ -191,6 +191,8 @@ exact revision and known limitations.
 ### Changed
 - Moved the startup-information and command-line services (`GetStartupInfoA/W`, `GetCommandLineA/W`, `_get_narrow_winmain_command_line`, `_get_wide_winmain_command_line`) into the runtime catalog, extending the validated kernel32 API-set list with the documented processthreads l1-1-3 through l1-1-7, kernel32-legacy and downlevel versions the handwritten registry already aliased.
 
+- The kernel32 volume services `FindFirstVolumeA/W`, `FindNextVolumeA/W`, `GetVolumeInformationA/W`, `GetVolumeNameForVolumeMountPointA/W`, `GetVolumePathNamesForVolumeNameA/W` and `GetDiskFreeSpaceA/W` now generate from the runtime catalog alongside the other file services, preserving the documented contracts exactly: the one-volume enumeration that answers once then ends, the fixed volume facts (label, serial, component limit, flags, filesystem name), the exact mount-point and volume-name translations of a one-volume machine, and the byte budget of the memory-backed drive in 4096-byte clusters. Verified locally against the synthetic fixtures of `runtime_volumes`, `runtime_file_types` and `runtime_x15`.
+
 - The x86 MFENCE, LFENCE and SFENCE forms now lower in the ARM64 DBT to one conservative inner-shareable data memory barrier each instead of using interpreter fallbacks. Guest state is unchanged under the current single-host-thread scheduler; this is preparation for future concurrent execution, not multi-thread TSO validation (#2183).
 
 - Moved the UCRT probe string and conversion services — `atoll`, `strtof`,

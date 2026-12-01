@@ -4148,3 +4148,99 @@ fn wave46_bink_packet_bridge() {
     g.call("BinkClose", &[h]);
     assert_eq!(g.call("BinkDoFrameAsyncWait", &[h, 0]), 0);
 }
+
+#[test]
+fn wave47_bink_framebuffer_and_callbacks() {
+    use support::{Guest, SCRATCH, routine};
+    const N: &str = "Bink2Scarlett.dll";
+    const F: &str = "xenora_bink_fixture.dll";
+    // Guest file callback supplies the missing magic and records invocation.
+    let file = vec![
+        0xc7, 0x02, 0x4b, 0x42, 0x32, 0x66, 0xc7, 0x01, 0x2a, 0, 0, 0, 0x4c, 0x89, 0xc0, 0xc3,
+    ];
+    // Guest PCM sink copies first two PCM16 samples to context, returns frames.
+    let pcm = vec![0x8b, 0x02, 0x89, 0x01, 0x4c, 0x89, 0xc0, 0xc3];
+    let mut g = Guest::new(
+        &[
+            (N, "BinkSetOSFileCallbacks"),
+            (N, "BinkSetSoundSystem"),
+            (N, "BinkGetFrameBuffersInfo"),
+            (N, "BinkRegisterFrameBuffers"),
+            (N, "BinkDoFrame"),
+            (N, "BinkClose"),
+            (F, "OpenCallbackMemory"),
+            (F, "SubmitExternalRgba"),
+            (F, "SubmitExternalPcm"),
+            (F, "FreeGlobals"),
+        ],
+        &[file, pcm],
+    );
+    let src = SCRATCH;
+    let marker = src + 80;
+    let info = src + 96;
+    let desc = src + 160;
+    let raw = src + 256;
+    let dst = src + 1536;
+    let samples = src + 3000;
+    let mut b = vec![0; 72];
+    b[..4].copy_from_slice(b"KB2f");
+    for (p, v) in [
+        (4, 64u32),
+        (8, 3),
+        (12, 4),
+        (16, 3),
+        (20, 16),
+        (24, 16),
+        (28, 25),
+        (32, 1),
+        (44, 61),
+        (48, 64),
+        (52, 69),
+        (56, 72),
+    ] {
+        b[p..p + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[60..72].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    b[..4].fill(0); // callback must supply valid magic before parsing
+    g.memory.write_bytes(src, &b).unwrap();
+    assert_eq!(g.call("OpenCallbackMemory", &[src, 72]), 0);
+    g.fails("BinkSetOSFileCallbacks", &[0, routine(0), marker]);
+    g.call("BinkSetOSFileCallbacks", &[0x58424931, routine(0), marker]);
+    g.call("BinkSetSoundSystem", &[0x58425331, routine(1), marker + 4]);
+    let h = g.call("OpenCallbackMemory", &[src, 72]);
+    assert_ne!(h, 0);
+    assert_eq!(g.u32_at(marker), 42);
+    g.fails("BinkGetFrameBuffersInfo", &[h, info, 0]);
+    g.call("BinkGetFrameBuffersInfo", &[h, info, 0x58424631]);
+    assert_eq!(g.u64_at(info + 16), 16);
+    assert_eq!(g.u64_at(info + 32), 64);
+    assert_eq!(g.u64_at(info + 40), 1024);
+    for (i, v) in [0x58424631u64, dst, 68, 1083].into_iter().enumerate() {
+        g.memory.write_u64(desc + i as u64 * 8, v).unwrap();
+    }
+    g.fails("BinkRegisterFrameBuffers", &[h, desc, 0x58424631]);
+    g.memory.write_u64(desc + 24, 1084).unwrap();
+    g.call("BinkRegisterFrameBuffers", &[h, desc, 0x58424631]);
+    let mut rgba = vec![0; 1024];
+    rgba[..4].copy_from_slice(&[1, 2, 3, 4]);
+    rgba[64..68].copy_from_slice(&[5, 6, 7, 8]);
+    g.memory.write_bytes(raw, &rgba).unwrap();
+    assert_eq!(g.call("SubmitExternalRgba", &[h, raw, 1024]), 0x80070103);
+    g.call("BinkDoFrame", &[h]);
+    assert_eq!(g.call("SubmitExternalRgba", &[h, raw, 1023]), 0x80070057);
+    assert_eq!(g.call("SubmitExternalRgba", &[h, dst, 1024]), 0x80070057);
+    g.memory.write_u32(dst + 64, 0xdeadbeef).unwrap();
+    assert_eq!(g.call("SubmitExternalRgba", &[h, raw, 1024]), 0);
+    assert_eq!(g.u32_at(dst), 0x04030201);
+    assert_eq!(g.u32_at(dst + 68), 0x08070605);
+    assert_eq!(g.u32_at(dst + 64), 0xdeadbeef);
+    g.memory.write_u32(samples, 0x12345678).unwrap();
+    assert_eq!(g.call("SubmitExternalPcm", &[samples, 1, 3, 48000]), 0);
+    assert_eq!(g.call("SubmitExternalPcm", &[samples, 1, 2, 48000]), 1);
+    assert_eq!(g.u32_at(marker + 4), 0x12345678);
+    g.fails("BinkSetSoundSystem", &[0x58425331, 0, 0]);
+    g.call("BinkClose", &[h]);
+    assert_eq!(g.call("FreeGlobals", &[]), 0);
+    assert_eq!(g.call("SubmitExternalPcm", &[samples, 1, 2, 48000]), 0);
+    assert_eq!(g.call("OpenCallbackMemory", &[src, 72]), 0);
+}

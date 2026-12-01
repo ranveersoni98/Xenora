@@ -74,6 +74,7 @@ struct Playback {
     job: Option<Job>,
     buffer: Option<(u64, usize)>,
     volumes: BTreeMap<u32, u32>,
+    wave47_buffer: Option<Wave47Buffer>,
 }
 impl Playback {
     fn idle(&self) -> R<()> {
@@ -126,6 +127,9 @@ struct State {
     total: usize,
     movies: BTreeMap<u64, Playback>,
     workers: BTreeMap<u32, bool>,
+    wave47_file: Option<(u64, u64)>,
+    wave47_sound: Option<(u64, u64)>,
+    wave47_busy: bool,
 }
 impl State {
     fn open(&mut self, b: &[u8], now: u64) -> R<u64> {
@@ -147,6 +151,7 @@ impl State {
                 job: None,
                 buffer: None,
                 volumes: BTreeMap::new(),
+                wave47_buffer: None,
             },
         );
         self.total += b.len();
@@ -259,9 +264,11 @@ fn dispatch(name: &str, s: &mut State, a: &Win64Args, m: &mut GuestMemory, now: 
         }
         "Close" => s.close(a.rcx),
         "FreeGlobals" => {
-            if !s.movies.is_empty() || !s.workers.is_empty() {
+            if !s.movies.is_empty() || !s.workers.is_empty() || s.wave47_busy {
                 Err(BUSY)
             } else {
+                s.wave47_file = None;
+                s.wave47_sound = None;
                 Ok(())
             }
         }
@@ -745,11 +752,320 @@ fn wave46_register(
     }
 }
 
+// Wave 47: explicitly tagged external RGBA frames and guest I/O callbacks.
+// None of these records are vendor SDK layouts; no compressed pixels are decoded.
+const W47_FRAME: u64 = 0x58424631; // XBF1
+const W47_FILE: u64 = 0x58424931; // XBI1
+const W47_SOUND: u64 = 0x58425331; // XBS1
+const W47_MAX_PCM: usize = 1024 * 1024;
+const W47_LIMIT: crate::cpu::ExitReason = crate::cpu::ExitReason::IllegalInstruction(0xfe);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wave47Buffer {
+    address: u64,
+    pitch: usize,
+    span: usize,
+}
+fn wave47_layout(width: u32, height: u32, pitch: usize) -> R<(usize, usize)> {
+    let row = (width as usize).checked_mul(4).ok_or(INVALID)?;
+    if row == 0 || height == 0 || pitch < row || pitch % 4 != 0 {
+        return Err(INVALID);
+    }
+    let span = pitch
+        .checked_mul(height as usize - 1)
+        .and_then(|v| v.checked_add(row))
+        .ok_or(INVALID)?;
+    if span > MAX_FILE {
+        return Err(OOM);
+    }
+    Ok((row, span))
+}
+fn wave47_disjoint(a: u64, an: usize, b: u64, bn: usize) -> bool {
+    match (a.checked_add(an as u64), b.checked_add(bn as u64)) {
+        (Some(ae), Some(be)) => ae <= b || be <= a,
+        _ => false,
+    }
+}
+fn wave47_frame_info(p: &Playback, m: &mut GuestMemory, dst: u64) -> R<u64> {
+    let pitch = (p.movie.width as usize).checked_mul(4).ok_or(INVALID)?;
+    let (_, span) = wave47_layout(p.movie.width, p.movie.height, pitch)?;
+    // tag, version, width, height, minimum pitch, minimum span, format=1 (RGBA8)
+    out(
+        m,
+        dst,
+        &[
+            W47_FRAME,
+            1,
+            p.movie.width as u64,
+            p.movie.height as u64,
+            pitch as u64,
+            span as u64,
+            1,
+        ],
+    )?;
+    Ok(0)
+}
+fn wave47_register_frame(p: &mut Playback, m: &GuestMemory, desc: u64) -> R<u64> {
+    p.idle()?;
+    let b = read(m, desc, 32)?;
+    let q = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    if q(0) != W47_FRAME {
+        return Err(NOT_IMPL);
+    }
+    let (address, pitch, capacity) = (q(8), usize::try_from(q(16)).map_err(|_| INVALID)?, q(24));
+    if address == 0 && pitch == 0 && capacity == 0 {
+        p.wave47_buffer = None;
+        return Ok(0);
+    }
+    let (_, span) = wave47_layout(p.movie.width, p.movie.height, pitch)?;
+    if capacity < span as u64 {
+        return Err(SMALL);
+    }
+    check(m, address, span, "write")?;
+    if !wave47_disjoint(desc, 32, address, span) {
+        return Err(INVALID);
+    }
+    p.wave47_buffer = Some(Wave47Buffer {
+        address,
+        pitch,
+        span,
+    });
+    Ok(0)
+}
+fn wave47_copy_rgba(p: &Playback, m: &mut GuestMemory, src: u64, len: u64) -> R<u64> {
+    p.idle()?;
+    p.ready()?;
+    let dst = p.wave47_buffer.ok_or(INVALID)?;
+    let (row, span) = wave47_layout(p.movie.width, p.movie.height, dst.pitch)?;
+    let packed = row.checked_mul(p.movie.height as usize).ok_or(INVALID)?;
+    if len != packed as u64 || span != dst.span {
+        return Err(INVALID);
+    }
+    if !wave47_disjoint(src, packed, dst.address, span) {
+        return Err(INVALID);
+    }
+    // Snapshot source and prevalidate every destination row before committing.
+    let data = read(m, src, packed)?;
+    check(m, dst.address, span, "write")?;
+    for y in 0..p.movie.height as usize {
+        check(m, dst.address + (y * dst.pitch) as u64, row, "write")?;
+    }
+    for (y, pixels) in data.chunks_exact(row).enumerate() {
+        m.write_bytes(dst.address + (y * dst.pitch) as u64, pixels)
+            .map_err(|_| INVALID)?;
+    }
+    Ok(0)
+}
+
+#[derive(Clone, Copy)]
+enum Wave47Action {
+    File { dst: u64, len: usize, now: u64 },
+    Pcm { frames: u64 },
+}
+struct Wave47Pending {
+    state: Arc<Mutex<State>>,
+    action: Wave47Action,
+    active: bool,
+}
+impl Drop for Wave47Pending {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut s) = self.state.lock() {
+                s.wave47_busy = false;
+            }
+        }
+    }
+}
+impl crate::imports::CallbackTask for Wave47Pending {
+    fn resume(
+        &mut self,
+        value: u64,
+        _: u64,
+        m: &mut GuestMemory,
+    ) -> Result<crate::imports::CallbackStep, crate::cpu::ExitReason> {
+        let mut s = self.state.lock().map_err(|_| W47_LIMIT)?;
+        let result = match self.action {
+            Wave47Action::File { dst, len, now } => {
+                if value != len as u64 {
+                    0
+                } else {
+                    read(m, dst, len).and_then(|b| s.open(&b, now)).unwrap_or(0)
+                }
+            }
+            Wave47Action::Pcm { frames } => {
+                // Return only a validated count reported by the guest sink.
+                if value > frames { 0 } else { value }
+            }
+        };
+        s.wave47_busy = false;
+        self.active = false;
+        Ok(crate::imports::CallbackStep::Return(result))
+    }
+}
+fn wave47_configure(
+    s: &mut State,
+    m: &GuestMemory,
+    file: bool,
+    entry: u64,
+    context: u64,
+) -> R<u64> {
+    if s.wave47_busy || !s.movies.is_empty() {
+        return Err(BUSY);
+    }
+    let value = if entry == 0 {
+        if context != 0 {
+            return Err(INVALID);
+        }
+        None
+    } else {
+        m.fetch_instruction_byte(entry).map_err(|_| INVALID)?;
+        Some((entry, context))
+    };
+    if file {
+        s.wave47_file = value;
+    } else {
+        s.wave47_sound = value;
+    }
+    Ok(0)
+}
+fn wave47_register(
+    registry: &mut ImportRegistry,
+    runtime: &Arc<ServicesState>,
+    shared: &Arc<Mutex<State>>,
+) {
+    for (name, info) in [
+        ("BinkGetFrameBuffersInfo", true),
+        ("BinkRegisterFrameBuffers", false),
+    ] {
+        let shared = Arc::clone(shared);
+        registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, m| {
+            if a.r8 != W47_FRAME {
+                return Err(W47_LIMIT);
+            }
+            let mut s = shared.lock().map_err(|_| W47_LIMIT)?;
+            let p = s.get(a.rcx).map_err(|_| W47_LIMIT)?;
+            let result = if info {
+                wave47_frame_info(p, m, a.rdx)
+            } else {
+                wave47_register_frame(p, m, a.rdx)
+            };
+            result.map_err(|_| W47_LIMIT)
+        });
+    }
+    for (name, file, tag) in [
+        ("BinkSetOSFileCallbacks", true, W47_FILE),
+        ("BinkSetSoundSystem", false, W47_SOUND),
+    ] {
+        let shared = Arc::clone(shared);
+        registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, m| {
+            if a.rcx != tag {
+                return Err(W47_LIMIT);
+            }
+            let mut s = shared.lock().map_err(|_| W47_LIMIT)?;
+            wave47_configure(&mut s, m, file, a.rdx, a.r8).map_err(|_| W47_LIMIT)
+        });
+    }
+    let s = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "SubmitExternalRgba",
+        ServiceStatus::Partial,
+        move |a, _, m| {
+            let mut st = s.lock().map_err(|_| W47_LIMIT)?;
+            let result = st
+                .get(a.rcx)
+                .and_then(|p| wave47_copy_rgba(p, m, a.rdx, a.r8));
+            Ok(result.unwrap_or_else(|e| e))
+        },
+    );
+    let s = Arc::clone(shared);
+    let clock = Arc::clone(runtime);
+    registry.register_callback_task(
+        DLL,
+        "OpenCallbackMemory",
+        ServiceStatus::Partial,
+        move |a, _, m, _| {
+            use crate::imports::CallbackStart;
+            let mut st = s.lock().map_err(|_| W47_LIMIT)?;
+            let Some((entry, context)) = st.wave47_file else {
+                return Ok(CallbackStart::Return(0));
+            };
+            let Ok(len) = n(a.rdx, MAX_FILE) else {
+                return Ok(CallbackStart::Return(0));
+            };
+            if st.wave47_busy
+                || st.movies.len() >= MAX_MOVIES
+                || st.total.checked_add(len).is_none_or(|v| v > MAX_TOTAL)
+                || check(m, a.rcx, len, "write").is_err()
+                || check(m, a.rcx, len, "read").is_err()
+                || m.fetch_instruction_byte(entry).is_err()
+            {
+                return Ok(CallbackStart::Return(0));
+            }
+            st.wave47_busy = true;
+            Ok(CallbackStart::Call {
+                task: Box::new(Wave47Pending {
+                    state: Arc::clone(&s),
+                    action: Wave47Action::File {
+                        dst: a.rcx,
+                        len,
+                        now: clock.clock.performance_count(),
+                    },
+                    active: true,
+                }),
+                entry,
+                args: [context, a.rcx, a.rdx, 0],
+            })
+        },
+    );
+    let s = Arc::clone(shared);
+    registry.register_callback_task(
+        DLL,
+        "SubmitExternalPcm",
+        ServiceStatus::Partial,
+        move |a, _, m, _| {
+            use crate::imports::CallbackStart;
+            let mut st = s.lock().map_err(|_| W47_LIMIT)?;
+            let Some((entry, context)) = st.wave47_sound else {
+                return Ok(CallbackStart::Return(0));
+            };
+            // Interleaved signed little-endian PCM16, mono/stereo, 8-192 kHz.
+            let (frames, channels, rate) = (a.rdx, a.r8, a.r9);
+            let bytes = frames
+                .checked_mul(channels)
+                .and_then(|v| v.checked_mul(2))
+                .and_then(|v| usize::try_from(v).ok());
+            if st.wave47_busy
+                || !matches!(channels, 1 | 2)
+                || !(8000..=192000).contains(&rate)
+                || bytes.is_none_or(|v| {
+                    v == 0 || v > W47_MAX_PCM || check(m, a.rcx, v, "read").is_err()
+                })
+                || m.fetch_instruction_byte(entry).is_err()
+            {
+                return Ok(CallbackStart::Return(0));
+            }
+            st.wave47_busy = true;
+            // Packed format: high 32 bits sample rate, low 32 bits channels.
+            Ok(CallbackStart::Call {
+                task: Box::new(Wave47Pending {
+                    state: Arc::clone(&s),
+                    action: Wave47Action::Pcm { frames },
+                    active: true,
+                }),
+                entry,
+                args: [context, a.rcx, frames, (rate << 32) | channels],
+            })
+        },
+    );
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, runtime: &Arc<ServicesState>) {
     let shared = Arc::new(Mutex::new(State::default()));
     wave37_register(registry, runtime, &shared);
     wave38_register(registry, runtime, &shared);
     wave46_register(registry, runtime, &shared);
+    wave47_register(registry, runtime, &shared);
     for &name in OPS {
         let s = Arc::clone(&shared);
         let clock = Arc::clone(runtime);
@@ -799,6 +1115,19 @@ mod tests {
             b[pos + 8..pos + 12].copy_from_slice(&[8, 9, i as u8, 42]);
         }
         b
+    }
+
+    #[test]
+    fn wave47_layout_bounds() {
+        assert_eq!(wave47_layout(16, 16, 64), Ok((64, 1024)));
+        assert_eq!(wave47_layout(16, 16, 68), Ok((64, 1084)));
+        assert_eq!(wave47_layout(16, 16, 60), Err(INVALID));
+        assert_eq!(wave47_layout(16, 16, 65), Err(INVALID));
+        assert_eq!(wave47_layout(0, 1, 4), Err(INVALID));
+        assert_eq!(wave47_layout(8192, 8192, 32768), Err(OOM));
+        assert!(!wave47_disjoint(u64::MAX, 4, 0, 1));
+        assert!(wave47_disjoint(8, 8, 16, 8));
+        assert!(!wave47_disjoint(8, 8, 15, 8));
     }
 
     #[test]

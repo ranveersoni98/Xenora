@@ -12474,6 +12474,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "BinkGetFrameBuffersInfo"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bink2scarlett.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "BinkGetKeyFrame"
     },
     {
@@ -12534,6 +12544,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "BinkRegisterFrameBuffers"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bink2scarlett.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "BinkRequestStopAsyncThread"
     },
     {
@@ -12555,6 +12575,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "BinkSetMemory"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bink2scarlett.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BinkSetOSFileCallbacks"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bink2scarlett.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BinkSetSoundSystem"
     },
     {
       "data_import": false,
@@ -26014,6 +26054,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "OpenCallbackMemory"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_bink_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "OpenMemory"
     },
     {
@@ -26105,6 +26155,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "StartWorker"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_bink_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SubmitExternalPcm"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_bink_fixture.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SubmitExternalRgba"
     },
     {
       "data_import": false,
@@ -29790,15 +29860,15 @@
   "summary": {
     "aliases": 1118,
     "api_set_aliases": 901,
-    "canonical_services": 1793,
+    "canonical_services": 1800,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 326,
     "implicit_status_services": 78,
     "libraries": 67,
-    "manual_services": 1432,
+    "manual_services": 1439,
     "ordinal_aliases": 36,
-    "partial": 1394,
+    "partial": 1401,
     "structural_consistency_findings": 16,
     "stub": 73,
     "typed_registry_entries": 361,

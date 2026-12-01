@@ -11,12 +11,13 @@
 //! still on its trampoline. The scheduler runs that call again when something it
 //! may wait for has changed, oldest waiter first, until it completes.
 
-use crate::cpu::{CpuState, ExitReason, Register};
+use crate::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, Register};
 use crate::dbt::DbtEngine;
+use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use crate::services::ServicesState;
 use crate::services::threads::{RunState, THREAD_RETURN, prepare_worker_exit};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Default instructions a thread runs before the next one gets a turn.
 pub const DEFAULT_QUANTUM: usize = 1024;
@@ -59,11 +60,110 @@ pub struct ScheduleReport {
 pub struct Scheduler {
     state: Arc<ServicesState>,
     quantum: usize,
+    interpreter_exit: Mutex<Option<u32>>,
 }
 
 enum Turn {
     Continue,
     Stop(Outcome),
+}
+
+/// Only instruction execution differs between engines. The scheduler owns all
+/// thread state, wait retries, and termination decisions.
+enum SliceEngine<'a> {
+    Dbt(&'a mut DbtEngine),
+    Interpreter {
+        registry: &'a ImportRegistry,
+        state: &'a ServicesState,
+        exit_latch: &'a Mutex<Option<u32>>,
+    },
+}
+
+impl SliceEngine<'_> {
+    fn imports(&self) -> Option<&ImportRegistry> {
+        match self {
+            Self::Dbt(engine) => engine.import_registry.as_ref(),
+            Self::Interpreter { registry, .. } => Some(registry),
+        }
+    }
+
+    fn run_slice(
+        &mut self,
+        cpu: &mut CpuState,
+        memory: &mut GuestMemory,
+        limit: usize,
+    ) -> ExecutionResult {
+        match self {
+            Self::Dbt(engine) => engine.run_slice(cpu, memory, limit),
+            Self::Interpreter {
+                registry,
+                state,
+                exit_latch,
+            } => {
+                let prior_exit = *exit_latch.lock().expect("interpreter exit latch");
+                if let Some(status) = prior_exit.or_else(|| state.exit_status()) {
+                    return ExecutionResult {
+                        instructions_executed: 0,
+                        final_state: cpu.clone(),
+                        exit_reason: ExitReason::ProcessExit(status),
+                    };
+                }
+                let mut interpreter = Interpreter::new(cpu.clone(), memory, limit);
+                let reason = loop {
+                    if interpreter.instructions_executed == limit {
+                        break ExitReason::StepLimitExceeded;
+                    }
+                    let rip = interpreter.cpu.rip;
+                    if registry.is_service_trampoline(rip) {
+                        if let Err(reason) =
+                            registry.dispatch(rip, &mut interpreter.cpu, interpreter.memory)
+                        {
+                            break reason;
+                        }
+                        interpreter.instructions_executed += 1;
+                        continue;
+                    }
+                    match interpreter.step() {
+                        Ok(None) => interpreter.instructions_executed += 1,
+                        Ok(Some(reason)) => {
+                            interpreter.instructions_executed += 1;
+                            break reason;
+                        }
+                        Err(reason) => {
+                            // Decode failed if the current instruction cannot be
+                            // fetched or decoded. Exception dispatch needs to
+                            // distinguish instruction fetch from data access.
+                            let fetch = crate::x86_decode::decode(rip, |address| {
+                                interpreter.memory.fetch_instruction_byte(address)
+                            })
+                            .is_err();
+                            match crate::exceptions::dispatch_fault(
+                                reason,
+                                fetch,
+                                &mut interpreter.cpu,
+                                interpreter.memory,
+                            ) {
+                                Ok(()) => {
+                                    interpreter.instructions_executed += usize::from(fetch);
+                                }
+                                Err(stop) => break stop,
+                            }
+                        }
+                    }
+                };
+                *cpu = interpreter.cpu;
+                if let ExitReason::ProcessExit(status) = reason {
+                    let mut exited = exit_latch.lock().expect("interpreter exit latch");
+                    exited.get_or_insert(status);
+                }
+                ExecutionResult {
+                    instructions_executed: interpreter.instructions_executed,
+                    final_state: cpu.clone(),
+                    exit_reason: reason,
+                }
+            }
+        }
+    }
 }
 
 impl Scheduler {
@@ -73,6 +173,7 @@ impl Scheduler {
         Self {
             state,
             quantum: quantum.max(1),
+            interpreter_exit: Mutex::new(None),
         }
     }
 
@@ -83,6 +184,41 @@ impl Scheduler {
     pub fn run(
         &self,
         engine: &mut DbtEngine,
+        memory: &mut GuestMemory,
+        main: &CpuState,
+        budget: usize,
+    ) -> Result<ScheduleReport, ExitReason> {
+        self.run_with_engine(&mut SliceEngine::Dbt(engine), memory, main, budget)
+    }
+
+    /// Run the same cooperative scheduler using the x86-64 interpreter and
+    /// the guest import registry, without allocating a native translation cache.
+    /// Each interpreted turn stops exactly at its instruction budget.
+    /// The registry must be bound to the same service state as this scheduler.
+    /// This scheduler instance retains the first process exit, including
+    /// terminal exceptions that bypass the service-state exit status.
+    pub fn run_interpreter(
+        &self,
+        registry: &ImportRegistry,
+        memory: &mut GuestMemory,
+        main: &CpuState,
+        budget: usize,
+    ) -> Result<ScheduleReport, ExitReason> {
+        self.run_with_engine(
+            &mut SliceEngine::Interpreter {
+                registry,
+                state: &self.state,
+                exit_latch: &self.interpreter_exit,
+            },
+            memory,
+            main,
+            budget,
+        )
+    }
+
+    fn run_with_engine(
+        &self,
+        engine: &mut SliceEngine<'_>,
         memory: &mut GuestMemory,
         main: &CpuState,
         budget: usize,
@@ -110,17 +246,27 @@ impl Scheduler {
         let continues = report.outcome == Outcome::BudgetExhausted;
         self.state
             .detach_scheduler(memory, continues.then_some(&report.main));
+        self.state.detach_audio_pump(continues);
         Ok(report)
     }
 
     fn turn(
         &self,
-        engine: &mut DbtEngine,
+        engine: &mut SliceEngine<'_>,
         memory: &mut GuestMemory,
         main_id: u32,
         budget: usize,
         report: &mut ScheduleReport,
     ) -> Turn {
+        if !self.all_ended()
+            && let Err(reason) = self.state.schedule_audio_pump(memory)
+        {
+            return Turn::Stop(Outcome::Fault {
+                thread: main_id,
+                reason,
+                rip: report.main.rip,
+            });
+        }
         if let Some(outcome) = self.wake(engine, memory, main_id, budget, report) {
             return Turn::Stop(outcome);
         }
@@ -199,7 +345,7 @@ impl Scheduler {
     /// the pass.
     fn wake(
         &self,
-        engine: &mut DbtEngine,
+        engine: &mut SliceEngine<'_>,
         memory: &mut GuestMemory,
         main_id: u32,
         budget: usize,
@@ -253,12 +399,20 @@ impl Scheduler {
         if table.threads.is_empty() {
             return Turn::Stop(Outcome::AllThreadsExited);
         }
-        if let Some(deadline) = table.next_deadline() {
-            drop(table);
+        let thread_deadline = table.next_deadline();
+        drop(table);
+        // A blocked guest can be woken by an audio callback, even if its own
+        // wait has no deadline. The audio clock uses the same injected clock.
+        if let Some(deadline) = thread_deadline
+            .into_iter()
+            .chain(self.state.audio_deadline())
+            .min()
+        {
             let now = self.state.clock.performance_count();
             self.state.clock.sleep(deadline.saturating_sub(now));
             return Turn::Continue;
         }
+        let table = self.state.threads.lock().expect("guest thread table");
         let mut blocked = Vec::new();
         let mut suspended = Vec::new();
         for (&id, thread) in &table.threads {
@@ -273,7 +427,7 @@ impl Scheduler {
 
     fn run_thread(
         &self,
-        engine: &mut DbtEngine,
+        engine: &mut SliceEngine<'_>,
         memory: &mut GuestMemory,
         id: u32,
         main_id: u32,
@@ -318,9 +472,7 @@ impl Scheduler {
                 return Stop::Ended;
             }
             if let Some(code) = returned {
-                if let Err(reason) =
-                    prepare_worker_exit(engine.import_registry.as_ref(), &mut cpu, memory, code)
-                {
+                if let Err(reason) = prepare_worker_exit(engine.imports(), &mut cpu, memory, code) {
                     return Stop::Outcome(Outcome::Fault {
                         thread: id,
                         reason,

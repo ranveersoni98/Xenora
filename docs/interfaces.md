@@ -292,8 +292,11 @@ Package startup composes those seams for one explicit set of images.
 layout arena, an import registry and a step budget. It builds the dependency
 graph, plans and maps every image, applies relocations, registers exception
 directories, classifies and binds each import, prepares TLS, then runs TLS
-callbacks and `DllMain` in provider-before-consumer order before the entry
-point. Detach runs in reverse order only for modules whose attach completed.
+callbacks and `DllMain` in provider-before-consumer component order before
+the entry point. Circular components execute their members in deterministic
+package-index order once all import bindings are complete. Incomplete import
+or export inspection still prevents execution. Detach runs in reverse order
+only for modules whose attach completed.
 An export from another package image takes precedence over a same-named host
 registration; a missing module or export, an unresolved API set and an
 explicit stub are refused with structured per-import diagnostics before any
@@ -321,23 +324,26 @@ does not load or execute the image.
 already loaded — built-in service module or earlier dynamic load — only adds a
 reference and answers the same handle. Otherwise the closed-world provisioned
 store is the only source: the transitive in-store dependency closure is
-collected, circular components are refused, and the batch is mapped,
-relocated, exception-registered, IAT-bound and TLS-prepared as one memory
+collected, and previously resident providers of acyclic load closures
+retain their existing bases and initialization state. The fresh members are
+mapped, relocated, exception-registered, IAT-bound and TLS-prepared as one memory
 transaction that restores the whole `GuestMemory` snapshot on failure.
 Service imports resolve through a snapshot of the registry's resolution keys
 captured before the registry moved into the engine, and bind through the
 shared dynamic-trampoline table; explicit stubs and service data imports are
 refused before mutation. After preparation, each image registers in the
-kernel32 dynamic-module catalog — process-resident and pinned, since
-unloading does not exist — and then the initializers run as a bounded
+kernel32 dynamic-module catalog, and then the initializers run as a bounded
 callback-task sequence on the calling thread: TLS callbacks first, then
-`DllMain(DLL_PROCESS_ATTACH)`, in dependency order. A zero `DllMain` result
+`DllMain(DLL_PROCESS_ATTACH)`, in component dependency order. A circular
+component initializes its members in deterministic package-index order,
+with all import bindings complete before any initializer runs. A zero `DllMain` result
 fails the load with `ERROR_DLL_INIT_FAILED` and unwinds the batch completely:
 modules whose own attach already completed receive their detach sequences in
-reverse initialization order — Windows delivers `DLL_PROCESS_DETACH` for a
-failure-to-load unload — then every module leaves the catalog, its reference
-traces drop and its image memory releases. The refusing module itself never
-initialized, so it is not detached. A later load of the same name maps and
+reverse initialization order. The refusing module receives
+`DLL_PROCESS_DETACH` first, as documented for failure-to-load. Every fresh
+module then leaves the catalog, its reference traces drop and its image memory
+releases. Acquired references to pre-existing providers are released without
+resetting providers still owned by another root. A later load of the same name maps and
 initializes a fresh copy.
 `GetProcAddress` answers direct guest addresses for dynamic-module exports.
 Every scheduled worker reserves a static TLS pointer array, even before the
@@ -357,28 +363,34 @@ each with the detach reason, their return values ignored as on Windows. Only
 when the sequence completes does the teardown run — the catalog entry is
 removed and the image memory releases together with the retained reservation
 span and the image's function table. Batch modules carry no
-process-resident pin: one count is the batch's own reference, matching
-Windows per-load counting. A root unload cascades in reverse topological
-order — each member's batch reference drops once, members reaching zero run
-their own detach sequence and unload in turn, and a member the guest
-separately loaded keeps its extra count and stays resident. The closure is
-batch-private because resident-dependency sharing is refused before
-mutation, so the cascade is exactly the batch list. Nested service calls
-from inside TLS callbacks and `DllMain` execute with correct Windows
-nesting order: a nested `LoadLibrary` completes the inner module's full
-initialization before the calling attach resumes, and a nested
-`FreeLibrary` completes the inner detach before the calling detach resumes
-— both locked by guest-observable fixture evidence. True loader-lock
-serialization is not meaningful in the cooperative single-threaded
-executor, and circular import graphs are refused before mutation as
-documented above. Detach during process teardown, delay-load imports,
+process-resident pin. An explicit load owns one reference and each fresh
+consumer owns one reference to every direct provisioned dependency. Freeing
+a consumer releases its outgoing references after its detach callbacks finish.
+A provider shared by independent consumers stays resident until its last
+reference is released, including any explicit load or pin. Its direct
+providers retain their references until it unloads. An import through a
+forwarded export retains both the forwarding module and the terminal
+provider for the lifetime of the importing consumer. Nested service calls
+from inside TLS callbacks and `DllMain` can execute an independent nested
+load or unload to completion before the calling callback resumes. This is a
+Xenora synthetic nesting contract. Microsoft advises against those calls
+inside `DllMain`. A nested operation that tries to acquire or release an
+owning reference to a module still initializing or unloading is refused.
+True loader-lock serialization remains outside this bounded cooperative
+executor. Circular load closures retain the root-owned batch model: all
+members must be fresh; sharing a resident provider in such a closure, or
+sharing any non-root member of an existing cyclic batch, is refused before
+mutation. The root detaches and releases first, then its remaining batch
+members in reverse registration order. Non-root members refuse `LoadLibrary`
+and its Ex forms, counting or pinning via `GetModuleHandleEx`, and direct
+`FreeLibrary`. Noncounting queries remain available. Reacquiring the root
+holds the whole batch until its last reference is released. Cross-cycle
+detach calls remain outside the verified scope. Detach during process
+teardown, delay-load imports,
 `LOAD_LIBRARY_AS_DATAFILE` and `DONT_RESOLVE_DLL_REFERENCES` remain
-unsupported. Sharing one already-resident dependency
-across two independent roots is refused before mutation rather than
-double-mapped. `prepare_runtime_load` remains the crate-internal
+unsupported. `prepare_runtime_load` remains the crate-internal
 non-executing preparation seam the service builds on. It takes logical roots, collects
-their in-package transitive dependencies and refuses circular components before
-any memory mutation. It uses the existing layout planner with caller-supplied
+their in-package transitive dependencies, including circular components. It uses the existing layout planner with caller-supplied
 occupied ranges, then composes batch mapping, relocation, exception-directory
 registration, transactional IAT writing and TLS preparation. Service registry
 keys are resolved first; provisioned images cannot claim a service module name,
@@ -1394,9 +1406,10 @@ malformed-pointer cases, so they are Xenora's memory-safety boundary rather
 than Windows comparison evidence. A connected virtual controller succeeds with
 zero counts and empty strings where capacity exists because Xenora exposes no
 headset endpoint. A disconnected slot returns `ERROR_DEVICE_NOT_CONNECTED`.
-Omitted optional count pointers leave the corresponding buffers untouched. No
-WASAPI endpoint identifier is invented and no audio render/capture path is
-implemented.
+Omitted optional count pointers leave the corresponding buffers untouched.
+These XInput calls expose no controller-specific WASAPI endpoint identifiers or
+headset audio paths. The default guest render endpoint is documented in the
+[guest audio runtime](runtime/xaudio2.md).
 
 `XInputGetDSoundAudioDeviceGuids` is available only on the legacy
 `xinput1_3.dll` and `xinput9_1_0.dll` surfaces, matching public documentation;
@@ -2205,6 +2218,20 @@ accepts them was not checked. `memcpy` also resolves through
 `api-ms-win-crt-private-l1-1-0.dll`, the API set the mingw-w64 runtime imports
 it from. None of this has been compared with Windows.
 
+## Guest audio path
+
+`xaudio2_9.dll` exposes bounded XAudio2 engine and voice objects, deferred
+operation sets, source/submix routing, validated linear PCM and Microsoft
+RIFF ADPCM. The scheduled loader reads guest audio through its memory
+controller, renders 48 kHz stereo, and dispatches guest voice callbacks
+at playback boundaries. The limited WASAPI default render endpoint uses
+local COM activation and joins the same mix. The native `xenora-audio` crate
+uses an opt-in CoreAudio AudioUnit and a bounded atomic pull ring.
+The headless PCM capture and guest audio diagnostics remain available
+through `ServicesState`. See the [guest audio contract](runtime/xaudio2.md)
+for supported formats, guest ABI, reproducible tests and limits. Commercial
+Xbox execution is unsupported.
+
 ## Synthetic tiled textures
 
 The texture crate reads original fixtures in an array-layer-major layout. Each
@@ -2442,10 +2469,21 @@ plus `catch(...)` can cross images. A simple non-inherited class object can
 be caught by const reference or, when its metadata records trivial copying,
 by value: the catch parameter copy is destroyed by the compiler catch funclet
 and the original exception object is destroyed after the handler returns.
-Copy-constructor metadata, inherited or virtual-base shapes, nested, rethrow
-and consolidation cases remain explicit refusals. GNU C++ exception
-propagation is not implemented, so GNU C++ guests are still built with
-`-fno-exceptions`.
+A scalar object active in a catch can be rethrown with `throw;`. Xenora
+shares canonical heap storage among all active and selected handlers of that
+exception and releases it after the last handler exits. Distinct synchronous
+scalar exceptions can also be nested inside an active catch. The runtime
+selects the innermost active scalar object, binds nested catch parameters in
+the parent object frame used by compiler funclets, and restores the exact
+saved context of an enclosing frame while unwinding out of a catch. The
+parent and catch funclet must share nonzero handler and EH3 metadata. Ambiguous
+recursive invocations of the same funclet are refused rather than selecting
+the wrong object frame.
+Copy-constructor metadata, inherited or virtual-base shapes, nested
+non-scalar exceptions and consolidation cases remain explicit refusals.
+Scalar metadata must describe one scalar with no destructor. Statically
+linked mingw C++ fixtures exercise the guest's own GNU unwinder; loading
+GNU runtime DLLs remains outside this implementation.
 
 ## Guest graphics command path
 
@@ -2878,7 +2916,7 @@ the guest-run lifetime. Custom security descriptors and additional value types
 are unsupported. An original AMD64 PE verifies creation, reopening, queries,
 handle lifetime and fresh-session isolation locally on Apple Silicon.
 
-### Memory mappings and process creation
+### Memory mappings
 
 `CreateFileMappingA/W` support paging-file-backed shared memory only:
 `INVALID_HANDLE_VALUE` creates an object tracked in the central handle
@@ -2886,6 +2924,54 @@ table, a real file fails honestly with ERROR_NOT_SUPPORTED rather than
 serving content writes could not reach. `MapViewOfFile` allocates the
 zero-filled view fresh pages document; views from offsets or at chosen
 addresses are not modelled. `UnmapViewOfFile` releases the view.
+
+### Host archive streaming
+
+The independent `xenora-streaming` crate accepts the original `XSTRM01` synthetic
+chunk archive format, with stored bytes, zlib, raw DEFLATE and raw LZ4. CPU
+decoding validates exact framing and lengths before returning an owned output
+of at most 64 MiB. `AssetFile` retains an explicitly opened regular file and
+supports positioned reads of at most 128 MiB within its captured size. An
+`ArchiveQueueFactory` owns up to sixteen queues with up to 256 entries apiece
+and a shared 128 MiB pending encoded-byte budget. The caller stages requests,
+submits batches and processes one completion at a time, in priority order and
+FIFO order within a queue. Fence and event markers follow earlier requests,
+including failures. Errors retain the first failure and a count until retrieval.
+Host signal waits have a 60-second maximum.
+
+The optional `metal-staging` feature publishes an `UmaSharedBuffer` only upon
+successful CPU decode. The separate `metal-codecs` feature runs exact archive
+decoding on Metal compute with 16 MiB aggregate input/output limits and bounded
+chunk work. The `metal-io` feature loads Apple-compressed zlib and LZ4 files
+through native Metal I/O, with runtime capability checks, up to sixteen active
+requests and a ten-second completion deadline. Native I/O uses Apple's own
+compression container. That path has experienced intermittent low-priority LZ4
+timeouts. The original archive scheduler and its decoder paths have no guest
+file binding, DirectStorage COM interface or authentic Xbox archive ABI.
+
+Run the CPU suite with `cargo test --locked -p xenora-streaming`. On a native
+Metal device, the feature suite is
+`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-streaming --features gpu-tests -- --test-threads=1`.
+
+### Chunked streaming acceptance guest
+
+`tests/compat_fixtures/stream_archive.c` is an original freestanding witness
+for the bounded overlapped-I/O and paging-backed mapping services. It creates
+a synthetic archive in the guest file system, associates the overlapped file
+with a completion port, writes four compressed chunks and then the header at
+explicit offsets, rereads and validates the header to obtain chunk lengths,
+reads the chunks back and drains the completion packets FIFO. It decompresses
+1,600,500 compressed payload bytes into a shared 2 MiB paging-backed view
+on four guest threads and verifies independently derived 64-bit FNV-1a
+checksums ([RFC 9923](https://www.rfc-editor.org/rfc/rfc9923.html)).
+`crates/loader/tests/guest_stream_archive.rs` builds the witness from source
+and runs it under scheduler quanta 1 and 64. The current service slice
+completes these overlapped transfers immediately before queueing their
+packets; the witness exercises the asynchronous completion contract and
+cooperative multi-thread interleaving, not deferred device I/O, host-parallel
+execution or host file-system access.
+
+### Process creation
 
 `CreateProcessA/W` support one bounded re-execution shape. The child image
 must name the retained root executable; another image fails honestly rather

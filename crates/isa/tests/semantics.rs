@@ -56,7 +56,6 @@ fn dispatch_selects_exactly(family: EncodingFamily, select: impl Fn(u32) -> Opti
 }
 
 #[test]
-
 fn scalar_alu_dispatch_selects_exactly_the_registry_sop2_forms() {
     for op in ScalarAluOp::ALL {
         let row = op.semantics();

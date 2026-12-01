@@ -4852,6 +4852,42 @@ recognized = true
 decoded = true
 llvm = "three-way passed"
 
+[[instruction]]
+form = "v_mul_lo_u32"
+encoding = "VOP3A, Wave32; VGPR destination and two VGPR sources, modifiers clear and unused SRC2 zero; low 32 bits of the product; inactive lanes keep VDST"
+representation = "8 B"
+lowering = "per-thread integer multiply in Metal"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_mul_hi_u32"
+encoding = "VOP3A, Wave32; VGPR destination and two VGPR sources, modifiers clear and unused SRC2 zero; high 32 bits of the unsigned 64-bit product; inactive lanes keep VDST"
+representation = "8 B"
+lowering = "per-thread integer multiply-high in Metal"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "v_mul_hi_i32"
+encoding = "VOP3A, Wave32; VGPR destination and two VGPR sources, modifiers clear and unused SRC2 zero; high 32 bits of the signed 64-bit product; inactive lanes keep VDST"
+representation = "8 B"
+lowering = "per-thread integer multiply-high in Metal"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
 [guest_milestones]
 X1 = "accepted"
 X2 = "accepted"

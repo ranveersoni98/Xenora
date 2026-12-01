@@ -1208,6 +1208,10 @@ pub enum VectorInteger {
     Multiply24 { signed: bool },
     /// 10 / 12: D = bits 63:32 of the same 48-bit product.
     MultiplyHigh24 { signed: bool },
+    /// VOP3 361: D = low 32 bits of S0 * S1.
+    Multiply,
+    /// VOP3 362 / 364: D = bits 63:32 of S0 * S1 (signed when `signed`).
+    MultiplyHigh { signed: bool },
     /// 17 / 19: D = S0 < S1 ? S0 : S1.
     Minimum { signed: bool },
     /// 18 / 20: D = S0 >= S1 ? S0 : S1.
@@ -1235,6 +1239,10 @@ impl VectorInteger {
             10 => Self::MultiplyHigh24 { signed: true },
             11 => Self::Multiply24 { signed: false },
             12 => Self::MultiplyHigh24 { signed: false },
+            // VOP3 361..=364 mapped to `op - 256` (105..=108).
+            105 => Self::Multiply,
+            106 => Self::MultiplyHigh { signed: false },
+            108 => Self::MultiplyHigh { signed: true },
             17 => Self::Minimum { signed: true },
             18 => Self::Maximum { signed: true },
             19 => Self::Minimum { signed: false },
@@ -1294,6 +1302,11 @@ impl VectorInteger {
         match self {
             Self::Multiply24 { signed } => (field(a, signed) * field(b, signed)) as u32,
             Self::MultiplyHigh24 { signed } => ((field(a, signed) * field(b, signed)) >> 32) as u32,
+            Self::Multiply => a.wrapping_mul(b),
+            Self::MultiplyHigh { signed: false } => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+            Self::MultiplyHigh { signed: true } => {
+                ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32
+            }
             Self::Minimum { signed } => {
                 if widen(a, signed) < widen(b, signed) {
                     a

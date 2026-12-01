@@ -20,11 +20,11 @@ pub use rdna2::{
 };
 pub use semantics_gen::{
     ImageSampleOp, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorCarryVop3Op,
-    VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp,
-    VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op,
-    VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp, VectorSwapOp, VectorTernaryVop3Op,
-    VectorUnaryOp, VectorUnaryVop3Op,
+    ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op,
+    VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op,
+    VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
+    VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp,
+    VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
 };
 
 impl VectorAluOp {
@@ -305,6 +305,14 @@ pub enum Instruction {
     /// `vop3_vgpr2`): two VGPR sources and no input or output modifiers.
     VectorAluVop3 {
         op: VectorAluVop3Op,
+        dst: u8,
+        src0: u8,
+        src1: u8,
+    },
+    /// VOP3 standalone two-VGPR integer binary operation (operand rule
+    /// `vop3_int2_vgpr`): two VGPR sources, unused SRC2 zero and no modifiers.
+    VectorBinaryVop3 {
+        op: VectorBinaryVop3Op,
         dst: u8,
         src0: u8,
         src1: u8,
@@ -643,6 +651,7 @@ impl Instruction {
             Self::VectorUnaryVop3 { op, .. } => op.assembly_name(),
             Self::VectorIntegerTernaryVop3 { op, .. } => op.assembly_name(),
             Self::VectorAluVop3 { op, .. } => op.assembly_name(),
+            Self::VectorBinaryVop3 { op, .. } => op.assembly_name(),
             Self::VectorCndmaskVop3 { op, .. } => op.assembly_name(),
             Self::VectorCarryVop3 { op, .. } => op.assembly_name(),
             Self::VectorFloatAluVop3 { op, .. } => op.assembly_name(),
@@ -748,6 +757,9 @@ impl fmt::Display for Instruction {
                 write!(formatter, " v{dst}, v{src0}, v{src1}, v{src2}")
             }
             Self::VectorAluVop3 {
+                dst, src0, src1, ..
+            }
+            | Self::VectorBinaryVop3 {
                 dst, src0, src1, ..
             } => {
                 write!(formatter, " v{dst}, v{src0}, v{src1}")

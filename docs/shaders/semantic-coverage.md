@@ -32,11 +32,11 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | VINTRP | 3 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | VOP1 | 81 | 37 | 36 | 37 | 37 | 37 | 1 | 1 | 12 |
 | VOP2 | 47 | 37 | 37 | 37 | 37 | 37 | 7 | 7 | 12 |
-| VOP3 | 416 | 132 | 132 | 132 | 132 | 132 | 1 | 1 | 21 |
+| VOP3 | 416 | 135 | 135 | 135 | 135 | 135 | 1 | 1 | 21 |
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 0 | 0 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 0 | 0 | 10 |
-| **Total** | 1465 | 383 | 386 | 402 | 399 | 399 | 20 | 20 | 114 |
+| **Total** | 1465 | 386 | 389 | 405 | 402 | 402 | 20 | 20 | 114 |
 
 ## Unsupported operand variants
 
@@ -78,6 +78,7 @@ The table counts distinct variant names per family across registry operand rules
 | VOP3 | `vop3_f16_ternary` | `op_sel`, `output_modifiers`, `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOP3 | `vop3_f32_legacy` | `op_sel`, `output_modifiers`, `src2`, `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOP3 | `vop3_f32_ternary` | `op_sel`, `output_modifiers`, `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
+| VOP3 | `vop3_int2_vgpr` | `modifiers`, `src2`, `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_null`, `src_sgpr`, `src_special`, `src_ttmp`, `src_vcc` |
 | VOP3 | `vop3_int3_vgpr` | `modifiers`, `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_null`, `src_sgpr`, `src_special`, `src_ttmp`, `src_vcc` |
 | VOP3 | `vop3_pack_f16` | `op_sel`, `output_modifiers`, `src2`, `src_exec`, `src_float_inline`, `src_inline`, `src_m0`, `src_null`, `src_special`, `src_ttmp`, `src_vcc_hi` |
 | VOP3 | `vop3_unary_vgpr` | `modifiers`, `src1`, `src2`, `src_exec`, `src_float_inline`, `src_inline`, `src_literal`, `src_m0`, `src_null`, `src_sgpr`, `src_special`, `src_ttmp`, `src_vcc` |

@@ -7,9 +7,10 @@ use xenora_isa::semantics::{
 };
 use xenora_isa::{
     CompareRelation, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorCompareVop3PairOp, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op,
-    VectorTernaryVop3Op, VectorUnaryVop3Op,
+    ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCndmaskVop3Op,
+    VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op,
+    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op,
+    VectorPackF16Vop3Op, VectorTernaryVop3Op, VectorUnaryVop3Op,
 };
 
 #[test]
@@ -325,8 +326,18 @@ fn vop3_variant_dispatch_selects_exactly_the_registry_vop3_rows() {
         );
         assert_eq!(assembly, format!("{}_e64", base_op.mnemonic()));
     }
+    for op in VectorBinaryVop3Op::ALL {
+        let row = op.semantics();
+        assert_eq!(row.family, EncodingFamily::Vop3);
+        assert_eq!(row.name.to_ascii_lowercase(), op.assembly_name());
+        assert_eq!(row.operands, OperandRule::Vop3Int2Vgpr);
+        assert_eq!(row.scc, SccEffect::Unchanged);
+        assert_eq!(row.vcc, MaskEffect::Unchanged);
+        assert_eq!(row.exec, MaskEffect::Unchanged);
+    }
     dispatch_selects_exactly(EncodingFamily::Vop3, |word| {
         let alu = VectorAluVop3Op::from_word(word);
+        let binary = VectorBinaryVop3Op::from_word(word);
         let cndmask = VectorCndmaskVop3Op::from_word(word);
         let compare = VectorCompareVop3Op::from_word(word);
         let pair_compare = VectorCompareVop3PairOp::from_word(word);
@@ -334,16 +345,26 @@ fn vop3_variant_dispatch_selects_exactly_the_registry_vop3_rows() {
         let ternary = VectorTernaryVop3Op::from_word(word);
         let unary = VectorUnaryVop3Op::from_word(word);
         let integer_ternary = VectorIntegerTernaryVop3Op::from_word(word);
+        let f16 = VectorF16Vop3Op::from_word(word);
+        let f16_ternary = VectorF16TernaryVop3Op::from_word(word);
+        let ldexp_f16 = VectorLdexpF16Vop3Op::from_word(word);
+        let pack_f16 = VectorPackF16Vop3Op::from_word(word);
         let selected = usize::from(alu.is_some())
+            + usize::from(binary.is_some())
             + usize::from(cndmask.is_some())
             + usize::from(compare.is_some())
             + usize::from(pair_compare.is_some())
             + usize::from(float.is_some())
             + usize::from(ternary.is_some())
             + usize::from(unary.is_some())
-            + usize::from(integer_ternary.is_some());
+            + usize::from(integer_ternary.is_some())
+            + usize::from(f16.is_some())
+            + usize::from(f16_ternary.is_some())
+            + usize::from(ldexp_f16.is_some())
+            + usize::from(pack_f16.is_some());
         assert!(selected <= 1, "{word:#x}");
         alu.map(|op| op.semantics().name)
+            .or_else(|| binary.map(|op| op.semantics().name))
             .or_else(|| cndmask.map(|op| op.semantics().name))
             .or_else(|| compare.map(|op| op.semantics().name))
             .or_else(|| pair_compare.map(|op| op.semantics().name))
@@ -351,6 +372,10 @@ fn vop3_variant_dispatch_selects_exactly_the_registry_vop3_rows() {
             .or_else(|| ternary.map(|op| op.semantics().name))
             .or_else(|| unary.map(|op| op.semantics().name))
             .or_else(|| integer_ternary.map(|op| op.semantics().name))
+            .or_else(|| f16.map(|op| op.semantics().name))
+            .or_else(|| f16_ternary.map(|op| op.semantics().name))
+            .or_else(|| ldexp_f16.map(|op| op.semantics().name))
+            .or_else(|| pack_f16.map(|op| op.semantics().name))
     });
     // No first word of the other 64-bit families (VOP3B shares VOP3's
     // encoding bits) selects a variant.

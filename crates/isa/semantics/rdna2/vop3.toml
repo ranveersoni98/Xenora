@@ -1913,3 +1913,69 @@ spec = [
   { document = "guide", section = "12.12", page = 167 },
 ]
 verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# ---- Wave32 VOP3 32-bit integer multiply (#2100) ----
+# Two VGPR sources, VGPR destination, modifiers clear and unused SRC2 zero.
+[operand_rules.vop3_int2_vgpr]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vgpr" },
+  { field = "SRC1", class = "vgpr" },
+]
+max_literals = 0
+unsupported = [
+  "src_sgpr", "src_vcc", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_literal", "modifiers", "src2",
+]
+
+[[form]]
+name = "V_MUL_LO_U32"
+family = "VOP3"
+opcode = 361
+variant = "MulLoU32"
+operation = "mul"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int2_vgpr"
+spec = [{ document = "guide", section = "12.12", page = 175 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MUL_HI_U32"
+family = "VOP3"
+opcode = 362
+variant = "MulHiU32"
+operation = "mul_hi"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int2_vgpr"
+spec = [{ document = "guide", section = "12.12", page = 174 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MUL_HI_I32"
+family = "VOP3"
+opcode = 364
+variant = "MulHiI32"
+operation = "mul_hi"
+signedness = "signed"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int2_vgpr"
+spec = [{ document = "guide", section = "12.12", page = 174 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]

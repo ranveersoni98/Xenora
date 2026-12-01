@@ -139,9 +139,11 @@ same application video sources and tests. The host reported Metal API and GPU
 validation enabled. Five H.264 NV12 frames and one H.264 BGRA frame returned
 actual hardware-accelerated decoder property confirmation. The test executable
 was confirmed ARM64 by `file` and `lipo`, and its dynamic libraries were checked
-with `otool -L`. Independent acceptance and the full application build remain
-separate gates. The reference application test entry point is
-`scripts/build-app.sh --test`.
+with `otool -L`. The application gate `scripts/build-app.sh --test` also passed on
+the same host with Metal API and GPU validation enabled. It checked the native
+ARM64 bundle and both helper executables, ran 128 Swift tests in 21 suites, and
+completed the bundle lifecycle, audio/VFS and authored PE session smoke checks.
+Independent maintainer acceptance remains open.
 
 The verification scope is controlled local integration, not general codec
 compatibility, real-time behavior or console middleware compatibility.

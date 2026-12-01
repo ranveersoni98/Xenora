@@ -1767,7 +1767,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     );
     winsock::register(registry, &state);
     winhttp::register(registry, &state);
-    task_fixture::register(registry, &state);
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
     process::register(registry, &state);
@@ -1779,6 +1778,12 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    pub(crate) use super::modules::{
+        get_module_file_name_a, get_module_file_name_w, get_module_handle_a,
+        get_module_handle_ex_a, get_module_handle_ex_w, get_module_handle_w, get_proc_address,
+        k32_get_module_information, load_library_ex_a, load_library_ex_w, rtl_pc_to_file_header,
+    };
 
     /// GetProcessHeap answers the process heap handle.
     pub fn get_process_heap(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
@@ -4503,6 +4508,43 @@ pub(crate) mod handlers {
     /// RegCloseKey releases the handle and answers the error directly.
     pub fn reg_close_key(context: &mut ServiceContext<'_>, key: u64) -> Outcome<u64> {
         Ok(super::registry::reg_close_typed(context.state, key))
+    }
+
+    /// SubmitFixtureTask: queue the squaring fixture task.
+    pub fn submit_fixture_task(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        deadline_ms: u64,
+    ) -> Outcome<u64> {
+        super::task_fixture::submit_fixture_task(context.state, context.teb, input, deadline_ms)
+    }
+
+    /// CancelFixtureTask: cancel the fixture task.
+    pub fn cancel_fixture_task(context: &mut ServiceContext<'_>, id: u64) -> Outcome<u64> {
+        super::task_fixture::cancel_fixture_task(context.state, id)
+    }
+
+    /// DispatchFixtureWork: run the due fixture work items.
+    pub fn dispatch_fixture_work(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_work(context.state)
+    }
+
+    /// DispatchFixtureBackground: start the due fixture background items.
+    pub fn dispatch_fixture_background(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_background(context.state, context.teb)
+    }
+
+    /// DispatchFixtureCompletion: deliver one fixture completion record.
+    pub fn dispatch_fixture_completion(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_completion(
+            context.state,
+            context.memory,
+            context.teb,
+            output,
+        )
     }
 
     /// ReadFile transfers bytes from the file or pipe at its position.

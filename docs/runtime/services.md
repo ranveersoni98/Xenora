@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 992 |
+| Services with a declared ABI | 1009 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 977 |
-| Unique handler implementations | 902 |
-| Implemented | 212 |
-| Partial | 773 |
+| Generated adapters | 994 |
+| Unique handler implementations | 918 |
+| Implemented | 217 |
+| Partial | 785 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 992 |
-| API-set aliases (not services) | 833 |
+| Conformance-tested through guest dispatch | 1009 |
+| API-set aliases (not services) | 924 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -1011,3 +1011,20 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `libwinpthread-1.dll!pthread_mutex_lock` | `(mutex: ptr) -> u32` | partial | 36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest |
 | `libwinpthread-1.dll!pthread_mutex_unlock` | `(mutex: ptr) -> u32` | implemented | 1 (EPERM) when the calling thread does not own the mutex |
 | `libwinpthread-1.dll!pthread_mutex_destroy` | `(mutex: ptr) -> u32` | implemented | 16 (EBUSY) while the mutex is locked |
+| `xenora_fixture.dll!SubmitFixtureTask` | `(input: u64, deadline_ms: u64) -> u64` | implemented | zero with ERROR_NOT_ENOUGH_MEMORY when the queue is full |
+| `xenora_fixture.dll!CancelFixtureTask` | `(id: u64) -> u64` | implemented | never: cancelling an unknown task answers false |
+| `xenora_fixture.dll!DispatchFixtureWork` | `() -> u64` | implemented | never: dispatching answers how many ran, zero when none are due |
+| `xenora_fixture.dll!DispatchFixtureBackground` | `() -> u64` | implemented | zero with ERROR_NOT_ENOUGH_MEMORY when the workers cannot start |
+| `xenora_fixture.dll!DispatchFixtureCompletion` | `(output: ptr) -> u64` | implemented | zero with ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending |
+| `kernel32.dll!GetModuleHandleA` | `(name: ptr) -> handle` | partial | 0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault |
+| `kernel32.dll!GetModuleHandleW` | `(name: ptr) -> handle` | partial | 0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault |
+| `kernel32.dll!GetModuleFileNameA` | `(module: handle, buffer: ptr, capacity: u32) -> u32` | partial | 0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated; guest writes can fault |
+| `kernel32.dll!GetModuleFileNameW` | `(module: handle, buffer: ptr, capacity: u32) -> u32` | partial | 0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated; guest writes can fault |
+| `kernel32.dll!GetModuleHandleExA` | `(flags: u32, name: ptr, output: ptr) -> bool32` | partial | 0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault |
+| `kernel32.dll!GetModuleHandleExW` | `(flags: u32, name: ptr, output: ptr) -> bool32` | partial | 0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault |
+| `kernel32.dll!RtlPcToFileHeader` | `(pc: ptr, base: ptr) -> ptr` | partial | guest writes can fault when a nonnull output is supplied; an address outside every image answers zero |
+| `kernel32.dll!K32GetModuleInformation` | `(process: handle, module: handle, info: ptr, size: u32) -> bool32` | partial | 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output |
+| `psapi.dll!GetModuleInformation` | `(process: handle, module: handle, info: ptr, size: u32) -> bool32` | partial | 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output |
+| `kernel32.dll!GetProcAddress` | `(module: handle, name: ptr) -> ptr` | partial | 0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name; unreadable guest names can fault |
+| `kernel32.dll!LoadLibraryExA` | `(name: ptr, reserved_file: ptr, flags: u32) -> handle` | partial | 0 with ERROR_INVALID_PARAMETER for a nonzero file handle, ERROR_MOD_NOT_FOUND when the module is neither built in nor already loaded, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault |
+| `kernel32.dll!LoadLibraryExW` | `(name: ptr, reserved_file: ptr, flags: u32) -> handle` | partial | 0 with ERROR_INVALID_PARAMETER for a nonzero file handle, ERROR_MOD_NOT_FOUND when the module is neither built in nor already loaded, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault |

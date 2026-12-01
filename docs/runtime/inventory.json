@@ -11490,41 +11490,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "ntohs"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "CancelFixtureTask"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DispatchFixtureBackground"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DispatchFixtureCompletion"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "DispatchFixtureWork"
-      },
-      {
-        "kind": "name",
-        "library": "xenora_fixture.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "SubmitFixtureTask"
       }
     ],
     "source_mismatches": [],
@@ -13399,7 +13364,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleFileNameA"
@@ -13409,7 +13374,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleFileNameW"
@@ -13419,7 +13384,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleHandleA"
@@ -13429,7 +13394,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleHandleExA"
@@ -13439,7 +13404,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleHandleExW"
@@ -13449,7 +13414,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleHandleW"
@@ -13489,7 +13454,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcAddress"
@@ -14169,7 +14134,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "K32GetModuleInformation"
@@ -14209,7 +14174,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LoadLibraryExA"
@@ -14219,7 +14184,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "LoadLibraryExW"
@@ -14809,7 +14774,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "RtlPcToFileHeader"
@@ -19159,7 +19124,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "psapi.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleInformation"
@@ -23749,9 +23714,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "CancelFixtureTask"
     },
     {
@@ -23799,9 +23764,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DispatchFixtureBackground"
     },
     {
@@ -23809,9 +23774,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DispatchFixtureCompletion"
     },
     {
@@ -23819,9 +23784,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "DispatchFixtureWork"
     },
     {
@@ -23939,9 +23904,9 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_fixture.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
-      "status_explicit": false,
+      "status_explicit": true,
       "symbol": "SubmitFixtureTask"
     },
     {
@@ -25802,15 +25767,15 @@
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 292,
-    "implicit_status_services": 24,
+    "implicit_status_services": 19,
     "libraries": 32,
-    "manual_services": 434,
+    "manual_services": 417,
     "ordinal_aliases": 35,
     "partial": 1127,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 992,
-    "typed_services": 992,
+    "typed_registry_entries": 1009,
+    "typed_services": 1009,
     "wanted_imports": null,
     "wanted_missing": null
   },

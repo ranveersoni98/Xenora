@@ -4,7 +4,7 @@
 
 | AMD RDNA 2 ISA guide instruction | Reference operation |
 |---|---|
-| MUBUF `BUFFER_LOAD_DWORD`, `BUFFER_STORE_DWORD` | Track a pending read and write. Each accesses one 32-bit word under the synthetic mapping. Only one output store is allowed. |
+| MUBUF dword and narrowed sub-dword load/store forms | Track a pending read and write. Each accesses one lane 32-bit word under the synthetic mapping; byte and halfword accesses use its low subword, with zero/sign extension on loads and preservation of the poison-initialized unwritten bytes on stores. Only one output store is allowed. |
 | SOPP `S_WAITCNT`, SOPK `S_WAITCNT_VSCNT` | A zero vector-load or vector-store threshold completes the associated transfer. The model permits one pending operation per counter (CLAIM-RDNA2-TRANSFER-WAITS). |
 | SMEM `S_BUFFER_LOAD_DWORD`, `_X2`, `_X4`; SOPP `S_WAITCNT` LGKM_CNT 0 | Read dispatch input words at `(offset + SGPR) & ~3`, keeping the old SGPR for a word out of range; refuse reads and writes of the destination before the wait ([scalar buffer loads](scalar-memory.md)). |
 | VOP1 `V_MOV_B32` | Read a register, inline integer or literal. Copy all 32 bits. |

@@ -829,6 +829,76 @@ fn vop3_integer_forms_lower_to_per_lane_templates() {
 }
 
 #[test]
+fn vop3_float_arithmetic_forms_lower_to_bit_exact_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-float-arithmetic.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-float-arithmetic.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-float-arithmetic.metal")
+    );
+}
+
+#[test]
+fn vop3_unary_conversion_forms_lower_to_per_lane_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-unary-conversion.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-unary-conversion.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-unary-conversion.metal")
+    );
+}
+
+#[test]
+fn vop3_unary_integer_forms_lower_to_per_lane_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-unary-integer.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-unary-integer.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-unary-integer.metal")
+    );
+}
+
+#[test]
+fn vop3_unary_rounding_forms_lower_to_bit_exact_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-unary-rounding.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-unary-rounding.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-unary-rounding.metal")
+    );
+}
+
+#[test]
+fn vop3_integer_ternary_forms_lower_to_per_lane_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-int-ternary.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-int-ternary.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-int-ternary.metal")
+    );
+}
+
+#[test]
 fn vector_f_and_t_compares_lower_to_operand_free_wave_masks() {
     let code = include_bytes!("../../../fixtures/rdna2/vector-compare-ft.bin");
     let result = compile(Architecture::Gfx1030, code).unwrap();
@@ -867,6 +937,68 @@ fn vop3_compare_forms_lower_to_wave_masks() {
     assert_eq!(
         compiled.msl,
         include_str!("../../../fixtures/golden/vop3-compare.metal")
+    );
+}
+
+#[test]
+fn vop3_compare64_fixture_matches_ir_and_msl_goldens() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-compare64.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-compare64.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-compare64.metal")
+    );
+}
+
+#[test]
+fn mubuf_subdword_fixtures_match_ir_and_msl_goldens() {
+    for (code, ir, metal) in [
+        (
+            include_bytes!("../../../fixtures/rdna2/mubuf-subdword-load.bin").as_slice(),
+            include_str!("../../../fixtures/golden/mubuf-subdword-load.ir"),
+            include_str!("../../../fixtures/golden/mubuf-subdword-load.metal"),
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/mubuf-subdword-store.bin").as_slice(),
+            include_str!("../../../fixtures/golden/mubuf-subdword-store.ir"),
+            include_str!("../../../fixtures/golden/mubuf-subdword-store.metal"),
+        ),
+    ] {
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        assert_eq!(compiled.ir, ir);
+        assert_eq!(compiled.msl, metal);
+    }
+}
+
+#[test]
+fn vop3_compare_const_fixture_matches_ir_and_msl_goldens() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-compare-const.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop3-compare-const.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop3-compare-const.metal")
+    );
+}
+
+#[test]
+fn vop3_carry_fixture_matches_ir_and_msl_goldens() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop3-carry.bin");
+    let result = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        result.ir,
+        include_str!("../../../fixtures/golden/vop3-carry.ir")
+    );
+    assert_eq!(
+        result.msl,
+        include_str!("../../../fixtures/golden/vop3-carry.metal")
     );
 }
 

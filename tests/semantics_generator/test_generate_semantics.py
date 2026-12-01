@@ -826,7 +826,7 @@ class Validate(unittest.TestCase):
         snap = gen.load_snapshot()
         operands = snap["variants"][("V_ADD_CO_CI_U32", "ENC_VOP2")]["operands"]
         operands[:] = [op for op in operands if not (op[2] == "OPR_VCC" and op[4])]
-        self.rejects(reg, "V_ADD_CO_CI_U32: carry_in vcc requires one implicit XML VCC input", snap)
+        self.rejects(reg, "V_ADD_CO_CI_U32: carry_in vcc requires one implicit or explicit XML VCC input", snap)
         form(reg, "V_CNDMASK_B32")["vcc"] = "lane_mask"
         self.rejects(reg, "V_CNDMASK_B32: vcc lane_mask contradicts rule vop2_vcc", snap)
 
@@ -1093,7 +1093,7 @@ class Validate(unittest.TestCase):
         reg = registry()
         reg["form"][0]["vcc"] = "lane_mask"
         self.rejects(reg, "S_ADD_U32: vcc lane_mask contradicts rule sop2_sgpr (requires unchanged)")
-        self.rejects(reg, "S_ADD_U32: vcc lane_mask but the XML has no implicit VCC output")
+        self.rejects(reg, "S_ADD_U32: vcc lane_mask but the XML has no implicit or explicit VCC output")
 
     def test_rejects_an_exec_write(self):
         reg = vector_compares()
@@ -1190,7 +1190,7 @@ class Validate(unittest.TestCase):
                 operands[0][4:6] = direction
                 self.rejects(
                     vector_compares(),
-                    "V_CMP_T_I32: vcc lane_mask but the XML has no implicit VCC output",
+                    "V_CMP_T_I32: vcc lane_mask but the XML has no implicit or explicit VCC output",
                     snap,
                 )
 
@@ -1199,7 +1199,7 @@ class Validate(unittest.TestCase):
         operands = snap["variants"][("V_CMP_T_I32", "ENC_VOPC")]["operands"]
         operands.append(["", "FMT_NUM_M64", "OPR_VCC", 64, True, False, False, False])
         self.rejects(
-            vector_compares(), "V_CMP_T_I32: vcc lane_mask but the XML has no implicit VCC output", snap
+            vector_compares(), "V_CMP_T_I32: XML implicit operands ['OPR_VCC'] are not declared", snap
         )
 
     def test_renders_vector_compare_dispatch(self):

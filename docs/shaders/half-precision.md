@@ -209,6 +209,23 @@ Metal against independently computed expected values for all 36,866 binary16
 encodings with magnitude at most 8. Omitting any one of the 13 terms changes
 the expected output for at least one of 12 directed inputs.
 
+## VOP3 conversion encodings
+
+`V_CVT_F32_F16` (395), `V_CVT_F16_F32` (394) and the four binary16/integer
+conversions (464–467) also decode in the VOP3 `_e64` encodings with one VGPR
+source and default modifier fields. They reuse the exact VOP1 conversion
+kernels. Seven binary16 rounding, fract and frexp forms (473–479) use the same
+bounded unary rule. SGPR and literal sources remain unsupported in these VOP3
+encodings. The conversion and rounding suites exercise both encodings against
+independent expectations on CPU and native Metal. Local verification passed
+204 conversion cases in each CPU reference and 204 native Metal cases across
+108 programs, plus 285 rounding/fract/frexp cases in each reference and 285
+native Metal cases across 173 programs. Native readback on an Apple M1 Max
+with API and shader validation enabled is class A. The translated graphics
+fixtures also passed their binary16 rounding and narrow/widen readback checks
+on that host. The focused three-way LLVM comparison covers all 17 new unary
+forms. Independent acceptance remains pending.
+
 ## Graphics stages
 
 The translated vertex and pixel stages accept the three half-precision

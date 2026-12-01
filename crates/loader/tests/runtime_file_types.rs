@@ -4064,3 +4064,87 @@ fn wave45_bvh_batch_bridge() {
     g.call(D, &[h]);
     assert_eq!(g.call("Release", &[h]), 0);
 }
+
+#[test]
+fn wave46_bink_packet_bridge() {
+    use support::{Guest, SCRATCH};
+    const N: &str = "Bink2Scarlett.dll";
+    const F: &str = "xenora_bink_fixture.dll";
+    let mut g = Guest::new(
+        &[
+            (N, "BinkOpenWithOptions"),
+            (N, "BinkDoFrame"),
+            (N, "BinkDoFrameAsyncMulti"),
+            (N, "BinkDoFrameAsyncWait"),
+            (N, "BinkGetPlatformInfo"),
+            (N, "BinkNextFrame"),
+            (N, "BinkClose"),
+            (F, "StartWorker"),
+            (F, "RequestStopWorkers"),
+            (F, "JoinWorkers"),
+            (F, "PacketInfo"),
+            (F, "RegisterPacketBuffer"),
+            (F, "CopyVideoPacket"),
+        ],
+        &[],
+    );
+    let src = SCRATCH;
+    let opt = src + 128;
+    let info = src + 192;
+    let workers = src + 256;
+    let packet = src + 320;
+    let len = src + 384;
+    let mut b = vec![0; 72];
+    b[..4].copy_from_slice(b"KB2f");
+    for (p, v) in [
+        (4, 64u32),
+        (8, 3),
+        (12, 4),
+        (16, 3),
+        (20, 16),
+        (24, 16),
+        (28, 25),
+        (32, 1),
+        (44, 61),
+        (48, 64),
+        (52, 69),
+        (56, 72),
+    ] {
+        b[p..p + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[60..72].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    g.memory.write_bytes(src, &b).unwrap();
+    g.memory.write_u32(opt, 0x5842_3436).unwrap();
+    g.memory.write_u32(opt + 4, 1).unwrap();
+    g.memory.write_u64(opt + 8, 72).unwrap();
+    assert_eq!(g.call("BinkOpenWithOptions", &[src, opt, 0]), 0);
+    g.memory.write_u32(opt + 4, 2).unwrap();
+    assert_eq!(g.call("BinkOpenWithOptions", &[src, opt, 0x5842_3436]), 0);
+    g.memory.write_u32(opt + 4, 1).unwrap();
+    let h = g.call("BinkOpenWithOptions", &[src, opt, 0x5842_3436]);
+    assert_ne!(h, 0);
+    assert_eq!(g.call("BinkGetPlatformInfo", &[0, info]), 0);
+    assert_eq!(g.call("BinkGetPlatformInfo", &[0x5842_5049, info]), 1);
+    assert_eq!(g.u64_at(info + 32), 0); // decoder unavailable
+    assert_eq!(g.call("RegisterPacketBuffer", &[h, packet, 16]), 0);
+    g.fails("BinkDoFrame", &[0]);
+    assert_eq!(g.call("BinkDoFrame", &[h]), 0);
+    assert_eq!(g.call("CopyVideoPacket", &[h, len]), 0);
+    assert_eq!(g.u64_at(len), 4);
+    assert_eq!(g.u32_at(packet), 0x0403_0201);
+    g.call("BinkNextFrame", &[h]);
+    g.memory.write_u32(workers, 1).unwrap();
+    assert_eq!(g.call("BinkDoFrameAsyncMulti", &[h, workers, 1]), 0);
+    assert_eq!(g.call("StartWorker", &[1]), 0);
+    assert_eq!(g.call("BinkDoFrameAsyncMulti", &[h, workers, 1]), 1);
+    assert_eq!(g.call("BinkDoFrameAsyncWait", &[h, 0]), 0);
+    g.fails("BinkDoFrame", &[h]);
+    assert_eq!(g.call("BinkDoFrameAsyncWait", &[h, u32::MAX as u64]), 1);
+    assert_eq!(g.call("PacketInfo", &[h, info]), 0);
+    assert_eq!(g.call("CopyVideoPacket", &[h, len]), 0);
+    assert_eq!(g.u32_at(packet), 0x0807_0605);
+    assert_eq!(g.call("RequestStopWorkers", &[workers, 1]), 0);
+    assert_eq!(g.call("JoinWorkers", &[workers, 1]), 0);
+    g.call("BinkClose", &[h]);
+    assert_eq!(g.call("BinkDoFrameAsyncWait", &[h, 0]), 0);
+}

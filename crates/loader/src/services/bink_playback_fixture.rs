@@ -626,10 +626,130 @@ fn wave37_register(
     }
 }
 
+// Wave 46: explicit packet-only fixture contracts. Native HBINK memory,
+// frame buffer layouts, platform selectors and callbacks are not assumed.
+const W46_OPEN_TAG: u32 = 0x5842_3436; // XB46
+const W46_PLATFORM_TAG: u32 = 0x5842_5049; // XBPI
+const W46_OPS: &[&str] = &[
+    "BinkOpenWithOptions",
+    "BinkDoFrame",
+    "BinkDoFrameAsyncMulti",
+    "BinkDoFrameAsyncWait",
+    "BinkGetPlatformInfo",
+];
+fn wave46_options(m: &GuestMemory, p: u64) -> R<usize> {
+    // Private 16-byte descriptor: u32 tag, u32 version, u64 byte length.
+    let b = read(m, p, 16)?;
+    if u32::from_le_bytes(b[..4].try_into().unwrap()) != W46_OPEN_TAG
+        || u32::from_le_bytes(b[4..8].try_into().unwrap()) != 1
+    {
+        return Err(NOT_IMPL);
+    }
+    n(u64::from_le_bytes(b[8..16].try_into().unwrap()), MAX_FILE)
+}
+fn wave46_sync(p: &mut Playback) -> R<u64> {
+    p.idle()?;
+    if p.cursor.mode() != Mode::Ready {
+        return Err(BUSY);
+    }
+    p.inspect()?;
+    // Fixture status only. This marks a compressed packet, not decoded pixels.
+    Ok(0)
+}
+fn wave46_wait(s: &mut State, h: u64, timeout: i32) -> R<u64> {
+    let p = s.get(h)?;
+    if timeout < -1 {
+        return Err(INVALID);
+    }
+    if p.job.is_none() {
+        return Ok(u64::from(p.ready().is_ok()));
+    }
+    // A zero-time poll never advances the deterministic fixture job.
+    if timeout == 0 {
+        return Ok(0);
+    }
+    s.wait_job(h)?;
+    Ok(1)
+}
+fn wave46_dispatch(
+    name: &str,
+    s: &mut State,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+    now: u64,
+) -> R<u64> {
+    match name {
+        "BinkOpenWithOptions" => {
+            // Explicit fixture flag distinguishes this from native file-name calls.
+            if a.r8 as u32 != W46_OPEN_TAG {
+                return Err(NOT_IMPL);
+            }
+            let len = wave46_options(m, a.rdx)?;
+            let bytes = read(m, a.rcx, len)?;
+            s.open(&bytes, now)
+        }
+        "BinkGetPlatformInfo" => {
+            if a.rcx as u32 != W46_PLATFORM_TAG {
+                return Err(NOT_IMPL);
+            }
+            // Same private capability record as existing PlatformInfo; last
+            // field is zero to advertise no decoder or native audio output.
+            out(
+                m,
+                a.rdx,
+                &[1, MAX_FILE as u64, MAX_MOVIES as u64, MAX_WORKERS as u64, 0],
+            )?;
+            Ok(1)
+        }
+        "BinkDoFrame" => wave46_sync(s.get(a.rcx)?),
+        "BinkDoFrameAsyncMulti" => {
+            let workers = ids(m, a.rdx, a.r8 as u32 as u64)?;
+            s.submit(a.rcx, &workers)?;
+            Ok(1)
+        }
+        "BinkDoFrameAsyncWait" => wave46_wait(s, a.rcx, a.rdx as u32 as i32),
+        _ => Err(NOT_IMPL),
+    }
+}
+fn wave46_register(
+    registry: &mut ImportRegistry,
+    runtime: &Arc<ServicesState>,
+    shared: &Arc<Mutex<State>>,
+) {
+    for &name in W46_OPS {
+        let shared = Arc::clone(shared);
+        let runtime = Arc::clone(runtime);
+        registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, m| {
+            let mut s = shared
+                .lock()
+                .map_err(|_| crate::cpu::ExitReason::IllegalInstruction(0xfe))?;
+            match wave46_dispatch(name, &mut s, a, m, runtime.clock.performance_count()) {
+                Ok(v) => Ok(v),
+                // Pointer/boolean-returning APIs can report failure normally.
+                Err(_)
+                    if matches!(
+                        name,
+                        "BinkOpenWithOptions"
+                            | "BinkGetPlatformInfo"
+                            | "BinkDoFrameAsyncMulti"
+                            | "BinkDoFrameAsyncWait"
+                    ) =>
+                {
+                    Ok(0)
+                }
+                // DoFrame's native failure/skip semantics are unverified; stop
+                // instead of allowing a rejected request to appear successful.
+                Err(_) => Err(crate::cpu::ExitReason::IllegalInstruction(0xfe)),
+            }
+        });
+    }
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, runtime: &Arc<ServicesState>) {
     let shared = Arc::new(Mutex::new(State::default()));
     wave37_register(registry, runtime, &shared);
     wave38_register(registry, runtime, &shared);
+    wave46_register(registry, runtime, &shared);
     for &name in OPS {
         let s = Arc::clone(&shared);
         let clock = Arc::clone(runtime);
@@ -679,6 +799,37 @@ mod tests {
             b[pos + 8..pos + 12].copy_from_slice(&[8, 9, i as u8, 42]);
         }
         b
+    }
+
+    #[test]
+    fn wave46_sync_packet_lifecycle() {
+        let mut s = State::default();
+        let h = s.open(&fixture(), 0).unwrap();
+        let p = s.get(h).unwrap();
+        assert_eq!(wave46_sync(p), Ok(0));
+        assert_eq!(p.ready(), Ok(()));
+        assert_eq!(p.advance(0), Ok(true));
+        assert_eq!(p.ready(), Err(EMPTY));
+        p.cursor.pause(1).unwrap();
+        assert_eq!(wave46_sync(p), Err(BUSY));
+        assert_eq!(p.ready(), Err(EMPTY));
+    }
+    #[test]
+    fn wave46_async_poll_and_completion() {
+        let mut s = State::default();
+        let h = s.open(&fixture(), 0).unwrap();
+        s.start(1).unwrap();
+        s.submit(h, &[1]).unwrap();
+        assert_eq!(wave46_sync(s.get(h).unwrap()), Err(BUSY));
+        assert_eq!(wave46_wait(&mut s, h, -2), Err(INVALID));
+        assert_eq!(wave46_wait(&mut s, h, 0), Ok(0));
+        assert!(s.get(h).unwrap().job.is_some());
+        assert_eq!(wave46_wait(&mut s, h, -1), Ok(1));
+        assert!(s.get(h).unwrap().job.is_none());
+        assert_eq!(wave46_wait(&mut s, h, 0), Ok(1));
+        assert_eq!(s.get(h).unwrap().advance(0), Ok(true));
+        assert_eq!(wave46_wait(&mut s, h, 0), Ok(0));
+        assert_eq!(wave46_wait(&mut s, 0, -1), Err(INVALID));
     }
 
     #[test]

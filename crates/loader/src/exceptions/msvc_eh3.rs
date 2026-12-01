@@ -6,7 +6,8 @@
 //! tables for `__CxxFrameHandler3`. This implementation is original: it
 //! follows the public Microsoft catch-selection rules and LLVM's public
 //! emitter layout, while reusing Xenora's own two-phase x64 dispatcher.
-//! Rethrow, copy constructors, inherited or virtual-base object shapes,
+//! Scalar rethrows in one active catch are supported. Class rethrows,
+//! copy constructors and inherited or virtual-base object shapes,
 //! dynamic exception specifications and nested C++ exceptions remain explicit
 //! boundaries rather than silent no-ops.
 
@@ -51,6 +52,10 @@ pub(crate) struct Eh3Catch {
     catch_rsp: u64,
     exception_object: u64,
     exception_destructor: u64,
+    throw_info: u64,
+    image_base: u64,
+    object_size: u32,
+    class_object: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -64,8 +69,15 @@ struct CleanupWalk {
 #[derive(Clone, Debug)]
 enum Eh3Kind {
     Cleanup(CleanupWalk),
-    Catch { frame: u64, target_rsp: u64 },
-    Destroy { target_rsp: u64, continuation: u64 },
+    Catch {
+        frame: u64,
+        target_rsp: u64,
+        funclet: u64,
+    },
+    Destroy {
+        target_rsp: u64,
+        continuation: u64,
+    },
 }
 
 /// One EH3 funclet call waiting to return.
@@ -85,6 +97,39 @@ impl Eh3Frame {
         caller.rip = read_u64(memory, rsp)?;
         caller.set(Register::Rsp, at(rsp, 8)?);
         Ok(caller)
+    }
+
+    /// The establisher frame whose catch this funclet is executing, when it is one.
+    pub(crate) fn catch_frame(&self) -> Option<u64> {
+        match self.kind {
+            Eh3Kind::Catch { frame, .. } => Some(frame),
+            _ => None,
+        }
+    }
+
+    /// Reconstruct the logical parent frame while unwinding out of a catch
+    /// funclet. The funclet call itself is synthetic, but the parent frame's
+    /// stack memory remains intact below the executing funclet. `parent_ip`
+    /// is a body address outside every try/catch state, so this frame only
+    /// restores the parent stack linkage; EH cleanup belongs to the funclet
+    /// that shares the parent's FuncInfo.
+    pub(crate) fn catch_unwind_frame(&self, parent_ip: u64) -> Option<CpuState> {
+        let Eh3Kind::Catch { frame, .. } = self.kind else {
+            return None;
+        };
+        let mut parent = self.entry.clone();
+        parent.rip = parent_ip;
+        parent.set(Register::Rsp, frame);
+        Some(parent)
+    }
+
+    /// The funclet address of a catch frame, used to find the parent function's
+    /// shared EH metadata while unwinding out of it.
+    pub(crate) fn catch_funclet(&self) -> Option<u64> {
+        match self.kind {
+            Eh3Kind::Catch { funclet, .. } => Some(funclet),
+            _ => None,
+        }
     }
 }
 
@@ -156,21 +201,32 @@ fn cxx_throw_exception(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    if args.rcx == 0 || args.rdx == 0 {
-        // A rethrow is encoded as two null parameters. It needs the runtime's
-        // active-exception chain, which is outside this bounded slice.
-        return Err(ExitReason::InvalidUnwind);
-    }
-    let Some(base) = throw_base_for(memory, args.rdx) else {
-        return Err(ExitReason::InvalidUnwind);
+    let (object, throw_info, base) = if args.rcx == 0 && args.rdx == 0 {
+        rethrow_parameters(cpu, memory)?
+    } else {
+        if args.rcx == 0 || args.rdx == 0 {
+            return Err(ExitReason::InvalidUnwind);
+        }
+        if memory
+            .eh3_frames
+            .range((cpu.gs_base, 0)..=(cpu.gs_base, u64::MAX))
+            .any(|(_, frame)| frame.catch_frame().is_some())
+        {
+            // A new exception inside a catch needs a distinct active exception
+            // chain and destructor ownership, outside the scalar rethrow subset.
+            return Err(ExitReason::InvalidUnwind);
+        }
+        let Some(base) = throw_base_for(memory, args.rdx) else {
+            return Err(ExitReason::InvalidUnwind);
+        };
+        // Validate the metadata before raising a fresh exception.
+        metadata::throw_info(memory, args.rdx, base)?;
+        (args.rcx, args.rdx, base)
     };
-    // Validate the complete supported metadata before raising. Unsupported or
-    // nontrivially copied object shapes must not become partial catches later.
-    metadata::throw_info(memory, args.rdx, base)?;
     // The record carries the exception object by reference. EH3 catch
     // funclets are entered below the throwing frame so that object storage is
     // not reused before its lifetime ends.
-    let parameters = [metadata::CXX_MAGIC, args.rcx, args.rdx, base];
+    let parameters = [metadata::CXX_MAGIC, object, throw_info, base];
     raise_record(
         metadata::CXX_EXCEPTION,
         EXCEPTION_NONCONTINUABLE,
@@ -178,6 +234,72 @@ fn cxx_throw_exception(
         cpu,
         memory,
     )
+}
+
+/// Resolve `_CxxThrowException(0, 0)` against the catch funclet currently
+/// executing on this thread. A scalar that is not already heap-canonical is
+/// copied now, before the unwinder can discard the frame that contained the
+/// original object. The owning catch keeps the heap allocation; search_phase
+/// transfers that ownership to the catch selected for the rethrow.
+fn rethrow_parameters(
+    cpu: &CpuState,
+    memory: &mut GuestMemory,
+) -> Result<(u64, u64, u64), ExitReason> {
+    let teb = cpu.gs_base;
+    let mut active = Vec::new();
+    for frame in memory
+        .eh3_frames
+        .range((teb, 0)..=(teb, u64::MAX))
+        .map(|(_, frame)| frame)
+    {
+        if let Some(catch_frame) = frame.catch_frame() {
+            active.push(catch_frame);
+        }
+    }
+    if active.len() != 1 {
+        // No active catch is an invalid rethrow. More than one means a nested
+        // C++ exception walk, which remains an explicit boundary.
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let key = (teb, active[0]);
+    let Some(catch) = memory.eh3_catches.get(&key).cloned() else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    if catch.class_object
+        || catch.object_size == 0
+        || catch.object_size > 16
+        || catch.exception_destructor != 0
+    {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    // A canonical scalar allocation has no destructor. Revalidate the
+    // metadata before copying or transferring storage in case guest memory changed.
+    let throw = metadata::throw_info(memory, catch.throw_info, catch.image_base)?;
+    let [catchable] = throw.types.as_slice() else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    if throw.destructor != 0 || catchable.class_object || catchable.size != catch.object_size {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let object = if let Some(owned) = catch.owned_object {
+        owned
+    } else {
+        let size = catch.object_size as usize;
+        let mut bytes = [0; 16];
+        memory
+            .read_bytes(catch.exception_object, &mut bytes[..size])
+            .map_err(fault)?;
+        let owned = memory
+            .map_heap_allocation(PROCESS_HEAP, size)
+            .map_err(|_| ExitReason::InvalidUnwind)?;
+        memory.write_bytes(owned, &bytes[..size]).map_err(fault)?;
+        let Some(stored) = memory.eh3_catches.get_mut(&key) else {
+            return Err(ExitReason::InvalidUnwind);
+        };
+        stored.owned_object = Some(owned);
+        owned
+    };
+    Ok((object, catch.throw_info, catch.image_base))
 }
 
 fn record_parameters(
@@ -248,6 +370,34 @@ fn search_phase(
             metadata::throw_info(memory, parameters[2], parameters[3])?,
         ));
     }
+    let rethrow_source = if is_cxx {
+        memory
+            .eh3_catches
+            .iter()
+            .find_map(|(&(teb, frame), catch)| {
+                (teb == cpu.gs_base
+                    && !catch.class_object
+                    && catch.owned_object == Some(parameters[1])
+                    && catch.throw_info == parameters[2]
+                    && catch.image_base == parameters[3])
+                    .then_some(((teb, frame), parameters[1]))
+            })
+    } else {
+        None
+    };
+
+    if is_cxx
+        && memory
+            .eh3_frames
+            .range((cpu.gs_base, 0)..=(cpu.gs_base, u64::MAX))
+            .any(|(_, frame)| frame.catch_frame().is_some())
+        && (rethrow_source.is_none()
+            || thrown
+                .as_ref()
+                .is_some_and(|(_, throw)| throw.destructor != 0))
+    {
+        return Err(ExitReason::InvalidUnwind);
+    }
 
     for try_index in 0..info.try_count {
         let try_block = metadata::try_block(memory, &info, try_index)?;
@@ -261,10 +411,14 @@ fn search_phase(
         }
         for handler_index in 0..try_block.catch_count {
             let handler = metadata::handler(memory, try_block, handler_index, image_base)?;
+            let key = (cpu.gs_base, establisher);
             let mut owned_object = None;
             if handler.type_descriptor == 0 {
                 if !(is_cxx || info.flags & metadata::EH_SYNCHRONOUS == 0) {
                     continue;
+                }
+                if memory.eh3_catches.contains_key(&key) {
+                    return Err(ExitReason::InvalidUnwind);
                 }
             } else {
                 let Some((object, throw)) = &thrown else {
@@ -286,11 +440,24 @@ fn search_phase(
                 let Some(catchable) = matched else {
                     continue;
                 };
-                owned_object = prepare_catch(memory, establisher, handler, catchable, *object)?;
+                if memory.eh3_catches.contains_key(&key) {
+                    return Err(ExitReason::InvalidUnwind);
+                }
+                owned_object = prepare_catch(
+                    memory,
+                    establisher,
+                    handler,
+                    catchable,
+                    *object,
+                    rethrow_source.is_some(),
+                )?;
             }
-            let key = (cpu.gs_base, establisher);
-            if memory.eh3_catches.contains_key(&key) {
-                return Err(ExitReason::InvalidUnwind);
+            if let Some((source_key, owned)) = rethrow_source {
+                let Some(source) = memory.eh3_catches.get_mut(&source_key) else {
+                    return Err(ExitReason::InvalidUnwind);
+                };
+                source.owned_object = None;
+                owned_object = Some(owned);
             }
             memory.eh3_catches.insert(
                 key,
@@ -306,6 +473,20 @@ fn search_phase(
                         .as_ref()
                         .map(|(_, throw)| throw.destructor)
                         .unwrap_or(0),
+                    throw_info: parameters.get(2).copied().unwrap_or(0),
+                    image_base: parameters.get(3).copied().unwrap_or(0),
+                    object_size: thrown
+                        .as_ref()
+                        .and_then(|(_, throw)| {
+                            (throw.types.len() == 1).then_some(throw.types[0].size)
+                        })
+                        .unwrap_or(0),
+                    class_object: thrown
+                        .as_ref()
+                        .and_then(|(_, throw)| {
+                            (throw.types.len() == 1).then_some(throw.types[0].class_object)
+                        })
+                        .unwrap_or(true),
                 },
             );
             let origin = caller_of(&entry, memory)?;
@@ -336,6 +517,7 @@ fn prepare_catch(
     handler: metadata::Handler,
     catchable: metadata::CatchableType,
     object: u64,
+    canonical_object: bool,
 ) -> Result<Option<u64>, ExitReason> {
     if handler.object_offset == 0 {
         return Ok(None);
@@ -364,6 +546,10 @@ fn prepare_catch(
             .map_err(fault)?;
         return Ok(None);
     }
+    if canonical_object {
+        memory.write_u64(destination, object).map_err(fault)?;
+        return Ok(None);
+    }
     let owned = memory
         .map_heap_allocation(PROCESS_HEAP, size)
         .map_err(|_| ExitReason::InvalidUnwind)?;
@@ -389,6 +575,27 @@ fn unwind_phase(
         .eh3_catches
         .get(&(cpu.gs_base, establisher))
         .map_or(-1, |catch| catch.target_state);
+    // A catch funclet is a synthetic call frame in Xenora, but the objects it
+    // destroys belong to the parent establisher frame. While one catch funclet
+    // is active, run its shared FuncInfo state machine against that parent;
+    // ordinary frames and the original throwing unwind keep their own
+    // establisher unchanged.
+    let catch_parents = memory
+        .eh3_frames
+        .range((cpu.gs_base, 0)..=(cpu.gs_base, u64::MAX))
+        .filter_map(|(_, frame)| frame.catch_frame().zip(frame.catch_funclet()))
+        .collect::<Vec<_>>();
+    let cleanup_establisher = match catch_parents.as_slice() {
+        [(parent, funclet)] if *parent != establisher => {
+            let active = super::lookup(memory, *funclet)?.ok_or(ExitReason::InvalidUnwind)?;
+            if super::lookup(memory, control_pc)? == Some(active) {
+                *parent
+            } else {
+                establisher
+            }
+        }
+        _ => establisher,
+    };
     let walk = CleanupWalk {
         info,
         image_base,
@@ -398,7 +605,7 @@ fn unwind_phase(
     step_cleanup(
         Eh3Frame {
             entry,
-            establisher,
+            establisher: cleanup_establisher,
             kind: Eh3Kind::Cleanup(walk),
         },
         cpu,
@@ -538,13 +745,35 @@ pub(crate) fn eh3_catch(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result<
         Eh3Frame {
             entry,
             establisher: frame,
-            kind: Eh3Kind::Catch { frame, target_rsp },
+            kind: Eh3Kind::Catch {
+                frame,
+                target_rsp,
+                funclet: catch.funclet,
+            },
         },
         catch.funclet,
         frame,
         cpu,
         memory,
     )
+}
+
+/// Retire a catch that is abandoned during unwinding. An ownership transfer
+/// clears the source's owned pointer before this is called.
+pub(super) fn retire_catch(
+    memory: &mut GuestMemory,
+    teb: u64,
+    frame: u64,
+) -> Result<(), ExitReason> {
+    let Some(catch) = memory.eh3_catches.remove(&(teb, frame)) else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    if let Some(owned) = catch.owned_object
+        && !memory.release_heap_allocation(PROCESS_HEAP, owned)
+    {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    Ok(())
 }
 
 /// A cleanup or catch funclet returned to [`EH3_RETURN`].
@@ -567,6 +796,7 @@ pub(crate) fn eh3_resume(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result
         Eh3Kind::Catch {
             frame: catch_frame,
             target_rsp,
+            ..
         } => {
             let key = (cpu.gs_base, catch_frame);
             let Some(catch) = memory.eh3_catches.remove(&key) else {
@@ -643,6 +873,28 @@ mod tests {
         std::fs::read(directory.join(name)).expect("read class witness")
     }
 
+    fn rethrow_witness(name: &str) -> Vec<u8> {
+        static OUTPUT: OnceLock<PathBuf> = OnceLock::new();
+        let directory = OUTPUT.get_or_init(|| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let output =
+                std::env::temp_dir().join(format!("xenora-eh3-rethrow-{}", std::process::id()));
+            let build = Command::new("sh")
+                .arg(root.join("fixtures/pe/msvc-eh3-rethrow/build.sh"))
+                .arg(&output)
+                .output()
+                .expect("build the Microsoft EH3 rethrow witness");
+            assert!(
+                build.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&build.stdout),
+                String::from_utf8_lossy(&build.stderr)
+            );
+            output
+        });
+        std::fs::read(directory.join(name)).expect("read rethrow witness")
+    }
+
     fn registry() -> ImportRegistry {
         let mut registry = ImportRegistry::new();
         super::register(&mut registry);
@@ -655,6 +907,21 @@ mod tests {
     fn run(name: &str) -> Result<crate::startup::StartupResult, Box<dyn std::error::Error>> {
         run_synthetic_startup(
             &witness(name),
+            StartupLayout {
+                image_base: 0x1_4000_0000,
+                stack_top: 0x2_0001_0000,
+                tls_base: 0x3_0000_0000,
+            },
+            registry(),
+            500_000,
+        )
+    }
+
+    fn run_rethrow(
+        name: &str,
+    ) -> Result<crate::startup::StartupResult, Box<dyn std::error::Error>> {
+        run_synthetic_startup(
+            &rethrow_witness(name),
             StartupLayout {
                 image_base: 0x1_4000_0000,
                 stack_top: 0x2_0001_0000,
@@ -682,6 +949,75 @@ mod tests {
     #[test]
     fn class_copy_constructor_metadata_is_an_explicit_boundary() {
         let result = run("class-copy.exe").expect("class-copy witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::InvalidUnwind);
+    }
+
+    #[test]
+    fn scalar_rethrow_preserves_object_identity_and_cleanup_order() {
+        let result = run_rethrow("msvc-eh3-rethrow.exe").expect("rethrow witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+        assert!(result.dbt_metrics.native_bytes_emitted > 0);
+    }
+
+    #[test]
+    fn scalar_rethrow_from_helper_unwinds_each_distinct_frame() {
+        let result = run_rethrow("msvc-eh3-rethrow-helper.exe").expect("helper rethrow startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+    }
+
+    #[test]
+    fn fresh_throw_from_class_catch_is_an_explicit_boundary() {
+        let control =
+            run_rethrow("msvc-eh3-fresh-nested-control.exe").expect("class catch startup");
+        assert_eq!(control.execution.exit_reason, ExitReason::ProcessExit(11));
+        let result = run_rethrow("msvc-eh3-fresh-nested.exe").expect("nested throw startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::InvalidUnwind);
+    }
+
+    #[test]
+    fn scalar_rethrow_refuses_destructor_metadata() {
+        let cpu = CpuState::default();
+        let mut memory = GuestMemory::new();
+        let frame = 0x2000;
+        memory.eh3_frames.insert(
+            (cpu.gs_base, 0x1000),
+            Eh3Frame {
+                entry: cpu.clone(),
+                establisher: frame,
+                kind: Eh3Kind::Catch {
+                    frame,
+                    target_rsp: frame,
+                    funclet: 0x3000,
+                },
+            },
+        );
+        memory.eh3_catches.insert(
+            (cpu.gs_base, frame),
+            Eh3Catch {
+                frame,
+                funclet: 0x3000,
+                target_state: 0,
+                unwind_help: 0,
+                owned_object: None,
+                catch_rsp: 0x1000,
+                exception_object: 0x4000,
+                exception_destructor: 0x5000,
+                throw_info: 0x6000,
+                image_base: 0x6000,
+                object_size: 4,
+                class_object: false,
+            },
+        );
+        assert_eq!(
+            rethrow_parameters(&cpu, &mut memory),
+            Err(ExitReason::InvalidUnwind)
+        );
+        assert_eq!(memory.eh3_catches[&(cpu.gs_base, frame)].owned_object, None);
+    }
+
+    #[test]
+    fn null_rethrow_without_an_active_catch_is_an_explicit_boundary() {
+        let result = run_rethrow("msvc-eh3-noactive.exe").expect("no-active witness startup");
         assert_eq!(result.execution.exit_reason, ExitReason::InvalidUnwind);
     }
 }

@@ -2455,10 +2455,17 @@ plus `catch(...)` can cross images. A simple non-inherited class object can
 be caught by const reference or, when its metadata records trivial copying,
 by value: the catch parameter copy is destroyed by the compiler catch funclet
 and the original exception object is destroyed after the handler returns.
-Copy-constructor metadata, inherited or virtual-base shapes, nested, rethrow
-and consolidation cases remain explicit refusals. GNU C++ exception
-propagation is not implemented, so GNU C++ guests are still built with
-`-fno-exceptions`.
+A scalar object active in a catch can be rethrown with `throw;`. Xenora keeps
+one canonical heap object, transfers its ownership to the outer catch and
+releases it after the final handler returns. Original compiler-linked witnesses
+exercise direct rethrows and rethrows from a helper with its own cleanup.
+The bounded parent reconstruction requires contiguous unchained function entries
+sharing `FuncInfo` and a post-prolog address outside the active EH states.
+A scalar rethrow requires consistent single-scalar metadata with no destructor.
+Class rethrows, fresh throws from an active catch, copy-constructor metadata,
+inherited or virtual-base shapes and consolidation remain explicit refusals.
+Statically linked mingw C++ fixtures exercise the guest's own GNU unwinder;
+loading the GNU runtime DLLs remains outside this implementation.
 
 ## Guest graphics command path
 

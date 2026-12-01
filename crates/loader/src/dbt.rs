@@ -1618,7 +1618,7 @@ pub fn is_native(insn: &Insn) -> bool {
         Op::Adc | Op::Sbb => wide && insn.memory().is_none(),
         Op::Inc | Op::Dec | Op::Neg | Op::Not => wide,
         Op::Cmov => wide,
-        Op::Bsf | Op::Bsr => scanned,
+        Op::Bsf | Op::Bsr | Op::Tzcnt | Op::Lzcnt => scanned,
         // Only the `0F A3` form has the bit index in a register. The `0F BA`
         // group form takes an immediate index and may write memory, so it
         // stays on the shared semantics.
@@ -2488,6 +2488,41 @@ impl Emitter<'_> {
         self.store_reg(insn.reg, insn.size, X11);
     }
 
+    /// Lower TZCNT or LZCNT. The source is zero-extended to its operand
+    /// width first, so ARM64's 64-bit counts need only the width adjustment
+    /// or zero-source clamp documented for the x86 forms.
+    fn bit_count(&mut self, insn: &Insn, completed: usize, live: u8) {
+        self.load_rm(X9, insn, completed);
+        self.zero_extend(X9, insn.size);
+        let bits = u64::from(8 * insn.size);
+        if insn.op == Op::Tzcnt {
+            self.asm.rbit_64(X10, X9);
+            self.asm.clz_64(X10, X10);
+            self.asm.load_imm_64(X11, bits);
+            self.asm.cmp_reg_64(X10, X11);
+            self.asm.csel_64(X11, X10, X11, Condition::Cc);
+        } else {
+            self.asm.clz_64(X10, X9);
+            if insn.size != 8 {
+                self.asm.load_imm_64(X11, 64 - bits);
+                self.asm.sub_reg_64(X11, X10, X11);
+            } else {
+                self.asm.mov_reg_64(X11, X10);
+            }
+        }
+        if live & CF_BIT != 0 {
+            self.asm.cmp_reg_64(X9, XZR);
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, CF);
+        }
+        if live & ZF_BIT != 0 {
+            self.asm.cmp_reg_64(X11, XZR);
+            self.asm.cset_32(X12, Condition::Eq);
+            self.asm.strb_uoff(X12, X19, ZF);
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
     /// Lower RORX. AArch64 uses the same operand-width count mask as x86.
     fn rorx(&mut self, insn: &Insn, completed: usize) {
         self.load_rm(X9, insn, completed);
@@ -2639,6 +2674,7 @@ impl Emitter<'_> {
             Op::Rorx => self.rorx(insn, completed),
             Op::Mulx => self.mulx(insn, completed),
             Op::Pdep | Op::Pext => self.parallel_bit_transfer(insn, completed),
+            Op::Tzcnt | Op::Lzcnt => self.bit_count(insn, completed, live),
             Op::Bsf | Op::Bsr => {
                 // BSF and BSR write the index of the lowest or the highest set
                 // bit of the source into the destination and set the zero flag
@@ -4398,6 +4434,82 @@ mod tests {
             },
         );
         assert_eq!(state.get(Register::R10), 1);
+    }
+
+    #[test]
+    fn tzcnt_lzcnt_widths_zero_sources_and_flags_are_native() {
+        // tzcnt ebx, r9d: only the low 32 bits participate; their bit 4 gives
+        // count 4, so CF and ZF both clear.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xBC, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xFFFF_FFFF_0000_0010);
+        });
+        assert_eq!(state.get(Register::Rbx), 4);
+        assert!(!state.flags.cf && !state.flags.zf);
+
+        // A zero low 32-bit source clamps the count to the operand width and
+        // sets CF. Bits above the operand must not make the source nonzero.
+        let state = assert_native_bmi(&[0xF3, 0x41, 0x0F, 0xBC, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 32);
+        });
+        assert_eq!(state.get(Register::Rbx), 32);
+        assert!(state.flags.cf && !state.flags.zf);
+
+        // lzcnt bx, r9w counts in exactly 16 bits and preserves the upper 48
+        // destination bits, as a 16-bit register write requires.
+        let state = assert_native_bmi(&[0x66, 0xF3, 0x41, 0x0F, 0xBD, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1_0000_0008);
+            cpu.set(Register::Rbx, 0x1122_3344_5566_AAAA);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x1122_3344_5566_000C);
+        assert!(!state.flags.cf && !state.flags.zf);
+
+        // lzcnt rbx, r9 with the top bit set has count zero, so ZF is set and
+        // CF remains clear.
+        let state = assert_native_bmi(&[0xF3, 0x49, 0x0F, 0xBD, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 1u64 << 63);
+        });
+        assert_eq!(state.get(Register::Rbx), 0);
+        assert!(!state.flags.cf && state.flags.zf);
+
+        // A zero 64-bit source counts the whole width and sets CF.
+        let state = assert_native_bmi(&[0xF3, 0x49, 0x0F, 0xBC, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0);
+        });
+        assert_eq!(state.get(Register::Rbx), 64);
+        assert!(state.flags.cf && !state.flags.zf);
+    }
+
+    #[test]
+    fn tzcnt_memory_source_is_checked_before_any_commit() {
+        // tzcnt r10, qword [rsi + rdi*4 + 16].
+        let state = assert_native_bmi(
+            &[0xF3, 0x4C, 0x0F, 0xBC, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0x8000).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 15);
+        assert!(!state.flags.cf && !state.flags.zf);
+
+        // The same form at an unmapped address faults before the destination
+        // or flags change.
+        let code = [0xF3, 0x4C, 0x0F, 0xBC, 0x54, 0xBE, 0x10, 0xF4];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rsi, 0x8FF0);
+        cpu.set(Register::Rdi, 0);
+        cpu.set(Register::R10, 0x1122);
+        cpu.flags.cf = false;
+        cpu.flags.zf = false;
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(cpu.get(Register::R10), 0x1122);
+        assert!(!cpu.flags.cf && !cpu.flags.zf);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
     }
 
     #[test]

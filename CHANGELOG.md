@@ -16,6 +16,8 @@ exact revision and known limitations.
 
 - Generate the module-query, procedure-address and `LoadLibraryExA/W` services from the typed runtime catalog. The adapters retain each import registry’s module catalog and dynamic service trampolines, preserving module-reference behavior, existing API-set aliases and independent registry instances. The callback-based `LoadLibraryA/W` and `FreeLibrary` retain guest attach and detach handling. The QA inventory identifies module-service entries separately from callback tasks.
 
+- Shared Metal placement textures can read back a selected RGBA8 mip as tightly packed rows. The existing level-zero call is preserved; readback refuses a foreign arena before staging allocation (#2422). Eight targeted heap-resource tests passed locally on Apple M1 Max with Metal API and shader validation, including mip ownership and staging accounting. Independent acceptance remains pending.
+
 - Microsoft x64 EH3 supports scalar rethrows through direct and helper calls with one active catch, preserving reference identity, mutations and deterministic cleanup ordering on the original compiler-linked witnesses. Canonical heap ownership transfers between catches and retires when the catch ends (#2064).
 
 - Added seven original compiled PE32+ witnesses for ordinary and 64-bit file I/O, sector-aligned unbuffered reads, recursive directory traversal, high-resolution counter and condition-variable timing, waitable timers, and the multimedia clock (#2357). The ordinary-file, recursive-directory and condition-variable controls exited zero through the native Xenora CLI on upstream `869338b8e` and again on the local integration with `e8ba545b2`. The >4 GiB write and unbuffered open reached guest diagnostics 23 and 45. The waitable timer and multimedia clock refused the unresolved imports `CreateWaitableTimerW` and `timeGetTime` before entry.
@@ -107,6 +109,10 @@ exact revision and known limitations.
 - An original freestanding streaming-archive guest now exercises multi-megabyte chunked I/O end to end: explicit-offset overlapped writes and reads, FIFO completion packets, a paging-backed shared memory view, four cooperative guest threads decompressing disjoint chunks, and independently derived RFC 9923 64-bit FNV-1a checksum validation at scheduler quanta 1 and 64. The reader validates the archive header before using its chunk lengths and checks for extra completion packets after each transfer batch. Both quanta passed locally on Apple Silicon, along with the file, completion-port, mapping and thread regressions. The current overlapped service completes transfers immediately before queueing packets, so this is API/completion integration evidence rather than deferred device-I/O or host-parallel proof (#2331).
 
 ### Fixed
+
+- Temporary heap readback buffers no longer claim a synthetic guest address. A caller may use that address without breaking texture readback; temporary placements still consume the heap’s byte and resource limits (#2423).
+
+- Heap-backed RGBA8 textures now reserve guest addresses for every declared mip level, not just level zero. An overlapping buffer or an address range that wraps in a smaller mip is refused without changing heap accounting; Metal placement padding does not claim guest addresses (#2417).
 
 - Restore the wide MSVC ostream insertion registrations left outside the typed catalog, remove redundant registrations and stale imports from migrated services, and restore missing test annotations and exact LLVM oracle coverage, recognize both LLVM assembly comment styles in fixture metadata, include the checked-in RGB565 fixture in reproducibility checks, teach the QA inventory to read callback-task declarations, update the x86 mask/table tests to cover the admitted encodings, and repair formatting and generated semantic coverage reports affected by parallel catalog merges (#2346).
 

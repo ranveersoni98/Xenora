@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 455 |
+| Services with a declared ABI | 459 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 440 |
-| Unique handler implementations | 394 |
+| Generated adapters | 444 |
+| Unique handler implementations | 398 |
 | Implemented | 141 |
-| Partial | 314 |
+| Partial | 318 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 455 |
-| API-set aliases (not services) | 406 |
+| Conformance-tested through guest dispatch | 459 |
+| API-set aliases (not services) | 410 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -474,3 +474,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!CreateEventExW` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
 | `kernel32.dll!SetEvent` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented |
 | `kernel32.dll!ResetEvent` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

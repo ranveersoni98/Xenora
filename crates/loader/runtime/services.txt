@@ -5934,3 +5934,28 @@ service kernel32.dll GetFileType(handle: ptr) -> u64
     ref fileapi.h GetFileType
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::the_file_type_distinguishes_disks_consoles_and_other_objects
+
+
+service advapi32.dll SaferCreateLevel(scope: u64, level: u64, flags: u64, output: ptr, reserved: u64) -> u64
+    handler safer_create_level
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a scope outside user and machine, a level outside the five documented trust steps, unknown flags, a nonzero reserved parameter or a null output, and with ERROR_NOT_SUPPORTED beyond the process table, exactly as documented
+    ref winsafer.h SaferCreateLevel
+    test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
+
+
+service advapi32.dll SaferComputeTokenFromLevel(level: ptr, token: ptr, output: ptr, flags: u64, reserved: u64) -> u64
+    handler safer_compute_token_from_level
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a null output and ERROR_INVALID_HANDLE for a foreign level handle or an input token other than the machine's one, exactly as documented
+    ref winsafer.h SaferComputeTokenFromLevel
+    test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
+
+
+service advapi32.dll SaferCloseLevel(level: ptr) -> u64
+    handler safer_close_level
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle this process never opened or already closed, exactly as documented
+    ref winsafer.h SaferCloseLevel
+    test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
+

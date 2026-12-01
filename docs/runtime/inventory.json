@@ -11296,6 +11296,13 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
+        "symbol": "GetProcessTimes"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
         "symbol": "GetTickCount"
       },
       {
@@ -11304,6 +11311,13 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "GetTickCount64"
+      },
+      {
+        "kind": "name",
+        "library": "kernel32.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "IsWow64Process"
       },
       {
         "kind": "name",
@@ -11921,7 +11935,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SaferCloseLevel"
@@ -11931,7 +11945,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SaferComputeTokenFromLevel"
@@ -11941,7 +11955,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SaferCreateLevel"
@@ -13111,7 +13125,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineA"
@@ -13121,7 +13135,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineW"
@@ -13281,7 +13295,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCurrentThreadStackLimits"
@@ -13751,7 +13765,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcessIdOfThread"
@@ -13771,9 +13785,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "GetProcessTimes"
     },
     {
@@ -13781,7 +13795,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoA"
@@ -13791,7 +13805,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoW"
@@ -13891,7 +13905,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetThreadGroupAffinity"
@@ -14361,9 +14375,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": false,
       "symbol": "IsWow64Process"
     },
     {
@@ -14631,7 +14645,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenProcess"
@@ -14881,7 +14895,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReadProcessMemory"
@@ -15321,7 +15335,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetThreadGroupAffinity"
@@ -19941,7 +19955,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_narrow_winmain_command_line"
@@ -19971,7 +19985,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_wide_winmain_command_line"
@@ -25653,16 +25667,16 @@
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 320,
-    "implicit_status_services": 76,
+    "implemented": 322,
+    "implicit_status_services": 78,
     "libraries": 33,
-    "manual_services": 929,
+    "manual_services": 936,
     "ordinal_aliases": 35,
-    "partial": 1072,
+    "partial": 1070,
     "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 463,
-    "typed_services": 463,
+    "typed_registry_entries": 456,
+    "typed_services": 456,
     "wanted_imports": null,
     "wanted_missing": null
   },

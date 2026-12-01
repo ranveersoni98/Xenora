@@ -459,6 +459,9 @@ pub struct ServicesState {
     /// Lazy guest cells for the four codecvt locale identifiers.
     codecvt_ids: Mutex<[Option<u64>; 4]>,
     /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
     /// Per-process locale and sparse iostream state.
     pub(crate) msvc_locale_shared: msvc_locale::Shared,
@@ -630,6 +633,7 @@ impl ServicesState {
                 };
                 Arc::new(Mutex::new(objects))
             },
+            safer_levels: Mutex::new(advapi::SaferLevels::default()),
             provisioned_modules: Mutex::new(None),
             last_errors: Mutex::default(),
             error_mode: Mutex::new(0),
@@ -1668,6 +1672,53 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    pub fn safer_create_level(
+        context: &mut ServiceContext<'_>,
+        scope: u64,
+        level: u64,
+        flags: u64,
+        output: u64,
+        reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::safer_create_level_typed(
+            context.state,
+            context.memory,
+            teb,
+            scope,
+            level,
+            flags,
+            output,
+            reserved,
+        )
+    }
+
+    /// SaferComputeTokenFromLevel answers the machine's one token.
+    pub fn safer_compute_token_from_level(
+        context: &mut ServiceContext<'_>,
+        level: u64,
+        token: u64,
+        output: u64,
+        _flags: u64,
+        _reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::safer_compute_token_from_level_typed(
+            context.state,
+            context.memory,
+            teb,
+            level,
+            token,
+            output,
+        )
+    }
+
+    /// SaferCloseLevel ends the handle's life.
+    pub fn safer_close_level(context: &mut ServiceContext<'_>, level: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::safer_close_level_typed(context.state, teb, level)
+    }
 
     /// AreFileApisANSI answers the selected file API mode.
     pub fn are_file_apis_ansi(context: &mut ServiceContext<'_>) -> Outcome<u64> {

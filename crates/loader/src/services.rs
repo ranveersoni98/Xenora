@@ -99,6 +99,7 @@ pub(crate) mod threads;
 mod user32;
 mod winhttp;
 mod winsock;
+mod xapu_queue;
 mod xasync;
 pub mod xaudio2;
 mod xaudio2_engine;
@@ -1402,6 +1403,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     bink_workers::register(registry);
     audio_hal_fixture::register(registry);
     apu_memory::register(registry);
+    xapu_queue::register(registry);
     bvh_fixture_bridge::register(registry);
     ffx_loader_public::register(registry);
     d3d_root_blob::register(registry);

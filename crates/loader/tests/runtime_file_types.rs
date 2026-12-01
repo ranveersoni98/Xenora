@@ -3699,3 +3699,59 @@ fn wave40_bvh_fixture_bridge() {
     g.call(D, &[h]);
     assert_eq!(g.call("Release", &[h]), 0);
 }
+
+#[test]
+fn wave41_xapu_tagged_queue() {
+    const D: &str = "xapu.dll";
+    const I: &[(&str, &str)] = &[
+        (D, "XApuConnect"),
+        (D, "XApuEnqueueCommand"),
+        (D, "XApuGetResultCount"),
+        (D, "XApuDequeueResult"),
+        (D, "XApuDisconnect"),
+    ];
+    let mut g = Guest::new(I, &[]);
+    let input = SCRATCH;
+    let output = SCRATCH + 64;
+    let handle = SCRATCH + 96;
+    let cmd = SCRATCH + 128;
+    let result = SCRATCH + 256;
+    let count = SCRATCH + 384;
+    let cfg: Vec<u8> = [0x31504158u32, 2, 1, 4096, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    g.memory.write_bytes(input, &cfg).unwrap();
+    assert_eq!(g.call("XApuConnect", &[input, output, handle]), 0);
+    let h = g.u64_at(handle);
+    let memory = g.u64_at(output);
+    assert_ne!(h, 0);
+    assert_ne!(memory, 0);
+    assert_eq!(g.u64_at(output + 8), 0);
+    assert_eq!(g.u64_at(memory), 0);
+    let mut bytes = [0; 24];
+    bytes[..4].copy_from_slice(&1u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&42u32.to_le_bytes());
+    g.memory.write_bytes(cmd, &bytes).unwrap();
+    assert_eq!(g.call("XApuEnqueueCommand", &[h, cmd, count]), 0);
+    assert_eq!(g.u16_at(count), 1);
+    assert_eq!(g.call("XApuGetResultCount", &[h, count]), 1);
+    assert_eq!(g.u16_at(count), 0);
+    assert_eq!(g.call("XApuDisconnect", &[h, 0]), 0x800700aa);
+    assert_eq!(g.call("XApuDequeueResult", &[h, result]), 0);
+    assert_eq!(g.u16_at(result), 1);
+    assert_eq!(g.u16_at(result + 8), 42);
+    assert_eq!(g.call("XApuGetResultCount", &[h, count]), 0);
+    assert_eq!(g.u16_at(count), 1);
+    assert_eq!(g.call("XApuDequeueResult", &[h, result]), 0x8ac81001);
+    bytes[..4].copy_from_slice(&3u32.to_le_bytes());
+    g.memory.write_bytes(cmd, &bytes).unwrap();
+    assert_eq!(g.call("XApuEnqueueCommand", &[h, cmd, 0]), 0x80004001);
+    bytes[..4].copy_from_slice(&2u32.to_le_bytes());
+    g.memory.write_bytes(cmd, &bytes).unwrap();
+    assert_eq!(g.call("XApuEnqueueCommand", &[h, cmd, 0]), 0);
+    assert_eq!(g.call("XApuDequeueResult", &[h, result]), 0);
+    assert_eq!(g.u16_at(result), 2);
+    assert_eq!(g.call("XApuDisconnect", &[h, 0]), 0);
+    assert_eq!(g.call("XApuDisconnect", &[h, 0]), 0x80070057);
+}

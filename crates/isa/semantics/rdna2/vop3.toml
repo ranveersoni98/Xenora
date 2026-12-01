@@ -492,3 +492,275 @@ wave = "any"
 operands = "vop3_f32_ternary"
 spec = [{ document = "guide", section = "12.12", page = 170 }]
 verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+
+# ---- VOP3 binary16 arithmetic encodings (#2231) ----
+# The VOP3 encodings of the VOP2 binary16 add/subtract/reversed-subtract and
+# multiply forms (guide 12.7 page 135 and 12.12 page 167). Only the default
+# modifier fields are in scope: ABS/NEG clear, no OP_SEL, no CLAMP, no OMOD and
+# SRC2 inline zero. Sources use the narrowed float domain.
+
+[operand_rules.vop3_f16]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vector_source" },
+  { field = "SRC1", class = "vector_source" },
+]
+max_literals = 1
+variant_only = true
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "output_modifiers", "op_sel", "src2",
+]
+
+[[encoding_variant]]
+of = "V_ADD_F16"
+family = "VOP3"
+opcode = 306
+operands = "vop3_f16"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 135 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_SUB_F16"
+family = "VOP3"
+opcode = 307
+operands = "vop3_f16"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 135 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_SUBREV_F16"
+family = "VOP3"
+opcode = 308
+operands = "vop3_f16"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 135 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_FMAC_F16"
+family = "VOP3"
+opcode = 310
+operands = "vop3_f16"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 135 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_MAX_F16"
+family = "VOP3"
+opcode = 313
+operands = "vop3_f16"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 135 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_MIN_F16"
+family = "VOP3"
+opcode = 314
+operands = "vop3_f16"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 135 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_MUL_F16"
+family = "VOP3"
+opcode = 309
+operands = "vop3_f16"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 135 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+
+# Three-source binary16 fused multiply-add (#2234). SRC2 is a real input and
+# all modifier fields must be default; sources use the narrowed float domain.
+[operand_rules.vop3_f16_ternary]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vector_source" },
+  { field = "SRC1", class = "vector_source" },
+  { field = "SRC2", class = "vector_source" },
+]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "output_modifiers", "op_sel",
+]
+
+[[form]]
+name = "V_FMA_F16"
+family = "VOP3"
+opcode = 843
+variant = "FmaF16"
+operation = "fma_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_f16_ternary"
+spec = [
+  { document = "guide", section = "12.12", page = 170 },
+  { document = "guide", section = "12.7", page = 135 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+
+# Binary16 pack (#2237): two narrowed F16 sources into one B32 destination.
+# The pack is bitwise and uses the default modifier fields only.
+[operand_rules.vop3_pack_f16]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vector_source" },
+  { field = "SRC1", class = "vector_source" },
+]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "output_modifiers", "op_sel", "src2",
+]
+
+[[form]]
+name = "V_PACK_B32_F16"
+family = "VOP3"
+opcode = 785
+variant = "PackB32F16"
+operation = "pack_b32_f16"
+signedness = "float"
+carry_in = "none"
+width = 32
+source_bits = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_pack_f16"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "12.12", page = 167 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+
+# Binary16 multiply by a power of two (#2238). SRC1's low half is a signed
+# integer exponent; only default modifier fields are accepted.
+[operand_rules.vop3_f16_ldexp]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vector_source" },
+  { field = "SRC1", class = "vector_source" },
+]
+max_literals = 1
+unsupported = [
+  "src_vcc_hi", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "output_modifiers", "op_sel", "src2",
+]
+
+[[form]]
+name = "V_LDEXP_F16"
+family = "VOP3"
+opcode = 315
+variant = "LdexpF16"
+operation = "ldexp_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_f16_ldexp"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "12.12", page = 167 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+
+# Three-source binary16 minimum and maximum (#2240).
+[[form]]
+name = "V_MIN3_F16"
+family = "VOP3"
+opcode = 849
+variant = "Min3F16"
+operation = "min3_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_f16_ternary"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "12.12", page = 167 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MAX3_F16"
+family = "VOP3"
+opcode = 852
+variant = "Max3F16"
+operation = "max3_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_f16_ternary"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "12.12", page = 167 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+
+# Three-source binary16 median (#2242).
+[[form]]
+name = "V_MED3_F16"
+family = "VOP3"
+opcode = 855
+variant = "Med3F16"
+operation = "med3_f16"
+signedness = "float"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_f16_ternary"
+spec = [
+  { document = "guide", section = "12.7", page = 135 },
+  { document = "guide", section = "12.12", page = 167 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]

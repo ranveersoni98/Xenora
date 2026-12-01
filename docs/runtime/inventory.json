@@ -15385,7 +15385,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SignalObjectAndWait"
@@ -15665,7 +15665,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForMultipleObjects"
@@ -15675,7 +15675,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForMultipleObjectsEx"
@@ -15685,7 +15685,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForSingleObject"
@@ -15695,7 +15695,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForSingleObjectEx"

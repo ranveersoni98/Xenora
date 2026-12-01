@@ -3360,72 +3360,51 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
-# Critical sections documented in synchronization.h: recursive ownership for
-# the owning thread, the guest wait machinery carrying contended entry.
+# Blocking waits documented in synchronization.h: the caller parks in the
+# wait machinery and a blocked import restarts through the resume path,
+# exactly as the handwritten services parked it. The alertable forms are
+# the documented unsupported shape.
 
-service kernel32.dll InitializeCriticalSection(section: ptr) -> void
-    handler initialize_critical_section
+service kernel32.dll WaitForSingleObject(handle: u64, timeout: u32) -> u32
+    handler wait_for_single_object
     status partial
     alias api-ms-win-core-synch-l1-1-0.dll
-    fails never for a fresh cell; reinitializing live state is the documented unsupported case
-    ref synchronization.h InitializeCriticalSection
-    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+    fails WAIT_FAILED for a handle the object table does not carry, exactly as the wait machinery validates it
+    ref synchronization.h WaitForSingleObject
+    test runtime_threads::a_blocked_thread_resumes_when_it_is_signaled
 
-service kernel32.dll InitializeCriticalSectionAndSpinCount(section: ptr, spin: u32) -> u32
-    handler initialize_critical_section_and_spin_count
+service kernel32.dll WaitForSingleObjectEx(handle: u64, timeout: u32, alertable: u32) -> u32
+    handler wait_for_single_object_ex
     status partial
     alias api-ms-win-core-synch-l1-1-0.dll
-    fails 0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete
-    ref synchronization.h InitializeCriticalSectionAndSpinCount
-    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+    fails WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, which the cooperative surface does not carry
+    ref synchronization.h WaitForSingleObjectEx
+    test runtime_threads::a_blocked_thread_resumes_when_it_is_signaled
 
-service kernel32.dll InitializeCriticalSectionEx(section: ptr, spin: u32, flags: u32) -> u32
-    handler initialize_critical_section_ex
+service kernel32.dll SignalObjectAndWait(signal: u64, wait: u64, timeout: u32, alertable: u32) -> u32
+    handler signal_and_wait
+    status partial
+    fails WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED for a handle the object table does not carry
+    ref synchronization.h SignalObjectAndWait
+    test runtime_signal_wait::a_zero_timeout_still_signals_the_first_object
+
+service kernel32.dll WaitForMultipleObjects(count: u32, address: ptr, all: u32, timeout: u32) -> u32
+    handler wait_for_multiple_objects
     status partial
     alias api-ms-win-core-synch-l1-1-0.dll
-    fails 0 with ERROR_INVALID_PARAMETER for unknown flags, and 0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete
-    ref synchronization.h InitializeCriticalSectionEx
-    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+    alias api-ms-win-core-synch-l1-2-1.dll
+    fails WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array, and WAIT_FAILED for a handle the object table does not carry
+    ref synchronization.h WaitForMultipleObjects
+    test runtime_x15::test_guest_waits_for_multiple_events_through_iat
 
-service kernel32.dll EnterCriticalSection(section: ptr) -> void
-    handler enter_critical_section
+service kernel32.dll WaitForMultipleObjectsEx(count: u32, address: ptr, all: u32, timeout: u32, alertable: u32) -> u32
+    handler wait_for_multiple_objects_ex
     status partial
     alias api-ms-win-core-synch-l1-1-0.dll
-    fails never: contention blocks inside the guest wait machinery rather than failing
-    ref synchronization.h EnterCriticalSection
-    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
-
-service kernel32.dll TryEnterCriticalSection(section: ptr) -> u32
-    handler try_enter_critical_section
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never: contention is the documented zero answer, not an error
-    ref synchronization.h TryEnterCriticalSection
-    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
-
-service kernel32.dll LeaveCriticalSection(section: ptr) -> void
-    handler leave_critical_section
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never for a section the caller owns; leaving unowned state is the documented unsupported case
-    ref synchronization.h LeaveCriticalSection
-    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
-
-service kernel32.dll DeleteCriticalSection(section: ptr) -> void
-    handler delete_critical_section
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never for an initialized section; deleting one never initialized is the documented unsupported case
-    ref synchronization.h DeleteCriticalSection
-    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
-
-service kernel32.dll SetCriticalSectionSpinCount(section: ptr, spin: u32) -> u32
-    handler set_critical_section_spin_count
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never for an initialized section
-    ref synchronization.h SetCriticalSectionSpinCount
-    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+    alias api-ms-win-core-synch-l1-2-1.dll
+    fails WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array
+    ref synchronization.h WaitForMultipleObjectsEx
+    test runtime_x15::test_guest_waits_for_multiple_events_through_iat
 
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
@@ -3919,83 +3898,6 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     ref xinput.h XInputGetDSoundAudioDeviceGuids
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
-service kernel32.dll InitializeSRWLock(lock: ptr) -> void
-    handler initialize_srw_lock
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never for a free or absent lock; reinitializing live state is the documented unsupported case
-    ref synchronization.h InitializeSRWLock
-    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
-
-service kernel32.dll AcquireSRWLockExclusive(lock: ptr) -> void
-    handler acquire_srw_lock_exclusive
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never: contention blocks inside the guest wait machinery rather than failing
-    ref synchronization.h AcquireSRWLockExclusive
-    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
-
-service kernel32.dll AcquireSRWLockShared(lock: ptr) -> void
-    handler acquire_srw_lock_shared
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never: contention blocks inside the guest wait machinery rather than failing
-    ref synchronization.h AcquireSRWLockShared
-    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
-
-service kernel32.dll TryAcquireSRWLockExclusive(lock: ptr) -> u32
-    handler try_acquire_srw_lock_exclusive
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never: contention is the documented zero answer, not an error
-    ref synchronization.h TryAcquireSRWLockExclusive
-    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
-
-service kernel32.dll TryAcquireSRWLockShared(lock: ptr) -> u32
-    handler try_acquire_srw_lock_shared
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never: contention is the documented zero answer, not an error
-    ref synchronization.h TryAcquireSRWLockShared
-    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
-
-service kernel32.dll ReleaseSRWLockExclusive(lock: ptr) -> void
-    handler release_srw_lock_exclusive
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never for a lock the caller holds; releasing unheld state is the documented unsupported case
-    ref synchronization.h ReleaseSRWLockExclusive
-    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
-
-service kernel32.dll ReleaseSRWLockShared(lock: ptr) -> void
-    handler release_srw_lock_shared
-    status partial
-    alias api-ms-win-core-synch-l1-1-0.dll
-    fails never for a lock the caller holds; releasing unheld state is the documented unsupported case
-    ref synchronization.h ReleaseSRWLockShared
-    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
-
-
-# Locale and geo probes documented in winnls.h: only the en-US locale and the
-# US region are modeled, as the module documentation bounds the contract.
-
-service msvcp140_2.dll __std_smf_hypot3(x: f64, y: f64, z: f64) -> f64
-    handler std_smf_hypot3
-    status implemented
-    fails never: the scaled computation answers every finite or non-finite input, exactly as the contract requires
-    ref smf.cpp __std_smf_hypot3
-    test guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow
-
-service msvcp140_2.dll __std_smf_hypot3f(x: f32, y: f32, z: f32) -> f32
-    handler std_smf_hypot3f
-    status implemented
-    fails never: the scaled computation answers every finite or non-finite input, exactly as the contract requires
-    ref smf.cpp __std_smf_hypot3f
-    test guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow
-# The MSVCP codecvt locale::id data exports, following the public STL contract:
-# one distinct zero-initialized pointer-sized guest object per specialization,
-# allocated lazily on first binding.
-
 service kernel32.dll GetStartupInfoA(output: ptr) -> void
     handler get_startup_info_a
     status partial
@@ -4079,6 +3981,151 @@ service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
     fails never; the argument tail of the wide command line
     ref Microsoft CRT startup source, _get_wide_winmain_command_line
     test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service kernel32.dll InitializeCriticalSection(section: ptr) -> void
+    handler initialize_critical_section
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for a fresh cell; reinitializing live state is the documented unsupported case
+    ref synchronization.h InitializeCriticalSection
+    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+
+service kernel32.dll InitializeCriticalSectionAndSpinCount(section: ptr, spin: u32) -> u32
+    handler initialize_critical_section_and_spin_count
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails 0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete
+    ref synchronization.h InitializeCriticalSectionAndSpinCount
+    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+
+service kernel32.dll InitializeCriticalSectionEx(section: ptr, spin: u32, flags: u32) -> u32
+    handler initialize_critical_section_ex
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails 0 with ERROR_INVALID_PARAMETER for unknown flags, and 0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete
+    ref synchronization.h InitializeCriticalSectionEx
+    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+
+service kernel32.dll EnterCriticalSection(section: ptr) -> void
+    handler enter_critical_section
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention blocks inside the guest wait machinery rather than failing
+    ref synchronization.h EnterCriticalSection
+    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+
+service kernel32.dll TryEnterCriticalSection(section: ptr) -> u32
+    handler try_enter_critical_section
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention is the documented zero answer, not an error
+    ref synchronization.h TryEnterCriticalSection
+    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+
+service kernel32.dll LeaveCriticalSection(section: ptr) -> void
+    handler leave_critical_section
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for a section the caller owns; leaving unowned state is the documented unsupported case
+    ref synchronization.h LeaveCriticalSection
+    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+
+service kernel32.dll DeleteCriticalSection(section: ptr) -> void
+    handler delete_critical_section
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for an initialized section; deleting one never initialized is the documented unsupported case
+    ref synchronization.h DeleteCriticalSection
+    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+
+service kernel32.dll SetCriticalSectionSpinCount(section: ptr, spin: u32) -> u32
+    handler set_critical_section_spin_count
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for an initialized section
+    ref synchronization.h SetCriticalSectionSpinCount
+    test runtime_synch::critical_sections_track_owner_and_recursion_in_the_guest_structure
+
+
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
+
+service kernel32.dll InitializeSRWLock(lock: ptr) -> void
+    handler initialize_srw_lock
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for a free or absent lock; reinitializing live state is the documented unsupported case
+    ref synchronization.h InitializeSRWLock
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll AcquireSRWLockExclusive(lock: ptr) -> void
+    handler acquire_srw_lock_exclusive
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention blocks inside the guest wait machinery rather than failing
+    ref synchronization.h AcquireSRWLockExclusive
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll AcquireSRWLockShared(lock: ptr) -> void
+    handler acquire_srw_lock_shared
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention blocks inside the guest wait machinery rather than failing
+    ref synchronization.h AcquireSRWLockShared
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll TryAcquireSRWLockExclusive(lock: ptr) -> u32
+    handler try_acquire_srw_lock_exclusive
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention is the documented zero answer, not an error
+    ref synchronization.h TryAcquireSRWLockExclusive
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll TryAcquireSRWLockShared(lock: ptr) -> u32
+    handler try_acquire_srw_lock_shared
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never: contention is the documented zero answer, not an error
+    ref synchronization.h TryAcquireSRWLockShared
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll ReleaseSRWLockExclusive(lock: ptr) -> void
+    handler release_srw_lock_exclusive
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for a lock the caller holds; releasing unheld state is the documented unsupported case
+    ref synchronization.h ReleaseSRWLockExclusive
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+service kernel32.dll ReleaseSRWLockShared(lock: ptr) -> void
+    handler release_srw_lock_shared
+    status partial
+    alias api-ms-win-core-synch-l1-1-0.dll
+    fails never for a lock the caller holds; releasing unheld state is the documented unsupported case
+    ref synchronization.h ReleaseSRWLockShared
+    test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
+
+
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
+
+service msvcp140_2.dll __std_smf_hypot3(x: f64, y: f64, z: f64) -> f64
+    handler std_smf_hypot3
+    status implemented
+    fails never: the scaled computation answers every finite or non-finite input, exactly as the contract requires
+    ref smf.cpp __std_smf_hypot3
+    test guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow
+
+service msvcp140_2.dll __std_smf_hypot3f(x: f32, y: f32, z: f32) -> f32
+    handler std_smf_hypot3f
+    status implemented
+    fails never: the scaled computation answers every finite or non-finite input, exactly as the contract requires
+    ref smf.cpp __std_smf_hypot3f
+    test guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow
+# The MSVCP codecvt locale::id data exports, following the public STL contract:
+# one distinct zero-initialized pointer-sized guest object per specialization,
+# allocated lazily on first binding.
 
 service msvcp140.dll _Thrd_start(out: ptr, function: ptr, argument: ptr) -> u64
     handler thrd_start

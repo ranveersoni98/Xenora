@@ -317,6 +317,29 @@ pub(crate) struct Frame {
     pub establisher: u64,
 }
 
+/// Guest stack locations from which one virtual unwind restored nonvolatile
+/// registers. A zero bit means the unwind did not restore that register; the
+/// caller-owned output slot is then left alone.
+#[derive(Default)]
+struct NonvolatileRestores {
+    integer_mask: u16,
+    integer: [u64; 16],
+    floating_mask: u16,
+    floating: [u64; 16],
+}
+
+impl NonvolatileRestores {
+    fn integer_at(&mut self, register: usize, address: u64) {
+        self.integer_mask |= 1 << register;
+        self.integer[register] = address;
+    }
+
+    fn floating_at(&mut self, register: usize, address: u64) {
+        self.floating_mask |= 1 << register;
+        self.floating[register] = address;
+    }
+}
+
 pub(crate) fn read_u64(memory: &GuestMemory, address: u64) -> Result<u64, ExitReason> {
     memory.read_u64(address).map_err(fault)
 }
@@ -336,6 +359,19 @@ pub(crate) fn virtual_unwind(
     entry: u64,
     ctx: &mut CpuState,
     handler_type: u8,
+) -> Result<Frame, ExitReason> {
+    let mut ignored = NonvolatileRestores::default();
+    virtual_unwind_recording(memory, base, entry, ctx, handler_type, &mut ignored)
+}
+
+/// [`virtual_unwind`] plus the stack locations of restored nonvolatile state.
+fn virtual_unwind_recording(
+    memory: &GuestMemory,
+    base: u64,
+    entry: u64,
+    ctx: &mut CpuState,
+    handler_type: u8,
+    restores: &mut NonvolatileRestores,
 ) -> Result<Frame, ExitReason> {
     let pc = ctx.rip;
     span(entry, 12)?;
@@ -357,7 +393,7 @@ pub(crate) fn virtual_unwind(
         ctx.get(Register::Rsp)
     };
 
-    if !in_prolog && unwind_epilog(memory, begin, end, frame_register, ctx)? {
+    if !in_prolog && unwind_epilog(memory, begin, end, frame_register, ctx, restores)? {
         return Ok(Frame {
             handler: None,
             establisher,
@@ -377,7 +413,7 @@ pub(crate) fn virtual_unwind(
             return Err(ExitReason::InvalidUnwind);
         }
         let count = u64::from(header[2]);
-        machine_frame |= apply_codes(memory, info, count, skip_after, establisher, ctx)?;
+        machine_frame |= apply_codes(memory, info, count, skip_after, establisher, ctx, restores)?;
         if (header[0] >> 3) & UNW_FLAG_CHAININFO == 0 {
             break;
         }
@@ -464,6 +500,7 @@ fn apply_codes(
     skip_after: Option<u64>,
     establisher: u64,
     ctx: &mut CpuState,
+    restores: &mut NonvolatileRestores,
 ) -> Result<bool, ExitReason> {
     let mut index = 0;
     let mut machine_frame = false;
@@ -483,7 +520,11 @@ fn apply_codes(
             Ok(slot(memory, info, index + 1)? | slot(memory, info, index + 2)? << 16)
         };
         match op {
-            0 => ctx.gpr[register] = pop(memory, ctx)?,
+            0 => {
+                let address = rsp;
+                ctx.gpr[register] = pop(memory, ctx)?;
+                restores.integer_at(register, address);
+            }
             1 => {
                 let size = if op_info == 0 {
                     slot(memory, info, index + 1)? * 8
@@ -495,10 +536,15 @@ fn apply_codes(
             2 => ctx.set(Register::Rsp, at(rsp, u64::from(op_info) * 8 + 8)?),
             3 => ctx.set(Register::Rsp, establisher),
             4 => {
-                ctx.gpr[register] =
-                    read_u64(memory, at(establisher, slot(memory, info, index + 1)? * 8)?)?
+                let address = at(establisher, slot(memory, info, index + 1)? * 8)?;
+                ctx.gpr[register] = read_u64(memory, address)?;
+                restores.integer_at(register, address);
             }
-            5 => ctx.gpr[register] = read_u64(memory, at(establisher, far()?)?)?,
+            5 => {
+                let address = at(establisher, far()?)?;
+                ctx.gpr[register] = read_u64(memory, address)?;
+                restores.integer_at(register, address);
+            }
             8 | 9 => {
                 let offset = if op == 8 {
                     slot(memory, info, index + 1)? * 16
@@ -509,6 +555,7 @@ fn apply_codes(
                 let low = read_u64(memory, address)?;
                 let high = read_u64(memory, at(address, 8)?)?;
                 ctx.xmm[register] = u128::from(low) | u128::from(high) << 64;
+                restores.floating_at(register, address);
             }
             10 => {
                 let frame = at(rsp, if op_info == 1 { 8 } else { 0 })?;
@@ -534,6 +581,7 @@ fn unwind_epilog(
     end: u64,
     frame_register: u8,
     ctx: &mut CpuState,
+    restores: &mut NonvolatileRestores,
 ) -> Result<bool, ExitReason> {
     let byte = |address: u64| memory.fetch_instruction_byte(address).map_err(fault);
     // An epilog is at most 64 bytes: one adjustment, 16 pops and a jump.
@@ -614,7 +662,9 @@ fn unwind_epilog(
         return Ok(false);
     }
     for register in pops {
+        let address = trial.get(Register::Rsp);
         trial.gpr[register] = pop(memory, &mut trial)?;
+        restores.integer_at(register, address);
     }
     trial.rip = pop(memory, &mut trial)?;
     if byte(pc)? == 0xC2 {
@@ -1448,15 +1498,34 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
             let arg = |index| args.get(index, memory).map_err(fault);
             let (context, handler_data, establisher, pointers) =
                 (arg(4)?, arg(5)?, arg(6)?, arg(7)?);
-            if pointers != 0 {
-                // KNONVOLATILE_CONTEXT_POINTERS is not filled in.
-                return Err(ExitReason::InvalidUnwind);
-            }
             let mut frame = cpu.clone();
             load_registers(memory, context, &mut frame)?;
             frame.rip = args.r8;
-            let found = virtual_unwind(memory, args.rdx, args.r9, &mut frame, args.rcx as u8)?;
+            let mut restores = NonvolatileRestores::default();
+            let found = virtual_unwind_recording(
+                memory,
+                args.rdx,
+                args.r9,
+                &mut frame,
+                args.rcx as u8,
+                &mut restores,
+            )?;
             store_registers(memory, context, &frame)?;
+            if pointers != 0 {
+                span(pointers, 256)?;
+                for index in 0..16 {
+                    if restores.floating_mask & (1 << index) != 0 {
+                        memory
+                            .write_u64(pointers + 8 * index as u64, restores.floating[index])
+                            .map_err(fault)?;
+                    }
+                    if restores.integer_mask & (1 << index) != 0 {
+                        memory
+                            .write_u64(pointers + 128 + 8 * index as u64, restores.integer[index])
+                            .map_err(fault)?;
+                    }
+                }
+            }
             memory
                 .write_u64(establisher, found.establisher)
                 .map_err(fault)?;
@@ -1547,6 +1616,25 @@ mod tests {
         Ok((ctx, frame))
     }
 
+    fn unwind_recording_at(
+        memory: &GuestMemory,
+        pc: u64,
+        rsp: u64,
+    ) -> Result<(CpuState, NonvolatileRestores), ExitReason> {
+        let mut ctx = CpuState::new(pc, rsp);
+        let mut restores = NonvolatileRestores::default();
+        let (base, entry) = lookup(memory, pc)?.expect("the function is in the table");
+        virtual_unwind_recording(
+            memory,
+            base,
+            entry,
+            &mut ctx,
+            UNW_FLAG_EHANDLER,
+            &mut restores,
+        )?;
+        Ok((ctx, restores))
+    }
+
     #[test]
     fn a_body_address_undoes_the_whole_prolog() {
         let mut memory = image(1, None);
@@ -1579,6 +1667,35 @@ mod tests {
         assert_eq!(ctx.get(Register::Rbp), 0xBEBE);
         assert_eq!(ctx.rip, 0xCA11E7);
         assert_eq!(ctx.get(Register::Rsp), rsp + 24);
+    }
+
+    #[test]
+    fn nonvolatile_restore_locations_cover_prolog_body_and_epilog() {
+        let mut memory = image(1, None);
+        let rsp = STACK + 0x100;
+        stack(&mut memory, rsp);
+
+        // In the body both pushed nonvolatile registers are restored from the
+        // stack slots proven by the unwind metadata. No XMM slot is invented.
+        let (_, restores) = unwind_recording_at(&memory, BASE + BEGIN + 0x40, rsp).unwrap();
+        assert_eq!(restores.integer_mask, (1 << 3) | (1 << 5));
+        assert_eq!(restores.integer[3], rsp + 0x28);
+        assert_eq!(restores.integer[5], rsp + 0x30);
+        assert_eq!(restores.floating_mask, 0);
+
+        // At offset zero neither push has executed, so no restore location is
+        // reported even though the final return-address pop still occurs.
+        memory.write_u64(rsp, 0xBEBE).unwrap();
+        memory.write_u64(rsp + 8, 0xCA11E7).unwrap();
+        let (_, restores) = unwind_recording_at(&memory, BASE + BEGIN, rsp).unwrap();
+        assert_eq!(restores.integer_mask, 0);
+
+        // From the epilog's first pop, emulation records the same locations;
+        // the already released allocation does not confuse them.
+        let (_, restores) = unwind_recording_at(&memory, BASE + BEGIN + 0x84, rsp + 0x28).unwrap();
+        assert_eq!(restores.integer[3], rsp + 0x28);
+        assert_eq!(restores.integer[5], rsp + 0x30);
+        assert_eq!(restores.integer_mask, (1 << 3) | (1 << 5));
     }
 
     #[test]

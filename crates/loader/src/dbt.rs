@@ -1596,10 +1596,14 @@ pub fn is_translatable(insn: &Insn) -> bool {
 pub fn is_native(insn: &Insn) -> bool {
     // Locked read-modify-writes stay on the shared semantics, the one place
     // atomicity has to be provided once guest threads run concurrently. So do
-    // VEX-encoded forms other than the scalar BMI2 shifts and rotates lowered
-    // below; their operation may be one that is otherwise lowered.
+    // VEX-encoded forms other than the scalar BMI2 operations lowered below;
+    // their operation may be one that is otherwise lowered.
     if insn.lock
-        || (insn.vex.is_some() && !matches!(insn.op, Op::Shlx | Op::Shrx | Op::Sarx | Op::Rorx))
+        || (insn.vex.is_some()
+            && !matches!(
+                insn.op,
+                Op::Shlx | Op::Shrx | Op::Sarx | Op::Rorx | Op::Mulx
+            ))
     {
         return false;
     }
@@ -1623,6 +1627,7 @@ pub fn is_native(insn: &Insn) -> bool {
             wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
         }
         Op::Rorx => wide && insn.vex.is_some() && insn.encoding == Encoding::RegRmImm,
+        Op::Mulx => wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm,
         Op::Pop => insn.encoding == Encoding::OpReg,
         Op::Mov
         | Op::Movbe
@@ -2436,6 +2441,45 @@ impl Emitter<'_> {
         self.store_reg(insn.reg, insn.size, X11);
     }
 
+    /// Lower MULX. The r/m operand is the multiplicand and RDX is the
+    /// implicit multiplier. Both are read before either destination is
+    /// written. The low destination is written first so the high half wins
+    /// when the two destination operands alias, matching the shared semantics.
+    fn mulx(&mut self, insn: &Insn, completed: usize) {
+        let low_destination = insn
+            .vex
+            .and_then(|vex| vex.source)
+            .expect("native MULX has a VEX low destination");
+        self.load_rm(X9, insn, completed);
+        self.load_reg(
+            X10,
+            RegOperand {
+                index: Register::Rdx as u8,
+                high: false,
+            },
+        );
+        if insn.size == 4 {
+            self.zero_extend(X9, 4);
+            self.zero_extend(X10, 4);
+        }
+        self.asm.mul_64(X11, X9, X10);
+        if insn.size == 4 {
+            self.asm.mov_reg_64(X12, X11);
+            self.asm.lsr_imm_64(X12, X12, 32);
+        } else {
+            self.asm.umulh_64(X12, X9, X10);
+        }
+        self.store_reg(
+            RegOperand {
+                index: low_destination,
+                high: false,
+            },
+            insn.size,
+            X11,
+        );
+        self.store_reg(insn.reg, insn.size, X12);
+    }
+
     /// Lower an instruction accepted by [`is_native`].
     fn lower(&mut self, insn: &Insn, completed: usize, live: u8) {
         let flags = live & insn.op.flags_written() != 0;
@@ -2529,6 +2573,7 @@ impl Emitter<'_> {
             }
             Op::Shlx | Op::Shrx | Op::Sarx => self.bmi_variable_shift(insn, completed),
             Op::Rorx => self.rorx(insn, completed),
+            Op::Mulx => self.mulx(insn, completed),
             Op::Bsf | Op::Bsr => {
                 // BSF and BSR write the index of the lowest or the highest set
                 // bit of the source into the destination and set the zero flag
@@ -4151,6 +4196,69 @@ mod tests {
             },
         );
         assert_eq!(state.get(Register::R10), 0xC091_A2B3);
+    }
+
+    #[test]
+    fn mulx_is_native_and_matches_the_interpreter() {
+        // mulx ebx, r9d, ecx. High bits of the implicit EDX multiplier and
+        // ECX multiplicand do not participate in the 32-bit product.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x33, 0xF6, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 0xAAAA_AAAA_FFFF_FFFF);
+            cpu.set(Register::Rcx, 0x5555_5555_FFFF_FFFF);
+        });
+        assert_eq!(state.get(Register::R9), 1);
+        assert_eq!(state.get(Register::Rbx), 0xFFFF_FFFE);
+
+        // mulx rbx, r9, rcx: RBX receives the high half and R9 the low half.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0xB3, 0xF6, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, u64::MAX);
+            cpu.set(Register::Rcx, u64::MAX);
+        });
+        assert_eq!(state.get(Register::R9), 1);
+        assert_eq!(state.get(Register::Rbx), u64::MAX - 1);
+    }
+
+    #[test]
+    fn mulx_aliased_destinations_write_low_before_high() {
+        // mulx ebx, ebx, ecx. When both destinations are EBX, the low write
+        // happens first and the high half remains visible.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x63, 0xF6, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, u64::MAX);
+            cpu.set(Register::Rcx, u64::MAX);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xFFFF_FFFE);
+    }
+
+    #[test]
+    fn mulx_memory_sources_are_checked_before_any_destination_write() {
+        // mulx r10d, r12d, dword [rsi + rdi*4 + 16].
+        let code = [0xC4, 0x62, 0x1B, 0xF6, 0x54, 0xBE, 0x10, 0xF4];
+        let state = assert_native_bmi(&code, |cpu, memory| {
+            cpu.set(Register::Rsi, 0x1FF0);
+            cpu.set(Register::Rdi, 0);
+            cpu.set(Register::Rdx, 0xAAAA_AAAA_FFFF_FFFF);
+            memory
+                .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory.write_u32(0x2000, 0xFFFF_FFFF).unwrap();
+        });
+        assert_eq!(state.get(Register::R12), 1);
+        assert_eq!(state.get(Register::R10), 0xFFFF_FFFE);
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.set(Register::Rsi, 0x1FF0);
+        cpu.set(Register::Rdi, 0);
+        cpu.set(Register::Rdx, u64::MAX);
+        cpu.set(Register::R10, 0x1111_2222_3333_4444);
+        cpu.set(Register::R12, 0x5555_6666_7777_8888);
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert_eq!(
+            result.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x2000))
+        );
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+        assert_eq!(result.final_state.get(Register::R10), 0x1111_2222_3333_4444);
+        assert_eq!(result.final_state.get(Register::R12), 0x5555_6666_7777_8888);
     }
 
     #[test]

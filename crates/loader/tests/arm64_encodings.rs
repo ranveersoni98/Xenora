@@ -72,6 +72,8 @@ fn flag_and_byte_operations_match_llvm() {
         ("rev w0, w30", |a| a.rev(0, 30, false), 0x5ac00bc0),
         ("lsr x0, x0, #8", |a| a.lsr_imm_64(0, 0, 8), 0xd348fc00),
         ("lsr x9, x30, #63", |a| a.lsr_imm_64(9, 30, 63), 0xd37fffc9),
+        ("mul x1, x2, x3", |a| a.mul_64(1, 2, 3), 0x9b037c41),
+        ("umulh x4, x5, x6", |a| a.umulh_64(4, 5, 6), 0x9bc67ca4),
         ("sxtb w9, w10", |a| a.sxtb_32(9, 10), 0x13001d49),
         ("sxtb w30, w0", |a| a.sxtb_32(30, 0), 0x13001c1e),
         ("sxth w9, w10", |a| a.sxth_32(9, 10), 0x13003d49),

@@ -330,6 +330,36 @@ impl Arm64Assembler {
         self.emit(0xdac0_1000 | (u32::from(xn) << 5) | u32::from(xd));
     }
 
+    /// MUL Xd, Xn, Xm: the low 64 bits of an integer product.
+    /// Panics if a register number exceeds 31.
+    pub fn mul_64(&mut self, xd: u8, xn: u8, xm: u8) {
+        assert!(
+            xd <= XZR && xn <= XZR && xm <= XZR,
+            "MUL register must be in 0..=31"
+        );
+        self.emit(
+            0x9b00_7c00
+                | ((u32::from(xm) & 0x1f) << 16)
+                | ((u32::from(xn) & 0x1f) << 5)
+                | (u32::from(xd) & 0x1f),
+        );
+    }
+
+    /// UMULH Xd, Xn, Xm: the high 64 bits of an unsigned 64-bit product.
+    /// Panics if a register number exceeds 31.
+    pub fn umulh_64(&mut self, xd: u8, xn: u8, xm: u8) {
+        assert!(
+            xd <= XZR && xn <= XZR && xm <= XZR,
+            "UMULH register must be in 0..=31"
+        );
+        self.emit(
+            0x9bc0_7c00
+                | ((u32::from(xm) & 0x1f) << 16)
+                | ((u32::from(xn) & 0x1f) << 5)
+                | (u32::from(xd) & 0x1f),
+        );
+    }
+
     /// LSLV Xd, Xn, Xm: shift the source left by the amount in Xm.
     /// Panics if a register number exceeds 31.
     pub fn lslv_64(&mut self, xd: u8, xn: u8, xm: u8) {

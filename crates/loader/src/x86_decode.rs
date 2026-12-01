@@ -8,8 +8,8 @@
 //! forms agree across them.
 
 use crate::x86_table::{
-    FORMS, GROUPS, ONE_BYTE, Op, THREE_BYTE_3A_66, THREE_BYTE_38_66, THREE_BYTE_38_F2, TWO_BYTE,
-    TWO_BYTE_66, TWO_BYTE_F2, TWO_BYTE_F3, VEX_FORMS,
+    FORMS, GROUPS, ONE_BYTE, Op, THREE_BYTE_3A_66, THREE_BYTE_38_66, THREE_BYTE_38_F2,
+    THREE_BYTE_38_NP, TWO_BYTE, TWO_BYTE_66, TWO_BYTE_F2, TWO_BYTE_F3, VEX_FORMS,
 };
 
 /// Architectural x86-64 instruction length limit, in bytes.
@@ -609,18 +609,36 @@ pub fn decode<E>(
     }
     let two_byte = byte == 0x0F;
     let mut opcode = if two_byte { cursor.u8()? } else { byte };
-    // 0F 38 and 0F 3A are escapes to maps with a third opcode byte. Every
-    // declared form there has 0x66 or, in the first map, F2 as its mandatory
-    // prefix. F2 and F3 take precedence over 0x66, which then is an operand size.
+    // 0F 38 and 0F 3A are escapes to maps with a third opcode byte. In the
+    // first map F2 is a mandatory prefix; 0x66 is mandatory only where that
+    // table has a form, and otherwise remains an operand-size override for an
+    // unprefixed form such as MOVBE. F2 and F3 take precedence over 0x66.
     let three_byte = if two_byte && matches!(opcode, 0x38 | 0x3A) {
-        let table = match (opcode, repne) {
+        let escape = opcode;
+        let needs_opcode = escape == 0x38 && !repne && !rep && operand_size;
+        if needs_opcode {
+            opcode = cursor.u8()?;
+        }
+        let table = match (escape, repne) {
             (0x38, true) => &THREE_BYTE_38_F2,
-            (0x38, false) if operand_size && !rep => &THREE_BYTE_38_66,
-            (0x3A, false) if operand_size && !rep => &THREE_BYTE_3A_66,
+            (0x38, false) if rep => return Err(DecodeError::Unsupported(0xF3)),
+            (0x38, false)
+                if operand_size
+                    && !matches!(THREE_BYTE_38_66[usize::from(opcode)], Entry::Unsupported) =>
+            {
+                operand_size = false;
+                &THREE_BYTE_38_66
+            }
+            (0x38, false) => &THREE_BYTE_38_NP,
+            (0x3A, false) if operand_size && !rep => {
+                operand_size = false;
+                &THREE_BYTE_3A_66
+            }
             _ => return Err(DecodeError::Unsupported(opcode)),
         };
-        operand_size &= repne;
-        opcode = cursor.u8()?;
+        if !needs_opcode {
+            opcode = cursor.u8()?;
+        }
         Some(table)
     } else {
         None
@@ -841,7 +859,13 @@ pub fn decode<E>(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_INSTRUCTION_LEN, segment_prefix_len};
+    use super::{DecodeError, Encoding, Insn, MAX_INSTRUCTION_LEN, Op, decode, segment_prefix_len};
+
+    fn one(code: &[u8]) -> Result<Insn, DecodeError<()>> {
+        decode(0x1000, |at| {
+            code.get((at - 0x1000) as usize).copied().ok_or(())
+        })
+    }
 
     #[test]
     fn segment_prefix_len_counts_legacy_segment_prefixes() {
@@ -851,5 +875,48 @@ mod tests {
         assert_eq!(segment_prefix_len(&[0x64, 0x65, 0x31, 0xc0]), 2);
         assert_eq!(segment_prefix_len(&[0x65; 20]), MAX_INSTRUCTION_LEN);
         assert_eq!(segment_prefix_len(&[0x65; 15]), MAX_INSTRUCTION_LEN);
+    }
+
+    #[test]
+    fn movbe_uses_the_unprefixed_three_byte_map() {
+        for (prefix, size) in [(&[0x66][..], 2), (&[][..], 4), (&[0x48][..], 8)] {
+            let mut code = prefix.to_vec();
+            code.extend([0x0F, 0x38, 0xF0, 0x06]);
+            let insn = one(&code).unwrap();
+            assert_eq!(insn.op, Op::Movbe);
+            assert_eq!(insn.encoding, Encoding::RegRm);
+            assert_eq!(insn.size, size);
+            assert!(insn.memory().is_some());
+
+            let mut code = prefix.to_vec();
+            code.extend([0x0F, 0x38, 0xF1, 0x06]);
+            let insn = one(&code).unwrap();
+            assert_eq!(insn.op, Op::Movbe);
+            assert_eq!(insn.encoding, Encoding::RmReg);
+            assert_eq!(insn.size, size);
+            assert!(insn.memory().is_some());
+        }
+    }
+
+    #[test]
+    fn movbe_rejects_registers_lock_and_repeat_prefixes() {
+        assert!(matches!(
+            one(&[0x0F, 0x38, 0xF0, 0xC0]),
+            Err(DecodeError::Unsupported(0xF0))
+        ));
+        assert!(matches!(
+            one(&[0x0F, 0x38, 0xF1, 0xC0]),
+            Err(DecodeError::Unsupported(0xF1))
+        ));
+        assert!(matches!(
+            one(&[0xF0, 0x0F, 0x38, 0xF0, 0x06]),
+            Err(DecodeError::Unsupported(0xF0))
+        ));
+        assert!(matches!(
+            one(&[0xF3, 0x0F, 0x38, 0xF0, 0x06]),
+            Err(DecodeError::Unsupported(0xF3))
+        ));
+        // F2 remains CRC32's mandatory prefix at the same opcodes.
+        assert_eq!(one(&[0xF2, 0x0F, 0x38, 0xF0, 0x06]).unwrap().op, Op::Crc32);
     }
 }

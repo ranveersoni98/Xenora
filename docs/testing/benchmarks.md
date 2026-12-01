@@ -116,6 +116,28 @@ families. The high-precision reference is independent of Metal. Native
 readback on a named host is class A evidence for that host and corpus, and
 independent acceptance requires review of the raw outputs and reference.
 
+### Local precision readback
+
+On Apple M1 Max with macOS 27.2.1, Swift 6.4.2 and both Metal validation layers
+enabled, a local run produced the following results from 4,096 cases per row.
+The launcher used safe math mode with precise floating-point function selection.
+
+| Probe | Maximum error (ULP) | Cases over 1 ULP |
+| --- | ---: | ---: |
+| Safe division | 0.499889 | 0 |
+| Fast division | 1.741412 | 174 |
+| Precise power | 2.502769 | 1,147 |
+| Expanded power | 7.361828 | 1,561 |
+| Safe reciprocal | 0.500000 | 0 |
+| Fast reciprocal | 0.745059 | 0 |
+
+The division and reciprocal results also match an independent rational
+calculation from the raw binary32 input and output words. A separate
+250-digit decimal logarithm/exponential calculation reproduces the power
+error maxima and counts over one ULP. These are local accuracy observations;
+the run's validation-enabled timing values are excluded from performance
+evidence.
+
 Use the benchmark protocol above for throughput measurements. The precision
 run keeps validation enabled and uses the launcher only to capture results.
 

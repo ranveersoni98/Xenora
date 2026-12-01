@@ -404,21 +404,6 @@ pub(super) fn register_conversions(registry: &mut ImportRegistry) {
 /// not a pretend success nothing ever runs behind. busybox imports
 /// `_spawnve` for its applet spawning; programs that never spawn bind the
 /// import undisturbed.
-pub(super) fn register_spawn(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for (module, symbol, wide) in [
-        (UCRT, "_spawnve", false),
-        (UCRT, "_wspawnve", true),
-        (MSVCRT, "_spawnve", false),
-        ("api-ms-win-crt-process-l1-1-0.dll", "_spawnve", false),
-        ("api-ms-win-crt-process-l1-1-0.dll", "_wspawnve", true),
-    ] {
-        let s = Arc::clone(state);
-        registry.register(module, symbol, move |args, cpu, memory| {
-            spawnve(&s, args, cpu, memory, wide)
-        });
-        registry.set_status(module, symbol, ServiceStatus::Partial);
-    }
-}
 
 /// `_P_WAIT`: the parent suspends until the child exits, and the spawn
 /// returns the child's exit status. The other modes - nowait, overlay,
@@ -511,29 +496,31 @@ fn flatten_command_line(argv: &[String]) -> String {
     argv.join(" ")
 }
 
-fn spawnve(
-    state: &Arc<ServicesState>,
-    args: &Win64Args,
-    cpu: &mut crate::cpu::CpuState,
+pub(super) fn spawnve(
+    state: &ServicesState,
     memory: &mut GuestMemory,
+    teb: u64,
+    mode: i32,
+    path: u64,
+    argv: u64,
+    envp: u64,
     wide: bool,
 ) -> Result<u64, ExitReason> {
     const ENOENT: u32 = 2;
     const EINVAL: u32 = 22;
-    let mode = args.rcx & 0xFFFF_FFFF;
-    if mode != P_WAIT && mode != P_NOWAIT {
-        set_errno(memory, cpu.gs_base, 40)?;
+    if mode != P_WAIT as i32 && mode != P_NOWAIT as i32 {
+        set_errno(memory, teb, 40)?;
         return Ok(u64::MAX);
     }
     let image = match state.spawn_image() {
         Some(image) => image,
         None => {
             // No image was kept: there is nothing a child could run.
-            set_errno(memory, cpu.gs_base, ENOENT)?;
+            set_errno(memory, teb, ENOENT)?;
             return Ok(u64::MAX);
         }
     };
-    let command = spawn_string(memory, args.rdx, wide)?;
+    let command = spawn_string(memory, path, wide)?;
     let expected = state.spawn_image_name();
     let trailing = command
         .rsplit(|byte| *byte == b'\\' || *byte == b'/')
@@ -542,16 +529,16 @@ fn spawnve(
     if !trailing.eq_ignore_ascii_case(expected.as_bytes()) {
         // Only the program's own image can run today: the machine keeps no
         // other executable, so any other path is honestly not found.
-        set_errno(memory, cpu.gs_base, ENOENT)?;
+        set_errno(memory, teb, ENOENT)?;
         return Ok(u64::MAX);
     }
-    let argv_bytes = spawn_string_vector(memory, args.r8, wide)?;
+    let argv_bytes = spawn_string_vector(memory, argv, wide)?;
     let mut verbatim = Vec::with_capacity(argv_bytes.len());
     for entry in &argv_bytes {
         match std::str::from_utf8(entry) {
             Ok(text) => verbatim.push(text.to_owned()),
             Err(_) => {
-                set_errno(memory, cpu.gs_base, EINVAL)?;
+                set_errno(memory, teb, EINVAL)?;
                 return Ok(u64::MAX);
             }
         }
@@ -569,8 +556,8 @@ fn spawnve(
     // copies as a starting point - is not part of a spawn that carries
     // an explicit vector. Entries are the same pointer-array encoding as
     // argv, `NAME=value` strings split at the first '='.
-    if args.r9 != 0 {
-        let envp_bytes = spawn_string_vector(memory, args.r9, wide)?;
+    if envp != 0 {
+        let envp_bytes = spawn_string_vector(memory, envp, wide)?;
         let mut entries = Vec::with_capacity(envp_bytes.len());
         for entry in &envp_bytes {
             match std::str::from_utf8(entry) {
@@ -580,7 +567,7 @@ fn spawnve(
                     }
                 }
                 Err(_) => {
-                    set_errno(memory, cpu.gs_base, EINVAL)?;
+                    set_errno(memory, teb, EINVAL)?;
                     return Ok(u64::MAX);
                 }
             }
@@ -611,7 +598,7 @@ fn spawnve(
                     }
                 }
                 Err(_) => {
-                    set_errno(memory, cpu.gs_base, EINVAL)?;
+                    set_errno(memory, teb, EINVAL)?;
                     return Ok(u64::MAX);
                 }
             }
@@ -628,7 +615,7 @@ fn spawnve(
     {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         if child.set_program_arguments(&refs).is_err() {
-            set_errno(memory, cpu.gs_base, EINVAL)?;
+            set_errno(memory, teb, EINVAL)?;
             return Ok(u64::MAX);
         }
     }
@@ -670,14 +657,14 @@ fn spawnve(
     let startup = match run {
         Ok(startup) => startup,
         Err(_) => {
-            set_errno(memory, cpu.gs_base, EINVAL)?;
+            set_errno(memory, teb, EINVAL)?;
             return Ok(u64::MAX);
         }
     };
     state.forward_child_output(&child.standard_output(), &child.standard_error());
     match startup.execution.exit_reason {
         ExitReason::ProcessExit(status) => {
-            if mode == P_NOWAIT {
+            if mode == P_NOWAIT as i32 {
                 Ok(state.finish_spawn_child(status))
             } else {
                 Ok(u64::from(status))
@@ -688,7 +675,7 @@ fn spawnve(
         // than an exit status.
         _ => {
             let cpu = &startup.execution.final_state;
-            set_errno(memory, cpu.gs_base, EINVAL)?;
+            set_errno(memory, teb, EINVAL)?;
             Ok(u64::MAX)
         }
     }
@@ -1956,7 +1943,7 @@ fn spawnve_modes_other_than_pwait_refuse_honestly_with_enosys() {
 
     let mut registry = ImportRegistry::new();
     let _state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-    register_spawn(&mut registry, &_state);
+    crate::services::register_standard_services(&mut registry, Arc::clone(&_state));
     let mut memory = GuestMemory::new();
     memory
         .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)

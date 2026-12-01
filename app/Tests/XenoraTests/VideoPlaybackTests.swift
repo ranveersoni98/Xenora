@@ -45,14 +45,17 @@ struct VideoPlaybackTests {
         return buffer
     }
 
-    private func writeFixture(url: URL, frameCount: Int = 5, width: Int = 16, height: Int = 16, frameRate: Int32 = 30) async throws {
+    private func writeFixture(url: URL, frameCount: Int = 5, width: Int = 16, height: Int = 16, frameRate: Int32 = 30, allowFrameReordering: Bool? = nil) async throws {
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        let settings: [String: Any] = [
+        var settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
         ]
+        if let allowFrameReordering {
+            settings[AVVideoCompressionPropertiesKey] = [AVVideoAllowFrameReorderingKey: allowFrameReordering]
+        }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
@@ -255,6 +258,91 @@ struct VideoPlaybackTests {
             mipmapLevel: 0
         )
         #expect(alpha[3] == 255)
+    }
+
+    @Test func playbackFrameCanBeImportedWithoutUpload() async throws {
+        let url = temporaryVideoURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeFixture(url: url)
+        let playback = try await VideoPlayback.load(url: url)
+        defer { playback.close() }
+        try playback.play()
+        let frame = try #require(try playback.nextFrame())
+        let cache = try VideoTextureCache()
+        let imported = try cache.importFrame(frame)
+        #expect(imported.format == .bgra)
+        let texture = try #require(imported.textures.first)
+        let bytes = try videoTextureBytes(texture, bytesPerPixel: 4)
+        let copied = try VideoTextureUploader().upload(frame: frame)
+        #expect(bytes == (try videoTextureBytes(copied, bytesPerPixel: 4)))
+        withExtendedLifetime(imported) {}
+    }
+
+    @Test func hardwareDecoderReportsActualHardwareUseAndImportsDecodedFrames() async throws {
+        let url = temporaryVideoURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeFixture(url: url, width: 128, height: 96, allowFrameReordering: false)
+        let cache = try VideoTextureCache()
+        let converter = try VideoColorConverter(device: cache.device)
+        let decoder = try await VideoHardwareDecoder.load(url: url)
+        defer { Task { await decoder.close() } }
+
+        var timestamps: [Double] = []
+        var lumaValues: [UInt8] = []
+        while let frame = try await decoder.nextFrame() {
+            #expect(frame.usingHardwareAcceleratedDecoder)
+            #expect(CVPixelBufferGetIOSurface(frame.pixelBuffer) != nil)
+            let imported = try cache.importBuffer(frame.pixelBuffer)
+            #expect(imported.format == .nv12VideoRange)
+            #expect(imported.textures.count == 2)
+            #expect(imported.textures[0].width == 128)
+            #expect(imported.textures[0].height == 96)
+            #expect(imported.textures[1].width == 64)
+            #expect(imported.textures[1].height == 48)
+            let converted = try await converter.convert(imported, matrix: .bt601)
+            let pixels = try videoTextureBytes(converted, bytesPerPixel: 4)
+            #expect(pixels.count == 128 * 96 * 4)
+            #expect(pixels.enumerated().allSatisfy { $0.offset % 4 != 3 || $0.element == 255 })
+            lumaValues.append(try #require(videoTextureBytes(imported.textures[0], bytesPerPixel: 1).first))
+            timestamps.append(seconds(frame.presentationTime))
+        }
+        #expect(timestamps.count == 5)
+        for (index, timestamp) in timestamps.enumerated() {
+            #expect(abs(timestamp - Double(index) / 30.0) < 0.001)
+        }
+        #expect(Set(lumaValues).count == 5)
+        #expect(lumaValues == lumaValues.sorted())
+        #expect(try await decoder.nextFrame() == nil)
+        await decoder.close()
+        await #expect(throws: VideoHardwareDecodeError.closed) { try await decoder.nextFrame() }
+    }
+
+    @Test func hardwareDecoderBGRAOutputCanBeImported() async throws {
+        let url = temporaryVideoURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeFixture(url: url, width: 128, height: 96, allowFrameReordering: false)
+        let decoder = try await VideoHardwareDecoder.load(url: url, pixelFormat: .bgra)
+        defer { Task { await decoder.close() } }
+        let frame = try #require(try await decoder.nextFrame())
+        #expect(frame.usingHardwareAcceleratedDecoder)
+        let cache = try VideoTextureCache()
+        let imported = try cache.importBuffer(frame.pixelBuffer)
+        #expect(imported.format == .bgra)
+        let texture = try #require(imported.textures.first)
+        #expect(texture.pixelFormat == .bgra8Unorm)
+        #expect(texture.width == 128 && texture.height == 96)
+        let bytes = try videoTextureBytes(texture, bytesPerPixel: 4)
+        #expect(bytes.count == 128 * 96 * 4)
+        #expect(bytes.enumerated().allSatisfy { $0.offset % 4 != 3 || $0.element == 255 })
+        withExtendedLifetime(imported) {}
+        await decoder.close()
+    }
+
+    @Test func hardwareDecoderRejectsRemoteURL() async throws {
+        let remote = try #require(URL(string: "https://example.invalid/video.mov"))
+        await #expect(throws: VideoHardwareDecodeError.nonLocalAsset) {
+            try await VideoHardwareDecoder.load(url: remote)
+        }
     }
 
 }

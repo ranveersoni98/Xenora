@@ -36,6 +36,7 @@ const BATTERY_LEVEL_EMPTY: u8 = 0;
 const BATTERY_LEVEL_LOW: u8 = 1;
 const BATTERY_LEVEL_MEDIUM: u8 = 2;
 const BATTERY_LEVEL_FULL: u8 = 3;
+#[cfg(test)]
 const MODULES: [&str; 4] = [
     "xinput1_3.dll",
     "xinput1_4.dll",
@@ -466,6 +467,126 @@ fn get_capabilities(
     0
 }
 
+/// Typed catalog handlers. The handwritten ordinal-100 registration below is
+/// the one surface the catalog cannot express: it is an undocumented export
+/// ordinal with no name. Everything else in the module matrix is generated.
+use crate::runtime::{OutPtr, ServiceContext};
+
+pub fn xinput_get_state(
+    context: &mut ServiceContext<'_>,
+    user_index: u32,
+    state: OutPtr<16>,
+) -> Result<u32, crate::cpu::ExitReason> {
+    Ok(get_state(
+        &context.state.xinput,
+        context.state.xinput_input_enabled(),
+        false,
+        user_index,
+        state.0,
+        context.memory,
+    ))
+}
+
+pub fn xinput_set_state(
+    context: &mut ServiceContext<'_>,
+    user_index: u32,
+    vibration: u64,
+) -> Result<u32, crate::cpu::ExitReason> {
+    Ok(set_state(
+        &context.state.xinput,
+        user_index,
+        vibration,
+        context.memory,
+    ))
+}
+
+pub fn xinput_get_capabilities(
+    context: &mut ServiceContext<'_>,
+    user_index: u32,
+    flags: u32,
+    capabilities: OutPtr<20>,
+) -> Result<u32, crate::cpu::ExitReason> {
+    Ok(get_capabilities(
+        &context.state.xinput,
+        user_index,
+        flags,
+        capabilities.0,
+        context.memory,
+    ))
+}
+
+pub fn xinput_enable(
+    context: &mut ServiceContext<'_>,
+    enable: bool,
+) -> Result<(), crate::cpu::ExitReason> {
+    context.state.set_xinput_input_enabled(enable);
+    Ok(())
+}
+
+pub fn xinput_get_keystroke(
+    context: &mut ServiceContext<'_>,
+    user_index: u32,
+    reserved: u32,
+    keystroke: OutPtr<8>,
+) -> Result<u32, crate::cpu::ExitReason> {
+    Ok(get_keystroke(
+        &context.state.xinput,
+        user_index,
+        reserved,
+        keystroke.0,
+        context.memory,
+    ))
+}
+
+pub fn xinput_get_battery_information(
+    context: &mut ServiceContext<'_>,
+    user_index: u32,
+    device_type: u32,
+    battery_information: OutPtr<2>,
+) -> Result<u32, crate::cpu::ExitReason> {
+    Ok(get_battery_information(
+        &context.state.xinput,
+        user_index,
+        device_type,
+        battery_information.0,
+        context.memory,
+    ))
+}
+
+pub fn xinput_get_audio_device_ids(
+    context: &mut ServiceContext<'_>,
+    user_index: u32,
+    render_buffer: u64,
+    render_count: u64,
+    capture_buffer: u64,
+    capture_count: u64,
+) -> Result<u32, crate::cpu::ExitReason> {
+    Ok(get_audio_device_ids(
+        &context.state.xinput,
+        user_index,
+        render_buffer,
+        render_count,
+        capture_buffer,
+        capture_count,
+        context.memory,
+    ))
+}
+
+pub fn xinput_get_dsound_audio_device_guids(
+    context: &mut ServiceContext<'_>,
+    user_index: u32,
+    render_guid: OutPtr<16>,
+    capture_guid: OutPtr<16>,
+) -> Result<u32, crate::cpu::ExitReason> {
+    Ok(get_dsound_audio_device_guids(
+        &context.state.xinput,
+        user_index,
+        render_guid.0,
+        capture_guid.0,
+        context.memory,
+    ))
+}
+
 /// Register the state, capabilities, vibration, keystroke, enable, battery
 /// and legacy audio-guid boundaries on the public XInput library names.
 /// `XInputGetKeystroke`, `XInputEnable` and `XInputGetBatteryInformation` are
@@ -474,153 +595,29 @@ fn get_capabilities(
 /// Actual audio endpoints, ordinal-only xinput1_3 functions and
 /// physical hotplug discovery remain separate unsupported surfaces.
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for module in MODULES {
+    // The undocumented ordinal-100 form of XInputGetStateEx has no name, so
+    // the generated table cannot carry it. It is the named XInputGetState
+    // machine with the guide button visible, on the two libraries that
+    // export it. Everything else in the module matrix is catalog-generated.
+    for module in ["xinput1_3.dll", "xinput1_4.dll"] {
         let slots = Arc::clone(state);
-        registry.register_with_status(
-            module,
-            "XInputGetState",
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                Ok(u64::from(get_state(
-                    &slots.xinput,
-                    slots.xinput_input_enabled(),
-                    false,
-                    args.rcx as u32,
-                    args.rdx,
-                    memory,
-                )))
-            },
-        );
-        let slots = Arc::clone(state);
-        registry.register_with_status(
-            module,
-            "XInputGetCapabilities",
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                Ok(u64::from(get_capabilities(
-                    &slots.xinput,
-                    args.rcx as u32,
-                    args.rdx as u32,
-                    args.r8,
-                    memory,
-                )))
-            },
-        );
-        let slots = Arc::clone(state);
-        registry.register_with_status(
-            module,
-            "XInputSetState",
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                Ok(u64::from(set_state(
-                    &slots.xinput,
-                    args.rcx as u32,
-                    args.rdx,
-                    memory,
-                )))
-            },
-        );
-        if module == "xinput1_3.dll" || module == "xinput1_4.dll" {
-            let slots = Arc::clone(state);
-            registry
-                .try_register(
-                    module,
-                    ImportName::Ordinal(100),
-                    ServiceStatus::Partial,
-                    Box::new(move |args, _, memory| {
-                        Ok(u64::from(get_state(
-                            &slots.xinput,
-                            slots.xinput_input_enabled(),
-                            true,
-                            args.rcx as u32,
-                            args.rdx,
-                            memory,
-                        )))
-                    }),
-                )
-                .expect("valid XInput ordinal 100 registration");
-        }
-        if module == "xinput1_3.dll" || module == "xinput9_1_0.dll" {
-            let slots = Arc::clone(state);
-            registry.register_with_status(
+        registry
+            .try_register(
                 module,
-                "XInputGetDSoundAudioDeviceGuids",
+                ImportName::Ordinal(100),
                 ServiceStatus::Partial,
-                move |args, _, memory| {
-                    Ok(u64::from(get_dsound_audio_device_guids(
+                Box::new(move |args, _, memory| {
+                    Ok(u64::from(get_state(
                         &slots.xinput,
+                        slots.xinput_input_enabled(),
+                        true,
                         args.rcx as u32,
                         args.rdx,
-                        args.r8,
                         memory,
                     )))
-                },
-            );
-        }
-        if module != "xinput9_1_0.dll" {
-            let slots = Arc::clone(state);
-            registry.register_with_status(
-                module,
-                "XInputEnable",
-                ServiceStatus::Partial,
-                move |args, _, _| {
-                    slots.set_xinput_input_enabled(args.rcx != 0);
-                    Ok(0)
-                },
-            );
-            if module != "xinput1_3.dll" {
-                let slots = Arc::clone(state);
-                registry.register_with_status(
-                    module,
-                    "XInputGetAudioDeviceIds",
-                    ServiceStatus::Partial,
-                    move |args, _, memory| {
-                        let capture_count = args
-                            .get(4, memory)
-                            .map_err(crate::cpu::ExitReason::MemoryFault)?;
-                        Ok(u64::from(get_audio_device_ids(
-                            &slots.xinput,
-                            args.rcx as u32,
-                            args.rdx,
-                            args.r8,
-                            args.r9,
-                            capture_count,
-                            memory,
-                        )))
-                    },
-                );
-            }
-            let slots = Arc::clone(state);
-            registry.register_with_status(
-                module,
-                "XInputGetBatteryInformation",
-                ServiceStatus::Partial,
-                move |args, _, memory| {
-                    Ok(u64::from(get_battery_information(
-                        &slots.xinput,
-                        args.rcx as u32,
-                        args.rdx as u32,
-                        args.r8,
-                        memory,
-                    )))
-                },
-            );
-            let slots = Arc::clone(state);
-            registry.register_with_status(
-                module,
-                "XInputGetKeystroke",
-                ServiceStatus::Partial,
-                move |args, _, memory| {
-                    Ok(u64::from(get_keystroke(
-                        &slots.xinput,
-                        args.rcx as u32,
-                        args.rdx as u32,
-                        args.r8,
-                        memory,
-                    )))
-                },
-            );
-        }
+                }),
+            )
+            .expect("valid XInput ordinal 100 registration");
     }
 }
 
@@ -636,7 +633,9 @@ mod tests {
     fn fixture() -> (Arc<ServicesState>, ImportRegistry) {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut registry = ImportRegistry::new();
-        register(&mut registry, &state);
+        // The module matrix is catalog-generated; ordinal 100 is the one
+        // handwritten registration left. Tests exercise the standard path.
+        super::super::register_standard_services(&mut registry, Arc::clone(&state));
         (state, registry)
     }
 

@@ -28,6 +28,7 @@ service kernel32.dll SetProcessPriorityBoost(process: handle, disable: bool32) -
     ref processthreadsapi.h SetProcessPriorityBoost
     test priority_boost_round_trips_and_checks_its_handle
 
+
 service kernel32.dll GetProcessPriorityBoost(process: handle, disabled: out<4>) -> bool32
     handler get_process_priority_boost
     status partial
@@ -35,6 +36,7 @@ service kernel32.dll GetProcessPriorityBoost(process: handle, disabled: out<4>) 
     fails 0 with ERROR_INVALID_HANDLE or ERROR_NOACCESS
     ref processthreadsapi.h GetProcessPriorityBoost
     test priority_boost_round_trips_and_checks_its_handle
+
 
 service kernel32.dll GetCurrentProcess() -> handle
     handler get_current_process
@@ -44,6 +46,7 @@ service kernel32.dll GetCurrentProcess() -> handle
     ref processthreadsapi.h GetCurrentProcess
     test identity_services_return_documented_pseudo_handles_and_ids
 
+
 service kernel32.dll GetProcessId(process: handle) -> u32
     handler get_process_id
     status partial
@@ -51,6 +54,7 @@ service kernel32.dll GetProcessId(process: handle) -> u32
     fails 0 with ERROR_INVALID_HANDLE
     ref processthreadsapi.h GetProcessId
     test identity_services_return_documented_pseudo_handles_and_ids
+
 
 service kernel32.dll GetCurrentThread() -> handle
     handler get_current_thread
@@ -60,6 +64,7 @@ service kernel32.dll GetCurrentThread() -> handle
     ref processthreadsapi.h GetCurrentThread
     test identity_services_return_documented_pseudo_handles_and_ids
 
+
 service kernel32.dll GetCurrentProcessId() -> u32
     handler get_current_process_id
     status implemented
@@ -67,6 +72,7 @@ service kernel32.dll GetCurrentProcessId() -> u32
     fails never
     ref processthreadsapi.h GetCurrentProcessId
     test identity_services_return_documented_pseudo_handles_and_ids
+
 
 service kernel32.dll GetCurrentThreadId() -> u32
     handler get_current_thread_id
@@ -76,6 +82,7 @@ service kernel32.dll GetCurrentThreadId() -> u32
     ref processthreadsapi.h GetCurrentThreadId
     test identity_services_return_documented_pseudo_handles_and_ids
 
+
 service kernel32.dll OpenThread(access: u32, inherit: bool32, thread: u32) -> handle
     handler open_thread
     status partial
@@ -83,6 +90,7 @@ service kernel32.dll OpenThread(access: u32, inherit: bool32, thread: u32) -> ha
     fails 0 with ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED or ERROR_NOT_ENOUGH_MEMORY
     ref processthreadsapi.h OpenThread
     test thread_handles_check_access_and_are_rejected_once_closed
+
 
 service kernel32.dll GetThreadPriority(thread: handle) -> i32
     handler get_thread_priority
@@ -92,6 +100,7 @@ service kernel32.dll GetThreadPriority(thread: handle) -> i32
     ref processthreadsapi.h GetThreadPriority
     test thread_handles_check_access_and_are_rejected_once_closed
 
+
 service kernel32.dll SetThreadPriority(thread: handle, priority: i32) -> bool32
     handler set_thread_priority
     status partial
@@ -99,6 +108,7 @@ service kernel32.dll SetThreadPriority(thread: handle, priority: i32) -> bool32
     fails 0 with ERROR_INVALID_HANDLE, ERROR_ACCESS_DENIED, ERROR_NOT_SUPPORTED or ERROR_INVALID_PARAMETER
     ref processthreadsapi.h SetThreadPriority
     test thread_handles_check_access_and_are_rejected_once_closed
+
 
 service kernel32.dll CloseHandle(object: handle) -> bool32
     handler close_handle
@@ -108,12 +118,14 @@ service kernel32.dll CloseHandle(object: handle) -> bool32
     ref handleapi.h CloseHandle
     test thread_handles_check_access_and_are_rejected_once_closed
 
+
 service kernel32.dll CreatePipe(read_end: ptr, write_end: ptr, attributes: ptr, size: u32) -> bool32
     handler create_pipe
     status implemented
     fails ERROR_NOT_SUPPORTED for security attributes, ERROR_INVALID_PARAMETER for a null output, ERROR_NOACCESS for memory it cannot write
     ref namedpipeapi.h CreatePipe
     test osfhandle_interop_wraps_a_kernel_pipe
+
 
 
 service kernel32.dll GetSystemTimeAsFileTime(time: out<8>) -> void
@@ -123,6 +135,7 @@ service kernel32.dll GetSystemTimeAsFileTime(time: out<8>) -> void
     fails guest fault on an invalid pointer
     ref sysinfoapi.h GetSystemTimeAsFileTime
     test system_time_comes_from_the_injected_clock
+
 
 # Standard streams and formatted output for a hosted C program. Output to
 # stdout and stderr is captured, and a stream from fopen is a file. A pointer
@@ -137,6 +150,7 @@ service ucrtbase.dll __acrt_iob_func(index: u32) -> ptr
     ref corecrt_wstdio.h __acrt_iob_func
     test standard_streams_are_three_stable_file_objects
 
+
 service ucrtbase.dll __stdio_common_vfprintf(options: u64, stream: ptr, format: ptr, locale: ptr, arguments: ptr) -> i32
     handler vfprintf
     status partial
@@ -144,6 +158,7 @@ service ucrtbase.dll __stdio_common_vfprintf(options: u64, stream: ptr, format: 
     fails -1 with errno EINVAL for a null stream or format or an invalid format; stops the guest for what is not modelled
     ref corecrt_stdio_config.h __stdio_common_vfprintf; Microsoft Learn, vfprintf and format specification syntax
     test formatted_output_reaches_the_captured_standard_streams
+
 
 # The buffer forms of printf (#466). The standard and legacy rules are from
 # Microsoft's snprintf and _snprintf pages; the secure ones from sprintf_s.
@@ -158,6 +173,7 @@ service ucrtbase.dll __stdio_common_vsscanf(options: u64, buffer: ptr, count: u6
     ref corecrt_stdio_config.h __stdio_common_vsscanf; Microsoft Learn, scanf and the scanf type-field characters
     test legacy_sscanf_follows_the_reference_vectors
 
+
 service ucrtbase.dll __stdio_common_vfscanf(options: u64, stream: ptr, format: ptr, locale: ptr, arguments: ptr) -> i32
     handler vfscanf
     status partial
@@ -167,6 +183,7 @@ service ucrtbase.dll __stdio_common_vfscanf(options: u64, stream: ptr, format: p
     test scanf_reads_stdin_from_where_the_last_read_stopped
     test fscanf_reads_a_text_file_and_leaves_the_position_after_the_input
     test fscanf_fails_on_streams_that_cannot_be_read
+
 
 service ucrtbase.dll __stdio_common_vsprintf(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
     handler vsprintf
@@ -178,6 +195,7 @@ service ucrtbase.dll __stdio_common_vsprintf(options: u64, buffer: ptr, count: u
     test legacy_snprintf_truncates_without_a_terminator_and_returns_minus_one
     test sprintf_faults_inside_the_buffer_stop_the_guest_and_nothing_leaves_it
 
+
 # The wide buffer forms (#459): same rules counted in wide characters.
 service ucrtbase.dll __stdio_common_vswprintf(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
     handler vswprintf
@@ -187,6 +205,7 @@ service ucrtbase.dll __stdio_common_vswprintf(options: u64, buffer: ptr, count: 
     ref corecrt_stdio_config.h __stdio_common_vswprintf; Microsoft Learn, swprintf and format specification syntax
     test wide_buffer_formatting_counts_in_wide_units
 
+
 service ucrtbase.dll __stdio_common_vsprintf_s(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
     handler vsprintf_s
     status partial
@@ -195,6 +214,7 @@ service ucrtbase.dll __stdio_common_vsprintf_s(options: u64, buffer: ptr, count:
     ref corecrt_stdio_config.h __stdio_common_vsprintf_s; Microsoft Learn, sprintf_s
     test secure_sprintf_empties_the_buffer_and_reports_the_error
 
+
 service ucrtbase.dll __stdio_common_vfprintf_s(options: u64, stream: ptr, format: ptr, locale: ptr, arguments: ptr) -> i32
     handler vfprintf_s
     status partial
@@ -202,6 +222,7 @@ service ucrtbase.dll __stdio_common_vfprintf_s(options: u64, stream: ptr, format
     fails -1 with errno EINVAL for a null stream or format or an invalid format; identical to the plain form here because %n is always invalid
     ref corecrt_stdio_config.h __stdio_common_vfprintf_s; Microsoft Learn, vfprintf_s
     test vfprintf_s_and_putchar_write_to_the_streams
+
 
 service ucrtbase.dll putchar(character: i32) -> i32
     handler putchar
@@ -212,6 +233,7 @@ service ucrtbase.dll putchar(character: i32) -> i32
     ref stdio.h putchar
     test vfprintf_s_and_putchar_write_to_the_streams
 
+
 service ucrtbase.dll puts(text: ptr) -> i32
     handler puts
     status implemented
@@ -219,6 +241,7 @@ service ucrtbase.dll puts(text: ptr) -> i32
     fails EOF with errno EINVAL for a null string; writing stdout cannot otherwise fail, as the output is captured
     ref stdio.h puts
     test puts_writes_the_line_to_the_captured_stdout
+
 
 service ucrtbase.dll fwrite(buffer: ptr, size: u64, count: u64, stream: ptr) -> u64
     handler fwrite
@@ -229,6 +252,7 @@ service ucrtbase.dll fwrite(buffer: ptr, size: u64, count: u64, stream: ptr) -> 
     ref stdio.h fwrite
     test fwrite_and_fputs_write_to_the_captured_standard_streams
 
+
 service ucrtbase.dll fputs(text: ptr, stream: ptr) -> i32
     handler fputs
     status partial
@@ -237,6 +261,7 @@ service ucrtbase.dll fputs(text: ptr, stream: ptr) -> i32
     fails EOF with errno EINVAL for a null string or stream, or EBADF or ENOSPC for a file; stops the guest for stdin or a pointer that is no stream
     ref stdio.h fputs
     test fwrite_and_fputs_write_to_the_captured_standard_streams
+
 
 service ucrtbase.dll fflush(stream: ptr) -> i32
     handler fflush
@@ -247,6 +272,7 @@ service ucrtbase.dll fflush(stream: ptr) -> i32
     ref stdio.h fflush
     test fflush_and_setvbuf_return_their_documented_results
 
+
 service ucrtbase.dll setvbuf(stream: ptr, buffer: ptr, mode: i32, size: u64) -> i32
     handler setvbuf
     status partial
@@ -256,6 +282,7 @@ service ucrtbase.dll setvbuf(stream: ptr, buffer: ptr, mode: i32, size: u64) -> 
     ref stdio.h setvbuf
     test fflush_and_setvbuf_return_their_documented_results
 
+
 service ucrtbase.dll setbuf(stream: ptr, buffer: ptr) -> void
     handler setbuf
     status partial
@@ -264,6 +291,7 @@ service ucrtbase.dll setbuf(stream: ptr, buffer: ptr) -> void
     fails errno EINVAL for a null stream; stops the guest for a pointer that is no stream
     ref stdio.h setbuf
     test fflush_and_setvbuf_return_their_documented_results
+
 
 # Files for a hosted C program, on the in-memory drive the handle services use.
 
@@ -276,6 +304,7 @@ service ucrtbase.dll fread(buffer: ptr, size: u64, count: u64, stream: ptr) -> u
     fails 0 with errno EINVAL for a null buffer or stream, or EBADF for a stream open for writing; stops the guest for more than this runtime transfers at once
     ref stdio.h fread
     test fread_reads_whole_items_from_files_and_stdin
+
 service ucrtbase.dll fgetc(stream: ptr) -> i32
     handler fgetc
     status partial
@@ -284,6 +313,7 @@ service ucrtbase.dll fgetc(stream: ptr) -> i32
     fails EOF with errno EINVAL for a null stream or EBADF for one open for writing
     ref stdio.h fgetc
     test fread_reads_whole_items_from_files_and_stdin
+
 service ucrtbase.dll fseek(stream: ptr, offset: i32, origin: i32) -> i32
     handler fseek
     status partial
@@ -292,6 +322,7 @@ service ucrtbase.dll fseek(stream: ptr, offset: i32, origin: i32) -> i32
     fails -1 with errno EINVAL for a null stream, a bad origin or a position before the start; stops the guest for a standard stream
     ref stdio.h fseek
     test fseek_ftell_and_rewind_move_through_file_streams
+
 service ucrtbase.dll ftell(stream: ptr) -> i32
     handler ftell
     status partial
@@ -300,6 +331,7 @@ service ucrtbase.dll ftell(stream: ptr) -> i32
     fails -1 with errno EINVAL for a null stream or a position past what long holds; stops the guest for a standard stream
     ref stdio.h ftell
     test fseek_ftell_and_rewind_move_through_file_streams
+
 service ucrtbase.dll rewind(stream: ptr) -> void
     handler rewind
     status partial
@@ -308,6 +340,7 @@ service ucrtbase.dll rewind(stream: ptr) -> void
     fails errno EINVAL for a null stream; stops the guest for a standard stream
     ref stdio.h rewind
     test fseek_ftell_and_rewind_move_through_file_streams
+
 
 service ucrtbase.dll fopen(name: ptr, mode: ptr) -> ptr
     handler fopen
@@ -318,6 +351,7 @@ service ucrtbase.dll fopen(name: ptr, mode: ptr) -> ptr
     ref stdio.h fopen
     test a_file_written_through_a_stream_reads_back_line_by_line
 
+
 service ucrtbase.dll fclose(stream: ptr) -> i32
     handler fclose
     status partial
@@ -326,6 +360,7 @@ service ucrtbase.dll fclose(stream: ptr) -> i32
     fails EOF with errno EINVAL for a null stream; stops the guest for a standard stream or a pointer that is no stream
     ref stdio.h fclose
     test a_file_written_through_a_stream_reads_back_line_by_line
+
 
 service ucrtbase.dll fgets(buffer: ptr, count: i32, stream: ptr) -> ptr
     handler fgets
@@ -337,6 +372,7 @@ service ucrtbase.dll fgets(buffer: ptr, count: i32, stream: ptr) -> ptr
     test fgets_reads_lines_within_its_count
     test stdin_lines_follow_iso_c_at_the_edges
 
+
 # Wide stream io in the C locale: every byte is its wide character. Streams
 # carry the C orientation; the wrong kind of io on an oriented stream fails.
 service ucrtbase.dll fputws(text: ptr, stream: ptr) -> u32
@@ -347,6 +383,7 @@ service ucrtbase.dll fputws(text: ptr, stream: ptr) -> u32
     ref wchar.h fputws
     test wide_stream_io_writes_and_reads_in_the_c_locale
 
+
 service ucrtbase.dll fgetws(buffer: ptr, count: i32, stream: ptr) -> ptr
     handler fgetws
     status partial
@@ -354,6 +391,7 @@ service ucrtbase.dll fgetws(buffer: ptr, count: i32, stream: ptr) -> ptr
     fails null at end of file, on a byte-oriented stream, or with errno EINVAL or EBADF
     ref wchar.h fgetws
     test wide_stream_io_writes_and_reads_in_the_c_locale
+
 
 service ucrtbase.dll putwchar(unit: u32) -> u32
     handler putwchar
@@ -363,6 +401,7 @@ service ucrtbase.dll putwchar(unit: u32) -> u32
     ref wchar.h putwchar
     test wide_stream_io_writes_and_reads_in_the_c_locale
 
+
 service ucrtbase.dll fputwc(unit: u32, stream: ptr) -> u32
     handler fputwc
     status partial
@@ -371,6 +410,7 @@ service ucrtbase.dll fputwc(unit: u32, stream: ptr) -> u32
     ref wchar.h fputwc
     test wide_stream_io_writes_and_reads_in_the_c_locale
 
+
 service ucrtbase.dll getwchar() -> u32
     handler getwchar
     status partial
@@ -378,6 +418,7 @@ service ucrtbase.dll getwchar() -> u32
     fails WEOF at end of input or once stdin is byte-oriented
     ref wchar.h getwchar
     test wide_stream_io_writes_and_reads_in_the_c_locale
+
 
 # The standard input stream (#467): bytes supplied by the host before the
 # run, read with text-mode translation.
@@ -389,6 +430,7 @@ service ucrtbase.dll getchar() -> i32
     ref stdio.h getchar
     test stdin_lines_follow_iso_c_at_the_edges
 
+
 service ucrtbase.dll ferror(stream: ptr) -> i32
     handler ferror
     status partial
@@ -397,6 +439,7 @@ service ucrtbase.dll ferror(stream: ptr) -> i32
     fails the indicator of file streams, set when a write through the stream fails; the standard streams report 0 as their writes have no failure mode; -1 with errno EINVAL for a null stream
     ref stdio.h ferror
     test ferror_reports_the_failed_write_of_a_file_stream
+
 
 service ucrtbase.dll feof(stream: ptr) -> i32
     handler feof
@@ -409,6 +452,7 @@ service ucrtbase.dll feof(stream: ptr) -> i32
     test secure_fopen_and_stream_indicators_follow_iso_c
 
 
+
 # The secure open and the stream indicators (#493, second part of package 4 of #459).
 service ucrtbase.dll fopen_s(file: ptr, name: ptr, mode: ptr) -> i32
     handler fopen_s
@@ -417,6 +461,7 @@ service ucrtbase.dll fopen_s(file: ptr, name: ptr, mode: ptr) -> i32
     fails the error number as its result and in errno, with the output pointer null; EINVAL for a null or empty argument, or a name or mode it cannot read; stops the guest for an output pointer it cannot write; the invalid parameter handler is not modelled
     ref stdio.h fopen_s
     test secure_fopen_and_stream_indicators_follow_iso_c
+
 
 service ucrtbase.dll clearerr(stream: ptr) -> void
     handler clearerr
@@ -427,6 +472,7 @@ service ucrtbase.dll clearerr(stream: ptr) -> void
     ref stdio.h clearerr
     test secure_fopen_and_stream_indicators_follow_iso_c
 
+
 # File positioning and file operations (#493, package 4 of #459).
 service ucrtbase.dll _ftelli64(stream: ptr) -> u64
     handler _ftelli64
@@ -436,6 +482,7 @@ service ucrtbase.dll _ftelli64(stream: ptr) -> u64
     ref stdio.h _ftelli64
     test file_positions_round_trip_and_files_are_removed_and_renamed
 
+
 service ucrtbase.dll _fseeki64(stream: ptr, offset: u64, origin: i32) -> i32
     handler _fseeki64
     status partial
@@ -443,6 +490,7 @@ service ucrtbase.dll _fseeki64(stream: ptr, offset: u64, origin: i32) -> i32
     fails -1 with errno EINVAL for a null stream, an unknown origin or a position before the start, or EBADF after its file was deleted; stops the guest for a standard stream or a pointer that is no stream
     ref stdio.h _fseeki64
     test file_positions_round_trip_and_files_are_removed_and_renamed
+
 
 service ucrtbase.dll fgetpos(stream: ptr, position: ptr) -> i32
     handler fgetpos
@@ -452,6 +500,7 @@ service ucrtbase.dll fgetpos(stream: ptr, position: ptr) -> i32
     ref stdio.h fgetpos
     test file_positions_round_trip_and_files_are_removed_and_renamed
 
+
 service ucrtbase.dll fsetpos(stream: ptr, position: ptr) -> i32
     handler fsetpos
     status partial
@@ -460,6 +509,7 @@ service ucrtbase.dll fsetpos(stream: ptr, position: ptr) -> i32
     ref stdio.h fsetpos
     test file_positions_round_trip_and_files_are_removed_and_renamed
 
+
 service ucrtbase.dll remove(name: ptr) -> i32
     handler remove
     status implemented
@@ -467,6 +517,7 @@ service ucrtbase.dll remove(name: ptr) -> i32
     fails -1 with errno ENOENT for a missing or rejected name, EACCES for a directory, EINVAL for a null or empty name
     ref stdio.h remove
     test file_positions_round_trip_and_files_are_removed_and_renamed
+
 
 service ucrtbase.dll rename(from: ptr, to: ptr) -> i32
     handler rename
@@ -477,6 +528,7 @@ service ucrtbase.dll rename(from: ptr, to: ptr) -> i32
     ref stdio.h rename
     test file_positions_round_trip_and_files_are_removed_and_renamed
 
+
 # Temporary files (#493, last part of package 4 of #459).
 service ucrtbase.dll tmpfile() -> ptr
     handler tmpfile
@@ -486,6 +538,7 @@ service ucrtbase.dll tmpfile() -> ptr
     ref stdio.h tmpfile
     test temporary_files_are_uniquely_named_and_deleted_on_close
 
+
 service ucrtbase.dll tmpnam(buffer: ptr) -> ptr
     handler tmpnam
     status implemented
@@ -493,6 +546,7 @@ service ucrtbase.dll tmpnam(buffer: ptr) -> ptr
     fails never; a null buffer uses the static one; stops the guest for a buffer it cannot write
     ref stdio.h tmpnam
     test temporary_files_are_uniquely_named_and_deleted_on_close
+
 
 # The descriptor layer (#493, third part of package 4 of #459).
 service ucrtbase.dll _open(name: ptr, flags: i32, mode: i32) -> i32
@@ -504,6 +558,7 @@ service ucrtbase.dll _open(name: ptr, flags: i32, mode: i32) -> i32
     ref io.h _open
     test descriptors_share_files_with_streams
 
+
 service ucrtbase.dll _locking(fd: i32, mode: i32, nbytes: i32) -> i32
     handler _locking
     status partial
@@ -512,6 +567,7 @@ service ucrtbase.dll _locking(fd: i32, mode: i32, nbytes: i32) -> i32
     fails -1 with EBADF for a descriptor that is not file-backed, EINVAL for invalid arguments or a mismatched unlock, and immediate EDEADLOCK for an overlapping range in any lock mode; Windows distinguishes nonblocking conflicts and retries blocking ones
     ref io.h / sys/locking.h _locking (Microsoft Learn)
     test runtime_crt_file_locks::guest_crt_file_locking_tracks_ranges_until_close
+
 
 service ucrtbase.dll _commit(fd: i32) -> i32
     handler _commit
@@ -522,6 +578,7 @@ service ucrtbase.dll _commit(fd: i32) -> i32
     ref io.h _commit (Microsoft Learn)
     test runtime_crt_file_locks::guest_crt_commit_requires_file_backing_and_preserves_bytes
 
+
 service ucrtbase.dll _close(fd: i32) -> i32
     handler _close
     status implemented
@@ -530,6 +587,7 @@ service ucrtbase.dll _close(fd: i32) -> i32
     fails -1 with errno EBADF for a descriptor that is not open; stops the guest for a standard descriptor
     ref io.h _close
     test descriptors_share_files_with_streams
+
 
 service ucrtbase.dll _read(fd: i32, buffer: ptr, count: u32) -> i32
     handler _read
@@ -541,6 +599,7 @@ service ucrtbase.dll _read(fd: i32, buffer: ptr, count: u32) -> i32
     ref io.h _read
     test descriptors_share_files_with_streams
 
+
 service ucrtbase.dll _write(fd: i32, buffer: ptr, count: u32) -> i32
     handler _write
     status implemented
@@ -549,6 +608,7 @@ service ucrtbase.dll _write(fd: i32, buffer: ptr, count: u32) -> i32
     fails -1 with errno EBADF for a descriptor that is not open or not writable, EINVAL for a null buffer or a count over the transfer limit, ENOSPC when the drive is full; stops the guest for a buffer it cannot read
     ref io.h _write
     test descriptors_share_files_with_streams
+
 
 service ucrtbase.dll _lseek(fd: i32, offset: i32, origin: i32) -> i32
     handler _lseek
@@ -559,6 +619,7 @@ service ucrtbase.dll _lseek(fd: i32, offset: i32, origin: i32) -> i32
     ref io.h _lseek
     test descriptors_share_files_with_streams
 
+
 service ucrtbase.dll _fileno(stream: ptr) -> i32
     handler _fileno
     status implemented
@@ -568,6 +629,7 @@ service ucrtbase.dll _fileno(stream: ptr) -> i32
     ref io.h _fileno
     test descriptors_share_files_with_streams
 
+
 service ucrtbase.dll _isatty(fd: i32) -> i32
     handler _isatty
     status implemented
@@ -576,6 +638,7 @@ service ucrtbase.dll _isatty(fd: i32) -> i32
     fails 0 always, as nothing here is a character device; errno EBADF for a descriptor that is not open
     ref io.h _isatty
     test descriptors_share_files_with_streams
+
 service ucrtbase.dll _lseeki64(fd: i32, offset: u64, origin: i32) -> u64
     handler _lseeki64
     status implemented
@@ -584,6 +647,7 @@ service ucrtbase.dll _lseeki64(fd: i32, offset: u64, origin: i32) -> u64
     fails -1 with errno EBADF for a descriptor that is not open or a standard one, EINVAL for an unknown origin or a position before the start
     ref io.h _lseeki64
     test legacy_descriptor_seek_and_tell_positions
+
 
 service ucrtbase.dll _open_osfhandle(osfhandle: handle, flags: i32) -> i32
     handler _open_osfhandle
@@ -594,6 +658,7 @@ service ucrtbase.dll _open_osfhandle(osfhandle: handle, flags: i32) -> i32
     ref io.h _open_osfhandle
     test osfhandle_interop_wraps_a_kernel_pipe
 
+
 service ucrtbase.dll _get_osfhandle(fd: i32) -> u64
     handler _get_osfhandle
     status implemented
@@ -602,6 +667,7 @@ service ucrtbase.dll _get_osfhandle(fd: i32) -> u64
     fails -1 with EBADF for a descriptor that wraps no kernel object, the CRT's own files included
     ref io.h _get_osfhandle
     test osfhandle_interop_wraps_a_kernel_pipe
+
 
 service ucrtbase.dll _filbuf(stream: ptr) -> i32
     handler _filbuf
@@ -612,6 +678,7 @@ service ucrtbase.dll _filbuf(stream: ptr) -> i32
     ref stdio.h _filbuf
     test filbuf_and_flsbuf_move_single_bytes
 
+
 service ucrtbase.dll _flsbuf(c: i32, stream: ptr) -> i32
     handler _flsbuf
     status implemented
@@ -620,6 +687,7 @@ service ucrtbase.dll _flsbuf(c: i32, stream: ptr) -> i32
     fails EOF with EBADF for a stream that is not open and writable
     ref stdio.h _flsbuf
     test filbuf_and_flsbuf_move_single_bytes
+
 
 service ucrtbase.dll ungetc(c: i32, stream: ptr) -> i32
     handler ungetc
@@ -630,6 +698,7 @@ service ucrtbase.dll ungetc(c: i32, stream: ptr) -> i32
     ref stdio.h ungetc
     test ungetc_stacks_bytes_and_steps_the_position_back
 
+
 service ucrtbase.dll _telli64(fd: i32) -> u64
     handler _telli64
     status implemented
@@ -639,6 +708,7 @@ service ucrtbase.dll _telli64(fd: i32) -> u64
     ref io.h _telli64
     test legacy_descriptor_seek_and_tell_positions
 
+
 service ucrtbase.dll _setmode(fd: i32, mode: i32) -> i32
     handler _setmode
     status partial
@@ -647,6 +717,7 @@ service ucrtbase.dll _setmode(fd: i32, mode: i32) -> i32
     fails -1 with errno EBADF for a descriptor that is not open, EINVAL for a mode other than _O_TEXT or _O_BINARY, the wide forms included: the hosted streams are byte-oriented
     ref io.h _setmode
     test legacy_descriptor_seek_and_tell_positions
+
 service ucrtbase.dll _dup(fd: i32) -> i32
     handler _dup
     status implemented
@@ -656,6 +727,7 @@ service ucrtbase.dll _dup(fd: i32) -> i32
     ref io.h _dup
     test legacy_descriptor_duplication_shares_the_position
 
+
 service ucrtbase.dll _dup2(fd: i32, target: i32) -> i32
     handler _dup2
     status implemented
@@ -664,6 +736,7 @@ service ucrtbase.dll _dup2(fd: i32, target: i32) -> i32
     fails -1 with errno EBADF for a descriptor that is not open or a target outside the table
     ref io.h _dup2
     test legacy_descriptor_duplication_shares_the_position
+
 service ucrtbase.dll _creat(name: ptr, mode: i32) -> i32
     handler _creat
     status partial
@@ -673,6 +746,7 @@ service ucrtbase.dll _creat(name: ptr, mode: i32) -> i32
     ref io.h _creat
     test legacy_create_and_temporary_names_run
 
+
 service ucrtbase.dll _mktemp(template: ptr) -> ptr
     handler _mktemp
     status partial
@@ -681,6 +755,7 @@ service ucrtbase.dll _mktemp(template: ptr) -> ptr
     fails null with errno EINVAL for a template without trailing X characters, EEXIST when no candidate is free
     ref io.h _mktemp
     test legacy_create_and_temporary_names_run
+
 service ucrtbase.dll _fdopen(fd: i32, mode: ptr) -> ptr
     handler _fdopen
     status partial
@@ -693,6 +768,7 @@ service ucrtbase.dll _fdopen(fd: i32, mode: ptr) -> ptr
     fails null with errno EINVAL for a descriptor of a standard stream or a mode string that does not parse; the mode is not matched against the descriptor's access
     ref stdio.h _fdopen
     test legacy_fdopen_wraps_a_descriptor
+
 service ucrtbase.dll _fstat64(fd: i32, buffer: ptr) -> i32
     handler _fstat64
     status partial
@@ -702,6 +778,7 @@ service ucrtbase.dll _fstat64(fd: i32, buffer: ptr) -> i32
     fails -1 with errno EBADF for a descriptor that is not open, EINVAL for a null buffer; device, inode and the three times are zero — the drive carries none
     ref sys/stat.h _fstat64
     test legacy_fstat64_fills_the_legacy_structure
+
 service ucrtbase.dll _mkdir(name: ptr) -> i32
     handler _mkdir
     status implemented
@@ -711,6 +788,7 @@ service ucrtbase.dll _mkdir(name: ptr) -> i32
     ref direct.h _mkdir
     test legacy_directories_are_made_and_removed
 
+
 service ucrtbase.dll _rmdir(name: ptr) -> i32
     handler _rmdir
     status implemented
@@ -719,6 +797,7 @@ service ucrtbase.dll _rmdir(name: ptr) -> i32
     fails -1 with errno ENOENT for a missing directory, EEXIST for one still holding files or directories
     ref direct.h _rmdir
     test legacy_directories_are_made_and_removed
+
 service ucrtbase.dll _pipe(fds: ptr, size: u32, mode: i32) -> i32
     handler _pipe
     status partial
@@ -727,6 +806,7 @@ service ucrtbase.dll _pipe(fds: ptr, size: u32, mode: i32) -> i32
     fails a read of an empty pipe whose write end is open stops the guest — blocking is not modelled; the size and mode arguments do not act
     ref io.h _pipe
     test legacy_pipes_carry_bytes_between_ends
+
 
 
 # The C time services of package 5 of #459. The clock is UTC throughout:
@@ -741,6 +821,7 @@ service ucrtbase.dll _gmtime64(time: ptr) -> ptr
     ref time.h _gmtime64
     test c_time_breaks_down_and_composes_the_injected_clock
 
+
 service ucrtbase.dll _localtime64(time: ptr) -> ptr
     handler _gmtime64
     status implemented
@@ -749,6 +830,7 @@ service ucrtbase.dll _localtime64(time: ptr) -> ptr
     fails null with errno EINVAL for a null pointer or a time outside 1970-to-3000
     ref time.h _localtime64
     test c_time_breaks_down_and_composes_the_injected_clock
+
 
 service ucrtbase.dll _mktime64(tm: ptr) -> ptr
     handler _mktime64
@@ -759,6 +841,7 @@ service ucrtbase.dll _mktime64(tm: ptr) -> ptr
     ref time.h _mktime64
     test c_time_breaks_down_and_composes_the_injected_clock
 
+
 service ucrtbase.dll asctime(tm: ptr) -> ptr
     handler asctime
     status implemented
@@ -766,6 +849,7 @@ service ucrtbase.dll asctime(tm: ptr) -> ptr
     fails null with errno EINVAL for a null pointer or out-of-range fields
     ref time.h asctime
     test c_time_formats_and_measures_as_the_crt_does
+
 
 service ucrtbase.dll _ctime64(time: ptr) -> ptr
     handler _ctime64
@@ -776,6 +860,7 @@ service ucrtbase.dll _ctime64(time: ptr) -> ptr
     ref time.h _ctime64
     test c_time_formats_and_measures_as_the_crt_does
 
+
 service ucrtbase.dll asctime_s(buffer: ptr, size: u64, tm: ptr) -> u32
     handler asctime_s
     status implemented
@@ -784,6 +869,7 @@ service ucrtbase.dll asctime_s(buffer: ptr, size: u64, tm: ptr) -> u32
     ref time.h asctime_s
     test c_time_formats_and_measures_as_the_crt_does
 
+
 service ucrtbase.dll _ctime64_s(buffer: ptr, size: u64, time: ptr) -> u32
     handler _ctime64_s
     status implemented
@@ -791,6 +877,7 @@ service ucrtbase.dll _ctime64_s(buffer: ptr, size: u64, time: ptr) -> u32
     fails EINVAL for null arguments or a buffer under 26 bytes, emptying the buffer
     ref time.h _ctime64_s
     test c_time_formats_and_measures_as_the_crt_does
+
 
 service ucrtbase.dll clock() -> u64
     handler clock
@@ -801,6 +888,7 @@ service ucrtbase.dll clock() -> u64
     ref time.h clock
     test c_time_formats_and_measures_as_the_crt_does
 
+
 service ucrtbase.dll _difftime64(time1: u64, time2: u64) -> f64
     handler _difftime64
     status implemented
@@ -808,6 +896,7 @@ service ucrtbase.dll _difftime64(time1: u64, time2: u64) -> f64
     fails never
     ref time.h _difftime64
     test c_time_formats_and_measures_as_the_crt_does
+
 
 service ucrtbase.dll strftime(out: ptr, size: u64, format: ptr, tm: ptr) -> u64
     handler strftime
@@ -818,6 +907,7 @@ service ucrtbase.dll strftime(out: ptr, size: u64, format: ptr, tm: ptr) -> u64
     ref time.h strftime
     test c_time_formats_and_measures_as_the_crt_does
 
+
 service ucrtbase.dll gmtime(time: ptr) -> ptr
     handler _gmtime64
     status implemented
@@ -825,6 +915,7 @@ service ucrtbase.dll gmtime(time: ptr) -> ptr
     fails null with errno EINVAL for a null pointer or a time outside 1970-to-3000
     ref time.h gmtime
     test c_time_breaks_down_and_composes_the_injected_clock
+
 
 service ucrtbase.dll localtime(time: ptr) -> ptr
     handler _gmtime64
@@ -834,6 +925,7 @@ service ucrtbase.dll localtime(time: ptr) -> ptr
     ref time.h localtime
     test c_time_breaks_down_and_composes_the_injected_clock
 
+
 service ucrtbase.dll mktime(tm: ptr) -> ptr
     handler _mktime64
     status implemented
@@ -841,6 +933,7 @@ service ucrtbase.dll mktime(tm: ptr) -> ptr
     fails -1 with errno EINVAL for a null pointer or a time outside 1970-to-3000
     ref time.h mktime
     test c_time_breaks_down_and_composes_the_injected_clock
+
 
 service ucrtbase.dll ctime(time: ptr) -> ptr
     handler _ctime64
@@ -850,6 +943,7 @@ service ucrtbase.dll ctime(time: ptr) -> ptr
     ref time.h ctime
     test c_time_formats_and_measures_as_the_crt_does
 
+
 service ucrtbase.dll ctime_s(buffer: ptr, size: u64, time: ptr) -> u32
     handler _ctime64_s
     status implemented
@@ -857,6 +951,7 @@ service ucrtbase.dll ctime_s(buffer: ptr, size: u64, time: ptr) -> u32
     fails EINVAL for null arguments or a buffer under 26 bytes, emptying the buffer
     ref time.h ctime_s
     test c_time_formats_and_measures_as_the_crt_does
+
 
 service ucrtbase.dll difftime(time1: u64, time2: u64) -> f64
     handler _difftime64
@@ -866,6 +961,7 @@ service ucrtbase.dll difftime(time1: u64, time2: u64) -> f64
     ref time.h difftime
     test c_time_formats_and_measures_as_the_crt_does
 
+
 service kernel32.dll FileTimeToLocalFileTime(input: ptr, output: ptr) -> u32
     handler file_time_to_local_file_time
     status partial
@@ -873,6 +969,7 @@ service kernel32.dll FileTimeToLocalFileTime(input: ptr, output: ptr) -> u32
     fails never in range; the machine's local time is UTC, so the conversion is the identity; guest fault on an invalid pointer
     ref fileapi.h FileTimeToLocalFileTime
     test c_time_formats_and_measures_as_the_crt_does
+
 
 service ucrtbase.dll mbtowc(wide: ptr, text: ptr, count: u64) -> i32
     handler mbtowc
@@ -882,6 +979,7 @@ service ucrtbase.dll mbtowc(wide: ptr, text: ptr, count: u64) -> i32
     ref stdlib.h mbtowc
     test wide_characters_convert_in_the_c_locale
 
+
 service ucrtbase.dll wctomb(text: ptr, wide: u32) -> i32
     handler wctomb
     status implemented
@@ -889,6 +987,7 @@ service ucrtbase.dll wctomb(text: ptr, wide: u32) -> i32
     fails -1 with errno EILSEQ for a wide character above 255
     ref stdlib.h wctomb
     test wide_characters_convert_in_the_c_locale
+
 
 service ucrtbase.dll mblen(text: ptr, count: u64) -> i32
     handler mblen
@@ -898,6 +997,7 @@ service ucrtbase.dll mblen(text: ptr, count: u64) -> i32
     ref stdlib.h mblen
     test wide_characters_convert_in_the_c_locale
 
+
 service ucrtbase.dll mbstowcs(wide: ptr, text: ptr, count: u64) -> u64
     handler mbstowcs
     status implemented
@@ -905,6 +1005,7 @@ service ucrtbase.dll mbstowcs(wide: ptr, text: ptr, count: u64) -> u64
     fails never in the C locale; a null destination is the length query
     ref stdlib.h mbstowcs
     test wide_characters_convert_in_the_c_locale
+
 
 service ucrtbase.dll wcstombs(text: ptr, wide: ptr, count: u64) -> u64
     handler wcstombs
@@ -914,6 +1015,7 @@ service ucrtbase.dll wcstombs(text: ptr, wide: ptr, count: u64) -> u64
     ref stdlib.h wcstombs
     test wide_characters_convert_in_the_c_locale
 
+
 service ucrtbase.dll mbsrtowcs(wide: ptr, source: ptr, count: u64, state: ptr) -> u64
     handler mbsrtowcs
     status implemented
@@ -921,6 +1023,7 @@ service ucrtbase.dll mbsrtowcs(wide: ptr, source: ptr, count: u64, state: ptr) -
     fails never in the C locale; no shift state exists
     ref wchar.h mbsrtowcs
     test wide_characters_convert_in_the_c_locale
+
 
 service ucrtbase.dll wcsrtombs(text: ptr, source: ptr, count: u64, state: ptr) -> u64
     handler wcsrtombs
@@ -930,6 +1033,7 @@ service ucrtbase.dll wcsrtombs(text: ptr, source: ptr, count: u64, state: ptr) -
     ref wchar.h wcsrtombs
     test wide_characters_convert_in_the_c_locale
 
+
 service ucrtbase.dll iswctype(wide: u32, mask: u32) -> i32
     handler iswctype
     status implemented
@@ -937,6 +1041,7 @@ service ucrtbase.dll iswctype(wide: u32, mask: u32) -> i32
     fails never
     ref wctype.h iswctype
     test wide_characters_convert_in_the_c_locale
+
 
 service ucrtbase.dll iswalpha(wide: u32) -> i32
     handler iswalpha
@@ -946,6 +1051,7 @@ service ucrtbase.dll iswalpha(wide: u32) -> i32
     ref wctype.h iswalpha
     test wide_characters_convert_in_the_c_locale
 
+
 service ucrtbase.dll iswdigit(wide: u32) -> i32
     handler iswdigit
     status implemented
@@ -953,6 +1059,7 @@ service ucrtbase.dll iswdigit(wide: u32) -> i32
     fails never
     ref wctype.h iswdigit
     test wide_characters_convert_in_the_c_locale
+
 
 service ucrtbase.dll iswalnum(wide: u32) -> i32
     handler iswalnum
@@ -962,6 +1069,7 @@ service ucrtbase.dll iswalnum(wide: u32) -> i32
     ref wctype.h iswalnum
     test wide_characters_convert_in_the_c_locale
 
+
 service ucrtbase.dll iswlower(wide: u32) -> i32
     handler iswlower
     status implemented
@@ -969,6 +1077,7 @@ service ucrtbase.dll iswlower(wide: u32) -> i32
     fails never
     ref wctype.h iswlower
     test wide_characters_convert_in_the_c_locale
+
 
 service ucrtbase.dll iswupper(wide: u32) -> i32
     handler iswupper
@@ -978,6 +1087,7 @@ service ucrtbase.dll iswupper(wide: u32) -> i32
     ref wctype.h iswupper
     test wide_characters_convert_in_the_c_locale
 
+
 service ucrtbase.dll iswspace(wide: u32) -> i32
     handler iswspace
     status implemented
@@ -985,6 +1095,7 @@ service ucrtbase.dll iswspace(wide: u32) -> i32
     fails never
     ref wctype.h iswspace
     test wide_characters_convert_in_the_c_locale
+
 
 service ucrtbase.dll towlower(wide: u32) -> u32
     handler towlower
@@ -994,6 +1105,7 @@ service ucrtbase.dll towlower(wide: u32) -> u32
     ref wctype.h towlower
     test wide_characters_convert_in_the_c_locale
 
+
 service ucrtbase.dll towupper(wide: u32) -> u32
     handler towupper
     status implemented
@@ -1001,6 +1113,7 @@ service ucrtbase.dll towupper(wide: u32) -> u32
     fails never
     ref wctype.h towupper
     test wide_characters_convert_in_the_c_locale
+
 
 service ucrtbase.dll isalpha(character: i32) -> i32
     handler isalpha
@@ -1011,6 +1124,7 @@ service ucrtbase.dll isalpha(character: i32) -> i32
     ref ctype.h isalpha
     test narrow_classification_is_the_c_locale
 
+
 service ucrtbase.dll isdigit(character: i32) -> i32
     handler isdigit
     status implemented
@@ -1019,6 +1133,7 @@ service ucrtbase.dll isdigit(character: i32) -> i32
     fails never
     ref ctype.h isdigit
     test narrow_classification_is_the_c_locale
+
 
 service ucrtbase.dll isalnum(character: i32) -> i32
     handler isalnum
@@ -1029,6 +1144,7 @@ service ucrtbase.dll isalnum(character: i32) -> i32
     ref ctype.h isalnum
     test narrow_classification_is_the_c_locale
 
+
 service ucrtbase.dll islower(character: i32) -> i32
     handler islower
     status implemented
@@ -1037,6 +1153,7 @@ service ucrtbase.dll islower(character: i32) -> i32
     fails never
     ref ctype.h islower
     test narrow_classification_is_the_c_locale
+
 
 service ucrtbase.dll isupper(character: i32) -> i32
     handler isupper
@@ -1047,6 +1164,7 @@ service ucrtbase.dll isupper(character: i32) -> i32
     ref ctype.h isupper
     test narrow_classification_is_the_c_locale
 
+
 service ucrtbase.dll isspace(character: i32) -> i32
     handler isspace
     status implemented
@@ -1055,6 +1173,7 @@ service ucrtbase.dll isspace(character: i32) -> i32
     fails never
     ref ctype.h isspace
     test narrow_classification_is_the_c_locale
+
 
 service ucrtbase.dll ispunct(character: i32) -> i32
     handler ispunct
@@ -1065,6 +1184,7 @@ service ucrtbase.dll ispunct(character: i32) -> i32
     ref ctype.h ispunct
     test narrow_classification_is_the_c_locale
 
+
 service ucrtbase.dll iscntrl(character: i32) -> i32
     handler iscntrl
     status implemented
@@ -1073,6 +1193,7 @@ service ucrtbase.dll iscntrl(character: i32) -> i32
     fails never
     ref ctype.h iscntrl
     test narrow_classification_is_the_c_locale
+
 
 service ucrtbase.dll isprint(character: i32) -> i32
     handler isprint
@@ -1083,6 +1204,7 @@ service ucrtbase.dll isprint(character: i32) -> i32
     ref ctype.h isprint
     test narrow_classification_is_the_c_locale
 
+
 service ucrtbase.dll isgraph(character: i32) -> i32
     handler isgraph
     status implemented
@@ -1091,6 +1213,7 @@ service ucrtbase.dll isgraph(character: i32) -> i32
     fails never
     ref ctype.h isgraph
     test narrow_classification_is_the_c_locale
+
 
 service ucrtbase.dll isblank(character: i32) -> i32
     handler isblank
@@ -1101,6 +1224,7 @@ service ucrtbase.dll isblank(character: i32) -> i32
     ref ctype.h isblank
     test narrow_classification_is_the_c_locale
 
+
 service ucrtbase.dll isxdigit(character: i32) -> i32
     handler isxdigit
     status implemented
@@ -1109,6 +1233,7 @@ service ucrtbase.dll isxdigit(character: i32) -> i32
     fails never
     ref ctype.h isxdigit
     test narrow_classification_is_the_c_locale
+
 
 service ucrtbase.dll tolower(character: i32) -> i32
     handler tolower
@@ -1119,6 +1244,7 @@ service ucrtbase.dll tolower(character: i32) -> i32
     ref ctype.h tolower
     test narrow_classification_is_the_c_locale
 
+
 service ucrtbase.dll toupper(character: i32) -> i32
     handler toupper
     status implemented
@@ -1127,6 +1253,7 @@ service ucrtbase.dll toupper(character: i32) -> i32
     fails never
     ref ctype.h toupper
     test narrow_classification_is_the_c_locale
+
 
 service ucrtbase.dll atoi(text: ptr) -> i32
     handler atoi
@@ -1137,6 +1264,7 @@ service ucrtbase.dll atoi(text: ptr) -> i32
     ref stdlib.h atoi
     test narrow_decimal_parses_follow_the_c_contract
 
+
 service ucrtbase.dll atof(text: ptr) -> f64
     handler atof
     status implemented
@@ -1146,6 +1274,7 @@ service ucrtbase.dll atof(text: ptr) -> f64
     ref stdlib.h atof
     test narrow_decimal_parses_follow_the_c_contract
 
+
 service ucrtbase.dll wcsncat(start: ptr, end: ptr, count: u64) -> ptr
     handler wcsncat
     status implemented
@@ -1153,6 +1282,7 @@ service ucrtbase.dll wcsncat(start: ptr, end: ptr, count: u64) -> ptr
     fails never; stops the guest for memory it cannot write
     ref wchar.h wcsncat
     test wide_characters_convert_in_the_c_locale
+
 
 service ucrtbase.dll wcscpy(start: ptr, end: ptr) -> ptr
     handler wcscpy
@@ -1163,6 +1293,7 @@ service ucrtbase.dll wcscpy(start: ptr, end: ptr) -> ptr
     ref wchar.h wcscpy
     test wcscpy_copies_and_wcsnicmp_compares_case_insensitively
 
+
 service ucrtbase.dll _wcsnicmp(first: ptr, second: ptr, count: u64) -> i32
     handler _wcsnicmp
     status implemented
@@ -1172,6 +1303,7 @@ service ucrtbase.dll _wcsnicmp(first: ptr, second: ptr, count: u64) -> i32
     ref wchar.h _wcsnicmp; Microsoft Learn documents the sign-only contract
     test wcscpy_copies_and_wcsnicmp_compares_case_insensitively
 
+
 service ucrtbase.dll _wcsdup(text: ptr) -> ptr
     handler _wcsdup
     status implemented
@@ -1179,6 +1311,7 @@ service ucrtbase.dll _wcsdup(text: ptr) -> ptr
     fails null when the copy cannot be allocated
     ref wchar.h _wcsdup
     test wide_characters_convert_in_the_c_locale
+
 service ucrtbase.dll _strdup(text: ptr) -> ptr
     handler _strdup
     status partial
@@ -1189,6 +1322,7 @@ service ucrtbase.dll _strdup(text: ptr) -> ptr
     test legacy_strdup_and_ldexp_run
 
 
+
 service ucrtbase.dll _wfopen(name: ptr, mode: ptr) -> ptr
     handler _wfopen
     status partial
@@ -1197,12 +1331,14 @@ service ucrtbase.dll _wfopen(name: ptr, mode: ptr) -> ptr
     ref corecrt_wstdio.h _wfopen
     test the_wide_file_operations_follow_the_drive
 
+
 service msvcrt.dll _wfopen(name: ptr, mode: ptr) -> ptr
     handler _wfopen
     status partial
     fails null with errno EINVAL or ENOENT
     ref corecrt_wstdio.h _wfopen; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
+
 
 service ucrtbase.dll _unlink(name: ptr) -> i32
     handler _unlink
@@ -1212,12 +1348,14 @@ service ucrtbase.dll _unlink(name: ptr) -> i32
     ref io.h _unlink
     test the_wide_file_operations_follow_the_drive
 
+
 service msvcrt.dll _unlink(name: ptr) -> i32
     handler _unlink
     status partial
     fails -1 with errno EINVAL, ENOENT or EACCES
     ref io.h _unlink; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
+
 
 service ucrtbase.dll _wunlink(name: ptr) -> i32
     handler _wunlink
@@ -1227,12 +1365,14 @@ service ucrtbase.dll _wunlink(name: ptr) -> i32
     ref corecrt_wio.h _wunlink
     test the_wide_file_operations_follow_the_drive
 
+
 service msvcrt.dll _wunlink(name: ptr) -> i32
     handler _wunlink
     status partial
     fails -1 with errno EINVAL, ENOENT or EACCES
     ref corecrt_wio.h _wunlink; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
+
 
 service ucrtbase.dll _access(name: ptr, mode: i32) -> i32
     handler _access
@@ -1242,12 +1382,14 @@ service ucrtbase.dll _access(name: ptr, mode: i32) -> i32
     ref io.h _access
     test the_wide_file_operations_follow_the_drive
 
+
 service msvcrt.dll _access(name: ptr, mode: i32) -> i32
     handler _access
     status partial
     fails -1 with errno EINVAL, ENOENT or EACCES
     ref io.h _access; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
+
 
 service ucrtbase.dll _waccess(name: ptr, mode: i32) -> i32
     handler _waccess
@@ -1257,12 +1399,14 @@ service ucrtbase.dll _waccess(name: ptr, mode: i32) -> i32
     ref corecrt_wio.h _waccess
     test the_wide_file_operations_follow_the_drive
 
+
 service msvcrt.dll _waccess(name: ptr, mode: i32) -> i32
     handler _waccess
     status partial
     fails -1 with errno EINVAL, ENOENT or EACCES
     ref corecrt_wio.h _waccess; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
+
 
 service ucrtbase.dll _wmkdir(name: ptr) -> i32
     handler _wmkdir
@@ -1272,12 +1416,14 @@ service ucrtbase.dll _wmkdir(name: ptr) -> i32
     ref corecrt_wdirect.h _wmkdir
     test the_wide_file_operations_follow_the_drive
 
+
 service msvcrt.dll _wmkdir(name: ptr) -> i32
     handler _wmkdir
     status partial
     fails -1 with errno EINVAL, ENOENT or EACCES
     ref corecrt_wdirect.h _wmkdir; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
+
 
 service ucrtbase.dll _chmod(name: ptr, mode: i32) -> i32
     handler _chmod
@@ -1287,12 +1433,14 @@ service ucrtbase.dll _chmod(name: ptr, mode: i32) -> i32
     ref corecrt_io.h _chmod
     test the_wide_file_operations_follow_the_drive
 
+
 service msvcrt.dll _chmod(name: ptr, mode: i32) -> i32
     handler _chmod
     status partial
     fails -1 with errno EINVAL or ENOENT
     ref corecrt_io.h _chmod; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
+
 
 
 service ucrtbase.dll _wchmod(name: ptr, mode: i32) -> i32
@@ -1303,12 +1451,14 @@ service ucrtbase.dll _wchmod(name: ptr, mode: i32) -> i32
     ref corecrt_wio.h _wchmod
     test the_wide_file_operations_follow_the_drive
 
+
 service msvcrt.dll _wchmod(name: ptr, mode: i32) -> i32
     handler _wchmod
     status partial
     fails -1 with errno EINVAL or ENOENT
     ref corecrt_wio.h _wchmod; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
+
 
 service ucrtbase.dll _wstat64i32(name: ptr, output: ptr) -> i32
     handler _wstat64i32
@@ -1318,12 +1468,14 @@ service ucrtbase.dll _wstat64i32(name: ptr, output: ptr) -> i32
     ref corecrt_wio.h _wstat64i32, _mingw_stat64.h struct _stat64i32
     test the_wide_file_operations_follow_the_drive
 
+
 service msvcrt.dll _wstat64i32(name: ptr, output: ptr) -> i32
     handler _wstat64i32
     status partial
     fails -1 with errno EINVAL or ENOENT
     ref corecrt_wstat.h _wstat64i32; the legacy dll exports the same entry
     test the_wide_file_operations_follow_the_drive
+
 
 service ucrtbase.dll _assert(expression: ptr, file: ptr, line: u32) -> void
     handler _assert
@@ -1333,6 +1485,7 @@ service ucrtbase.dll _assert(expression: ptr, file: ptr, line: u32) -> void
     ref assert.h _assert
     test an_assertion_prints_and_ends_the_process
 
+
 service ucrtbase.dll _beginthreadex(security: ptr, stack_size: u64, start: ptr, arglist: ptr, initflag: u32, thrdaddr: ptr) -> ptr
     handler _beginthreadex
     status partial
@@ -1340,6 +1493,7 @@ service ucrtbase.dll _beginthreadex(security: ptr, stack_size: u64, start: ptr, 
     fails 0 with errno EINVAL for a security descriptor, unknown flags or a null start, ENOMEM when the machine has no room or no scheduler
     ref corecrt_startup.h _beginthreadex; the thread services of the scheduler
     test beginthreadex_starts_a_thread_like_createthread
+
 
 service ucrtbase.dll _endthreadex(code: u32) -> void
     handler _endthreadex
@@ -1349,6 +1503,7 @@ service ucrtbase.dll _endthreadex(code: u32) -> void
     ref corecrt_startup.h _endthreadex
     test beginthreadex_starts_a_thread_like_createthread
 
+
 service ucrtbase.dll perror(message: ptr) -> void
     handler perror
     status partial
@@ -1356,6 +1511,7 @@ service ucrtbase.dll perror(message: ptr) -> void
     fails never
     ref stdio.h perror
     test perror_writes_the_message_and_the_error_text_to_stderr
+
 
 # The Universal C runtime services that a C++ guest's runtime imports. Only
 # the C locale is modelled: its characters are the basic character set, its
@@ -1372,6 +1528,7 @@ service ucrtbase.dll putc(character: i32, stream: ptr) -> i32
     ref stdio.h putc; Microsoft Learn documents putc as identical to fputc
     test putc_writes_one_character_like_fputc
 
+
 service ucrtbase.dll fputc(character: i32, stream: ptr) -> i32
     handler fputc
     status partial
@@ -1380,6 +1537,7 @@ service ucrtbase.dll fputc(character: i32, stream: ptr) -> i32
     fails EOF with errno EINVAL for a null stream, or EBADF or ENOSPC for a file; stops the guest for stdin or a pointer that is no stream
     ref stdio.h fputc
     test fputc_writes_one_character_to_a_stream
+
 
 service ucrtbase.dll strerror(code: i32) -> ptr
     handler strerror
@@ -1390,6 +1548,7 @@ service ucrtbase.dll strerror(code: i32) -> ptr
     ref string.h strerror
     test strerror_names_the_error_numbers_the_runtime_uses
 
+
 service ucrtbase.dll localeconv() -> ptr
     handler localeconv
     status partial
@@ -1399,6 +1558,7 @@ service ucrtbase.dll localeconv() -> ptr
     ref corecrt_locale.h localeconv and struct lconv
     test localeconv_returns_the_c_locale
 
+
 service ucrtbase.dll mbrtowc(output: ptr, count: u64, character: i32, state: ptr) -> u64
     handler mbrtowc
     status partial
@@ -1406,6 +1566,7 @@ service ucrtbase.dll mbrtowc(output: ptr, count: u64, character: i32, state: ptr
     fails (size_t)-1 for a byte that is not a character of the C locale; errno is not set
     ref Microsoft Learn, mbrtowc; the registry declares the multibyte character by value
     test mbrtowc_and_wcrtomb_convert_the_characters_of_the_c_locale
+
 
 service ucrtbase.dll wcrtomb(output: ptr, character: u32, state: ptr) -> u64
     handler wcrtomb
@@ -1415,6 +1576,7 @@ service ucrtbase.dll wcrtomb(output: ptr, character: u32, state: ptr) -> u64
     ref Microsoft Learn, wcrtomb
     test mbrtowc_and_wcrtomb_convert_the_characters_of_the_c_locale
 
+
 service ucrtbase.dll _lock_file(stream: ptr, mode: i32) -> i32
     handler _lock_file
     status partial
@@ -1422,6 +1584,7 @@ service ucrtbase.dll _lock_file(stream: ptr, mode: i32) -> i32
     fails -1 with errno EBADF for a null stream; stops the guest for a pointer that is no stream
     ref corecrt_file.h _lock_file
     test locking_a_stream_succeeds_and_a_null_stream_fails
+
 
 service ucrtbase.dll _unlock_file(stream: ptr) -> i32
     handler _unlock_file
@@ -1431,6 +1594,7 @@ service ucrtbase.dll _unlock_file(stream: ptr) -> i32
     ref corecrt_file.h _unlock_file
     test locking_a_stream_succeeds_and_a_null_stream_fails
 
+
 service kernel32.dll GetLastError() -> u32
     handler get_last_error
     status partial
@@ -1439,6 +1603,7 @@ service kernel32.dll GetLastError() -> u32
     ref errhandlingapi.h GetLastError
     test last_error_is_set_by_failures_and_by_the_guest
 
+
 service kernel32.dll SetLastError(code: u32) -> void
     handler set_last_error
     status partial
@@ -1446,6 +1611,7 @@ service kernel32.dll SetLastError(code: u32) -> void
     fails never
     ref errhandlingapi.h SetLastError
     test last_error_is_set_by_failures_and_by_the_guest
+
 
 # The encoding conversions and their code pages: crates/loader/src/services/codepages.rs
 # says which pages Xenora serves and how each converts.
@@ -1458,6 +1624,7 @@ service kernel32.dll MultiByteToWideChar(codepage: u32, flags: u32, input: ptr, 
     ref stringapiset.h MultiByteToWideChar
     test multibyte_to_wide_converts_utf8_and_the_ansi_page
 
+
 service kernel32.dll WideCharToMultiByte(codepage: u32, flags: u32, input: ptr, input_count: i32, output: ptr, output_count: i32, default_char: ptr, used_default: ptr) -> i32
     handler wide_char_to_multibyte
     status partial
@@ -1465,6 +1632,7 @@ service kernel32.dll WideCharToMultiByte(codepage: u32, flags: u32, input: ptr, 
     fails 0 with ERROR_INVALID_PARAMETER for an unknown page, a zero or out-of-range count, a null input or default-character arguments under UTF-8, with ERROR_INVALID_FLAGS for flags past WC_ERR_INVALID_CHARS, with ERROR_NO_UNICODE_TRANSLATION for unrepresentable input under WC_ERR_INVALID_CHARS, with ERROR_INSUFFICIENT_BUFFER for a small or null output; stops the guest for memory that faults
     ref stringapiset.h WideCharToMultiByte
     test wide_char_to_multibyte_converts_utf8_and_marks_defaults
+
 
 service kernel32.dll GetACP() -> u32
     handler get_ansi_codepage
@@ -1474,6 +1642,7 @@ service kernel32.dll GetACP() -> u32
     ref winnls.h GetACP
     test the_codepages_answer_their_numbers
 
+
 service kernel32.dll GetOEMCP() -> u32
     handler get_oem_codepage
     status partial
@@ -1481,6 +1650,7 @@ service kernel32.dll GetOEMCP() -> u32
     fails never
     ref winnls.h GetOEMCP
     test the_codepages_answer_their_numbers
+
 
 service kernel32.dll IsValidCodePage(codepage: u32) -> bool32
     handler is_valid_codepage
@@ -1490,6 +1660,7 @@ service kernel32.dll IsValidCodePage(codepage: u32) -> bool32
     ref winnls.h IsValidCodePage
     test the_codepages_answer_their_numbers
 
+
 service kernel32.dll GetCPInfo(codepage: u32, info: out<18>) -> bool32
     handler get_codepage_info
     status partial
@@ -1497,6 +1668,7 @@ service kernel32.dll GetCPInfo(codepage: u32, info: out<18>) -> bool32
     fails false with ERROR_INVALID_PARAMETER for a page Xenora does not serve or a null output; stops the guest for memory that faults
     ref winnls.h GetCPInfo
     test the_codepages_answer_their_numbers
+
 
 # The locale identity: crates/loader/src/services/locale.rs says why one
 # locale and what it answers.
@@ -1509,6 +1681,7 @@ service kernel32.dll GetSystemDefaultLCID() -> u32
     ref winnls.h GetSystemDefaultLCID
     test the_locale_is_en_us_and_answers_its_strings
 
+
 service kernel32.dll GetUserDefaultLCID() -> u32
     handler get_user_default_lcid
     status partial
@@ -1516,6 +1689,7 @@ service kernel32.dll GetUserDefaultLCID() -> u32
     fails never
     ref winnls.h GetUserDefaultLCID
     test the_locale_is_en_us_and_answers_its_strings
+
 
 service kernel32.dll GetUserDefaultLangID() -> u32
     handler get_user_default_langid
@@ -1525,6 +1699,7 @@ service kernel32.dll GetUserDefaultLangID() -> u32
     ref winnls.h GetUserDefaultLangID
     test the_locale_is_en_us_and_answers_its_strings
 
+
 service kernel32.dll GetUserDefaultLocaleName(output: ptr, count: i32) -> i32
     handler get_user_default_locale_name
     status partial
@@ -1532,6 +1707,7 @@ service kernel32.dll GetUserDefaultLocaleName(output: ptr, count: i32) -> i32
     fails 0 with ERROR_INSUFFICIENT_BUFFER for a small or null output; stops the guest for memory that faults
     ref winnls.h GetUserDefaultLocaleName
     test the_locale_is_en_us_and_answers_its_strings
+
 
 service kernel32.dll GetLocaleInfoW(lcid: u32, kind: u32, output: ptr, count: i32) -> i32
     handler get_locale_info_w
@@ -1541,6 +1717,7 @@ service kernel32.dll GetLocaleInfoW(lcid: u32, kind: u32, output: ptr, count: i3
     ref winnls.h GetLocaleInfoW
     test the_locale_is_en_us_and_answers_its_strings
 
+
 service kernel32.dll GetLocaleInfoA(lcid: u32, kind: u32, output: ptr, count: i32) -> i32
     handler get_locale_info_a
     status partial
@@ -1549,6 +1726,7 @@ service kernel32.dll GetLocaleInfoA(lcid: u32, kind: u32, output: ptr, count: i3
     ref winnls.h GetLocaleInfoA
     test the_locale_is_en_us_and_answers_its_strings
 
+
 service kernel32.dll GetLocaleInfoEx(name: ptr, kind: u32, output: ptr, count: i32) -> i32
     handler get_locale_info_ex
     status partial
@@ -1556,6 +1734,7 @@ service kernel32.dll GetLocaleInfoEx(name: ptr, kind: u32, output: ptr, count: i
     fails 0 with ERROR_INVALID_PARAMETER for another locale, an unknown type or the number form, with ERROR_INSUFFICIENT_BUFFER for a small or null output; stops the guest for memory that faults
     ref winnls.h GetLocaleInfoEx
     test the_locale_is_en_us_and_answers_its_strings
+
 
 # The byte-order string comparison, classification and case mapping of the one
 # locale, package 7 third part of #459. crates/loader/src/services/compare.rs
@@ -1569,6 +1748,7 @@ service kernel32.dll lstrlenA(text: ptr) -> i32
     ref winbase.h lstrlenA
     test the_string_comparison_services_answer_in_byte_order
 
+
 service kernel32.dll lstrlenW(text: ptr) -> i32
     handler lstrlen_w
     status partial
@@ -1576,6 +1756,7 @@ service kernel32.dll lstrlenW(text: ptr) -> i32
     fails never
     ref winbase.h lstrlenW
     test the_string_comparison_services_answer_in_byte_order
+
 
 service kernel32.dll lstrcpyA(destination: ptr, source: ptr) -> ptr
     handler lstrcpy_a
@@ -1585,6 +1766,7 @@ service kernel32.dll lstrcpyA(destination: ptr, source: ptr) -> ptr
     ref winbase.h lstrcpyA
     test the_string_comparison_services_answer_in_byte_order
 
+
 service kernel32.dll lstrcmpA(left: ptr, right: ptr) -> i32
     handler lstrcmp_a
     status partial
@@ -1592,6 +1774,7 @@ service kernel32.dll lstrcmpA(left: ptr, right: ptr) -> i32
     fails never
     ref winbase.h lstrcmpA
     test the_string_comparison_services_answer_in_byte_order
+
 
 service kernel32.dll lstrcmpW(left: ptr, right: ptr) -> i32
     handler lstrcmp_w
@@ -1601,6 +1784,7 @@ service kernel32.dll lstrcmpW(left: ptr, right: ptr) -> i32
     ref winbase.h lstrcmpW
     test the_string_comparison_services_answer_in_byte_order
 
+
 service kernel32.dll lstrcmpiA(left: ptr, right: ptr) -> i32
     handler lstrcmpi_a
     status partial
@@ -1608,6 +1792,7 @@ service kernel32.dll lstrcmpiA(left: ptr, right: ptr) -> i32
     fails never
     ref winbase.h lstrcmpiA
     test the_string_comparison_services_answer_in_byte_order
+
 
 service kernel32.dll CompareStringA(lcid: u32, flags: u32, left: ptr, left_count: i32, right: ptr, right_count: i32) -> i32
     handler compare_string_a
@@ -1617,6 +1802,7 @@ service kernel32.dll CompareStringA(lcid: u32, flags: u32, left: ptr, left_count
     ref winnls.h CompareStringA
     test the_string_comparison_services_answer_in_byte_order
 
+
 service kernel32.dll CompareStringW(lcid: u32, flags: u32, left: ptr, left_count: i32, right: ptr, right_count: i32) -> i32
     handler compare_string_w
     status partial
@@ -1624,6 +1810,7 @@ service kernel32.dll CompareStringW(lcid: u32, flags: u32, left: ptr, left_count
     fails sets ERROR_INVALID_PARAMETER for another locale or unsupported flags
     ref winnls.h CompareStringW
     test the_string_comparison_services_answer_in_byte_order
+
 
 service kernel32.dll GetStringTypeW(kind: u32, source: ptr, count: i32, output: ptr) -> bool32
     handler get_string_type_w
@@ -1633,6 +1820,7 @@ service kernel32.dll GetStringTypeW(kind: u32, source: ptr, count: i32, output: 
     ref winnls.h GetStringTypeW
     test the_string_comparison_services_answer_in_byte_order
 
+
 service kernel32.dll LCMapStringW(lcid: u32, flags: u32, source: ptr, count: i32, destination: ptr, destination_count: i32) -> i32
     handler lcmap_string_w
     status partial
@@ -1640,6 +1828,7 @@ service kernel32.dll LCMapStringW(lcid: u32, flags: u32, source: ptr, count: i32
     fails sets ERROR_INVALID_PARAMETER for unsupported flags or another locale, ERROR_INSUFFICIENT_BUFFER for a small output
     ref winnls.h LCMapStringW
     test the_string_comparison_services_answer_in_byte_order
+
 
 # The console identity and the standard handles, package 8 first part of
 # #459. crates/loader/src/services/console.rs documents what the modes do
@@ -1653,6 +1842,7 @@ service kernel32.dll GetStdHandle(kind: u32) -> u64
     ref processenv.h GetStdHandle
     test the_console_identity_and_standard_handles_round_trip
 
+
 service kernel32.dll SetStdHandle(kind: u32, handle: u64) -> bool32
     handler set_std_handle
     status partial
@@ -1660,6 +1850,7 @@ service kernel32.dll SetStdHandle(kind: u32, handle: u64) -> bool32
     fails sets ERROR_INVALID_PARAMETER for an unknown device
     ref processenv.h SetStdHandle
     test the_console_identity_and_standard_handles_round_trip
+
 
 service kernel32.dll GetConsoleCP() -> u32
     handler get_console_cp
@@ -1669,6 +1860,7 @@ service kernel32.dll GetConsoleCP() -> u32
     ref consoleapi.h GetConsoleCP
     test the_console_identity_and_standard_handles_round_trip
 
+
 service kernel32.dll GetConsoleOutputCP() -> u32
     handler get_console_output_cp
     status partial
@@ -1676,6 +1868,7 @@ service kernel32.dll GetConsoleOutputCP() -> u32
     fails never
     ref consoleapi.h GetConsoleOutputCP
     test the_console_identity_and_standard_handles_round_trip
+
 
 service kernel32.dll GetConsoleMode(handle: u64, output: ptr) -> bool32
     handler get_console_mode
@@ -1685,6 +1878,7 @@ service kernel32.dll GetConsoleMode(handle: u64, output: ptr) -> bool32
     ref consoleapi.h GetConsoleMode
     test the_console_identity_and_standard_handles_round_trip
 
+
 service kernel32.dll SetConsoleMode(handle: u64, mode: u32) -> bool32
     handler set_console_mode
     status partial
@@ -1692,6 +1886,7 @@ service kernel32.dll SetConsoleMode(handle: u64, mode: u32) -> bool32
     fails sets ERROR_INVALID_HANDLE for an unknown handle
     ref consoleapi.h SetConsoleMode
     test the_console_identity_and_standard_handles_round_trip
+
 
 service kernel32.dll WriteConsoleA(handle: u64, text: ptr, characters: u32, written: ptr, reserved: ptr) -> bool32
     handler write_console_a
@@ -1701,6 +1896,7 @@ service kernel32.dll WriteConsoleA(handle: u64, text: ptr, characters: u32, writ
     ref consoleapi.h WriteConsoleA
     test the_console_identity_and_standard_handles_round_trip
 
+
 service kernel32.dll WriteConsoleW(handle: u64, text: ptr, characters: u32, written: ptr, reserved: ptr) -> bool32
     handler write_console_w
     status partial
@@ -1709,6 +1905,7 @@ service kernel32.dll WriteConsoleW(handle: u64, text: ptr, characters: u32, writ
     ref consoleapi.h WriteConsoleW
     test the_console_identity_and_standard_handles_round_trip
 
+
 service kernel32.dll ReadConsoleA(handle: u64, buffer: ptr, size: u32, read: ptr, control: ptr) -> bool32
     handler read_console_a
     status partial
@@ -1716,6 +1913,7 @@ service kernel32.dll ReadConsoleA(handle: u64, buffer: ptr, size: u32, read: ptr
     fails sets ERROR_INVALID_HANDLE for an unknown handle, ERROR_INVALID_PARAMETER for the control parameter
     ref consoleapi.h ReadConsoleA
     test the_console_identity_and_standard_handles_round_trip
+
 
 # What a hosted C program's startup code hands to `main`. The three pointer
 # functions and the two initialization functions are listed by Microsoft only
@@ -1730,6 +1928,7 @@ service ucrtbase.dll __p___argc() -> ptr
     ref Microsoft Learn, C runtime library reference, __argc, __argv, __wargv
     test program_arguments_reach_the_guest_as_argc_and_argv
 
+
 service ucrtbase.dll __p___argv() -> ptr
     handler argv_pointer
     status partial
@@ -1737,6 +1936,7 @@ service ucrtbase.dll __p___argv() -> ptr
     fails stops the guest when the variable cannot be allocated
     ref Microsoft Learn, C runtime library reference, __argc, __argv, __wargv
     test program_arguments_reach_the_guest_as_argc_and_argv
+
 
 service ucrtbase.dll __p__environ() -> ptr
     handler environ_pointer
@@ -1746,6 +1946,7 @@ service ucrtbase.dll __p__environ() -> ptr
     ref Microsoft Learn, C runtime library reference, _environ, _wenviron
     test the_environment_table_is_empty_and_ends_with_a_null_pointer
 
+
 service ucrtbase.dll _configure_narrow_argv(mode: i32) -> i32
     handler configure_narrow_argv
     status partial
@@ -1753,6 +1954,7 @@ service ucrtbase.dll _configure_narrow_argv(mode: i32) -> i32
     fails EINVAL for a mode other than 0, 1 or 2; stops the guest when the table cannot be allocated
     ref corecrt_startup.h _configure_narrow_argv
     test program_arguments_reach_the_guest_as_argc_and_argv
+
 
 service ucrtbase.dll _initialize_narrow_environment() -> i32
     handler initialize_narrow_environment
@@ -1762,6 +1964,7 @@ service ucrtbase.dll _initialize_narrow_environment() -> i32
     ref corecrt_startup.h _initialize_narrow_environment
     test the_environment_table_is_empty_and_ends_with_a_null_pointer
 
+
 service kernel32.dll VirtualAlloc(address: ptr, size: u64, kind: u32, protect: u32) -> ptr
     handler virtual_alloc
     status partial
@@ -1770,6 +1973,7 @@ service kernel32.dll VirtualAlloc(address: ptr, size: u64, kind: u32, protect: u
     ref memoryapi.h VirtualAlloc
     test virtual_memory_is_mapped_released_and_bounded
 
+
 service kernel32.dll VirtualFree(address: ptr, size: u64, kind: u32) -> bool32
     handler virtual_free
     status partial
@@ -1777,6 +1981,7 @@ service kernel32.dll VirtualFree(address: ptr, size: u64, kind: u32) -> bool32
     fails 0 with ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER or ERROR_INVALID_ADDRESS
     ref memoryapi.h VirtualFree
     test virtual_memory_is_mapped_released_and_bounded
+
 
 # Stubs. A program built with the mingw-w64 runtime imports these three and
 # does not call them on a normal run. They exist so that its imports bind. A
@@ -1792,6 +1997,7 @@ service kernel32.dll VirtualProtect(address: ptr, size: u64, protect: u32, old: 
     test virtual_memory_protect_failures_leave_memory_unchanged
     test virtual_memory_services_cover_static_committed_regions
 
+
 service kernel32.dll VirtualQuery(address: ptr, information: out<48>, length: u64) -> u64
     handler virtual_query
     status partial
@@ -1802,6 +2008,7 @@ service kernel32.dll VirtualQuery(address: ptr, information: out<48>, length: u6
     test virtual_memory_protect_failures_leave_memory_unchanged
     test virtual_memory_services_cover_static_committed_regions
 
+
 service ucrtbase.dll sqrt(x: f64) -> f64
     handler sqrt
     status partial
@@ -1809,6 +2016,7 @@ service ucrtbase.dll sqrt(x: f64) -> f64
     fails NaN for a negative argument; errno is not set
     ref math.h sqrt (ISO C, IEC 60559 squareRoot)
     test floating_arguments_and_results_use_xmm_registers
+
 
 service ucrtbase.dll sqrtf(x: f32) -> f32
     handler sqrtf
@@ -1818,6 +2026,7 @@ service ucrtbase.dll sqrtf(x: f32) -> f32
     ref math.h sqrtf (ISO C, IEC 60559 squareRoot)
     test floating_arguments_and_results_use_xmm_registers
 
+
 service ucrtbase.dll fabs(x: f64) -> f64
     handler fabs
     status implemented
@@ -1826,6 +2035,7 @@ service ucrtbase.dll fabs(x: f64) -> f64
     ref math.h fabs (ISO C, IEC 60559 abs)
     test floating_arguments_and_results_use_xmm_registers
 
+
 service ucrtbase.dll fabsf(x: f32) -> f32
     handler fabsf
     status implemented
@@ -1833,6 +2043,7 @@ service ucrtbase.dll fabsf(x: f32) -> f32
     fails never
     ref math.h fabsf (ISO C, IEC 60559 abs)
     test floating_arguments_and_results_use_xmm_registers
+
 
 # The rest of math.h (#468). Exact functions are computed in crt_math.rs on
 # exact operations; the others return the host math library's result.
@@ -1846,6 +2057,7 @@ service ucrtbase.dll acos(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll asin(x: f64) -> f64
     handler asin
     status partial
@@ -1854,6 +2066,7 @@ service ucrtbase.dll asin(x: f64) -> f64
     ref math.h asin (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll atan(x: f64) -> f64
     handler atan
@@ -1864,6 +2077,7 @@ service ucrtbase.dll atan(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll atan2(x: f64, y: f64) -> f64
     handler atan2
     status partial
@@ -1872,6 +2086,7 @@ service ucrtbase.dll atan2(x: f64, y: f64) -> f64
     ref math.h atan2 (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll atan2f(x: f32, y: f32) -> f32
     handler atan2f
@@ -1882,6 +2097,7 @@ service ucrtbase.dll atan2f(x: f32, y: f32) -> f32
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll cbrt(x: f64) -> f64
     handler cbrt
     status partial
@@ -1890,6 +2106,7 @@ service ucrtbase.dll cbrt(x: f64) -> f64
     ref math.h cbrt (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll ceil(x: f64) -> f64
     handler ceil
@@ -1900,6 +2117,7 @@ service ucrtbase.dll ceil(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll ceilf(x: f32) -> f32
     handler ceilf
     status implemented
@@ -1908,6 +2126,7 @@ service ucrtbase.dll ceilf(x: f32) -> f32
     ref math.h ceilf (ISO C, IEC 60559 roundToIntegralTowardPositive)
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll copysign(x: f64, y: f64) -> f64
     handler copysign
@@ -1918,6 +2137,7 @@ service ucrtbase.dll copysign(x: f64, y: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll cos(x: f64) -> f64
     handler cos
     status partial
@@ -1926,6 +2146,7 @@ service ucrtbase.dll cos(x: f64) -> f64
     ref math.h cos (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll cosf(x: f32) -> f32
     handler cosf
@@ -1936,6 +2157,7 @@ service ucrtbase.dll cosf(x: f32) -> f32
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll cosh(x: f64) -> f64
     handler cosh
     status partial
@@ -1944,6 +2166,7 @@ service ucrtbase.dll cosh(x: f64) -> f64
     ref math.h cosh (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll erf(x: f64) -> f64
     handler erf
@@ -1954,6 +2177,7 @@ service ucrtbase.dll erf(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll exp(x: f64) -> f64
     handler exp
     status partial
@@ -1962,6 +2186,7 @@ service ucrtbase.dll exp(x: f64) -> f64
     ref math.h exp (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll expf(x: f32) -> f32
     handler expf
@@ -1972,6 +2197,7 @@ service ucrtbase.dll expf(x: f32) -> f32
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll exp2(x: f64) -> f64
     handler exp2
     status partial
@@ -1980,6 +2206,7 @@ service ucrtbase.dll exp2(x: f64) -> f64
     ref math.h exp2 (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll expm1(x: f64) -> f64
     handler expm1
@@ -1990,6 +2217,7 @@ service ucrtbase.dll expm1(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll fdim(x: f64, y: f64) -> f64
     handler fdim
     status partial
@@ -1998,6 +2226,7 @@ service ucrtbase.dll fdim(x: f64, y: f64) -> f64
     ref math.h fdim (ISO C Annex F)
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll floor(x: f64) -> f64
     handler floor
@@ -2008,6 +2237,7 @@ service ucrtbase.dll floor(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll floorf(x: f32) -> f32
     handler floorf
     status implemented
@@ -2016,6 +2246,7 @@ service ucrtbase.dll floorf(x: f32) -> f32
     ref math.h floorf (ISO C, IEC 60559 roundToIntegralTowardNegative)
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll fmax(x: f64, y: f64) -> f64
     handler fmax
@@ -2026,6 +2257,7 @@ service ucrtbase.dll fmax(x: f64, y: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll fmin(x: f64, y: f64) -> f64
     handler fmin
     status implemented
@@ -2034,6 +2266,7 @@ service ucrtbase.dll fmin(x: f64, y: f64) -> f64
     ref math.h fmin (ISO C, IEC 60559 minNum)
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll fmod(x: f64, y: f64) -> f64
     handler fmod
@@ -2044,6 +2277,7 @@ service ucrtbase.dll fmod(x: f64, y: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll fmodf(x: f32, y: f32) -> f32
     handler fmodf
     status partial
@@ -2053,6 +2287,7 @@ service ucrtbase.dll fmodf(x: f32, y: f32) -> f32
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll frexp(x: f64, exponent: out<4>) -> f64
     handler frexp
     status implemented
@@ -2061,6 +2296,7 @@ service ucrtbase.dll frexp(x: f64, exponent: out<4>) -> f64
     ref math.h frexp (ISO C, IEC 60559 logB and scaleB)
     test crt_math_frexp_and_modf_store_through_guest_pointers
     test crt_math_special_values_follow_annex_f
+
 service ucrtbase.dll ldexp(x: f64, exponent: i32) -> f64
     handler ldexp
     status partial
@@ -2069,6 +2305,7 @@ service ucrtbase.dll ldexp(x: f64, exponent: i32) -> f64
     fails errno is not set; the host C library computes the exact IEC 60559 scaling
     ref math.h ldexp (ISO C, IEC 60559 scalbn)
     test legacy_strdup_and_ldexp_run
+
 
 
 service ucrtbase.dll hypot(x: f64, y: f64) -> f64
@@ -2080,6 +2317,7 @@ service ucrtbase.dll hypot(x: f64, y: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll llround(x: f64) -> u64
     handler llround
     status partial
@@ -2087,6 +2325,7 @@ service ucrtbase.dll llround(x: f64) -> u64
     fails LLONG_MIN for a NaN or an out-of-range result; errno is not set
     ref math.h llround (ISO C Annex F)
     test crt_math_integer_rounding_covers_the_range_edges
+
 
 service ucrtbase.dll log(x: f64) -> f64
     handler log
@@ -2097,6 +2336,7 @@ service ucrtbase.dll log(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll logf(x: f32) -> f32
     handler logf
     status partial
@@ -2105,6 +2345,7 @@ service ucrtbase.dll logf(x: f32) -> f32
     ref math.h logf (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll log10(x: f64) -> f64
     handler log10
@@ -2115,6 +2356,7 @@ service ucrtbase.dll log10(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll log1p(x: f64) -> f64
     handler log1p
     status partial
@@ -2123,6 +2365,7 @@ service ucrtbase.dll log1p(x: f64) -> f64
     ref math.h log1p (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll log2(x: f64) -> f64
     handler log2
@@ -2133,6 +2376,7 @@ service ucrtbase.dll log2(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll lround(x: f64) -> i32
     handler lround
     status partial
@@ -2141,6 +2385,7 @@ service ucrtbase.dll lround(x: f64) -> i32
     ref math.h lround (ISO C Annex F)
     test crt_math_integer_rounding_covers_the_range_edges
 
+
 service ucrtbase.dll lroundf(x: f32) -> i32
     handler lroundf
     status partial
@@ -2148,6 +2393,7 @@ service ucrtbase.dll lroundf(x: f32) -> i32
     fails LONG_MIN for a NaN or an out-of-range result; errno and floating-point exception flags are not set
     ref math.h lroundf (ISO C Annex F)
     test crt_math_binary32_lroundf_returns_a_win64_long
+
 
 service ucrtbase.dll modf(x: f64, integral: out<8>) -> f64
     handler modf
@@ -2158,6 +2404,7 @@ service ucrtbase.dll modf(x: f64, integral: out<8>) -> f64
     test crt_math_frexp_and_modf_store_through_guest_pointers
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll modff(x: f32, integral: out<4>) -> f32
     handler modff
     status implemented
@@ -2165,6 +2412,7 @@ service ucrtbase.dll modff(x: f32, integral: out<4>) -> f32
     fails stops the guest with a memory fault when integral is not writable
     ref math.h modff (ISO C Annex F)
     test crt_math_binary32_modff_stores_one_float_through_rdx
+
 
 service ucrtbase.dll nearbyint(x: f64) -> f64
     handler nearbyint
@@ -2174,6 +2422,7 @@ service ucrtbase.dll nearbyint(x: f64) -> f64
     ref math.h nearbyint (ISO C, IEC 60559 roundToIntegralTiesToEven)
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll nextafterf(x: f32, y: f32) -> f32
     handler nextafterf
@@ -2185,6 +2434,7 @@ service ucrtbase.dll nextafterf(x: f32, y: f32) -> f32
     test runtime_crt_nextafterf::nextafterf_sets_erange_when_finite_inputs_step_to_infinity
     test runtime_crt_nextafterf::nextafterf_preserves_errno_when_no_overflow_occurs
 
+
 service ucrtbase.dll pow(x: f64, y: f64) -> f64
     handler pow
     status partial
@@ -2193,6 +2443,7 @@ service ucrtbase.dll pow(x: f64, y: f64) -> f64
     ref math.h pow (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll powf(x: f32, y: f32) -> f32
     handler powf
@@ -2203,6 +2454,7 @@ service ucrtbase.dll powf(x: f32, y: f32) -> f32
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll remainder(x: f64, y: f64) -> f64
     handler remainder
     status partial
@@ -2212,6 +2464,7 @@ service ucrtbase.dll remainder(x: f64, y: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll remainderf(x: f32, y: f32) -> f32
     handler remainderf
     status partial
@@ -2219,6 +2472,7 @@ service ucrtbase.dll remainderf(x: f32, y: f32) -> f32
     fails NaN for a domain error; errno and floating-point exception flags are not set
     ref math.h remainderf (ISO C, IEC 60559 remainder)
     test crt_math_binary32_remainderf_rounds_quotient_ties_to_even
+
 
 service ucrtbase.dll rint(x: f64) -> f64
     handler rint
@@ -2229,6 +2483,7 @@ service ucrtbase.dll rint(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll round(x: f64) -> f64
     handler round
     status implemented
@@ -2237,6 +2492,7 @@ service ucrtbase.dll round(x: f64) -> f64
     ref math.h round (ISO C, IEC 60559 roundToIntegralTiesToAway)
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll roundf(x: f32) -> f32
     handler roundf
@@ -2247,6 +2503,7 @@ service ucrtbase.dll roundf(x: f32) -> f32
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll sin(x: f64) -> f64
     handler sin
     status partial
@@ -2255,6 +2512,7 @@ service ucrtbase.dll sin(x: f64) -> f64
     ref math.h sin (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll sinf(x: f32) -> f32
     handler sinf
@@ -2265,6 +2523,7 @@ service ucrtbase.dll sinf(x: f32) -> f32
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll sinh(x: f64) -> f64
     handler sinh
     status partial
@@ -2273,6 +2532,7 @@ service ucrtbase.dll sinh(x: f64) -> f64
     ref math.h sinh (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll tan(x: f64) -> f64
     handler tan
@@ -2283,6 +2543,7 @@ service ucrtbase.dll tan(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll tanf(x: f32) -> f32
     handler tanf
     status partial
@@ -2291,6 +2552,7 @@ service ucrtbase.dll tanf(x: f32) -> f32
     ref math.h tanf (ISO C Annex F)
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
+
 
 service ucrtbase.dll tanh(x: f64) -> f64
     handler tanh
@@ -2301,6 +2563,7 @@ service ucrtbase.dll tanh(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll tgamma(x: f64) -> f64
     handler tgamma
     status partial
@@ -2310,6 +2573,7 @@ service ucrtbase.dll tgamma(x: f64) -> f64
     test crt_math_host_functions_are_within_one_ulp_of_reference
     test crt_math_special_values_follow_annex_f
 
+
 service ucrtbase.dll trunc(x: f64) -> f64
     handler trunc
     status implemented
@@ -2318,6 +2582,7 @@ service ucrtbase.dll trunc(x: f64) -> f64
     ref math.h trunc (ISO C, IEC 60559 roundToIntegralTowardZero)
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
+
 
 # What a C program's startup code configures before `main`. Each value is
 # recorded and returned as documented; nothing in the runtime acts on it.
@@ -2330,6 +2595,7 @@ service ucrtbase.dll _set_app_type(kind: i32) -> void
     ref corecrt_startup.h _set_app_type
     test crt_app_type_and_math_error_handler_are_recorded
 
+
 service ucrtbase.dll _set_new_mode(mode: i32) -> i32
     handler set_new_mode
     status partial
@@ -2338,6 +2604,7 @@ service ucrtbase.dll _set_new_mode(mode: i32) -> i32
     ref new.h _set_new_mode
     test crt_startup_modes_return_the_previous_setting
 
+
 service ucrtbase.dll _configthreadlocale(request: i32) -> i32
     handler configure_thread_locale
     status partial
@@ -2345,6 +2612,7 @@ service ucrtbase.dll _configthreadlocale(request: i32) -> i32
     fails -1 with errno EINVAL for a request other than 0, 1 or 2
     ref locale.h _configthreadlocale
     test crt_startup_modes_return_the_previous_setting
+
 
 service ucrtbase.dll __setusermatherr(handler: ptr) -> void
     handler set_user_math_error
@@ -2355,6 +2623,7 @@ service ucrtbase.dll __setusermatherr(handler: ptr) -> void
     ref corecrt_startup.h __setusermatherr
     test crt_app_type_and_math_error_handler_are_recorded
 
+
 service ucrtbase.dll _set_invalid_parameter_handler(handler: ptr) -> ptr
     handler set_invalid_parameter_handler
     status partial
@@ -2362,6 +2631,7 @@ service ucrtbase.dll _set_invalid_parameter_handler(handler: ptr) -> ptr
     fails never
     ref stdlib.h _set_invalid_parameter_handler
     test crt_startup_handlers_return_the_previous_handler
+
 
 service ucrtbase.dll _set_fmode(mode: i32) -> i32
     handler set_file_mode
@@ -2372,6 +2642,7 @@ service ucrtbase.dll _set_fmode(mode: i32) -> i32
     ref Microsoft Learn, C runtime library reference, _set_fmode
     test set_fmode_updates_the_guest_file_mode_cell
 
+
 service ucrtbase.dll __p__fmode() -> ptr
     handler file_mode_pointer
     status partial
@@ -2380,6 +2651,7 @@ service ucrtbase.dll __p__fmode() -> ptr
     ref Microsoft Learn, C runtime library reference, __p__fmode
     test crt_file_mode_variables_are_guest_memory
 
+
 service ucrtbase.dll __p__commode() -> ptr
     handler commit_mode_pointer
     status partial
@@ -2387,6 +2659,7 @@ service ucrtbase.dll __p__commode() -> ptr
     fails stops the guest when the variable cannot be allocated
     ref Microsoft Learn, C runtime library reference, __p__commode
     test crt_file_mode_variables_are_guest_memory
+
 
 service ucrtbase.dll signal(signal: i32, handler: ptr) -> ptr
     handler signal
@@ -2397,6 +2670,7 @@ service ucrtbase.dll signal(signal: i32, handler: ptr) -> ptr
     ref signal.h signal
     test crt_startup_handlers_return_the_previous_handler
 
+
 service kernel32.dll SetUnhandledExceptionFilter(filter: ptr) -> ptr
     handler set_unhandled_exception_filter
     status partial
@@ -2404,6 +2678,7 @@ service kernel32.dll SetUnhandledExceptionFilter(filter: ptr) -> ptr
     fails never
     ref errhandlingapi.h SetUnhandledExceptionFilter
     test crt_startup_handlers_return_the_previous_handler
+
 
 # The legacy CRT startup path of a msvcrt-linked program (#632). These are
 # not aliases of the ucrtbase entries because the legacy names differ; they
@@ -2416,12 +2691,14 @@ service msvcrt.dll __set_app_type(kind: i32) -> void
     ref corecrt_startup.h _set_app_type, the same value under its legacy name
     test legacy_startup_records_the_app_type
 
+
 service msvcrt.dll __getmainargs(argc: ptr, argv: ptr, envp: ptr, dowildcard: i32, start_info: ptr) -> i32
     handler getmainargs
     status partial
     fails -1 with errno EINVAL when any of the three output pointers is null; the start-up information is not written
     ref msvcrt.dll export of the legacy CRT startup, as publicly documented for the legacy __getmainargs
     test legacy_startup_builds_the_main_arguments
+
 
 service msvcrt.dll ___mb_cur_max_func() -> u32
     handler mb_cur_max_legacy
@@ -2430,12 +2707,14 @@ service msvcrt.dll ___mb_cur_max_func() -> u32
     ref legacy CRT MB_CUR_MAX; one byte, coherent with the C-locale conversions of crt_wide.rs
     test legacy_mb_cur_max_is_one_byte
 
+
 service msvcrt.dll _amsg_exit(code: i32) -> void
     handler amsg_exit
     status partial
     fails never returns; the runtime-error message of the CRT is not written
     ref msvcrt.dll export of the legacy CRT runtime error exit
     test legacy_amsg_exit_ends_the_process
+
 
 # Queries about the hosted process environment and the console identity.
 # The process environment starts empty: no host variable passes through.
@@ -2451,6 +2730,7 @@ service kernel32.dll GetEnvironmentVariableA(name: ptr, buffer: ptr, size: u32) 
     ref Microsoft Learn, GetEnvironmentVariable
     test environment_variables_round_trip_and_miss_the_undefined_ones
 
+
 service kernel32.dll GetEnvironmentVariableW(name: ptr, buffer: ptr, size: u32) -> u32
     handler environment_variable_wide
     status implemented
@@ -2459,12 +2739,14 @@ service kernel32.dll GetEnvironmentVariableW(name: ptr, buffer: ptr, size: u32) 
     ref Microsoft Learn, GetEnvironmentVariable
     test environment_variables_round_trip_and_miss_the_undefined_ones
 
+
 service kernel32.dll GetConsoleWindow() -> handle
     handler console_window
     status implemented
     fails never; the answer is null, the hosted runtime has no console window
     ref Microsoft Learn, GetConsoleWindow
     test the_hosted_console_has_no_window_and_its_title_round_trips
+
 
 service kernel32.dll SetConsoleTitleW(title: ptr) -> bool32
     handler set_console_title_wide
@@ -2473,12 +2755,14 @@ service kernel32.dll SetConsoleTitleW(title: ptr) -> bool32
     ref Microsoft Learn, SetConsoleTitleW
     test the_hosted_console_has_no_window_and_its_title_round_trips
 
+
 service kernel32.dll GetConsoleTitleW(buffer: ptr, size: u32) -> u32
     handler console_title_wide
     status partial
     fails 0 with ERROR_INVALID_PARAMETER for a null buffer or a zero size; the answer is the title length even when the buffer holds less, Xenora's documented choice
     ref Microsoft Learn, GetConsoleTitleW
     test the_hosted_console_has_no_window_and_its_title_round_trips
+
 
 service kernel32.dll SetConsoleTitleA(title: ptr) -> bool32
     handler set_console_title_narrow
@@ -2487,12 +2771,14 @@ service kernel32.dll SetConsoleTitleA(title: ptr) -> bool32
     ref Microsoft Learn, SetConsoleTitleA
     test the_hosted_console_has_no_window_and_its_title_round_trips
 
+
 service kernel32.dll GetConsoleTitleA(buffer: ptr, size: u32) -> u32
     handler console_title_narrow
     status partial
     fails 0 with ERROR_INVALID_PARAMETER for a null buffer or a zero size, the same documented length answer as the wide form
     ref Microsoft Learn, GetConsoleTitleA
     test the_hosted_console_has_no_window_and_its_title_round_trips
+
 
 service ucrtbase.dll _getpid() -> i32
     handler crt_getpid
@@ -2501,6 +2787,7 @@ service ucrtbase.dll _getpid() -> i32
     fails never
     ref process.h _getpid
     test crt_getpid_matches_the_process_identity
+
 
 # The COM base surface: the per-thread apartment, the GUID constructors and
 # parsers, the task allocator and the PROPVARIANT clear. The runtime has no
@@ -2515,6 +2802,7 @@ service combase.dll CoInitialize(reserved: ptr) -> i32
     ref https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-coinitialize
     test co_initialize_uses_the_single_threaded_model
 
+
 service combase.dll CoInitializeEx(reserved: ptr, model: u32) -> i32
     handler co_initialize_ex
     status partial
@@ -2524,6 +2812,7 @@ service combase.dll CoInitializeEx(reserved: ptr, model: u32) -> i32
     fails E_INVALIDARG for a non-null reserved pointer or a COINIT bit outside the documented set; RPC_E_CHANGED_MODE when the thread already initialized the other apartment model
     ref combaseapi.h CoInitializeEx and the COINIT enumeration
     test co_initialize_ex_tracks_the_apartment_per_thread
+
 
 service combase.dll CoUninitialize() -> void
     handler co_uninitialize
@@ -2535,6 +2824,7 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial
@@ -2544,6 +2834,7 @@ service combase.dll CoCreateGuid(guid: out<16>) -> i32
     fails E_UNEXPECTED when the host has no entropy; a guest fault for an address it cannot write
     ref combaseapi.h CoCreateGuid; RFC 4122 version 4 and variant bits
     test co_create_guid_returns_a_version_four_guid
+
 
 service combase.dll StringFromGUID2(guid: ptr, text: ptr, capacity: i32) -> i32
     handler string_from_guid2
@@ -2555,6 +2846,7 @@ service combase.dll StringFromGUID2(guid: ptr, text: ptr, capacity: i32) -> i32
     ref combaseapi.h StringFromGUID2 and the CLSID text form
     test string_from_guid2_renders_the_documented_text_form
 
+
 service combase.dll CLSIDFromString(text: ptr, clsid: out<16>) -> i32
     handler clsid_from_string
     status partial
@@ -2564,6 +2856,7 @@ service combase.dll CLSIDFromString(text: ptr, clsid: out<16>) -> i32
     fails CO_E_CLASSSTRING and no write for text that is not the braced or bare CLSID form; NULL produces GUID_NULL; a guest fault for an address it cannot read
     ref combaseapi.h CLSIDFromString
     test clsid_from_string_parses_the_braced_and_bare_forms
+
 
 service combase.dll IIDFromString(text: ptr, clsid: out<16>) -> i32
     handler iid_from_string
@@ -2575,6 +2868,7 @@ service combase.dll IIDFromString(text: ptr, clsid: out<16>) -> i32
     ref https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-iidfromstring
     test iid_from_string_parses_a_guid_and_null
 
+
 service combase.dll CoTaskMemAlloc(size: u64) -> ptr
     handler co_task_mem_alloc
     status partial
@@ -2584,6 +2878,7 @@ service combase.dll CoTaskMemAlloc(size: u64) -> ptr
     fails null when the task allocator cannot map the block; a zero size requests the smallest block
     ref combaseapi.h CoTaskMemAlloc
     test co_task_memory_owns_its_blocks
+
 
 service combase.dll CoTaskMemFree(address: ptr) -> void
     handler co_task_mem_free
@@ -2595,6 +2890,7 @@ service combase.dll CoTaskMemFree(address: ptr) -> void
     ref combaseapi.h CoTaskMemFree
     test co_task_memory_owns_its_blocks
 
+
 service combase.dll CoTaskMemRealloc(address: ptr, size: u64) -> ptr
     handler co_task_mem_realloc
     status partial
@@ -2605,6 +2901,7 @@ service combase.dll CoTaskMemRealloc(address: ptr, size: u64) -> ptr
     ref combaseapi.h CoTaskMemRealloc
     test co_task_mem_realloc_preserves_contents_and_refuses_foreign_blocks
 
+
 service combase.dll CoCreateInstance(clsid: ptr, outer: ptr, class_context: u32, iid: ptr, object: ptr) -> i32
     handler co_create_instance
     status partial
@@ -2614,6 +2911,7 @@ service combase.dll CoCreateInstance(clsid: ptr, outer: ptr, class_context: u32,
     ref combaseapi.h CoCreateInstance
     test co_create_instance_reports_an_unregistered_class
 
+
 service combase.dll CoGetClassObject(clsid: ptr, class_context: u32, server_info: ptr, iid: ptr, object: ptr) -> i32
     handler co_get_class_object
     status partial
@@ -2622,6 +2920,7 @@ service combase.dll CoGetClassObject(clsid: ptr, class_context: u32, server_info
     ref https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cogetclassobject
     test co_get_class_object_refuses_unregistered_classes
 
+
 service combase.dll CoCreateInstanceEx(clsid: ptr, outer: ptr, class_context: u32, server_info: ptr, count: u32, results: ptr) -> i32
     handler co_create_instance_ex
     status partial
@@ -2629,6 +2928,7 @@ service combase.dll CoCreateInstanceEx(clsid: ptr, outer: ptr, class_context: u3
     fails validates up to 64 MULTI_QI records; refuses remote or larger requests; ordinary runtime has no registered classes and output records remain unchanged on class lookup failure
     ref https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstanceex
     test co_create_instance_ex_checks_the_bounded_interface_array
+
 
 service combase.dll PropVariantClear(variant: ptr) -> i32
     handler prop_variant_clear
@@ -2639,6 +2939,7 @@ service combase.dll PropVariantClear(variant: ptr) -> i32
     fails stops the guest for a null pointer, array, vector and by-reference forms, VT_BSTR, VT_UNKNOWN and VT_DISPATCH; their results or release paths are not modelled
     ref propidl.h PROPVARIANT and PropVariantClear
     test prop_variant_clear_clears_values_and_frees_task_strings
+
 
 # Itanium C++ ABI thread-safe static initialization (#934). The guard is an
 # eight-byte guest object whose first byte is set after initialization.
@@ -2651,6 +2952,7 @@ service libstdc++-6.dll __cxa_guard_acquire(guard: ptr) -> i32
     ref Itanium C++ ABI, section 3.3.3 Guard Variables (itanium-cxx-abi.github.io/cxx-abi/abi.html)
     test guard_acquire_once_release_and_second_acquire_returns_zero
 
+
 service libstdc++-6.dll __cxa_guard_release(guard: ptr) -> void
     handler cxx_guard_release
     status partial
@@ -2659,12 +2961,14 @@ service libstdc++-6.dll __cxa_guard_release(guard: ptr) -> void
     test guard_acquire_once_release_and_second_acquire_returns_zero
     test invalid_guard_release_and_abort_fail_closed
 
+
 service libstdc++-6.dll __cxa_guard_abort(guard: ptr) -> void
     handler cxx_guard_abort
     status partial
     fails stops the guest for a guard the calling thread did not acquire
     ref Itanium C++ ABI, section 3.3.3 Guard Variables (itanium-cxx-abi.github.io/cxx-abi/abi.html)
     test invalid_guard_release_and_abort_fail_closed
+
 service xaudio2_9.dll XAudio2Create(ppv: ptr, flags: u32, processor: u32) -> i32
     handler xaudio2_create
     status partial
@@ -2672,12 +2976,14 @@ service xaudio2_9.dll XAudio2Create(ppv: ptr, flags: u32, processor: u32) -> i32
     ref xaudio2.h XAudio2Create; Microsoft Learn, XAudio2Create function
     test xaudio2_create_reports_pointer_and_flag_failures
 
+
 service xaudio2_9.dll XAudio2CreateWithVersionInfo(ppv: ptr, flags: u32, processor: u32, version: u32) -> i32
     handler xaudio2_create_with_version_info
     status partial
     fails E_POINTER for a null or an unwritable out pointer; E_NOTIMPL for a nonzero flag; the version argument is accepted and recorded; the out pointer is set to null before a call that fails
     ref the export list of xaudio2_9.dll in the Wine xaudio2_9 module specification, dlls/xaudio2_9/xaudio2_9.spec
     test xaudio2_create_with_version_info_records_the_version_argument
+
 
 # Legacy CRT variables imported as data: the IAT slot binds the variable
 # cell's guest address, as it does on Windows (#643). Each provider prepares
@@ -2690,11 +2996,13 @@ data msvcrt.dll __argc
     ref stdlib.h __argc
     test legacy_data_imports_bind_the_crt_variable_cells
 
+
 data msvcrt.dll __argv
     provider argv_data
     status partial
     ref stdlib.h __argv
     test legacy_data_imports_bind_the_crt_variable_cells
+
 
 data msvcrt.dll _environ
     provider environ_data
@@ -2702,11 +3010,13 @@ data msvcrt.dll _environ
     ref stdlib.h _environ
     test legacy_data_imports_bind_the_crt_variable_cells
 
+
 data msvcrt.dll __initenv
     provider environ_data
     status partial
     ref stdlib.h __initenv
     test legacy_data_imports_bind_the_crt_variable_cells
+
 
 data msvcrt.dll _fmode
     provider fmode_data
@@ -2714,17 +3024,20 @@ data msvcrt.dll _fmode
     ref stdlib.h _fmode
     test legacy_data_imports_bind_the_crt_variable_cells
 
+
 data msvcrt.dll _commode
     provider commode_data
     status partial
     ref stdlib.h _commode
     test legacy_data_imports_bind_the_crt_variable_cells
 
+
 data msvcrt.dll _timezone
     provider timezone_data
     status partial
     ref stdlib.h _timezone
     test legacy_data_imports_bind_the_crt_variable_cells
+
 # Date and time pictures documented in winnls.h: the locale is a wide-string
 # name, the capacity a signed int whose upper register bits the ABI ignores.
 
@@ -2738,6 +3051,7 @@ service kernel32.dll GetDateFormatEx(locale: ptr, flags: u32, time: ptr, picture
     test runtime_datetime::explicit_pictures_are_formatted_with_quotes_and_escapes
     test runtime_datetime::unsupported_pictures_locales_and_dates_fail_explicitly
 
+
 service kernel32.dll GetTimeFormatEx(locale: ptr, flags: u32, time: ptr, picture: ptr, buffer: ptr, capacity: u32) -> u32
     handler get_time_format_ex
     status partial
@@ -2745,6 +3059,7 @@ service kernel32.dll GetTimeFormatEx(locale: ptr, flags: u32, time: ptr, picture
     fails 0 with ERROR_INVALID_PARAMETER for unsupported flags, an unsupported locale or an invalid time; 0 with ERROR_INSUFFICIENT_BUFFER when the capacity is too small
     ref winnls.h GetTimeFormatEx
     test runtime_datetime::time_honours_seconds_marker_and_24_hour_flags
+
 
 # Thread-local and fiber-local storage documented in processthreadsapi.h and
 # fibersapi.h: per-thread values, allocation failure shapes exactly as the
@@ -2758,6 +3073,7 @@ service kernel32.dll TlsAlloc() -> u64
     ref processthreadsapi.h TlsAlloc
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
 
+
 service kernel32.dll TlsFree(index: u32) -> u32
     handler tls_free
     status partial
@@ -2765,6 +3081,7 @@ service kernel32.dll TlsFree(index: u32) -> u32
     fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot
     ref processthreadsapi.h TlsFree
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
 
 service kernel32.dll TlsGetValue(index: u32) -> u64
     handler tls_get_value
@@ -2774,6 +3091,7 @@ service kernel32.dll TlsGetValue(index: u32) -> u64
     ref processthreadsapi.h TlsGetValue
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
 
+
 service kernel32.dll TlsGetValue2(index: u32) -> u64
     handler tls_get_value2
     status partial
@@ -2781,6 +3099,7 @@ service kernel32.dll TlsGetValue2(index: u32) -> u64
     fails never: an invalid index is the documented zero answer and the last error is untouched in both cases
     ref processthreadsapi.h TlsGetValue2
     test runtime_synch::tls_get_value2_preserves_each_threads_last_error
+
 
 service kernel32.dll TlsSetValue(index: u32, value: u64) -> u32
     handler tls_set_value
@@ -2790,6 +3109,7 @@ service kernel32.dll TlsSetValue(index: u32, value: u64) -> u32
     ref processthreadsapi.h TlsSetValue
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
 
+
 service kernel32.dll FlsAlloc(callback: ptr) -> u64
     handler fls_alloc
     status partial
@@ -2797,6 +3117,7 @@ service kernel32.dll FlsAlloc(callback: ptr) -> u64
     fails FLS_OUT_OF_INDEXES with ERROR_NOT_ENOUGH_MEMORY when every slot is allocated
     ref fibersapi.h FlsAlloc
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
 
 service kernel32.dll FlsGetValue(index: u32) -> u64
     handler fls_get_value
@@ -2806,6 +3127,7 @@ service kernel32.dll FlsGetValue(index: u32) -> u64
     ref fibersapi.h FlsGetValue
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
 
+
 service kernel32.dll FlsSetValue(index: u32, value: u64) -> u32
     handler fls_set_value
     status partial
@@ -2813,6 +3135,7 @@ service kernel32.dll FlsSetValue(index: u32, value: u64) -> u32
     fails 0 with ERROR_INVALID_PARAMETER when the index is not an allocated slot
     ref fibersapi.h FlsSetValue
     test runtime_synch::tls_and_fls_values_are_per_thread_and_cleared_on_reallocation
+
 # The MSVCP condition-variable surface, following the public STL contract:
 # the object layout is the guest-visible one, the waits park through the
 # cooperative machinery and the deadline conversion is the compiled
@@ -2825,12 +3148,14 @@ service msvcp140.dll _Cnd_init_in_situ(cnd: ptr) -> u64
     ref cond.cpp _Cnd_init_in_situ
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Cnd_destroy_in_situ(cnd: ptr) -> u64
     handler cnd_destroy_in_situ
     status implemented
     fails never: in-situ destruction is a no-op, as the object carries no owning resources
     ref cond.cpp _Cnd_destroy_in_situ
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
 
 service msvcp140.dll _Cnd_init(out: ptr) -> u64
     handler cnd_init
@@ -2839,12 +3164,14 @@ service msvcp140.dll _Cnd_init(out: ptr) -> u64
     ref cond.cpp _Cnd_init
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Cnd_destroy(cnd: ptr) -> u64
     handler cnd_destroy
     status implemented
     fails with the memory fault storage the heap does not carry answers
     ref cond.cpp _Cnd_destroy
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
 
 service msvcp140.dll _Cnd_wait(cnd: ptr, mtx: ptr) -> u64
     handler cnd_wait
@@ -2854,6 +3181,7 @@ service msvcp140.dll _Cnd_wait(cnd: ptr, mtx: ptr) -> u64
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
     test guest_msvc_condition::condition_wait_on_an_unowned_mutex_meets_the_boundary
 
+
 service msvcp140.dll _Cnd_timedwait(cnd: ptr, mtx: ptr, target: ptr) -> u64
     handler cnd_timedwait
     status implemented
@@ -2862,6 +3190,7 @@ service msvcp140.dll _Cnd_timedwait(cnd: ptr, mtx: ptr, target: ptr) -> u64
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Cnd_signal(cnd: ptr) -> u64
     handler cnd_signal
     status implemented
@@ -2869,12 +3198,14 @@ service msvcp140.dll _Cnd_signal(cnd: ptr) -> u64
     ref cond.cpp _Cnd_signal
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Cnd_broadcast(cnd: ptr) -> u64
     handler cnd_broadcast
     status implemented
     fails with the memory fault malformed object storage answers
     ref cond.cpp _Cnd_broadcast
     test guest_msvc_condition::condition_waits_follow_the_microsoft_contract
+
 # The MSVCP thread-exit notification surface, following the public STL
 # contract: detached thread state broadcasts through the registered
 # condition and releases the mutex when the thread exits.
@@ -2886,6 +3217,7 @@ service msvcp140.dll _Cnd_register_at_thread_exit(cnd: ptr, mtx: ptr, res: ptr) 
     ref xnotify.cpp _Cnd_register_at_thread_exit
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Cnd_unregister_at_thread_exit(mtx: ptr) -> u64
     handler cnd_unregister_at_thread_exit
     status implemented
@@ -2893,12 +3225,14 @@ service msvcp140.dll _Cnd_unregister_at_thread_exit(mtx: ptr) -> u64
     ref xnotify.cpp _Cnd_unregister_at_thread_exit
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
     handler cnd_do_broadcast_at_thread_exit
     status implemented
     fails never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires
     ref xnotify.cpp _Cnd_do_broadcast_at_thread_exit
     test guest_msvc_condition_exit::condition_exit_notifications_follow_the_microsoft_contract
+
 
 # The MSVCP codecvt locale::id data exports, following the public STL contract:
 # one distinct zero-initialized pointer-sized guest object per specialization,
@@ -2910,11 +3244,13 @@ data msvcp140_codecvt_ids.dll ?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
 
+
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_schar16_data
     status partial
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
+
 
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_uchar_data
@@ -2922,11 +3258,13 @@ data msvcp140_codecvt_ids.dll ?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
 
+
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_uchar16_data
     status partial
     ref xlocale codecvt id
     test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
+
 
 # The MSVCP ostream insertion surface, following the public STL contract:
 # formatted output honoring the stream's flags, width and precision through
@@ -2939,12 +3277,14 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
 
+
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z(ostream: ptr, value: u64) -> u64
     handler ostream_insert_i16
     status partial
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
 
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z(ostream: ptr, value: u64) -> u64
     handler ostream_insert_u16
@@ -2953,12 +3293,14 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
 
+
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z(ostream: ptr, value: u64) -> u64
     handler ostream_insert_i32
     status partial
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
 
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z(ostream: ptr, value: u64) -> u64
     handler ostream_insert_u32
@@ -2967,12 +3309,14 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
 
+
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z(ostream: ptr, value: u64) -> u64
     handler ostream_insert_i32
     status partial
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
 
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z(ostream: ptr, value: u64) -> u64
     handler ostream_insert_u32
@@ -2981,12 +3325,14 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
 
+
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z(ostream: ptr, value: u64) -> u64
     handler ostream_insert_i64
     status partial
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
 
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z(ostream: ptr, value: u64) -> u64
     handler ostream_insert_u64
@@ -2995,12 +3341,14 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
 
+
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z(ostream: ptr, value: f32) -> u64
     handler ostream_insert_float
     status partial
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
 
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z(ostream: ptr, value: f64) -> u64
     handler ostream_insert_double
@@ -3009,6 +3357,7 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
 
+
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z(ostream: ptr, value: f64) -> u64
     handler ostream_insert_double
     status partial
@@ -3016,12 +3365,14 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
 
+
 service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z(ostream: ptr, value: u64) -> u64
     handler ostream_insert_ptr
     status partial
     fails with the memory fault the write answers on invalid object or buffer storage
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
+
 # The MSVCP ios_base::Init machinery, following the public STL contract: the
 # initialization count tracks nested constructions, the standard streams are
 # distinct zero-filled guest objects and the final destruction flushes clog
@@ -3033,6 +3384,7 @@ data msvcp140.dll ?_Init_cnt@Init@ios_base@std@@0HA
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
+
 service msvcp140.dll ?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ() -> u64
     handler init_cnt_func
     status partial
@@ -3040,17 +3392,20 @@ service msvcp140.dll ?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ() -> u64
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
+
 data msvcp140.dll ?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A
     provider cout_data
     status partial
     ref iostream cout
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
+
 data msvcp140.dll ?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A
     provider clog_data
     status partial
     ref iostream clog
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
 
 service msvcp140.dll ?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z(object: ptr) -> u64
     handler init_static_ctor
@@ -3059,12 +3414,14 @@ service msvcp140.dll ?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z(object: ptr) -
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
+
 service msvcp140.dll ??0Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
     handler init_public_ctor
     status partial
     fails with the limit answer a count overflow meets
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
 
 service msvcp140.dll ?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z(object: ptr) -> u64
     handler init_dtor
@@ -3073,12 +3430,14 @@ service msvcp140.dll ?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z(object: ptr) -
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
 
+
 service msvcp140.dll ??1Init@ios_base@std@@QEAA@XZ(object: ptr) -> u64
     handler init_dtor
     status partial
     fails with the limit answer a count underflow meets
     ref iostream ios_base Init
     test guest_msvc_ios_init::nested_initializers_track_lifetimes_and_final_flush_returns
+
 
 
 
@@ -3093,12 +3452,14 @@ data msvcp140.dll ?_Index@ios_base@std@@0HA
     ref iostream ios_base xalloc
     test msvc_ios_xalloc::microsoft_x64_ios_base_xalloc_sparse_storage_is_bounded
 
+
 service msvcp140.dll ?xalloc@ios_base@std@@SAHXZ() -> u64
     handler ios_xalloc
     status partial
     fails never of its own: the previous-counter answer is the whole documented contract
     ref iostream ios_base xalloc
     test msvc_ios_xalloc::microsoft_x64_ios_base_xalloc_sparse_storage_is_bounded
+
 
 service msvcp140.dll ?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z(ios: ptr, index: u64) -> u64
     handler ios_findarr
@@ -3107,6 +3468,7 @@ service msvcp140.dll ?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z(ios: ptr, 
     ref iostream ios_base xalloc
     test msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants
 
+
 service msvcp140.dll ?iword@ios_base@std@@QEAAAEAJH@Z(ios: ptr, index: u64) -> u64
     handler ios_iword
     status partial
@@ -3114,12 +3476,14 @@ service msvcp140.dll ?iword@ios_base@std@@QEAAAEAJH@Z(ios: ptr, index: u64) -> u
     ref iostream ios_base xalloc
     test msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants
 
+
 service msvcp140.dll ?pword@ios_base@std@@QEAAAEAPEAXH@Z(ios: ptr, index: u64) -> u64
     handler ios_pword
     status partial
     fails with the limit answer a corrupt node chain meets, exactly as the bounded walk documents
     ref iostream ios_base xalloc
     test msvc_ios_xalloc::ios_base_sparse_services_keep_windows_x64_register_and_memory_invariants
+
 
 # The MSVCP ios format-state surface: the ios_base flags and field
 # replacements and the basic_ios fill character, each answering the previous
@@ -3132,12 +3496,14 @@ service msvcp140.dll ?flags@ios_base@std@@QEAAHH@Z(object: ptr, new: u64) -> u64
     ref iostream ios format state
     test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
 
+
 service msvcp140.dll ?setf@ios_base@std@@QEAAHH@Z(object: ptr, new: u64) -> u64
     handler ios_setf
     status partial
     fails never of its own: the masked bit setting is the whole documented contract
     ref iostream ios format state
     test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
 
 service msvcp140.dll ?setf@ios_base@std@@QEAAHHH@Z(object: ptr, new: u64, mask: u64) -> u64
     handler ios_setf_masked
@@ -3146,12 +3512,14 @@ service msvcp140.dll ?setf@ios_base@std@@QEAAHHH@Z(object: ptr, new: u64, mask: 
     ref iostream ios format state
     test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
 
+
 service msvcp140.dll ?unsetf@ios_base@std@@QEAAXH@Z(object: ptr, mask: u64) -> u64
     handler ios_unsetf
     status partial
     fails never of its own: the mask clearing is the whole documented contract
     ref iostream ios format state
     test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
 
 service msvcp140.dll ?precision@ios_base@std@@QEAA_J_J@Z(object: ptr, new: u64) -> u64
     handler ios_precision
@@ -3160,6 +3528,7 @@ service msvcp140.dll ?precision@ios_base@std@@QEAA_J_J@Z(object: ptr, new: u64) 
     ref iostream ios format state
     test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
 
+
 service msvcp140.dll ?width@ios_base@std@@QEAA_J_J@Z(object: ptr, new: u64) -> u64
     handler ios_width
     status partial
@@ -3167,12 +3536,14 @@ service msvcp140.dll ?width@ios_base@std@@QEAA_J_J@Z(object: ptr, new: u64) -> u
     ref iostream ios format state
     test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
 
+
 service msvcp140.dll ?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z(object: ptr, new: u64) -> u64
     handler ios_fill
     status partial
     fails never of its own: the previous-character replacement is the whole documented contract
     ref iostream ios format state
     test msvc_ios_format::format_state_arithmetic_matches_the_documented_stl_contract
+
 
 # The MSVCP istream integer extraction operators: the integer forms in
 # their signed and unsigned widths, sharing the documented extraction
@@ -3185,12 +3556,14 @@ service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref iostream istream extraction
     test msvc_istream_extract::extraction_sets_failbit_on_overflow_and_empty_input
 
+
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_u16
     status implemented
     fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
     ref iostream istream extraction
     test msvc_istream_extract::extraction_sets_failbit_on_overflow_and_empty_input
+
 
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_i32
@@ -3199,12 +3572,14 @@ service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref iostream istream extraction
     test msvc_istream_extract::extraction_skips_whitespace_and_honors_base_flags
 
+
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_u32
     status implemented
     fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
     ref iostream istream extraction
     test msvc_istream_extract::extraction_reads_auto_base_zero_as_a_complete_integer
+
 
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAJ@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_i32
@@ -3213,12 +3588,14 @@ service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref iostream istream extraction
     test msvc_istream_extract::extraction_skips_whitespace_and_honors_base_flags
 
+
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAK@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_u32
     status implemented
     fails never of its own: extraction saturation and failbit arithmetic is the whole documented contract
     ref iostream istream extraction
     test msvc_istream_extract::extraction_reads_auto_base_zero_as_a_complete_integer
+
 
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_i64
@@ -3227,6 +3604,7 @@ service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref iostream istream extraction
     test msvc_istream_extract::extraction_sets_failbit_on_overflow_and_empty_input
 
+
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_u64
     status implemented
@@ -3234,12 +3612,14 @@ service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref iostream istream extraction
     test msvc_istream_extract::extraction_sets_failbit_on_overflow_and_empty_input
 
+
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_N@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_bool
     status implemented
     fails never of its own: extraction saturation and failbit arithmetic is the existing behavior
     ref iostream istream extraction
     test msvc_istream_extract::boolean_extraction_keeps_the_existing_registered_behavior
+
 
 # The MSVCP mutex surface, following the public STL contract: the object is
 # the 80-byte documented layout, exclusive admission shares the Win32 SRW
@@ -3252,12 +3632,14 @@ service msvcp140.dll _Mtx_init_in_situ(mtx: ptr, kind: u32) -> u64
     ref mutex.cpp _Mtx_init_in_situ
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Mtx_destroy_in_situ(mtx: ptr) -> u64
     handler mtx_destroy_in_situ
     status implemented
     fails never: release-semantics destruction is a no-op, as the object carries no owning resources
     ref mutex.cpp _Mtx_destroy_in_situ
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
 
 service msvcp140.dll _Mtx_init(out: ptr, kind: u32) -> u64
     handler mtx_init
@@ -3266,12 +3648,14 @@ service msvcp140.dll _Mtx_init(out: ptr, kind: u32) -> u64
     ref mutex.cpp _Mtx_init
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Mtx_destroy(mtx: ptr) -> u64
     handler mtx_destroy
     status implemented
     fails with the memory fault storage the heap does not carry answers
     ref mutex.cpp _Mtx_destroy
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
 
 service msvcp140.dll _Mtx_lock(mtx: ptr) -> u64
     handler mtx_lock
@@ -3280,12 +3664,14 @@ service msvcp140.dll _Mtx_lock(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_lock
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Mtx_trylock(mtx: ptr) -> u64
     handler mtx_trylock
     status implemented
     fails never of its own: THRD_BUSY is the documented contention answer, not a failure
     ref mutex.cpp _Mtx_trylock
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
 
 service msvcp140.dll _Mtx_timedlock(mtx: ptr, target: ptr) -> u64
     handler mtx_timedlock
@@ -3294,12 +3680,14 @@ service msvcp140.dll _Mtx_timedlock(mtx: ptr, target: ptr) -> u64
     ref mutex.cpp _Mtx_timedlock
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Mtx_unlock(mtx: ptr) -> u64
     handler mtx_unlock
     status implemented
     fails with the object-validation answer malformed storage meets
     ref mutex.cpp _Mtx_unlock
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
 
 service msvcp140.dll _Mtx_current_owns(mtx: ptr) -> u64
     handler mtx_current_owns
@@ -3308,12 +3696,14 @@ service msvcp140.dll _Mtx_current_owns(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_current_owns
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     handler mtx_getconcrtcs
     status implemented
     fails with the object-validation answer malformed storage meets
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
 # US region are modeled, as the module documentation bounds the contract.
@@ -3327,6 +3717,7 @@ service kernel32.dll LocaleNameToLCID(name: ptr, flags: u32) -> u32
     ref winnls.h LocaleNameToLCID
     test runtime_probe220445::locale_name_and_geo_answers_are_bounded
 
+
 service kernel32.dll GetUserDefaultGeoName(buffer: ptr, count: i32) -> i32
     handler get_user_default_geo_name
     status partial
@@ -3335,6 +3726,7 @@ service kernel32.dll GetUserDefaultGeoName(buffer: ptr, count: i32) -> i32
     note writes US and a terminator and returns three when count is sufficient; count zero returns zero rather than the Windows size query
     ref winnls.h GetUserDefaultGeoName
     test runtime_probe220445::locale_name_and_geo_answers_are_bounded
+
 
 
 # The MSVCP locking surface, following the public STL contracts: the `_Mtx`
@@ -3349,12 +3741,14 @@ service msvcp140.dll _Mtxinit(object: ptr) -> u64
     ref mutex.cpp _Mtxinit
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Mtxdst(object: ptr) -> u64
     handler mtx_dst
     status partial
     fails with the critical-section machinery's answer for storage it does not carry
     ref mutex.cpp _Mtxdst
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
+
 
 service msvcp140.dll _Mtxlock(object: ptr) -> u64
     handler mtx_legacy_lock
@@ -3364,12 +3758,14 @@ service msvcp140.dll _Mtxlock(object: ptr) -> u64
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
+
 service msvcp140.dll _Mtxunlock(object: ptr) -> u64
     handler mtx_legacy_unlock
     status partial
     fails with the critical-section machinery's answer for an unowned release
     ref mutex.cpp _Mtxunlock
     test msvc_lockit::lockit_unowned_release_stops_the_guest
+
 
 service msvcp140.dll _lock_locales() -> u64
     handler lock_locales
@@ -3378,12 +3774,14 @@ service msvcp140.dll _lock_locales() -> u64
     ref crt0init.cpp _lock_locales
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
 
+
 service msvcp140.dll _unlock_locales() -> u64
     handler unlock_locales
     status partial
     fails never of its own beyond what the slot machinery reports
     ref crt0init.cpp _unlock_locales
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
 
 service ucrtbase.dll _lock_locales() -> u64
     handler lock_locales
@@ -3393,6 +3791,7 @@ service ucrtbase.dll _lock_locales() -> u64
     ref crt0init.cpp _lock_locales
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
 
+
 service ucrtbase.dll _unlock_locales() -> u64
     handler unlock_locales
     status partial
@@ -3400,6 +3799,7 @@ service ucrtbase.dll _unlock_locales() -> u64
     fails never of its own beyond what the slot machinery reports
     ref crt0init.cpp _unlock_locales
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
 
 service msvcp140.dll ??0_Lockit@std@@QEAA@XZ(object: ptr) -> u64
     handler lockit_ctor_default
@@ -3409,6 +3809,7 @@ service msvcp140.dll ??0_Lockit@std@@QEAA@XZ(object: ptr) -> u64
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
     test msvc_lockit::lockit_negative_kind_stops_the_guest
 
+
 service msvcp140.dll ??0_Lockit@std@@QEAA@H@Z(object: ptr, kind: u32) -> u64
     handler lockit_ctor_kind
     status partial
@@ -3416,6 +3817,7 @@ service msvcp140.dll ??0_Lockit@std@@QEAA@H@Z(object: ptr, kind: u32) -> u64
     ref xlock.cpp _Lockit constructor
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
     test msvc_lockit::lockit_negative_kind_stops_the_guest
+
 
 service msvcp140.dll ??1_Lockit@std@@QEAA@XZ(object: ptr) -> u64
     handler lockit_dtor
@@ -3425,12 +3827,14 @@ service msvcp140.dll ??1_Lockit@std@@QEAA@XZ(object: ptr) -> u64
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
     test msvc_lockit::lockit_unowned_release_stops_the_guest
 
+
 service msvcp140.dll ?_Lockit_ctor@_Lockit@std@@SAXH@Z(kind: u32) -> u64
     handler lockit_legacy_ctor_kind
     status partial
     fails unsupported for the negative-kind shape the native runtime leaves undefined
     ref xlock.cpp _Lockit_ctor
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
 
 service msvcp140.dll ?_Lockit_dtor@_Lockit@std@@SAXH@Z(kind: u32) -> u64
     handler lockit_legacy_dtor_kind
@@ -3439,12 +3843,14 @@ service msvcp140.dll ?_Lockit_dtor@_Lockit@std@@SAXH@Z(kind: u32) -> u64
     ref xlock.cpp _Lockit_dtor
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
 
+
 service msvcp140.dll ?_Lockit_ctor@_Lockit@std@@SAXPEAV12@@Z() -> u64
     handler lockit_static_ctor_object
     status partial
     fails never of its own: contention parks the caller through the cooperative machinery
     ref xlock.cpp _Lockit_ctor object form
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
 
 service msvcp140.dll ?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z(object: ptr, kind: u32) -> u64
     handler lockit_static_ctor_object_kind
@@ -3453,12 +3859,14 @@ service msvcp140.dll ?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z(object: ptr, kind:
     ref xlock.cpp _Lockit_ctor object-and-kind form
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
 
+
 service msvcp140.dll ?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z(object: ptr) -> u64
     handler lockit_static_dtor_object
     status partial
     fails unsupported for a slot index outside the documented array
     ref xlock.cpp _Lockit_dtor object form
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
 
 service msvcp140.dll ??0_Locinfo@std@@QEAA@HPEBD@Z(this: ptr, category: u32, name: ptr) -> u64
     handler locinfo_ctor
@@ -3467,12 +3875,14 @@ service msvcp140.dll ??0_Locinfo@std@@QEAA@HPEBD@Z(this: ptr, category: u32, nam
     ref locale.cpp _Locinfo constructor
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
 
+
 service msvcp140.dll ??1_Locinfo@std@@QEAA@XZ(this: ptr) -> u64
     handler locinfo_dtor
     status partial
     fails never of its own: the destructor releases what the constructor owned
     ref locale.cpp _Locinfo destructor
     test msvc_lockit::lockit_guards_slots_and_contended_resumption
+
 
 
 # The MSVCP time surface, following the public STL contract: tick and
@@ -3485,12 +3895,14 @@ service msvcp140.dll _Xtime_get_ticks() -> u64
     ref xtime.cpp _Xtime_get_ticks
     test guest_msvc_xtime::xtime_and_performance_clock_follow_the_guest_clocks
 
+
 service msvcp140.dll _Xtime_diff_to_millis(target: ptr) -> u64
     handler xtime_diff_to_millis
     status implemented
     fails with the memory fault unmapped timespec storage answers
     ref xtime.cpp _Xtime_diff_to_millis
     test guest_msvc_xtime::xtime_diff_read_from_unmapped_memory_faults_the_guest
+
 
 service msvcp140.dll _Xtime_diff_to_millis2(target: ptr, now: ptr) -> u64
     handler xtime_diff_to_millis2
@@ -3499,12 +3911,14 @@ service msvcp140.dll _Xtime_diff_to_millis2(target: ptr, now: ptr) -> u64
     ref xtime.cpp _Xtime_diff_to_millis2
     test guest_msvc_xtime::xtime_diff_read_from_unmapped_memory_faults_the_guest
 
+
 service msvcp140.dll xtime_get(out: ptr, base: u32) -> u64
     handler xtime_get
     status implemented
     fails never of its own: a zero answer for an unsupported base is the documented contract, not a failure
     ref xtime.cpp xtime_get
     test guest_msvc_xtime::xtime_get_write_into_unmapped_memory_faults_the_guest
+
 
 service msvcp140.dll _Query_perf_counter() -> u64
     handler query_perf_counter
@@ -3513,12 +3927,14 @@ service msvcp140.dll _Query_perf_counter() -> u64
     ref xtime.cpp _Query_perf_counter
     test guest_msvc_xtime::xtime_and_performance_clock_follow_the_guest_clocks
 
+
 service msvcp140.dll _Query_perf_frequency() -> u64
     handler query_perf_frequency
     status implemented
     fails never: the frequency is a documented constant
     ref xtime.cpp _Query_perf_frequency
     test guest_msvc_xtime::xtime_and_performance_clock_follow_the_guest_clocks
+
 
 
 # The MSVCP istream float and pointer extraction operators: the float,
@@ -3532,12 +3948,14 @@ service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref iostream istream extraction
     test msvc_istream_float::float_extraction_skips_whitespace_and_parses_decimal
 
+
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_f64_fp
     status implemented
     fails never of its own: extraction arithmetic and the failbit contract is the whole documented behavior
     ref iostream istream extraction
     test msvc_istream_float::float_extraction_skips_whitespace_and_parses_decimal
+
 
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAO@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_f64_fp
@@ -3546,12 +3964,14 @@ service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref iostream istream extraction
     test msvc_istream_float::float_extraction_skips_whitespace_and_parses_decimal
 
+
 service msvcp140.dll ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAPEAX@Z(istream: ptr, out: ptr) -> u64
     handler istream_extract_ptr_fp
     status implemented
     fails never of its own: extraction arithmetic and the failbit contract is the whole documented behavior
     ref iostream istream extraction
     test msvc_istream_float::pointer_extraction_reads_hexadecimal_addresses
+
 
 # The MSVCP classic ctype surface: the _Getctype structure answer with its
 # freshly allocated table and canonical fallback, plus the ASCII case
@@ -3564,6 +3984,7 @@ service msvcp140.dll _Getctype(result: ptr) -> u64
     ref iostream ctype
     test msvc_ctype::getctype_answers_the_documented_structure_with_a_classic_table
 
+
 service msvcp140.dll _Tolower(c: u64, locale: u64) -> u64
     handler ctype_tolower
     status partial
@@ -3571,12 +3992,14 @@ service msvcp140.dll _Tolower(c: u64, locale: u64) -> u64
     ref iostream ctype
     test msvc_ctype::case_conversion_converts_ascii_and_passes_other_values_through
 
+
 service msvcp140.dll _Toupper(c: u64, locale: u64) -> u64
     handler ctype_toupper
     status partial
     fails with the limit answer a named locale vector meets, exactly as the documented quirk requires
     ref iostream ctype
     test msvc_ctype::case_conversion_rejects_a_named_locale_vector
+
 
 # The ucrtbase stream buffer pointers accessor: the documented out-pointer
 # triple for a standard stream, with the null-file errno answer.
@@ -3589,6 +4012,207 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     ref crt stdio streams
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
+
+
+service xinput1_3.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+
+service xinput1_4.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+
+service xinput9_1_0.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+
+service xinputuap.dll XInputGetState(user_index: u32, state: out<16>) -> u32
+    handler xinput_get_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or output
+    ref xinput.h XInputGetState
+    test xinput_services::connected_controller_state_serializes_with_packet_numbers
+
+
+service xinput1_3.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+
+service xinput1_4.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+
+service xinput9_1_0.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+
+service xinputuap.dll XInputSetState(user_index: u32, vibration: ptr) -> u32
+    handler xinput_set_state
+    status partial
+    fails 1167 when the slot has no controller, 160 for a bad index or input
+    ref xinput.h XInputSetState
+    test xinput_services::vibration_commands_sequence_only_while_connected
+
+
+service xinput1_3.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+
+service xinput1_4.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+
+service xinput9_1_0.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+
+service xinputuap.dll XInputGetCapabilities(user_index: u32, flags: u32, capabilities: out<20>) -> u32
+    handler xinput_get_capabilities
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad flags or output
+    ref xinput.h XInputGetCapabilities
+    test xinput_services::capabilities_describe_the_virtual_gamepad_at_full_resolution
+
+
+service xinput1_3.dll XInputEnable(enable: bool32) -> void
+    handler xinput_enable
+    status partial
+    fails never; disabled input reads the documented neutral state
+    ref xinput.h XInputEnable
+    test xinput_services::disabled_input_reads_neutral_state_with_zero_packet
+
+
+service xinput1_4.dll XInputEnable(enable: bool32) -> void
+    handler xinput_enable
+    status partial
+    fails never; disabled input reads the documented neutral state
+    ref xinput.h XInputEnable
+    test xinput_services::disabled_input_reads_neutral_state_with_zero_packet
+
+
+service xinputuap.dll XInputEnable(enable: bool32) -> void
+    handler xinput_enable
+    status partial
+    fails never; disabled input reads the documented neutral state
+    ref xinput.h XInputEnable
+    test xinput_services::disabled_input_reads_neutral_state_with_zero_packet
+
+
+service xinput1_3.dll XInputGetKeystroke(user_index: u32, reserved: u32, keystroke: out<8>) -> u32
+    handler xinput_get_keystroke
+    status partial
+    fails 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists
+    ref xinput.h XInputGetKeystroke
+    test xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments
+
+
+service xinput1_4.dll XInputGetKeystroke(user_index: u32, reserved: u32, keystroke: out<8>) -> u32
+    handler xinput_get_keystroke
+    status partial
+    fails 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists
+    ref xinput.h XInputGetKeystroke
+    test xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments
+
+
+service xinputuap.dll XInputGetKeystroke(user_index: u32, reserved: u32, keystroke: out<8>) -> u32
+    handler xinput_get_keystroke
+    status partial
+    fails 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists
+    ref xinput.h XInputGetKeystroke
+    test xinput_services::keystroke_reports_empty_when_connected_and_gates_bad_arguments
+
+
+service xinput1_3.dll XInputGetBatteryInformation(user_index: u32, device_type: u32, battery_information: out<2>) -> u32
+    handler xinput_get_battery_information
+    status partial
+    fails 160 for a bad index, device type or output; a disconnected slot is a result, not an error
+    ref xinput.h XInputGetBatteryInformation
+    test xinput_services::battery_information_reports_host_charge_evidence
+
+
+service xinput1_4.dll XInputGetBatteryInformation(user_index: u32, device_type: u32, battery_information: out<2>) -> u32
+    handler xinput_get_battery_information
+    status partial
+    fails 160 for a bad index, device type or output; a disconnected slot is a result, not an error
+    ref xinput.h XInputGetBatteryInformation
+    test xinput_services::battery_information_reports_host_charge_evidence
+
+
+service xinputuap.dll XInputGetBatteryInformation(user_index: u32, device_type: u32, battery_information: out<2>) -> u32
+    handler xinput_get_battery_information
+    status partial
+    fails 160 for a bad index, device type or output; a disconnected slot is a result, not an error
+    ref xinput.h XInputGetBatteryInformation
+    test xinput_services::battery_information_reports_host_charge_evidence
+
+
+service xinput1_4.dll XInputGetAudioDeviceIds(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32
+    handler xinput_get_audio_device_ids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists
+    ref xinput.h XInputGetAudioDeviceIds
+    test xinput_services::audio_device_ids_report_the_documented_no_headset_result
+
+
+service xinputuap.dll XInputGetAudioDeviceIds(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32
+    handler xinput_get_audio_device_ids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists
+    ref xinput.h XInputGetAudioDeviceIds
+    test xinput_services::audio_device_ids_report_the_documented_no_headset_result
+
+
+service xinput1_3.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32
+    handler xinput_get_dsound_audio_device_guids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result
+    ref xinput.h XInputGetDSoundAudioDeviceGuids
+    test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
+
+
+service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32
+    handler xinput_get_dsound_audio_device_guids
+    status partial
+    fails 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result
+    ref xinput.h XInputGetDSoundAudioDeviceGuids
+    test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
+
 
 # The CRT search services of ucrtbase. The CRT search is the same snapshot
 # the kernel32 search hands out; only the record layout and the error
@@ -3604,6 +4228,7 @@ service ucrtbase.dll _findfirst64i32(input: ptr, output: ptr) -> u64
     alias api-ms-win-crt-filesystem-l1-1-0.dll
     test runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends
 
+
 service ucrtbase.dll _findnext64i32(handle: ptr, output: ptr) -> u64
     handler crt_findnext
     status partial
@@ -3611,6 +4236,7 @@ service ucrtbase.dll _findnext64i32(handle: ptr, output: ptr) -> u64
     ref corecrt_io.h _findnext64i32
     alias api-ms-win-crt-filesystem-l1-1-0.dll
     test runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends
+
 
 service ucrtbase.dll _findclose(handle: ptr) -> u64
     handler crt_findclose

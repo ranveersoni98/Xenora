@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 427 |
+| Services with a declared ABI | 452 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 412 |
-| Unique handler implementations | 385 |
+| Generated adapters | 437 |
+| Unique handler implementations | 393 |
 | Implemented | 141 |
-| Partial | 286 |
+| Partial | 311 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 427 |
+| Conformance-tested through guest dispatch | 452 |
 | API-set aliases (not services) | 399 |
 | Independently accepted | 0 |
 
@@ -443,6 +443,31 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `xinput1_3.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
+| `xinput1_4.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
+| `xinput9_1_0.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
+| `xinputuap.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
+| `xinput1_3.dll!XInputSetState` | `(user_index: u32, vibration: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or input |
+| `xinput1_4.dll!XInputSetState` | `(user_index: u32, vibration: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or input |
+| `xinput9_1_0.dll!XInputSetState` | `(user_index: u32, vibration: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or input |
+| `xinputuap.dll!XInputSetState` | `(user_index: u32, vibration: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or input |
+| `xinput1_3.dll!XInputGetCapabilities` | `(user_index: u32, flags: u32, capabilities: out<20>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad flags or output |
+| `xinput1_4.dll!XInputGetCapabilities` | `(user_index: u32, flags: u32, capabilities: out<20>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad flags or output |
+| `xinput9_1_0.dll!XInputGetCapabilities` | `(user_index: u32, flags: u32, capabilities: out<20>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad flags or output |
+| `xinputuap.dll!XInputGetCapabilities` | `(user_index: u32, flags: u32, capabilities: out<20>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad flags or output |
+| `xinput1_3.dll!XInputEnable` | `(enable: bool32) -> void` | partial | never; disabled input reads the documented neutral state |
+| `xinput1_4.dll!XInputEnable` | `(enable: bool32) -> void` | partial | never; disabled input reads the documented neutral state |
+| `xinputuap.dll!XInputEnable` | `(enable: bool32) -> void` | partial | never; disabled input reads the documented neutral state |
+| `xinput1_3.dll!XInputGetKeystroke` | `(user_index: u32, reserved: u32, keystroke: out<8>) -> u32` | partial | 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists |
+| `xinput1_4.dll!XInputGetKeystroke` | `(user_index: u32, reserved: u32, keystroke: out<8>) -> u32` | partial | 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists |
+| `xinputuap.dll!XInputGetKeystroke` | `(user_index: u32, reserved: u32, keystroke: out<8>) -> u32` | partial | 1167 when no slot is connected, 160 for a nonzero reserved or bad output, 4306 while no keystroke source exists |
+| `xinput1_3.dll!XInputGetBatteryInformation` | `(user_index: u32, device_type: u32, battery_information: out<2>) -> u32` | partial | 160 for a bad index, device type or output; a disconnected slot is a result, not an error |
+| `xinput1_4.dll!XInputGetBatteryInformation` | `(user_index: u32, device_type: u32, battery_information: out<2>) -> u32` | partial | 160 for a bad index, device type or output; a disconnected slot is a result, not an error |
+| `xinputuap.dll!XInputGetBatteryInformation` | `(user_index: u32, device_type: u32, battery_information: out<2>) -> u32` | partial | 160 for a bad index, device type or output; a disconnected slot is a result, not an error |
+| `xinput1_4.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
+| `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
+| `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
+| `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `ucrtbase.dll!_findfirst64i32` | `(input: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for an unreadable pattern, ENOENT for a missing directory or no match, EACCES for an output the guest cannot write, and ENOMEM beyond the snapshot budget, exactly as the CRT error channel documents them |
 | `ucrtbase.dll!_findnext64i32` | `(handle: ptr, output: ptr) -> u64` | partial | with -1 and EINVAL for a handle that is not a search, ENOENT when the snapshot is exhausted, and EACCES for an output the guest cannot write, exactly as the CRT error channel documents them |
 | `ucrtbase.dll!_findclose` | `(handle: ptr) -> u64` | partial | with -1 and EBADF for a handle that is not a search, exactly as the CRT error channel documents it |

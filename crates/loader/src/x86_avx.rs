@@ -17,7 +17,7 @@ use crate::x86_exec::{
 use crate::x86_float;
 use crate::x86_simd::{
     aes, carryless_multiply_selected, controlled, execute_legacy, insert_general, lane,
-    lane_immediate, packed, select, shift_by,
+    lane_immediate, packed, select, shift_by, widen_pair,
 };
 use crate::x86_table::{FORMS, Op};
 
@@ -599,6 +599,34 @@ pub(crate) fn execute(
                 (Op::Vpbroadcastd, _) => [splat(source[0] as u64, 32); 2],
                 (Op::Vpbroadcastq, _) => [splat(source[0] as u64, 64); 2],
                 (Op::Vbroadcasti128, _) => [source[0]; 2],
+                // AVX2 PMOVSX and PMOVZX widen consecutive source lanes from
+                // one XMM register or a width-specific memory operand. The
+                // second output half consumes the following source lanes.
+                (
+                    Op::Pmovsxbw
+                    | Op::Pmovsxbd
+                    | Op::Pmovsxbq
+                    | Op::Pmovsxwd
+                    | Op::Pmovsxwq
+                    | Op::Pmovsxdq
+                    | Op::Pmovzxbw
+                    | Op::Pmovzxbd
+                    | Op::Pmovzxbq
+                    | Op::Pmovzxwd
+                    | Op::Pmovzxwq
+                    | Op::Pmovzxdq,
+                    Encoding::XmmRm,
+                ) if length == 32 => {
+                    let (from, to, sign) = match insn.op {
+                        Op::Pmovsxbw | Op::Pmovzxbw => (8, 16, insn.op == Op::Pmovsxbw),
+                        Op::Pmovsxbd | Op::Pmovzxbd => (8, 32, insn.op == Op::Pmovsxbd),
+                        Op::Pmovsxbq | Op::Pmovzxbq => (8, 64, insn.op == Op::Pmovsxbq),
+                        Op::Pmovsxwd | Op::Pmovzxwd => (16, 32, insn.op == Op::Pmovsxwd),
+                        Op::Pmovsxwq | Op::Pmovzxwq => (16, 64, insn.op == Op::Pmovsxwq),
+                        _ => (32, 64, matches!(insn.op, Op::Pmovsxdq)),
+                    };
+                    widen_pair(source[0], from, to, sign)
+                }
                 (Op::Vpblendd, _) => [0, 1].map(|half| {
                     (0..4).fold(0, |out, index| {
                         // One immediate bit for each 32-bit lane of the whole
@@ -686,6 +714,7 @@ pub(crate) fn execute(
                     let used = match op {
                         Op::Blendps => 4,
                         Op::Blendpd | Op::Shufpd => 2,
+                        Op::Mpsadbw => 3,
                         _ => 0,
                     };
                     [0, 1].map(|half| {

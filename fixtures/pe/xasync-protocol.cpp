@@ -33,20 +33,40 @@ __declspec(dllimport) void XAsyncCancel(XAsyncBlock*);
 __declspec(dllimport) void* XTaskQueueGetCurrentProcessTaskQueue();
 __declspec(dllimport) void XTaskQueueSetCurrentProcessTaskQueue(void*);
 __declspec(dllimport) void ExitProcess(unsigned int);
+__declspec(dllimport) void* CreateThread(void*, unsigned long long, unsigned int (*)(void*), void*, unsigned int, unsigned int*);
 }
 
 static unsigned int ops_seen[8];
 static int completion_seen;
 static int cleanup_seen;
 static const char payload[8] = {'p', 'a', 'y', 'l', 'o', 'a', 'd', '!'};
+#ifdef XENORA_WAIT
+static volatile int main_waiting;
+static volatile int worker_completed;
+
+// A second guest thread completes the operation the main thread is blocked
+// on. It only runs once the main thread has entered the waiting status query.
+static unsigned int worker(void* block) {
+    if (!main_waiting) {
+        ExitProcess(51);
+    }
+    worker_completed = 1;
+    XAsyncComplete(static_cast<XAsyncBlock*>(block), 0, 8);
+    return 0;
+}
+#endif
 
 static long provider(unsigned int op, ProviderData* data) {
     if (op < 8) {
         ops_seen[op] += 1;
     }
     if (op == 0) {
+#ifndef XENORA_WAIT
         // Begin: schedule the work, as the documentation directs.
         XAsyncSchedule(data->async, 0);
+#endif
+        // In the wait variant the work stays pending until the worker
+        // thread completes it.
         return 0;
     }
     if (op == 1) {
@@ -132,6 +152,26 @@ extern "C" void entry() {
         ExitProcess(40);
     }
 #endif
+#ifdef XENORA_WAIT
+    // A waiting status query blocks only this guest thread: the worker runs,
+    // completes the operation, and the query returns its result.
+    if (CreateThread(0, 0, &worker, &block, 0, 0) == 0) {
+        ExitProcess(50);
+    }
+    main_waiting = 1;
+    if (XAsyncGetStatus(&block, true) != 0) {
+        ExitProcess(52);
+    }
+    if (!worker_completed) {
+        ExitProcess(53);
+    }
+    // The worker's completion queued the caller's callback on the
+    // completion port.
+    XTaskQueueDispatch(queue, 1, 0);
+    if (!completion_seen) {
+        ExitProcess(54);
+    }
+#else
     // The work port pumps the scheduled DoWork, whose completion queues the
     // caller's callback on the completion port.
     XTaskQueueDispatch(queue, 0, 0);
@@ -142,6 +182,7 @@ extern "C" void entry() {
     if (!completion_seen) {
         ExitProcess(14);
     }
+#endif
     if (XAsyncGetStatus(&block, false) != 0) {
         ExitProcess(15);
     }

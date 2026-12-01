@@ -20,6 +20,17 @@ __declspec(dllexport) u32 XenoraRootCompute(u32 value) {
     return XenoraDepBase() + value;
 }
 
+static u32 *root_probe_slot;
+static u32 *root_probe_counter;
+
+__declspec(dllexport) void XenoraRootArm(u32 *slot, u32 *counter) {
+    root_probe_slot = slot;
+    root_probe_counter = counter;
+    if (slot != (u32 *)0) {
+        *slot = 0;
+    }
+}
+
 __declspec(allocate(".data")) static unsigned char root_tls_template[8] = {
     1, 1, 2, 3, 5, 8, 13, 21,
 };
@@ -65,6 +76,11 @@ int DllMain(void *module, u32 reason, void *reserved) {
            its evidence variable proves dependency-first ordering. */
         XenoraRootDepInitSeen = XenoraDepInit;
         XenoraRootInit = root_tls_seen == 7 ? 7 : 0xBAD;
+    } else if (reason == 0) {
+        if (root_probe_slot != (u32 *)0 && root_probe_counter != (u32 *)0) {
+            *root_probe_counter += 1;
+            *root_probe_slot = *root_probe_counter;
+        }
     }
     return 1;
 }

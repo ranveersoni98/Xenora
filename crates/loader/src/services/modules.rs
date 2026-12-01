@@ -1180,10 +1180,22 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 let tls_base = memory
                     .read_u64(teb + crate::startup::TEB_TLS_POINTER)
                     .map_err(ExitReason::MemoryFault)?;
+                let other_tls_bases = match state.other_static_tls_arrays(teb, tls_base, memory) {
+                    Ok(arrays) => arrays,
+                    Err(_) => {
+                        return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
+                    }
+                };
                 let keys = modules.runtime_keys.as_ref().expect("runtime service keys");
                 let preparation =
                     match crate::module_runtime::prepare_runtime_module_load(
-                        &store, &canonical, keys, modules, tls_base, memory,
+                        &store,
+                        &canonical,
+                        keys,
+                        modules,
+                        tls_base,
+                        &other_tls_bases,
+                        memory,
                     ) {
                         Ok(preparation) => preparation,
                         Err(error) => {

@@ -6705,3 +6705,105 @@ service kernel32.dll DecodePointer(value: u64) -> u64
     ref winbase.h DecodePointer
     test runtime_services::pointer_encoding_services_round_trip_through_bound_imports
 
+
+
+service kernel32.dll GetProcessHeap() -> u64
+    handler get_process_heap
+    status partial
+    fails never of its own: the answer is the one process heap exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h GetProcessHeap
+    test runtime_heap::the_legacy_allocations_share_the_process_heap
+
+
+service kernel32.dll HeapAlloc(handle: ptr, flags: u64, size: u64) -> u64
+    handler heap_alloc
+    status partial
+    fails 0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapAlloc
+    test runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved
+
+
+service kernel32.dll HeapReAlloc(handle: ptr, flags: u64, address: ptr, size: u64) -> u64
+    handler heap_realloc
+    status partial
+    fails 0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapReAlloc
+    test runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved
+
+
+service kernel32.dll HeapCompact(handle: ptr, flags: u64) -> u64
+    handler heap_compact
+    status partial
+    fails never of its own: the answer is zero, no free-block list exists to compact
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapCompact
+    test kernel32_heap_compact::heap_compact_always_reports_no_compaction
+
+
+service kernel32.dll HeapValidate(handle: ptr, flags: u64, address: ptr) -> u64
+    handler heap_validate
+    status partial
+    fails never of its own: the answer is zero for the hidden backing heap, unknown heaps and foreign blocks exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapValidate
+    test runtime_heap::heap_validation_checks_the_exact_live_block_and_its_owner
+
+
+service kernel32.dll HeapSize(handle: ptr, flags: u64, address: ptr) -> u64
+    handler heap_size
+    status partial
+    fails u64::MAX for the hidden backing heap, an unknown heap, unsupported flags or a foreign block exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapSize
+    test runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved
+
+
+service kernel32.dll HeapCreate(flags: u64, initial: u64, maximum: u64) -> u64
+    handler heap_create
+    status partial
+    fails 0 with ERROR_NOT_SUPPORTED for flags beyond no-serialize or a maximum size, and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapCreate
+    test runtime_heap::private_heaps_accept_no_serialize_at_creation_or_per_call
+
+
+service kernel32.dll HeapDestroy(handle: ptr) -> u64
+    handler heap_destroy
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for the hidden backing heap, the process heap or an unknown heap exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapDestroy
+    test runtime_heap::private_heaps_accept_no_serialize_at_creation_or_per_call
+
+
+service kernel32.dll HeapFree(handle: ptr, flags: u64, address: ptr) -> u64
+    handler heap_free
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a foreign heap, ERROR_NOT_SUPPORTED for unsupported flags and ERROR_INVALID_ADDRESS for a foreign block, exactly as documented
+    alias api-ms-win-core-heap-l1-1-0.dll
+    ref heapapi.h HeapFree
+    test runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved
+
+
+service kernel32.dll GlobalAlloc(flags: u64, size: u64) -> u64
+    handler global_alloc
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for flags beyond the accepted legacy set and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented
+    alias api-ms-win-core-heap-obsolete-l1-1-0.dll
+    ref winbase.h GlobalAlloc
+    test runtime_heap::the_legacy_allocations_are_fixed_zeroed_and_freeable
+    test runtime_heap::the_legacy_failures_are_documented
+
+
+service kernel32.dll GlobalFree(handle: ptr) -> u64
+    handler global_free
+    status partial
+    fails the handle with ERROR_INVALID_HANDLE for a foreign block, answering zero for the null handle exactly as documented
+    alias api-ms-win-core-heap-obsolete-l1-1-0.dll
+    ref winbase.h GlobalFree
+    test runtime_heap::the_legacy_allocations_are_fixed_zeroed_and_freeable
+    test runtime_heap::the_obsolete_api_set_aliases_resolve
+

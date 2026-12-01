@@ -473,6 +473,21 @@ pub struct ServicesState {
     /// Lazy guest lock slots shared by the MSVC lock services.
     /// The live cryptographic provider tokens of the process, as a token
     /// lifecycle in the process table exactly as the API models it.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// The shared scan position of `strtok`, one per CRT instance exactly as
+    /// the CRT documents — the reason the CRT later grew `strtok_s`.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The private backing heap behind the movable local-memory handles,
+    /// shared with the public heap services so they never accept it.
+    pub(crate) local_heap_backing: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) crypto_providers: Mutex<advapi::CryptoProviders>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
@@ -647,6 +662,7 @@ impl ServicesState {
                 };
                 Arc::new(Mutex::new(objects))
             },
+            local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
             crt_strtok_position: Mutex::new(0),
             safer_levels: Mutex::new(advapi::SaferLevels::default()),
@@ -1653,6 +1669,101 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    /// GetProcessHeap answers the process heap handle.
+    pub fn get_process_heap(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::heap::get_process_heap_typed()
+    }
+
+    /// HeapAlloc allocates from a public heap.
+    pub fn heap_alloc(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_alloc_typed(context.state, context.memory, handle, flags, size)
+    }
+
+    /// HeapReAlloc resizes a live allocation of a public heap.
+    pub fn heap_realloc(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        address: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_realloc_typed(context.state, context.memory, handle, flags, address, size)
+    }
+
+    /// HeapCompact answers zero: there is no free-block list to compact.
+    pub fn heap_compact(
+        _context: &mut ServiceContext<'_>,
+        _handle: u64,
+        _flags: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_compact_typed()
+    }
+
+    /// HeapValidate checks the heap handle or the exact live block.
+    pub fn heap_validate(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        _flags: u64,
+        address: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_validate_typed(context.state, context.memory, handle, address)
+    }
+
+    /// HeapSize answers the size of a live allocation.
+    pub fn heap_size(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        address: u64,
+    ) -> Outcome<u64> {
+        super::heap::heap_size_typed(context.state, context.memory, handle, flags, address)
+    }
+
+    /// HeapCreate creates a private heap.
+    pub fn heap_create(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        initial: u64,
+        maximum: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::heap::heap_create_typed(context.state, context.memory, teb, flags, initial, maximum)
+    }
+
+    /// HeapDestroy destroys a private heap.
+    pub fn heap_destroy(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::heap::heap_destroy_typed(context.state, context.memory, teb, handle)
+    }
+
+    /// HeapFree releases a live allocation of a public heap.
+    pub fn heap_free(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        address: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::heap::heap_free_typed(context.state, context.memory, teb, handle, flags, address)
+    }
+
+    /// GlobalAlloc allocates a fixed block of the process heap.
+    pub fn global_alloc(context: &mut ServiceContext<'_>, flags: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::heap::global_alloc_typed(context.state, context.memory, teb, flags, size)
+    }
+
+    /// GlobalFree releases a fixed process-heap block.
+    pub fn global_free(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::heap::global_free_typed(context.state, context.memory, teb, handle)
+    }
 
     /// EncodePointer answers the reversibly encoded form of the process cookie.
     pub fn encode_pointer(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {

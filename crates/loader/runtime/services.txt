@@ -2969,6 +2969,128 @@ service msvcp140_atomic_wait.dll __std_atomic_wait_get_remaining_timeout(deadlin
     ref atomic_wait.cpp __std_atomic_wait_get_remaining_timeout
     test guest_msvc_atomic_deadline::atomic_deadlines_follow_the_guest_clock
 
+# The MSVCP ios lifecycle surface: ios_base and basic_ios construction and
+# destruction, the stream buffer binding and replacement operations, and the
+# istream/iostream constructor-destructor pairs in narrow and wide spellings.
+service msvcp140.dll ??0ios_base@std@@IEAA@XZ(object: ptr) -> u64
+    handler ios_base_ctor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::microsoft_x64_basic_ios_lifecycle_is_bounded
+
+service msvcp140.dll ??1ios_base@std@@UEAA@XZ(object: ptr) -> u64
+    handler ios_base_dtor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::microsoft_x64_basic_ios_lifecycle_is_bounded
+
+service msvcp140.dll ??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ(object: ptr) -> u64
+    handler basic_ios_ctor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::microsoft_x64_basic_ios_lifecycle_is_bounded
+
+service msvcp140.dll ??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ(object: ptr) -> u64
+    handler basic_ios_ctor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::microsoft_x64_basic_ios_lifecycle_is_bounded
+
+service msvcp140.dll ??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ(object: ptr) -> u64
+    handler basic_ios_dtor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::microsoft_x64_basic_ios_lifecycle_is_bounded
+
+service msvcp140.dll ??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ(object: ptr) -> u64
+    handler basic_ios_dtor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::microsoft_x64_basic_ios_lifecycle_is_bounded
+
+service msvcp140.dll ?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z(object: ptr, buffer: ptr, noinit: u64) -> u64
+    handler basic_ios_init
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z(object: ptr, buffer: ptr, noinit: u64, vbase: u64) -> u64
+    handler basic_istream_ctor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ(object: ptr) -> u64
+    handler basic_istream_dtor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ(object: ptr) -> u64
+    handler basic_istream_vbase_dtor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z(object: ptr, buffer: ptr) -> u64
+    handler basic_iostream_ctor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ(object: ptr) -> u64
+    handler basic_iostream_dtor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z(object: ptr, buffer: ptr) -> u64
+    handler wide_basic_iostream_ctor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ(object: ptr) -> u64
+    handler basic_iostream_dtor
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::basic_ios_services_keep_windows_x64_register_and_memory_invariants
+
+service msvcp140.dll ?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ(object: ptr) -> u64
+    handler ios_rdbuf_get
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::microsoft_x64_basic_ios_lifecycle_is_bounded
+
+service msvcp140.dll ?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z(object: ptr, buffer: ptr) -> u64
+    handler ios_rdbuf_set
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::microsoft_x64_basic_ios_lifecycle_is_bounded
+
+service msvcp140.dll ?set_rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@@Z(object: ptr, buffer: ptr) -> u64
+    handler ios_set_rdbuf
+    status partial
+    fails never of its own: the object arithmetic the contract documents is the whole behavior
+    ref iostream ios lifecycle
+    test msvc_basic_ios_lifecycle::microsoft_x64_basic_ios_lifecycle_is_bounded
+
 
 # The MSVCP codecvt locale::id data exports, following the public STL contract:
 # one distinct zero-initialized pointer-sized guest object per specialization,

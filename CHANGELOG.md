@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The MSVCP ios lifecycle surface moved into the typed runtime-service catalog as seventeen partial-status entries: the ios_base and basic_ios constructor/destructor pairs, the stream buffer binding and replacement operations, and the istream/iostream constructor-destructor pairs in narrow and wide spellings (#2031).
+
 - The MSVCP atomic-wait deadline arithmetic (`__std_atomic_wait_get_deadline` and `__std_atomic_wait_get_remaining_timeout`) moved into the typed runtime-service catalog as partial-status entries, the uptime conversion and saturating clamp moving verbatim — the first catalog surface for the msvcp140_atomic_wait module (#2022).
 
 - `kernel32.dll` now generates the singly-linked-list surface from the typed runtime-service catalog: `InitializeSListHead`, `QueryDepthSList` and the three interlocked operations with their interlocked API-set forwarders (#2103).

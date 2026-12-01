@@ -6,6 +6,10 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Fixed
+
+- Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
+
 ### Added
 - Paging-file-backed mappings now keep exact `FILE_MAP_COPY` view writes private across flush and unmap instead of writing them through to the shared backing. `PAGE_WRITECOPY` objects refuse write-access views in this model, and the snapshot approximation plus offset/placed-view refusals remain explicit (#2280).
 ### Fixed

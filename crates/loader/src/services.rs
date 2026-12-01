@@ -5972,4 +5972,95 @@ pub(crate) mod handlers {
     ) -> Outcome<u32> {
         super::synch::set_critical_section_spin_count(context.state, context.memory, section, spin)
     }
+
+    pub fn wait_for_single_object(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        timeout: u32,
+    ) -> Outcome<u32> {
+        super::events::wait_for_single(
+            context.state,
+            context.memory,
+            context.teb,
+            handle,
+            timeout,
+            0,
+            false,
+        )
+    }
+
+    pub fn signal_and_wait(
+        context: &mut ServiceContext<'_>,
+        signal: u64,
+        wait: u64,
+        timeout: u32,
+        alertable: u32,
+    ) -> Outcome<u32> {
+        super::events::signal_object_and_wait(
+            context.state,
+            context.teb,
+            signal,
+            wait,
+            timeout,
+            alertable,
+        )
+    }
+
+    pub fn wait_for_multiple_objects_ex(
+        context: &mut ServiceContext<'_>,
+        count: u32,
+        address: u64,
+        all: u32,
+        timeout: u32,
+        alertable: u32,
+    ) -> Outcome<u32> {
+        super::events::wait_for_multiple(
+            context.state,
+            context.memory,
+            context.teb,
+            count,
+            address,
+            all,
+            timeout,
+            alertable,
+            true,
+        )
+    }
+
+    pub fn wait_for_single_object_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        timeout: u32,
+        alertable: u32,
+    ) -> Outcome<u32> {
+        super::events::wait_for_single(
+            context.state,
+            context.memory,
+            context.teb,
+            handle,
+            timeout,
+            alertable,
+            true,
+        )
+    }
+
+    pub fn wait_for_multiple_objects(
+        context: &mut ServiceContext<'_>,
+        count: u32,
+        address: u64,
+        all: u32,
+        timeout: u32,
+    ) -> Outcome<u32> {
+        super::events::wait_for_multiple(
+            context.state,
+            context.memory,
+            context.teb,
+            count,
+            address,
+            all,
+            timeout,
+            0,
+            false,
+        )
+    }
 }

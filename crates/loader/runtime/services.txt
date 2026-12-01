@@ -2953,100 +2953,6 @@ service msvcp140.dll _Cnd_do_broadcast_at_thread_exit() -> u64
 # map bits to answers and the mutations mirror the badbit where the family
 # requires.
 
-service msvcp140.dll ?rdstate@ios_base@std@@QEBAHXZ(ios: ptr) -> u64
-    handler ios_rdstate
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?good@ios_base@std@@QEBA_NXZ(ios: ptr) -> u64
-    handler ios_good
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?eof@ios_base@std@@QEBA_NXZ(ios: ptr) -> u64
-    handler ios_eof
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?fail@ios_base@std@@QEBA_NXZ(ios: ptr) -> u64
-    handler ios_fail
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?bad@ios_base@std@@QEBA_NXZ(ios: ptr) -> u64
-    handler ios_bad
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?clear@ios_base@std@@QEAAXH@Z(ios: ptr, bits: u32) -> u64
-    handler ios_base_clear
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?clear@ios_base@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
-    handler ios_base_clear
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?setstate@ios_base@std@@QEAAXH@Z(ios: ptr, bits: u32) -> u64
-    handler ios_base_setstate
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?setstate@ios_base@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
-    handler ios_base_setstate
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
-    handler basic_ios_clear
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
-    handler basic_ios_setstate
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?exceptions@ios_base@std@@QEBAHXZ(ios: ptr) -> u64
-    handler ios_exceptions_get
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-
-service msvcp140.dll ?exceptions@ios_base@std@@QEAAXH@Z(ios: ptr, mask: u32) -> u64
-    handler ios_exceptions_set
-    status partial
-    fails with the memory fault unmapped or overflowing object storage answers
-    ref ios ctor-dtor state
-    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
-# The MSVCP codecvt locale::id data exports, following the public STL contract:
-# one distinct zero-initialized pointer-sized guest object per specialization,
-# allocated lazily on first binding.
-
 data msvcp140_codecvt_ids.dll ?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A
     provider codecvt_id_schar_data
     status partial
@@ -3166,6 +3072,30 @@ service msvcp140.dll ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@
     ref ostream operator<<
     test guest_msvc_ostream_write::ostream_write_uses_guest_buffer_and_records_short_write
 
+# The MSVCP facet reference-counting and narrow ctype widening, following the
+# public STL contract: the count lives at the documented object offset and
+# zeroing it answers the facet for deletion.
+
+service msvcp140.dll ?_Incref@facet@locale@std@@UEAAXXZ(facet: ptr) -> u64
+    handler facet_incref
+    status partial
+    fails with the memory fault unmapped count storage answers
+    ref xlocale facet _Incref
+    test guest_msvc_facet::facet_reference_count_and_narrow_widen
+
+service msvcp140.dll ?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ(facet: ptr) -> u64
+    handler facet_decref
+    status partial
+    fails with the memory fault unmapped count storage answers
+    ref xlocale facet _Decref
+    test guest_msvc_facet::facet_reference_count_and_narrow_widen
+
+service msvcp140.dll ?do_widen@?$ctype@D@std@@MEBADD@Z(facet: ptr, narrow: u64) -> u64
+    handler ctype_do_widen
+    status partial
+    fails never: the identity widening always answers
+    ref xlocale ctype do_widen
+    test guest_msvc_facet::facet_reference_count_and_narrow_widen
 # The MSVCP ios_base::Init machinery, following the public STL contract: the
 # initialization count tracks nested constructions, the standard streams are
 # distinct zero-filled guest objects and the final destruction flushes clog
@@ -4031,6 +3961,100 @@ service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
     fails never; the argument tail of the wide command line
     ref Microsoft CRT startup source, _get_wide_winmain_command_line
     test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service msvcp140.dll ?rdstate@ios_base@std@@QEBAHXZ(ios: ptr) -> u64
+    handler ios_rdstate
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?good@ios_base@std@@QEBA_NXZ(ios: ptr) -> u64
+    handler ios_good
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?eof@ios_base@std@@QEBA_NXZ(ios: ptr) -> u64
+    handler ios_eof
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?fail@ios_base@std@@QEBA_NXZ(ios: ptr) -> u64
+    handler ios_fail
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?bad@ios_base@std@@QEBA_NXZ(ios: ptr) -> u64
+    handler ios_bad
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?clear@ios_base@std@@QEAAXH@Z(ios: ptr, bits: u32) -> u64
+    handler ios_base_clear
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?clear@ios_base@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
+    handler ios_base_clear
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?setstate@ios_base@std@@QEAAXH@Z(ios: ptr, bits: u32) -> u64
+    handler ios_base_setstate
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?setstate@ios_base@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
+    handler ios_base_setstate
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
+    handler basic_ios_clear
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
+    handler basic_ios_setstate
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?exceptions@ios_base@std@@QEBAHXZ(ios: ptr) -> u64
+    handler ios_exceptions_get
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+
+service msvcp140.dll ?exceptions@ios_base@std@@QEAAXH@Z(ios: ptr, mask: u32) -> u64
+    handler ios_exceptions_set
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test guest_msvc_ios_state::ios_state_accessors_report_the_guest_bits
+# The MSVCP codecvt locale::id data exports, following the public STL contract:
+# one distinct zero-initialized pointer-sized guest object per specialization,
+# allocated lazily on first binding.
 
 service msvcp140.dll ??0?$_Yarn@D@std@@QEAA@XZ(object: ptr) -> u64
     handler yarn_default_ctor_narrow

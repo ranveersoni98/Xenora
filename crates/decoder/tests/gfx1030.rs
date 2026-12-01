@@ -743,6 +743,8 @@ fn reference_op(instruction: Instruction) -> Op {
                 VectorUnaryVop3Op::FfbhU32 => VectorUnary::FindFirstOneFromMsb,
                 VectorUnaryVop3Op::FfblB32 => VectorUnary::FindFirstOneFromLsb,
                 VectorUnaryVop3Op::FfbhI32 => VectorUnary::FindSignChange,
+                VectorUnaryVop3Op::ConvertF16ToF32 => VectorUnary::ConvertF16ToF32,
+                VectorUnaryVop3Op::ConvertF32ToF16 => VectorUnary::ConvertF32ToF16,
             },
             dst,
             CompareSource::Vector(src),

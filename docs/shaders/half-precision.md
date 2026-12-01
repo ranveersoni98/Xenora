@@ -201,6 +201,15 @@ The suite extends to 220 CPU cases per interpreter (108 VOP3 cases) and 220
 native Metal cases in 164 programs; the fixture and three-way comparison reach
 1,985 comparisons across 282 forms.
 
+## VOP3 conversion encodings
+
+`V_CVT_F32_F16` (395) and `V_CVT_F16_F32` (394) are also decoded in their VOP3
+`_e64` encodings with one VGPR source and the default modifier fields. They
+reuse the same exact conversion kernels as the VOP1 forms; SGPR and literal
+sources stay outside the bounded VOP3 rule. The conversion suite grows to 140
+CPU cases per interpreter, including sixteen VOP3 sweeps for each direction,
+and 140 native Metal cases in 108 programs.
+
 ## Graphics stages
 
 The translated vertex and pixel stages accept the three half-precision

@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The kernel32 message formatting services `FormatMessageW` and `FormatMessageA` now generate from the typed runtime-service catalog (`#2137`).
+
 - The kernel32 environment services `ExpandEnvironmentStringsW/A`, `GetEnvironmentStringsW`, `GetEnvironmentStrings`, `GetEnvironmentStringsA`, `FreeEnvironmentStringsW/A` and `SetEnvironmentVariableW/A` now generate from the typed runtime-service catalog (`#2135`).
 
 - The kernel32 toolhelp snapshot services `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, `Process32First` and `Process32Next` now generate from the typed runtime-service catalog (`#2133`).

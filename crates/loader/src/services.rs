@@ -3129,6 +3129,58 @@ pub(crate) mod handlers {
         )
     }
 
+    pub fn format_message_w(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        source: u64,
+        identifier: u64,
+        language: u64,
+        buffer: u64,
+        size: u64,
+        arguments: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = language;
+        super::errors::format_message(
+            context.state,
+            teb,
+            context.memory,
+            flags as u32,
+            source,
+            identifier as u32,
+            buffer,
+            size as u32,
+            arguments,
+            true,
+        )
+    }
+
+    pub fn format_message_a(
+        context: &mut ServiceContext<'_>,
+        flags: u64,
+        source: u64,
+        identifier: u64,
+        language: u64,
+        buffer: u64,
+        size: u64,
+        arguments: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = language;
+        super::errors::format_message(
+            context.state,
+            teb,
+            context.memory,
+            flags as u32,
+            source,
+            identifier as u32,
+            buffer,
+            size as u32,
+            arguments,
+            false,
+        )
+    }
+
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
     pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::synch::tls_alloc(context.state, context.teb)

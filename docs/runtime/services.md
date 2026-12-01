@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 922 |
+| Services with a declared ABI | 924 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 907 |
-| Unique handler implementations | 833 |
+| Generated adapters | 909 |
+| Unique handler implementations | 835 |
 | Implemented | 208 |
-| Partial | 710 |
+| Partial | 712 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 922 |
-| API-set aliases (not services) | 775 |
+| Conformance-tested through guest dispatch | 924 |
+| API-set aliases (not services) | 778 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -941,3 +941,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!FreeEnvironmentStringsA` | `(block: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a block the narrow copies owner does not own, exactly as documented |
 | `kernel32.dll!SetEnvironmentVariableW` | `(name: ptr, value: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented |
 | `kernel32.dll!SetEnvironmentVariableA` | `(name: ptr, value: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null, empty or equals-carrying name and for a value beyond the documented unit limit, exactly as documented |
+| `kernel32.dll!FormatMessageW` | `(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented |
+| `kernel32.dll!FormatMessageA` | `(flags: u64, source: ptr, identifier: u64, language: u64, buffer: ptr, size: u64, arguments: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, a missing source kind or broken insert expansion, ERROR_NOT_SUPPORTED for module message tables that do not exist yet, and ERROR_MR_MID_NOT_FOUND for an unknown message identifier, exactly as documented |

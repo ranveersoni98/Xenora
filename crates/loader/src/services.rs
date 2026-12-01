@@ -2470,6 +2470,79 @@ pub(crate) mod handlers {
         codecvt_id_data(state, memory, 3)
     }
 
+    /// _Thrd_start: launch the guest thread with the documented handoff.
+    pub fn thrd_start(
+        context: &mut ServiceContext<'_>,
+        out: u64,
+        function: u64,
+        argument: u64,
+    ) -> Outcome<u64> {
+        super::msvc_thread::thrd_start_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            out,
+            function,
+            argument,
+        )
+    }
+
+    /// _Thrd_join: wait for the thread and collect its exit code.
+    pub fn thrd_join(context: &mut ServiceContext<'_>, descriptor: u64, out: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_join_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            descriptor,
+            out,
+        )
+    }
+
+    /// _Thrd_detach: close the waitable handle without joining.
+    pub fn thrd_detach(context: &mut ServiceContext<'_>, descriptor: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_detach_typed(context.state, context.memory, descriptor)
+    }
+
+    /// _Thrd_exit: record the exit code and unwind the guest thread.
+    pub fn thrd_exit(context: &mut ServiceContext<'_>, code: u32) -> Outcome<u64> {
+        super::msvc_thread::thrd_exit_typed(context.state, context.teb, code)
+    }
+
+    /// _Thrd_equal: the documented thread-identity comparison.
+    pub fn thrd_equal(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_equal_typed(context.memory, left, right)
+    }
+
+    /// _Thrd_current: write the calling thread's descriptor.
+    pub fn thrd_current(context: &mut ServiceContext<'_>, out: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_current_typed(context.state, context.memory, context.teb, out)
+    }
+
+    /// _Thrd_id: the calling thread's identifier.
+    pub fn thrd_id(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_id_typed(context.state, context.teb)
+    }
+
+    /// _Thrd_yield: offer the turn when another thread is ready.
+    pub fn thrd_yield(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_yield_typed(context.state, context.teb)
+    }
+
+    /// _Thrd_sleep: park the calling thread for the requested duration.
+    pub fn thrd_sleep(context: &mut ServiceContext<'_>, duration: u64) -> Outcome<u64> {
+        super::msvc_thread::thrd_sleep_typed(context.state, context.memory, context.teb, duration)
+    }
+
+    /// _Thrd_abort: terminate the process with the documented abort status.
+    pub fn thrd_abort(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_abort_typed(context.state)
+    }
+
+    /// _Thrd_hardware_concurrency: the documented processor-count answer.
+    pub fn thrd_hardware_concurrency(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::msvc_thread::thrd_hardware_concurrency_typed(context.state)
+    }
+
     // The Itanium C++ ABI guard protocol lives in `services/cxx_abi.rs`.
     pub(crate) use super::cxx_abi::{cxx_guard_abort, cxx_guard_acquire, cxx_guard_release};
 

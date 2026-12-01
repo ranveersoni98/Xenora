@@ -76,12 +76,51 @@ pub enum Operation {
     Minimum,
     /// S0 when it is strictly greater than S1, otherwise S1.
     Maximum,
+    /// Binary16 addition on the low halves of both sources.
+    AddF16,
+    /// Binary16 subtraction on the low halves of both sources.
+    SubF16,
+    /// Binary16 multiplication on the low halves of both sources.
+    MulF16,
+    /// Binary16 minimum on the low halves.
+    MinF16,
+    /// Binary16 maximum on the low halves.
+    MaxF16,
+    /// Binary16 fused multiply-add accumulating into the destination.
+    FmacF16,
+    /// Binary16 fused multiply-add with an explicit third source.
+    FmaF16,
+    /// Binary16 minimum of three values.
+    Min3F16,
+    /// Binary16 maximum of three values.
+    Max3F16,
+    /// Binary16 median of three values.
+    Med3F16,
+    /// Packed binary32 to binary16 conversion with round-toward-zero.
+    CvtPkrtzF16F32,
+    /// Bitwise pack of two binary16 low halves into one dword.
+    PackB32F16,
+    /// Binary16 multiply by a power of two taken from a signed 16-bit exponent.
+    LdexpF16,
     /// S0 when SCC is set, otherwise S1.
     Select,
     /// `((1 << S0[4:0]) - 1) << S1[4:0]`.
     BitfieldMask,
     /// Low 32 bits of the product.
     Multiply,
+    /// Packed multiply-add of the two 16-bit lanes: `S0 * S1 + S2` per half,
+    /// with the product and sum wrapping at 16 bits (guide 12.10, printed
+    /// pages 162-163). CLAMP, which would saturate instead, is refused.
+    MultiplyAdd,
+    /// Packed two-lane integer dot product: two 16-bit lane products summed
+    /// with the 32-bit accumulator S2 (guide 12.10, printed page 164).
+    Dot2,
+    /// Packed four-lane integer dot product: four 8-bit lane products summed
+    /// with the 32-bit accumulator S2 (guide 12.10, printed page 165).
+    Dot4,
+    /// Packed eight-lane integer dot product: eight 4-bit lane products summed
+    /// with the 32-bit accumulator S2 (guide 12.10, printed page 165).
+    Dot8,
     /// Binary32 product with the DX9 legacy rule that zero times anything is zero.
     MultiplyLegacy,
     /// Median of three binary32 inputs under the guide's MED3 NaN branch.
@@ -139,6 +178,50 @@ pub enum Operation {
     ConvertByte2ToF32,
     /// Unsigned byte 3 (bits 31:24) to binary32 (guide 12.8).
     ConvertByte3ToF32,
+    /// Binary16 in the low 16 bits to binary32 (guide 12.8).
+    ConvertF16ToF32,
+    /// Binary32 to binary16 with round-to-nearest-even and denormals allowed
+    /// (guide 12.8 and 6.4).
+    ConvertF32ToF16,
+    /// Low 16 bits as an unsigned integer to binary16.
+    ConvertU16ToF16,
+    /// Low 16 bits as a signed integer to binary16.
+    ConvertI16ToF16,
+    /// Binary16 to unsigned 16-bit integer with truncation and saturation.
+    ConvertF16ToU16,
+    /// Binary16 to signed 16-bit integer with truncation and saturation.
+    ConvertF16ToI16,
+    /// Binary32 to unsigned 32-bit integer with truncation and saturation;
+    /// NaN converts to zero (guide 12.8).
+    ConvertF32ToU32,
+    /// Binary32 to signed 32-bit integer with truncation and saturation;
+    /// NaN converts to zero (guide 12.8).
+    ConvertF32ToI32,
+    /// Signed low nibble of S0 to binary32 through the guide's exact table.
+    ConvertI4ToF32,
+    /// Binary16 rounding toward zero to an integral value (guide 12.8).
+    TruncateF16,
+    /// Binary16 rounding toward -infinity to an integral value.
+    FloorF16,
+    /// Binary16 rounding toward +infinity to an integral value.
+    CeilingF16,
+    /// Binary16 rounding to nearest, ties to even, to an integral value.
+    RoundNearestEvenF16,
+    /// Two packed signed 16-bit lanes saturated to 8 bits and packed into the
+    /// low 16 bits (guide 12.8, printed page 149).
+    SatPackU8I16,
+    /// Binary16 fractional part, `S0 + -floor(S0)` (DX rule).
+    FractF16,
+    /// Binary16 binary significant in (-1,-0.5] union [0.5,1).
+    FrexpMantF16,
+    /// Binary16 free exponent as a two's-complement 16-bit integer.
+    FrexpExpI16F16,
+    /// Binary32 fractional part, `S0 + -floor(S0)` (DX rule).
+    FractF32,
+    /// Binary32 binary significant in (-1,-0.5] union [0.5,1).
+    FrexpMantF32,
+    /// Binary32 free exponent as a two's-complement 32-bit integer.
+    FrexpExpI32F32,
 }
 
 /// Per-lane operation with one input and one result: integer and bit forms,
@@ -175,6 +258,52 @@ pub enum VectorUnary {
     ConvertUbyte2ToF32,
     /// Unsigned byte 3 to binary32 (exact).
     ConvertUbyte3ToF32,
+    /// Convert a binary16 value in the low 16 bits of S0 to binary32 bits.
+    ConvertF16ToF32,
+    /// Convert binary32 bits to binary16 bits with round-to-nearest-even and
+    /// denormals allowed.
+    ConvertF32ToF16,
+    /// Convert the low 16 bits of S0 as an unsigned integer to binary16 bits.
+    ConvertU16ToF16,
+    /// Convert the low 16 bits of S0 as a signed integer to binary16 bits.
+    ConvertI16ToF16,
+    /// Convert binary16 bits to an unsigned 16-bit integer with truncation and
+    /// saturation, zero-extended into the dword.
+    ConvertF16ToU16,
+    /// Convert binary16 bits to a signed 16-bit integer with truncation and
+    /// saturation, zero-extended into the dword.
+    ConvertF16ToI16,
+    /// Convert binary32 bits to a 32-bit unsigned integer with truncation and
+    /// saturation and the guide's NaN-to-zero rule.
+    ConvertF32ToU32,
+    /// Convert binary32 bits to a 32-bit signed integer with truncation and
+    /// saturation and the guide's NaN-to-zero rule.
+    ConvertF32ToI32,
+    /// Convert the signed low nibble of S0 to binary32 through the exact
+    /// offset table.
+    ConvertI4ToF32,
+    /// Round binary16 bits toward zero to an integral binary16 value.
+    TruncateF16,
+    /// Round binary16 bits toward -infinity to an integral binary16 value.
+    FloorF16,
+    /// Round binary16 bits toward +infinity to an integral binary16 value.
+    CeilingF16,
+    /// Round binary16 bits to nearest even to an integral binary16 value.
+    RoundNearestEvenF16,
+    /// Saturate two packed signed 16-bit lanes to 8 bits and pack them.
+    SatPackU8I16,
+    /// Binary16 fractional part as the exact residual rounded once.
+    FractF16,
+    /// Binary16 binary significant normalized into [0.5, 1).
+    FrexpMantF16,
+    /// Binary16 free exponent as a two's-complement 16-bit integer.
+    FrexpExpI16F16,
+    /// Binary32 fractional part, `S0 + -floor(S0)` (DX rule).
+    FractF32,
+    /// Binary32 binary significant in (-1,-0.5] union [0.5,1).
+    FrexpMantF32,
+    /// Binary32 free exponent as a two's-complement 32-bit integer.
+    FrexpExpI32F32,
 }
 
 /// The per-lane integer operation a vector form lowers to. One reusable MSL
@@ -230,6 +359,25 @@ pub enum VectorBinary {
     /// Binary32 maximum by the guide 12.7 V_MAX_F32 rule: a quiet NaN gives
     /// the other operand and a signed-zero pair gives +0.
     MaxF32,
+    /// Binary16 `a + b` on the low halves (guide 12.7, printed page 135).
+    AddF16,
+    /// Binary16 `a - b` on the low halves.
+    SubF16,
+    /// Binary16 `a * b` on the low halves.
+    MulF16,
+    /// Binary16 minimum by the guide's signed-zero rules.
+    MinF16,
+    /// Binary16 maximum by the guide's signed-zero rules.
+    MaxF16,
+    /// Binary16 fused multiply-add: the old destination is the addend.
+    FmacF16,
+    /// Packed binary16 conversion of two binary32 values with
+    /// round-toward-zero (guide 12.7, printed page 135).
+    CvtPkrtzF16F32,
+    /// Bitwise pack of two binary16 low halves into one dword.
+    PackB32F16,
+    /// Binary16 multiply by a power of two taken from a signed 16-bit exponent.
+    LdexpF16,
 }
 
 impl VectorBinary {
@@ -245,6 +393,42 @@ impl VectorBinary {
                 | Self::MaxF32
         )
     }
+
+    /// The binary16 arithmetic operations, which read the low half of each
+    /// source and write the low half of the destination.
+    pub fn is_f16(self) -> bool {
+        matches!(
+            self,
+            Self::AddF16
+                | Self::SubF16
+                | Self::MulF16
+                | Self::MinF16
+                | Self::MaxF16
+                | Self::FmacF16
+                | Self::LdexpF16
+        )
+    }
+
+    /// Whether the operation reads the old destination as its addend.
+    pub fn is_accumulator(self) -> bool {
+        self == Self::FmacF16
+    }
+
+    /// Whether the operation is the packed binary32-to-binary16 RTZ
+    /// conversion, which consumes two binary32 bit patterns.
+    pub fn is_pkrtz(self) -> bool {
+        self == Self::CvtPkrtzF16F32
+    }
+
+    /// Whether the operation packs two binary16 low halves bitwise.
+    pub fn is_pack_f16(self) -> bool {
+        self == Self::PackB32F16
+    }
+
+    /// Whether the operation scales a binary16 value by a power of two.
+    pub fn is_ldexp_f16(self) -> bool {
+        self == Self::LdexpF16
+    }
 }
 
 /// Per-lane operation with three inputs and one result.
@@ -252,6 +436,134 @@ impl VectorBinary {
 pub enum VectorTernary {
     /// Binary32 median under the guide 12.12 V_MED3_F32 pseudocode.
     Med3F32,
+    /// Binary16 fused multiply-add: `a * b + c` on the low halves.
+    FmaF16,
+    /// Binary16 minimum of three low halves.
+    Min3F16,
+    /// Binary16 maximum of three low halves.
+    Max3F16,
+    /// Binary16 median of three low halves.
+    Med3F16,
+}
+
+/// Per-lane packed 16-bit operation selected by the VOP3P registry forms.
+///
+/// Guide 12.10, printed pages 162-164: each variant operates on both 16-bit
+/// halves of the dword. The integer results wrap at 16 bits; CLAMP, which
+/// would saturate, is outside the first batch. The operand order matches the
+/// encoding fields: for the three shift variants S0 carries the per-half
+/// count (`S0.u[3:0]` for the low half, `S0.u[19:16]` for the high half) and
+/// S1 the shifted value, because the guide pseudocode is `D = S1 op S0`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorPacked {
+    /// Unsigned 16-bit addition of each half.
+    AddU16,
+    /// Signed 16-bit addition of each half, wrapping at 16 bits.
+    AddI16,
+    /// Unsigned 16-bit subtraction of each half.
+    SubU16,
+    /// Signed 16-bit subtraction of each half, wrapping at 16 bits.
+    SubI16,
+    /// Low 16 bits of each half's unsigned product.
+    MultiplyLowU16,
+    /// Signed 16-bit multiply-add of each half, wrapping at 16 bits.
+    MultiplyAddI16,
+    /// Unsigned 16-bit multiply-add of each half, wrapping at 16 bits.
+    MultiplyAddU16,
+    /// Unsigned 16-bit minimum of each half.
+    MinU16,
+    /// Signed 16-bit minimum of each half.
+    MinI16,
+    /// Unsigned 16-bit maximum of each half.
+    MaxU16,
+    /// Signed 16-bit maximum of each half.
+    MaxI16,
+    /// Each half of S1 shifted left by the matching count in S0, filling with zeros.
+    ShiftLeftB16,
+    /// Each half of S1 shifted right by the matching count in S0, filling with zeros.
+    ShiftRightB16,
+    /// Each half of S1 shifted right arithmetically by the matching count in S0.
+    ArithmeticShiftRightI16,
+    /// Signed two-lane dot product: `S0.i16[0]*S1.i16[0] + S0.i16[1]*S1.i16[1] + S2.i32`.
+    Dot2I16,
+    /// Unsigned two-lane dot product.
+    Dot2U16,
+    /// Signed four-lane dot product of 8-bit lanes plus the 32-bit accumulator.
+    Dot4I8,
+    /// Unsigned four-lane dot product of 8-bit lanes plus the 32-bit accumulator.
+    Dot4U8,
+    /// Signed eight-lane dot product of 4-bit lanes plus the 32-bit accumulator.
+    Dot8I4,
+    /// Unsigned eight-lane dot product of 4-bit lanes plus the 32-bit accumulator.
+    Dot8U4,
+    /// Packed binary16 addition of each half.
+    AddF16,
+    /// Packed binary16 multiplication of each half.
+    MulF16,
+    /// Packed binary16 minimum of each half (the guide's MIN rule).
+    MinF16,
+    /// Packed binary16 maximum of each half (the guide's MAX rule).
+    MaxF16,
+    /// Packed binary16 fused multiply-add of each half.
+    FmaF16,
+}
+
+impl VectorPacked {
+    /// Whether the operation reads a third source (`V_PK_MAD_*`).
+    pub const fn is_multiply_add(self) -> bool {
+        matches!(self, Self::MultiplyAddI16 | Self::MultiplyAddU16)
+    }
+
+    /// Whether the operation is one of the packed binary16 forms
+    /// (`V_PK_*_F16`), whose sources and results are half-precision lanes.
+    pub const fn is_f16(self) -> bool {
+        matches!(
+            self,
+            Self::AddF16 | Self::MulF16 | Self::MinF16 | Self::MaxF16 | Self::FmaF16
+        )
+    }
+
+    /// Whether the operation is the packed binary16 fused multiply-add, which
+    /// reads three sources.
+    pub const fn is_f16_fma(self) -> bool {
+        matches!(self, Self::FmaF16)
+    }
+
+    /// Whether the form accepts the VOP3P CLAMP field: the integer add,
+    /// subtract and multiply-add forms, whose 16-bit lane result saturates to
+    /// the signed or unsigned range (guide 6.5, printed page 48), and the
+    /// binary16 forms, whose result is clamped to [0.0, 1.0] on the same page.
+    pub const fn supports_clamp(self) -> bool {
+        matches!(
+            self,
+            Self::AddI16
+                | Self::AddU16
+                | Self::SubI16
+                | Self::SubU16
+                | Self::MultiplyAddI16
+                | Self::MultiplyAddU16
+                | Self::AddF16
+                | Self::MulF16
+                | Self::MinF16
+                | Self::MaxF16
+                | Self::FmaF16
+        )
+    }
+
+    /// Whether the operation is an integer dot product (`V_DOT*`), which also
+    /// reads three sources but writes one 32-bit result instead of per-half
+    /// results.
+    pub const fn is_dot(self) -> bool {
+        matches!(
+            self,
+            Self::Dot2I16
+                | Self::Dot2U16
+                | Self::Dot4I8
+                | Self::Dot4U8
+                | Self::Dot8I4
+                | Self::Dot8U4
+        )
+    }
 }
 
 /// How the operands are interpreted. `Bitwise` exactly when the operation is logical.
@@ -420,6 +732,50 @@ pub enum OperandRule {
     /// VOP3 binary32 three-input form: three narrowed float sources with
     /// per-source ABS/NEG; OP_SEL, CLAMP and OMOD are refused.
     Vop3F32Ternary,
+    /// VOP3P packed 16-bit form with two sources: VDST is a VGPR, SRC0 and
+    /// SRC1 are VGPRs, SRC2 selects inline integer zero, OP_SEL and OP_SEL_HI
+    /// keep the default element-wise pairing and CLAMP/NEG/OP_SEL_HI2 are at
+    /// their defaults. Everything else is rejected as unsupported.
+    Vop3pVgpr2,
+    /// VOP3P packed 16-bit multiply-add: as `Vop3pVgpr2`, with SRC2 a third
+    /// VGPR source; the default OP_SEL_HI2 selects its high half for the high
+    /// result half.
+    Vop3pVgpr3,
+    /// VOP1 binary16-to-binary32 conversion: VGPR VDST and the narrowed float
+    /// source domain (VGPR, normal SGPR, `vcc_lo` or one literal).
+    Vop1HalfToF32,
+    /// VOP1 binary32-to-binary16 conversion: the 16-bit result is written to
+    /// the low half of VGPR VDST and zero-extended; SRC0 uses the narrowed
+    /// float source domain.
+    Vop1HalfFromF32,
+    /// VOP1 integer-to-binary16 conversion: the 16-bit result is written to
+    /// the low half of VGPR VDST and zero-extended; SRC0 uses the normal
+    /// integer source domain.
+    Vop1HalfFromInt,
+    /// VOP1 binary16-to-integer conversion: the 16-bit result is written to
+    /// the low half of VGPR VDST and zero-extended; SRC0 uses the narrowed
+    /// binary16 source domain.
+    Vop1HalfToInt,
+    /// VOP1 binary16 rounding to an integral value: the 16-bit result is
+    /// written to the low half of VGPR VDST and zero-extended; SRC0 uses the
+    /// narrowed binary16 source domain.
+    Vop1HalfRound,
+    /// VOP1 packed saturation: a 32-bit packed source and a 16-bit result
+    /// zero-extended into VGPR VDST; SRC0 uses the normal integer domain.
+    Vop1PackedSat,
+    /// VOP2 binary16 arithmetic: a VGPR destination with the narrowed source
+    /// domain (VGPR, normal SGPR, `vcc_lo` or one literal) and a VGPR VSRC1.
+    Vop2F16,
+    /// VOP3 binary16 arithmetic: a VGPR destination and the narrowed source
+    /// domain, with no input or output modifiers.
+    Vop3F16,
+    /// VOP3 three-source binary16 fused multiply-add with the same narrowed
+    /// source domain and default modifiers.
+    Vop3F16Ternary,
+    /// VOP3 bitwise pack of two binary16 sources into one dword.
+    Vop3PackF16,
+    /// VOP3 binary16 multiply by a power-of-two exponent.
+    Vop3F16Ldexp,
     /// VOP1 swap: VDST and SRC0 each read and write a VGPR.
     Vop1Swap,
     /// MIMG 2D sample (IMAGE_SAMPLE_LZ and IMAGE_SAMPLE_L): VDATA is the first

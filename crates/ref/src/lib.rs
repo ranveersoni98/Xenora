@@ -163,6 +163,19 @@ pub enum Op {
     /// The other SOPC 32-bit integer compares (opcodes 1-5 and 7-11), writing
     /// only SCC: LG, GT, GE, LT, LE, signed for 1-5, unsigned for 7-11.
     ScalarCompare(Comparison, Source, Source),
+    /// SOPC 64-bit unsigned equality compares (`s_cmp_{eq,lg}_u64`).
+    ScalarCompare64 {
+        not_equal: bool,
+        src0: u8,
+        src1: u8,
+    },
+    /// SOPC 32- or 64-bit bit tests (`s_bitcmp{0,1}_b{32,64}`).
+    ScalarBitTest {
+        expected_bit: bool,
+        wide: bool,
+        src0: u8,
+        src1: u8,
+    },
     /// SOPK operation on SGPR `SDST` (s0-s105) and the raw SIMM16.
     ScalarImmediate(ScalarImmediate, u8, u16),
     Branch {
@@ -2788,6 +2801,38 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 };
                 (op, left_length.max(right_length))
             }
+            // SOPC bit tests (guide §12.4): opcodes 12-13 B32, 14-15 B64.
+            [left, right, op @ 12..=15, 0xbf, ..]
+                if (*op < 14 && *left <= 105
+                    || *op >= 14 && *left <= 104 && left.is_multiple_of(2))
+                    && *right <= 105 =>
+            {
+                (
+                    Op::ScalarBitTest {
+                        expected_bit: !op.is_multiple_of(2),
+                        wide: *op >= 14,
+                        src0: *left,
+                        src1: *right,
+                    },
+                    4,
+                )
+            }
+            // SOPC 64-bit unsigned equality compares (guide §12.4): opcodes 18-19.
+            [left, right, op @ 18..=19, 0xbf, ..]
+                if *left <= 104
+                    && left.is_multiple_of(2)
+                    && *right <= 104
+                    && right.is_multiple_of(2) =>
+            {
+                (
+                    Op::ScalarCompare64 {
+                        not_equal: *op == 19,
+                        src0: *left,
+                        src1: *right,
+                    },
+                    4,
+                )
+            }
             // SOPK (guide 13.1.2): ENCODING 0b1011 in bits 28-31, OP 23-27,
             // SDST 16-22 (s0-s105 only), SIMM16 0-15. The format never takes
             // a literal dword (guide 12.2), so the word is always 4 bytes.
@@ -4550,6 +4595,37 @@ fn execute_wave(
                 runtime_scc = runtime;
                 scc = Some(comparison.holds(read_scalar(lhs)?, read_scalar(rhs)?));
             }
+            Op::ScalarCompare64 {
+                not_equal,
+                src0,
+                src1,
+            } => {
+                runtime_scc = runtime;
+                let left_lo = read_scalar(Source::Register(src0))?;
+                let left_hi = read_scalar(Source::Register(src0 + 1))?;
+                let right_lo = read_scalar(Source::Register(src1))?;
+                let right_hi = read_scalar(Source::Register(src1 + 1))?;
+                let equal = left_lo == right_lo && left_hi == right_hi;
+                scc = Some(if not_equal { !equal } else { equal });
+            }
+            Op::ScalarBitTest {
+                expected_bit,
+                wide,
+                src0,
+                src1,
+            } => {
+                runtime_scc = runtime;
+                let lo = read_scalar(Source::Register(src0))?;
+                let hi = if wide {
+                    read_scalar(Source::Register(src0 + 1))?
+                } else {
+                    0
+                };
+                let index = read_scalar(Source::Register(src1))?;
+                let bit = if wide && index & 32 != 0 { hi } else { lo };
+                let bit_is_one = (bit >> (index & 31)) & 1 != 0;
+                scc = Some(bit_is_one == expected_bit);
+            }
             // Guide 12.2: SDST is also the second source; SIMM16 is
             // sign-extended except by the unsigned compares.
             Op::ScalarImmediate(kind, dst, simm16) => {
@@ -4984,15 +5060,29 @@ fn scalar_destination(op: Op) -> Option<usize> {
 
 /// The normal SGPRs a scalar operation reads, as far as their origin matters.
 fn scalar_sources(op: Op) -> impl Iterator<Item = usize> {
+    let reg = |r| Some(Source::Register(r));
     let sources = match op {
-        Op::ScalarMove(_, source) | Op::ScalarUnary(_, _, source) => [Some(source), None],
+        Op::ScalarMove(_, source) | Op::ScalarUnary(_, _, source) => {
+            [Some(source), None, None, None]
+        }
         Op::Scalar(_, _, left, right)
         | Op::CompareEqual(left, right)
-        | Op::ScalarCompare(_, left, right) => [Some(left), Some(right)],
-        Op::ScalarImmediate(kind, register, _) if kind != ScalarImmediate::Move => {
-            [Some(Source::Register(register)), None]
+        | Op::ScalarCompare(_, left, right) => [Some(left), Some(right), None, None],
+        Op::ScalarCompare64 { src0, src1, .. } => {
+            [reg(src0), reg(src0 + 1), reg(src1), reg(src1 + 1)]
         }
-        _ => [None, None],
+        Op::ScalarBitTest {
+            wide, src0, src1, ..
+        } => [
+            reg(src0),
+            wide.then_some(Source::Register(src0 + 1)),
+            reg(src1),
+            None,
+        ],
+        Op::ScalarImmediate(kind, register, _) if kind != ScalarImmediate::Move => {
+            [reg(register), None, None, None]
+        }
+        _ => [None, None, None, None],
     };
     sources
         .into_iter()

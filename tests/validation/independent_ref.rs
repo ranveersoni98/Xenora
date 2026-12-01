@@ -157,6 +157,10 @@ enum Insn {
     SAlu(u32, u8, Src, Src),
     /// SOPC opcode 0-11: `s_cmp_{eq,lg,gt,ge,lt,le}_i32` then `_u32`.
     SCmp(u32, Src, Src),
+    /// SOPC opcode 12-15: `s_bitcmp{0,1}_b{32,64}`.
+    SBitCmp(u32, u8, u8),
+    /// SOPC opcode 18-19: `s_cmp_{eq,lg}_u64`.
+    SCmp64(u32, u8, u8),
     /// SOPK opcode 0 or 2-16 on SGPR `SDST` (s0-s105) with the raw SIMM16.
     SImm(u32, u8, u16),
     BranchScc0(usize),
@@ -485,6 +489,39 @@ fn run_wave(program: &[(usize, Insn)], wave: &[u32], buffer: &[u32]) -> Result<V
                     None
                 })
             }),
+            Insn::SBitCmp(opcode, src0, src1) => {
+                let lo = sgpr[usize::from(src0)]
+                    .ok_or_else(|| format!("{offset:#x}: uninitialized SGPR"))?;
+                let hi = if opcode >= 14 {
+                    sgpr[usize::from(src0) + 1]
+                        .ok_or_else(|| format!("{offset:#x}: uninitialized SGPR"))?
+                } else {
+                    0
+                };
+                let index = sgpr[usize::from(src1)]
+                    .ok_or_else(|| format!("{offset:#x}: uninitialized SGPR"))?;
+                let word = if opcode >= 14 && (index % 64) >= 32 {
+                    hi
+                } else {
+                    lo
+                };
+                let bit_is_one = (word / (1u32 << (index % 32))) % 2 == 1;
+                scc = Some(bit_is_one == (opcode % 2 == 1));
+                Ok(None)
+            }
+            Insn::SCmp64(opcode, src0, src1) => {
+                let l0 = sgpr[usize::from(src0)]
+                    .ok_or_else(|| format!("{offset:#x}: uninitialized SGPR"))?;
+                let l1 = sgpr[usize::from(src0) + 1]
+                    .ok_or_else(|| format!("{offset:#x}: uninitialized SGPR"))?;
+                let r0 = sgpr[usize::from(src1)]
+                    .ok_or_else(|| format!("{offset:#x}: uninitialized SGPR"))?;
+                let r1 = sgpr[usize::from(src1) + 1]
+                    .ok_or_else(|| format!("{offset:#x}: uninitialized SGPR"))?;
+                let equal = l0 == r0 && l1 == r1;
+                scc = Some(if opcode == 19 { !equal } else { equal });
+                Ok(None)
+            }
             Insn::SImm(opcode, dst, simm16) => {
                 scalar_immediate(&mut sgpr, &mut scc, (opcode, dst, simm16), offset).map(|()| None)
             }
@@ -4079,6 +4116,24 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let (sa, la) = scalar_source(code, offset, a)?;
         let (sb, lb) = scalar_source(code, offset, b)?;
         return Ok((Insn::SCmp((first >> 16) & 0x7f, sa, sb), la.max(lb)));
+    }
+    if first >> 23 == 0b1_0111_1110 && matches!((first >> 16) & 0x7f, 12..=15) {
+        let op = (first >> 16) & 0x7f;
+        let a = first as u8;
+        let b = (first >> 8) as u8;
+        if (op >= 14 && (a > 104 || !a.is_multiple_of(2))) || (op < 14 && a > 105) || b > 105 {
+            return Err(fail("unsupported SOPC bit-test operand"));
+        }
+        return Ok((Insn::SBitCmp(op, a, b), 4));
+    }
+    if first >> 23 == 0b1_0111_1110 && matches!((first >> 16) & 0x7f, 18..=19) {
+        let op = (first >> 16) & 0x7f;
+        let a = first as u8;
+        let b = (first >> 8) as u8;
+        if a > 104 || !a.is_multiple_of(2) || b > 104 || !b.is_multiple_of(2) {
+            return Err(fail("unsupported SOPC 64-bit compare operand"));
+        }
+        return Ok((Insn::SCmp64(op, a, b), 4));
     }
     if first & 0xffff_0000 == 0xbf82_0000 {
         return Ok((Insn::Branch(branch_target(first, offset)?), 4));

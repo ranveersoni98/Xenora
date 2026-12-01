@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- `LoadLibraryExA/W` now uses the ordinary provisioned DLL lifecycle for zero flags, supports synthetic application and system search locations, and maps immutable data-file or image-resource snapshots independently without executing or registering their code. `FreeLibrary` releases each non-executable mapping separately and unsupported flags produce explicit errors. Independent source review accepted the bounded behavior (#2406).
+
 - Normal synthetic guest process shutdown notifies initialized runtime-loaded DLLs in reverse completion order, including pinned modules and shared providers, before releasing their images, TLS storage and references. Abrupt self-termination releases runtime ownership without detach notifications. The completed Win32 process-shutdown path refuses new owning module loads, signals its caller and preserves the first explicit exit status. Independent source review accepted the bounded Win32 path; callbacks that fault can leave shutdown incomplete (#2384).
 
 - Scheduled provisioned runtime DLLs receive thread attach before a newly created worker's entry and thread detach on normal return or ExitThread, including workers that preceded the load. TerminateThread and DLL unload do not send per-thread detach. TLS callbacks and DllMain use each worker's own thread context. Unsupported concurrent and reentrant loader transitions are rejected. The source-built PE fixture passes on both scheduler backends at four quanta in local Apple Silicon testing. Independent acceptance and Windows or Xbox execution remain unverified (#2381).

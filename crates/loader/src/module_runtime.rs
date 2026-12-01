@@ -23,7 +23,7 @@ use crate::import_table::ImportName;
 use crate::imports::{
     CallbackStep, CallbackTask, DynamicTrampolines, ImportRegistry, ServiceStatus,
 };
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, MemoryError};
 use crate::module_binding::{ModuleBindingError, ModuleBindingPlan};
 use crate::module_exceptions::{ModuleExceptionError, register_module_exception_directories};
 use crate::module_graph::{DependencyComponent, ModuleGraph, ModuleGraphError, PackageModule};
@@ -55,6 +55,44 @@ pub(crate) const RUNTIME_MODULE_ARENA: ModuleLayoutArena = ModuleLayoutArena {
     base: 0x0000_0180_0000_0000,
     size: 0x4_0000_0000,
 };
+
+/// Map an immutable provisioned snapshot without executing or binding it.
+pub(crate) fn map_module_data(
+    bytes: &[u8],
+    image_layout: bool,
+    memory: &mut GuestMemory,
+) -> Result<u64, PeError> {
+    if !image_layout {
+        return memory
+            .map_module_data(bytes)
+            .map_err(PeError::SectionMappingError);
+    }
+    let pe = ParsedPe::parse(bytes)?;
+    pe.validate_mapping_at(bytes, 0)?;
+    let size = pe.size_of_image as usize;
+    if size as u64 > crate::memory::DYNAMIC_BUDGET {
+        return Err(PeError::SectionMappingError(MemoryError::AllocationFailed));
+    }
+    let mut image = Vec::new();
+    image
+        .try_reserve_exact(size)
+        .map_err(|_| PeError::SectionMappingError(MemoryError::AllocationFailed))?;
+    image.resize(size, 0);
+    let header_size = pe.size_of_headers as usize;
+    image[..header_size].copy_from_slice(&bytes[..header_size]);
+    for section in &pe.sections {
+        if section.raw_data_ptr == 0 || section.raw_data_size == 0 {
+            continue;
+        }
+        let raw = section.raw_data_ptr as usize;
+        let len = section.raw_data_size as usize;
+        let rva = section.virtual_address as usize;
+        image[rva..rva + len].copy_from_slice(&bytes[raw..raw + len]);
+    }
+    memory
+        .map_module_data(&image)
+        .map_err(PeError::SectionMappingError)
+}
 
 /// Service resolution keys captured while the registry is still outside the
 /// engine. Binding at runtime writes dynamic trampolines through the shared
@@ -1035,6 +1073,7 @@ pub(crate) fn release_process_modules(
     // tasks as well as their image ownership, including a nested load task.
     memory.callback_frames.clear();
     if let Some(modules) = catalog.get() {
+        modules.release_process_data_mappings(memory);
         for base in modules.runtime_bases() {
             state.remove_static_tls_templates_for(base);
             modules.clean_references(base);

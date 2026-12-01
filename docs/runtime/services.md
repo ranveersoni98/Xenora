@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 890 |
+| Services with a declared ABI | 902 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 875 |
-| Unique handler implementations | 802 |
-| Implemented | 200 |
-| Partial | 686 |
+| Generated adapters | 887 |
+| Unique handler implementations | 814 |
+| Implemented | 208 |
+| Partial | 690 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 890 |
-| API-set aliases (not services) | 740 |
+| Conformance-tested through guest dispatch | 902 |
+| API-set aliases (not services) | 752 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -909,3 +909,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!rand` | `() -> u64` | implemented | never: the recurrence always advances; each thread starts at seed 1 |
 | `ucrtbase.dll!srand` | `(seed: u64) -> u64` | implemented | never: seeding cannot fail |
 | `msvcrt.dll!_umask` | `(mask: u64) -> u64` | partial | never: the mask is state without effect today, which is what makes this partial |
+| `ucrtbase.dll!_fdsign` | `(x: f32) -> u64` | implemented | never: extracting a sign bit cannot fail |
+| `ucrtbase.dll!_fdtest` | `(input: ptr) -> u64` | implemented | stops the guest for memory it cannot read |
+| `ucrtbase.dll!_dtest` | `(input: ptr) -> u64` | implemented | stops the guest for memory it cannot read |
+| `ucrtbase.dll!atanf` | `(x: f32) -> f32` | partial | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!cbrtf` | `(x: f32) -> f32` | partial | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!erff` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!exp2f` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!log10f` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!log2f` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!sinhf` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
+| `ucrtbase.dll!acosf` | `(x: f32) -> f32` | partial | the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input |
+| `ucrtbase.dll!asinf` | `(x: f32) -> f32` | partial | the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input |

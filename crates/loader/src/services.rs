@@ -7071,11 +7071,12 @@ pub(crate) mod handlers {
 
     // The rest of math.h (#468); `crt_math.rs` says which are exact.
     pub use super::crt_math::{
-        acos, asin, atan, atan2, atan2f, cbrt, ceil, ceilf, copysign, cos, cosf, cosh, erf, exp,
-        exp2, expf, expm1, fdim, floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp,
-        llround, log, log1p, log2, log10, logf, lround, lroundf, modf, modff, nearbyint,
-        nextafterf, nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf,
-        sinh, tan, tanf, tanh, tgamma, trunc,
+        acos, acosf, asin, asinf, atan, atan2, atan2f, atanf, cbrt, cbrtf, ceil, ceilf, copysign,
+        cos, cosf, cosh, dtest, erf, erff, exp, exp2, exp2f, expf, expm1, fdim, fdsign, fdtest,
+        floor, floorf, fmax, fmin, fmod, fmodf, frexp, hypot, ldexp, llround, log, log1p, log2,
+        log2f, log10, log10f, logf, lround, lroundf, modf, modff, nearbyint, nextafterf,
+        nexttowardf, pow, powf, remainder, remainderf, rint, round, roundf, sin, sinf, sinh, sinhf,
+        tan, tanf, tanh, tgamma, trunc,
     };
 
     pub fn release_srw_lock_shared(context: &mut ServiceContext<'_>, lock: u64) -> Outcome<()> {

@@ -368,9 +368,8 @@ fn unsupported_compare_operands_are_rejected() {
 
 #[test]
 fn neighbouring_sopc_opcodes_stay_unsupported() {
-    // 12-15 are bit tests, 18-19 the 64-bit compares (guide 12.4); 16, 17 and
-    // 20-127 are not listed. Neither interpreter supports any of them.
-    for op in 12..=127 {
+    // 12-15 and 18-19 are covered by sopc_bits_wide; 16, 17 and 20-127 are not listed.
+    for op in [16, 17].into_iter().chain(20..=127) {
         let code = program(&[(8, 1), (9, 2)], false, &[sopc(op, 8, 9)], 10);
         assert_rejected_at_alu(&format!("opcode {op}"), &code, 2);
     }

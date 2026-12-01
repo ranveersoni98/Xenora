@@ -116,7 +116,7 @@ error.
 | `family` | Encoding family; must match the XML base encoding | e.g. `SOP2` |
 | `opcode` | Opcode; must match the XML | non-negative integer |
 | `variant` | Rust enum variant of the typed operation | CamelCase, e.g. `AddU32` |
-| `operation` | The primitive the form uses | `add`, `sub`, `and`, `or`, `xor`, `andn2`, `orn2`, `nand`, `nor`, `xnor`, `lshl`, `lshr`, `ashr`, `min`, `max`, `cselect`, `bfm`, `mul`, `mul_hi`, `bfe`, `absdiff`, `lshl_add`, `mul24`, `mul_hi24` (vector only), `mov` (SOP1 and SOPK), `cmov` (SOPK only), `compare`, the SOP1 unaries, the VOP1 binary32 roundings `trunc`, `ceil`, `rndne` and `floor`, and the VOP1 integer to binary32 conversions `cvt_f32` (`signed` or `unsigned`) and `cvt_f32_ubyte0`-`3` (`unsigned`) |
+| `operation` | The primitive the form uses | `add`, `sub`, `and`, `or`, `xor`, `andn2`, `orn2`, `nand`, `nor`, `xnor`, `lshl`, `lshr`, `ashr`, `min`, `max`, `cselect`, `bfm`, `mul`, `mul_hi`, `med3`, `bfe`, `absdiff`, `lshl_add`, `alignbit`, `alignbyte`, `mul24`, `mul_hi24` (vector only), `mov` (SOP1 and SOPK), `cmov` (SOPK only), `compare`, the SOP1 unaries, the VOP1 binary32 roundings `trunc`, `ceil`, `rndne` and `floor`, and the VOP1 integer to binary32 conversions `cvt_f32` (`signed` or `unsigned`) and `cvt_f32_ubyte0`-`3` (`unsigned`) |
 | `signedness` | How operands are read | `unsigned`, `signed`, `bitwise`, `float` (`float` exactly for the binary32 roundings and the `vopc_vcc_f32` compares; always `bitwise` for the logical operations, `cselect` and `bfm`; never for the arithmetic ones, `add`, `sub`, `min`, `max`, `mul`, `mul_hi`, `bfe`, `absdiff` and `lshl_add`; shifts take their primitive's signedness) |
 | `carry_in` | Implicit carry, borrow or select input | `none`, `scc` for unsigned scalar `add` and `sub` and required for scalar `cselect`, `vcc` for the Wave32 VOP2 select and carry forms |
 | `width` | Operand and result width in bits (operand width for compares) | `32`, `16` with `vopc_vcc_half`, or `64` with `vopc_vcc_pair` |
@@ -183,6 +183,17 @@ must be `unchanged` (these binary forms write no SCC, VCC or EXEC):
 | `mul24`, `mul_hi24` / `signed` or `unsigned` | `Mul24Signed`, `Mul24Unsigned`, `MulHi24Signed`, `MulHi24Unsigned` |
 | `and`, `or`, `xor` / `bitwise` | `And`, `Or`, `Xor` |
 | `lshl`, `lshr` / `bitwise`, `ashr` / `signed` (with `shift_count_bits = 5`) | `ShiftLeft`, `ShiftRight`, `ArithmeticShiftRight` |
+
+VOP3 integer ternary forms use `vop3_int3_vgpr` (kind `vector_ternary`), a
+VGPR destination and three VGPR sources with no modifiers. They write no SCC,
+VCC or EXEC, and inactive lanes preserve the old destination. The generated
+`VectorIntegerTernaryVop3Op` is a VOP3 encoding enum; execution lowers through
+the shared per-lane `VectorTernary` primitive. In addition to the bit-field,
+shift-add, logic and alignment operations named by their `operation` fields,
+`min` and `max` with signed or unsigned signedness select the corresponding
+three-input ordering primitive, and `med3` with signed or unsigned signedness
+selects the integer median. Floating-point `med3` is a separate binary32
+primitive because its NaN and signed-zero rules do not apply to integers.
 
 The [Wave32 VOP2 select and carry forms](vector-vcc.md) use `vop2_vcc` with
 the general SRC0 domain and an implicit VCC input. The generator checks the

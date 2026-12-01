@@ -25,6 +25,7 @@ include = [
   "rdna2/vop2.toml",
   "rdna2/vopc.toml",
   "rdna2/vop3.toml",
+  "rdna2/vop3sdst.toml",
   "rdna2/sopp.toml",
   "rdna2/mimg.toml",
   "rdna2/vop3p.toml",

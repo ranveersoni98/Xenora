@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Original Wave32 VOP3A vectors for the six ordered binary32 compare encodings.
+// Original Wave32 VOP3A vectors for the fourteen binary32 compare encodings.
 // Each compare writes vcc_lo through the explicit 64-bit destination field.
 // The operands exercise clear, NEG, ABS and negative-absolute input modifiers;
 // each wave folds the masks into v2 as v2 = (v2 << 1) ^ mask. The per-lane
@@ -31,6 +31,38 @@ v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
 v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
 v_xor_b32_e32 v2, v2, v4                  // Fold the mask.
 v_cmp_ge_f32_e64 vcc_lo, -v1, |v3|        // NEG on SRC0, ABS on SRC1.
+v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
+v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
+v_xor_b32_e32 v2, v2, v4                  // Fold the mask.
+v_cmp_o_f32_e64 vcc_lo, v1, v3            // Orderedness.
+v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
+v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
+v_xor_b32_e32 v2, v2, v4                  // Fold the mask.
+v_cmp_u_f32_e64 vcc_lo, v1, v3            // Unorderedness.
+v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
+v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
+v_xor_b32_e32 v2, v2, v4                  // Fold the mask.
+v_cmp_nge_f32_e64 vcc_lo, v1, v3          // Not greater-or-equal.
+v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
+v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
+v_xor_b32_e32 v2, v2, v4                  // Fold the mask.
+v_cmp_nlg_f32_e64 vcc_lo, v1, v3          // Not less-or-greater.
+v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
+v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
+v_xor_b32_e32 v2, v2, v4                  // Fold the mask.
+v_cmp_ngt_f32_e64 vcc_lo, v1, v3          // Not greater.
+v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
+v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
+v_xor_b32_e32 v2, v2, v4                  // Fold the mask.
+v_cmp_nle_f32_e64 vcc_lo, v1, v3          // Not less-or-equal.
+v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
+v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
+v_xor_b32_e32 v2, v2, v4                  // Fold the mask.
+v_cmp_neq_f32_e64 vcc_lo, v1, v3          // Not equal.
+v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
+v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
+v_xor_b32_e32 v2, v2, v4                  // Fold the mask.
+v_cmp_nlt_f32_e64 vcc_lo, v1, v3          // Not less.
 v_mov_b32_e32 v4, vcc_lo                  // Move the mask into a VGPR.
 v_lshlrev_b32_e32 v2, v5, v2              // Shift the accumulator.
 v_xor_b32_e32 v2, v2, v4                  // Fold the mask.

@@ -94,6 +94,11 @@ impl Arm64Assembler {
         self.emit(0xd503201f);
     }
 
+    /// DMB ISH (data memory barrier, inner shareable domain)
+    pub fn dmb_ish(&mut self) {
+        self.emit(0xd5033bbf);
+    }
+
     /// BR Xn (Branch to register)
     pub fn br(&mut self, xn: u8) {
         self.emit(0xd61f0000 | ((xn as u32 & 0x1f) << 5));
@@ -295,6 +300,11 @@ impl Arm64Assembler {
                 | ((u32::from(wn) & 0x1f) << 5)
                 | (u32::from(wd) & 0x1f),
         );
+    }
+
+    /// REV16 Wd, Wn: reverse the bytes in each 16-bit halfword.
+    pub fn rev16_32(&mut self, d: u8, n: u8) {
+        self.emit(0x5ac0_0400 | ((u32::from(n) & 0x1f) << 5) | (u32::from(d) & 0x1f));
     }
 
     /// REV Xd, Xn, or REV Wd, Wn when not `wide`

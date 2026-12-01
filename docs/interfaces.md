@@ -3165,8 +3165,11 @@ listed in [CAMetalLayer.pixelFormat](https://developer.apple.com/documentation/q
 axis. Frame numbers start at one, and one `MTLSharedEvent` tracks the ordered
 GPU work. Each encoded command waits for the preceding signal. Before frame
 `n` is acquired, the presenter checks that frame `n - 3` reached a successful
-terminal command status; at most three frames are in flight. A texture may be
-reused after completion. The command wait budget is one second per call, and
+terminal command status; at most three frames are in flight. The
+`completed_sequence` value advances through the contiguous prefix of
+successfully completed commands, even if later event signals arrive earlier.
+A timeout preserves the submitted command records for retry. A texture may
+be reused after completion. The command wait budget is one second per call, and
 failed or unavailable layer acquisition returns an explicit error.
 Layer surfaces may be resized to zero while a native view is minimized;
 acquisition then returns an explicit drawable-loss error. Resize first waits for already
@@ -3175,7 +3178,8 @@ recreates the headless ring or updates the layer drawable size. `flush` waits
 for all submitted frame numbers and checks terminal command status.
 `finish_and_wait` also uses the bounded completion check. The unsafe RGBA8
 readback helper requires synchronized, non-mutating access and rejects
-mismatched format, storage and extent before calling Metal. Event completion
+mismatched format, storage, texture type, mip count, array length, depth,
+sample count and extent before calling Metal. Event completion
 records GPU work and provides no display-compositor evidence.
 
 The CLI example `xenora present --mode headless` renders authored RGBA8 clear
@@ -3186,3 +3190,11 @@ submits authored color frames and flushes before shutdown. These examples are
 synthetic host-authored frames only: they do not execute a game, do not use a
 compatibility layer, and make no display-compositor, Xbox hardware or
 independent-acceptance claim.
+
+The native adapter adds `objc2-app-kit` and `objc2-quartz-core` 0.3.2. The
+locked registry manifests declare Zlib OR Apache-2.0 OR MIT and identify
+[objc2 revision `7b1abfd750a2cacaea71d6a56ecfb83cb7de560b`](https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b).
+MIT is the selected option. Preserve the existing [upstream licensing notice](../licenses/objc2-LICENSE.md)
+and [MIT text](../licenses/objc2-LICENSE-MIT.txt) for both packages. The
+[redistribution review](licenses.md#runtime-redistribution-review) records the
+remaining SDK and earlier-attribution questions. No Apple SDK files ship here.

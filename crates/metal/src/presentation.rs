@@ -10,13 +10,14 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CGSize;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLoadAction,
-    MTLPixelFormat, MTLRenderPassDescriptor, MTLResource, MTLSharedEvent, MTLStorageMode,
-    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLDevice, MTLLoadAction, MTLPixelFormat, MTLRenderPassDescriptor, MTLResource, MTLSharedEvent,
+    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-use crate::compute::{MetalError, NativeCompute, check_command_status, is_terminal};
+use crate::compute::{MetalError, NativeCompute, check_command_status};
 
 /// Maximum width or height accepted by the bounded presentation contract.
 pub const MAX_PRESENT_DIMENSION: usize = 4096;
@@ -43,10 +44,11 @@ pub struct MetalPresenter {
     width: usize,
     height: usize,
     next_sequence: u64,
-    pending: VecDeque<PendingFrame>,
+    retired_sequence: u64,
+    submitted: VecDeque<SubmittedFrame>,
 }
 
-struct PendingFrame {
+struct SubmittedFrame {
     sequence: u64,
     command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
 }
@@ -72,9 +74,10 @@ pub struct PresentFrame<'a> {
     command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
 }
 
-/// A submitted presentation frame. After GPU completion, the headless texture remains
-/// available for exact CPU readback; in layer mode it is the drawable texture
-/// whose contents were submitted for presentation.
+/// A committed presentation submission. `finish` returns before GPU
+/// completion; `flush` or `finish_and_wait` establishes successful command
+/// completion. A retained headless texture is reused after three frame
+/// numbers, so read it before reuse. Layer mode returns the drawable texture.
 pub struct PresentedFrame {
     pub sequence: u64,
     pub texture: Retained<ProtocolObject<dyn MTLTexture>>,
@@ -138,7 +141,8 @@ impl NativeCompute {
             width,
             height,
             next_sequence: 1,
-            pending: VecDeque::with_capacity(MAX_PRESENT_FRAMES_IN_FLIGHT),
+            retired_sequence: 0,
+            submitted: VecDeque::with_capacity(MAX_PRESENT_FRAMES_IN_FLIGHT),
         })
     }
 }
@@ -172,8 +176,7 @@ impl MetalPresenter {
             width,
             height,
         )?;
-        self.flush()?;
-        self.pending.clear();
+        self.retire_through(self.next_sequence.saturating_sub(1))?;
         autoreleasepool(|_| {
             match &mut self.target {
                 PresentTarget::Headless { ring } => {
@@ -197,8 +200,7 @@ impl MetalPresenter {
             let sequence = self.next_sequence;
             if sequence > MAX_PRESENT_FRAMES_IN_FLIGHT as u64 {
                 let required = sequence - MAX_PRESENT_FRAMES_IN_FLIGHT as u64;
-                self.wait_for_frame(required)?;
-                self.pending.retain(|frame| frame.sequence > required);
+                self.retire_through(required)?;
             }
             if self.width == 0 || self.height == 0 {
                 return Err(MetalError::new(
@@ -268,52 +270,88 @@ impl MetalPresenter {
         })
     }
 
-    /// Latest frame number signaled by GPU work. Use `flush` or
-    /// `finish_and_wait` to check terminal command status. The signal does not
-    /// establish that a frame appeared on a display.
+    /// Highest contiguous frame number with both a signaled event and a
+    /// successful terminal command status. A later signal alone cannot advance
+    /// this value past a failed or unfinished command.
     pub fn completed_sequence(&self) -> u64 {
-        self.event.signaledValue()
+        let signaled = self.event.signaledValue();
+        let mut completed = self.retired_sequence;
+        for frame in &self.submitted {
+            if frame.sequence != completed + 1
+                || frame.sequence > signaled
+                || frame.command.status() != MTLCommandBufferStatus::Completed
+            {
+                break;
+            }
+            completed = frame.sequence;
+        }
+        completed
     }
 
-    /// Wait until every submitted frame has completed on the GPU. A frame that
-    /// was acquired but dropped unsubmitted does not create a hole because its
-    /// sequence is reused by the next acquisition.
+    /// Wait until every submitted frame has completed successfully on the GPU.
+    /// A frame dropped before submission does not leave a sequence hole. A
+    /// timeout leaves the tracked commands intact for a later retry; a command
+    /// error remains visible on later waits and prevents unsafe ring reuse.
     pub fn flush(&self) -> Result<(), MetalError> {
         let submitted = self.next_sequence.saturating_sub(1);
-        if submitted == 0 {
-            return Ok(());
-        }
         self.wait_for_frame(submitted)
     }
 
+    fn retire_through(&mut self, sequence: u64) -> Result<(), MetalError> {
+        self.wait_for_frame(sequence)?;
+        while self
+            .submitted
+            .front()
+            .is_some_and(|frame| frame.sequence <= sequence)
+        {
+            let frame = self.submitted.pop_front().expect("front checked above");
+            self.retired_sequence = frame.sequence;
+        }
+        Ok(())
+    }
+
     fn wait_for_frame(&self, sequence: u64) -> Result<(), MetalError> {
+        if sequence <= self.retired_sequence {
+            return Ok(());
+        }
         let started = Instant::now();
         loop {
-            let mut completed = true;
+            let signaled = self.event.signaledValue();
+            let mut completed = self.retired_sequence;
+            // Check every relevant command, even if a later shared-event value
+            // already signaled. The signal can precede terminal command status.
             for frame in self
-                .pending
+                .submitted
                 .iter()
-                .filter(|frame| frame.sequence <= sequence)
+                .take_while(|frame| frame.sequence <= sequence)
             {
                 let status = frame.command.status();
-                if is_terminal(status) {
+                if status == MTLCommandBufferStatus::Error {
                     check_command_status(&frame.command, status)?;
-                } else {
-                    completed = false;
+                }
+                if frame.sequence == completed + 1
+                    && frame.sequence <= signaled
+                    && status == MTLCommandBufferStatus::Completed
+                {
+                    completed = frame.sequence;
                 }
             }
-            if completed && self.event.signaledValue() >= sequence {
+            if completed == sequence {
                 return Ok(());
             }
-            if started.elapsed() >= PRESENT_WAIT_TIMEOUT {
+            let elapsed = started.elapsed();
+            if elapsed >= PRESENT_WAIT_TIMEOUT {
                 return Err(MetalError::new(
                     "presentation wait",
-                    format!("frame {sequence} did not complete within {PRESENT_WAIT_TIMEOUT:?}"),
+                    format!(
+                        "frame {sequence} did not complete within {PRESENT_WAIT_TIMEOUT:?} (waited {elapsed:?})"
+                    ),
                 ));
             }
-            // Poll the actual command states as well as the event: a failed
-            // command may never execute its encoded signal.
-            sleep(Duration::from_millis(1));
+            let remaining = PRESENT_WAIT_TIMEOUT.saturating_sub(elapsed);
+            // Poll actual command status even before the event is signaled;
+            // this does not require a newer runtime's event-wait selector.
+            sleep(remaining.min(Duration::from_millis(1)));
         }
     }
 
@@ -337,6 +375,9 @@ impl MetalPresenter {
             || texture.storageMode() != MTLStorageMode::Shared
             || texture.textureType() != MTLTextureType::Type2D
             || texture.sampleCount() != 1
+            || texture.arrayLength() != 1
+            || texture.depth() != 1
+            || texture.mipmapLevelCount() != 1
             || texture.isFramebufferOnly()
         {
             return Err(MetalError::new(
@@ -437,14 +478,15 @@ impl PresentFrame<'_> {
                 self.presenter.next_sequence.checked_add(1).ok_or_else(|| {
                     MetalError::new("presentation sequence", "sequence overflowed")
                 })?;
-            self.command.commit();
-            self.presenter.next_sequence = next_sequence;
-            self.presenter.pending.push_back(PendingFrame {
+            debug_assert!(self.presenter.submitted.len() < MAX_PRESENT_FRAMES_IN_FLIGHT);
+            self.presenter.submitted.push_back(SubmittedFrame {
                 sequence: self.sequence,
                 command: self.command.clone(),
             });
+            self.command.commit();
+            self.presenter.next_sequence = next_sequence;
             if wait {
-                self.presenter.wait_for_frame(self.sequence)?;
+                self.presenter.retire_through(self.sequence)?;
             }
             Ok(PresentedFrame {
                 sequence: self.sequence,

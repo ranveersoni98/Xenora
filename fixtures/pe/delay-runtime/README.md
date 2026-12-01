@@ -38,7 +38,7 @@ CARGO_BUILD_JOBS=2 cargo test --locked --target aarch64-apple-darwin -p xenora -
 ```
 
 An optional output directory argument to the build script supports repeat
-builds for byte comparison. The executable has ordinary imports only from
+builds for byte comparison. The CLI and scheduled DBT run use the normal rebased startup path. The interpreted scheduler test uses the public checked mapping/import primitives for this TLS-free consumer, with the same rebased guest layout and provider admission controls. The executable has ordinary imports only from
 kernel32.dll and two DLLs in its delay import directory. Inspect those
 tables independently using `llvm-readobj --coff-imports --sections`.
 

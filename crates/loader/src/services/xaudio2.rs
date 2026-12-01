@@ -16,10 +16,13 @@ use crate::cpu::{CpuState, ExitReason};
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
 use crate::services::ServicesState;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use xenora_xaudio2::hresult::{E_POINTER, S_OK};
 use xenora_xaudio2::{EngineId, Runtime, VoiceId};
+
+#[path = "xaudio2_audio.rs"]
+mod output;
 
 /// The private module the interface methods are registered in.
 pub const MODULE: &str = "xenora_xaudio2.dll";
@@ -43,6 +46,8 @@ pub(crate) enum Kind {
     Source,
     /// A mastering voice.
     Mastering,
+    /// A submix voice.
+    Submix,
 }
 
 /// One guest object: the engine or one of its voices.
@@ -60,6 +65,8 @@ pub(crate) struct Object {
     /// The version argument of XAudio2CreateWithVersionInfo, zero when the
     /// guest called XAudio2Create.
     pub version: u32,
+    /// Guest-owned IXAudio2VoiceCallback, if registered.
+    pub callback: u64,
 }
 
 /// The counters of the calls the loader refused.
@@ -93,6 +100,16 @@ pub(crate) struct XAudio2 {
     pub mastering_vtable: [u64; 20],
     /// The counters of the calls the loader refused.
     pub diagnostics: Diagnostics,
+    pub(crate) callback_tasks: usize,
+    callback_threads: BTreeMap<u64, usize>,
+    callback_voices: HashMap<VoiceId, usize>,
+    pub(crate) output: output::GuestAudioOutput,
+    /// Hidden guest worker service used by the scheduler's audio clock.
+    pub(crate) pump_trampoline: u64,
+    /// Deadline in 100ns performance-counter ticks for the next quantum.
+    pub(crate) pump_deadline: Option<u64>,
+    /// Guest thread ID reserved for the queued or running audio worker.
+    pub(crate) pump_worker: Option<u32>,
 }
 
 impl Default for XAudio2 {
@@ -106,11 +123,68 @@ impl Default for XAudio2 {
             source_vtable: [0; 29],
             mastering_vtable: [0; 20],
             diagnostics: Diagnostics::default(),
+            callback_tasks: 0,
+            callback_threads: BTreeMap::new(),
+            callback_voices: HashMap::new(),
+            output: output::GuestAudioOutput::default(),
+            pump_trampoline: 0,
+            pump_deadline: None,
+            pump_worker: None,
         }
     }
 }
 
 impl XAudio2 {
+    /// Whether a guest thread is currently running voice callback code.
+    pub(crate) fn callback_from_thread(&self, teb: u64) -> bool {
+        self.callback_threads.contains_key(&teb)
+    }
+
+    /// Apply operation-set timing according to the calling guest thread.
+    pub(crate) fn operation_context<R>(
+        &mut self,
+        teb: u64,
+        operation: impl FnOnce(&mut Runtime) -> R,
+    ) -> R {
+        let callback = self.callback_from_thread(teb);
+        self.runtime.with_operation_context(callback, operation)
+    }
+
+    /// A voice cannot be destroyed while any of its callbacks is executing.
+    pub(crate) fn voice_callback_in_flight(&self, voice: VoiceId) -> bool {
+        self.callback_voices.contains_key(&voice)
+    }
+
+    /// Releasing an engine cannot tear down an executing source callback.
+    pub(crate) fn engine_callback_in_flight(&self, engine: EngineId) -> bool {
+        self.objects.values().any(|object| {
+            object.engine == engine
+                && object
+                    .voice
+                    .is_some_and(|voice| self.voice_callback_in_flight(voice))
+        })
+    }
+
+    pub(crate) fn enter_callback(&mut self, teb: u64, voice: VoiceId) {
+        *self.callback_threads.entry(teb).or_default() += 1;
+        *self.callback_voices.entry(voice).or_default() += 1;
+    }
+
+    pub(crate) fn leave_callback(&mut self, teb: u64, voice: VoiceId) {
+        if let Some(depth) = self.callback_threads.get_mut(&teb) {
+            *depth -= 1;
+            if *depth == 0 {
+                self.callback_threads.remove(&teb);
+            }
+        }
+        if let Some(depth) = self.callback_voices.get_mut(&voice) {
+            *depth -= 1;
+            if *depth == 0 {
+                self.callback_voices.remove(&voice);
+            }
+        }
+    }
+
     /// The engine a guest object belongs to, when the guest owns one.
     pub(crate) fn engine_of(&self, address: u64) -> Option<EngineId> {
         let object = self.objects.get(&address)?;
@@ -136,6 +210,49 @@ impl XAudio2 {
             return None;
         }
         object.voice
+    }
+
+    /// Reads a packed XAUDIO2_VOICE_SENDS and resolves each live destination.
+    pub(crate) fn read_sends(
+        &self,
+        memory: &GuestMemory,
+        address: u64,
+    ) -> Result<Option<Vec<VoiceId>>, xenora_xaudio2::Error> {
+        use xenora_xaudio2::Error;
+        if address == 0 {
+            return Ok(None);
+        }
+        let list = read_struct::<12>(memory, address).ok_or(Error::Pointer("invalid send list"))?;
+        let count = u32::from_le_bytes(list[..4].try_into().expect("four bytes")) as usize;
+        let descriptors = u64::from_le_bytes(list[4..].try_into().expect("eight bytes"));
+        if count > xenora_xaudio2::MAX_SENDS {
+            return Err(Error::InvalidArg("too many voice sends"));
+        }
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if descriptors == 0 {
+            return Err(Error::Pointer("null send descriptors"));
+        }
+        let mut bytes = vec![0; count * 12];
+        memory
+            .read_bytes(descriptors, &mut bytes)
+            .map_err(|_| Error::Pointer("invalid send descriptors"))?;
+        let mut destinations = Vec::with_capacity(count);
+        for descriptor in bytes.as_chunks::<12>().0 {
+            let flags = u32::from_le_bytes(descriptor[..4].try_into().expect("four bytes"));
+            if flags != 0 {
+                return Err(Error::NotImplemented(
+                    "send filters or flags are not implemented",
+                ));
+            }
+            let destination = u64::from_le_bytes(descriptor[4..].try_into().expect("eight bytes"));
+            destinations.push(
+                self.any_voice_of(destination)
+                    .ok_or(Error::InvalidCall("invalid send destination"))?,
+            );
+        }
+        Ok(Some(destinations))
     }
 
     /// Allocates a guest object with its vtable.
@@ -225,11 +342,7 @@ pub(crate) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         state,
         &crate::services::xaudio2_voice::VOICE_METHODS,
     );
-    let source = expose(
-        registry,
-        state,
-        &crate::services::xaudio2_source::SOURCE_METHODS,
-    );
+    let source = crate::services::xaudio2_source::register_source(registry, state);
     let mastering = expose(
         registry,
         state,
@@ -310,6 +423,7 @@ pub(crate) fn create_engine(
             references: 1,
             destroyed: false,
             version,
+            callback: 0,
         },
     );
     if !write_pointer(memory, out, address) {

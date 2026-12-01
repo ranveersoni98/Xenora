@@ -180,6 +180,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-audio"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-benchmarks"
 version = "0.1.0"
 dependencies = [
@@ -228,6 +232,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sha2",
+ "xenora-audio",
  "xenora-metal",
  "xenora-shader",
  "xenora-texture",

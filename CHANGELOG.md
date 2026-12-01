@@ -62,6 +62,8 @@ exact revision and known limitations.
   cases in 120 programs on Apple M1 Max (class A readback). Independent
   acceptance remains pending (#2344).
 
+- Guest audio pipeline (#2342): deferred XAudio2 operation sets, submix routing and per-channel gains, checked PCM16/PCM24/float32 and bounded Microsoft ADPCM, a guest-memory-backed resampler and mixer, scheduled voice callbacks, and shared-mode WASAPI rendering. The loader exposes deterministic headless PCM capture and opt-in native CoreAudio output through a bounded lock-free ring. XMA decoding, effects, spatial audio and console execution remain unsupported. Local synthetic verification and native output evidence are documented in `docs/runtime/xaudio2.md`. Independent acceptance is pending.
+
 - `RtlVirtualUnwind` now fills the optional x64 `KNONVOLATILE_CONTEXT_POINTERS` slots for nonvolatile integer and XMM registers actually restored during virtual unwinding, including prolog, chained metadata and recognized epilog pops. Slots for registers not restored remain caller-owned; machine-frame unwinding does not invent nonvolatile pointers (#2312).
 
 
@@ -81,6 +83,8 @@ exact revision and known limitations.
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).
 
 - Classify `WerRegisterFile` as a partial runtime service: the synthetic guest receives `S_OK` and the registration is forgotten because Xenora provides no host Windows Error Reporting integration. The conformance fixture checks both documented file kinds and the API-set alias. Remove stale CRT spawn comments and an unused local (#2247).
+
+- Correct the fractional XAudio2 PE fixture builder’s path to the native Win64 cross-linker so `--check` verifies its committed guest bytes.
 
 - Restore the 31 handwritten service module registrations accidentally dropped during prior catalog merges (`threads`, `static_cxx`, `msvc_stl`, `crt_float`, `crt_fpenv`, `synch`, `sysinfo`, `console`, `graphics`, `crt_callbacks`, `environment`, `errors`, `registry`, `file_mapping`, `user32`, `xinput`, `advapi`, `crt_legacy`, `heap`, `cxx`, `winsock`, `winhttp`, `task_fixture`, `gdk_queue`, `xasync`, `process`, `threadpool`, and related C++ runtime hooks), remove the stale duplicate registrations remaining in `msvc_stl.rs`, `console.rs`, `sysinfo.rs`, and `files.rs`, declare `XTaskQueueCreate` and `MoveFileExW`'s `api-ms-win-core-file-l2-1-0.dll` alias in `services.txt`, expand the `runtime_services` synthetic PE section limits for the restored registry, and refresh `docs/runtime/inventory.*` and `docs/runtime/services.md`.
 

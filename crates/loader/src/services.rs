@@ -80,6 +80,7 @@ mod task_fixture;
 mod threadpool;
 pub(crate) mod threads;
 mod user32;
+pub mod wasapi;
 mod winhttp;
 mod winsock;
 mod xasync;
@@ -586,6 +587,8 @@ pub struct ServicesState {
     threadpool: Mutex<threadpool::ThreadpoolState>,
     pub next_alloc_addr: AtomicU64,
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
+    /// The WASAPI endpoint objects of the guest process.
+    wasapi: Mutex<wasapi::Wasapi>,
     /// The XAudio2 objects of the guest process.
     xaudio2: Mutex<xaudio2::XAudio2>,
     /// Static TLS templates of the initial package images, captured once the
@@ -766,9 +769,20 @@ impl ServicesState {
             threadpool: Mutex::default(),
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
+            wasapi: Mutex::default(),
             xaudio2: Mutex::default(),
             static_tls_templates: std::sync::Arc::new(Mutex::default()),
         }
+    }
+
+    /// Consume the next 48 kHz stereo frames from started WASAPI render streams.
+    pub fn drain_wasapi_pcm(&self, frames: usize) -> Vec<f32> {
+        self.wasapi.lock().expect("WASAPI state").drain(frames)
+    }
+
+    /// Whether a WASAPI render stream is currently started.
+    pub fn has_started_wasapi(&self) -> bool {
+        self.wasapi.lock().expect("WASAPI state").has_started()
     }
 
     /// The XAudio2 objects of the guest process.
@@ -1249,6 +1263,7 @@ fn cell_memory(result: Result<u64, ExitReason>) -> Result<u64, MemoryError> {
 pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
     crate::runtime_table::register(registry, &state);
     xaudio2::register(registry, &state);
+    wasapi::register(registry, &state);
     registry.hooks = Some(Arc::clone(&state.hooks));
     threads::register(registry, &state);
     static_cxx::register(registry);

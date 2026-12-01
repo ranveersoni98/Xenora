@@ -272,3 +272,33 @@ retrieved = "2026-11-25"
 architecture = "Apple M4, macOS 27.2.1, Command Line Tools SDK 27.0, Rust 1.100.0, Homebrew mingw-w64 14.0.0"
 test = "cargo test --locked -p xenora-loader --test guest_cpp_path -- --nocapture"
 uncertainty = "One original guest program with one worker thread, built with -fno-rtti and -fno-exceptions, on one Apple host. C++ exceptions and stack unwinding are not implemented and are not exercised. No Xbox hardware was observed and no commercial-title compatibility is claimed."
+
+[[claim]]
+id = "CLAIM-AUDIO-M1-NATIVE-PULL"
+class = "A"
+claim = "A scheduled original PE32+ XAudio2 guest produced expected nonzero PCM and the native CoreAudio render callback consumed frames from the output ring."
+sources = ["crates/loader/tests/guest_xaudio2_callbacks.rs", "crates/audio/tests/output.rs", "fixtures/pe/xaudio2-callbacks/entry.c"]
+retrieved = "2026-12-01"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64"
+test = "XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -p xenora-loader --test guest_xaudio2_callbacks guest_xaudio2_samples_reach_native_output -- --ignored (actual device access)"
+uncertainty = "One local device and an original synthetic guest; ring delivery and headless PCM were checked, not audio measured at a physical speaker or Windows/Xbox behavior."
+
+[[claim]]
+id = "CLAIM-GUEST-AUDIO-M1-SCHEDULED"
+class = "A"
+claim = "An original PE32+ C++ guest sustained 24 scheduled audio quanta with XAudio2 buffer-end requeueing and WASAPI packet consumption; all 11,520 stereo frames matched independently authored expected samples."
+sources = ["crates/loader/tests/guest_audio_stream.rs", "fixtures/pe/audio-stream/entry.cpp"]
+retrieved = "2026-12-01"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64 DBT and deterministic guest clock"
+test = "cargo test --locked -p xenora-loader --test guest_audio_stream"
+uncertainty = "Synthetic headless fixture with a bounded Windows audio API subset. No console, commercial game, physical audio waveform or Windows reference comparison was performed."
+
+[[claim]]
+id = "CLAIM-GUEST-AUDIO-M1-NATIVE-COMBINED"
+class = "A"
+claim = "An original PE32+ C++ guest ran both audio APIs on the native CoreAudio path, retained every source frame in the observed mix with exact permitted sample pairs and overlap, and the native callback consumed ring frames."
+sources = ["crates/loader/tests/guest_audio_stream.rs", "fixtures/pe/audio-stream/entry.cpp"]
+retrieved = "2026-12-01"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64 DBT and monotonic guest clock"
+test = "XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -p xenora-loader --test guest_audio_stream guest_sustains_both_audio_apis_on_native_output -- --ignored (actual device access)"
+uncertainty = "One local device and original synthetic guest. Mixed PCM and native ring consumption were observed; physical waveform, latency guarantees and Windows or Xbox behavior were not measured."

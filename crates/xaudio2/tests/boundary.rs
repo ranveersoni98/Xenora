@@ -121,6 +121,11 @@ fn errors_map_to_their_hresults() {
     assert_eq!(Error::NotImplemented("x").hresult(), E_NOTIMPL);
     assert_eq!(Error::OutOfMemory("x").hresult(), E_OUTOFMEMORY);
     assert_eq!(Error::Pointer("x").hresult(), E_POINTER);
+    assert_eq!(XAUDIO2_E_DEVICE_INVALIDATED, 0x8896_0004);
+    assert_eq!(
+        Error::DeviceInvalidated("x").hresult(),
+        XAUDIO2_E_DEVICE_INVALIDATED
+    );
 }
 
 #[test]
@@ -167,12 +172,19 @@ fn voice_state_writes_the_packed_x64_layout() {
 
 #[test]
 fn supported_wave_formats_parse() {
-    for channels in [1u16, 2] {
-        for rate in [44_100u32, 48_000] {
+    for channels in [1u16, 2, 6] {
+        for rate in [1_000u32, 22_050, 44_100, 48_000, 96_000, 200_000] {
             let f = WaveFormat::parse(&pcm16(channels, rate)).unwrap();
             assert_eq!(
                 (f.format, f.channels, f.sample_rate, f.block_align),
                 (SampleFormat::Pcm16, channels, rate, channels * 2)
+            );
+            let align = channels * 3;
+            let f = WaveFormat::parse(&wave(1, channels, rate, rate * u32::from(align), align, 24))
+                .unwrap();
+            assert_eq!(
+                (f.format, f.channels, f.sample_rate, f.block_align),
+                (SampleFormat::Pcm24, channels, rate, align)
             );
             let f = WaveFormat::parse(&float32(channels, rate)).unwrap();
             assert_eq!(
@@ -241,16 +253,10 @@ fn malformed_wave_formats_are_invalid_arguments() {
 
 #[test]
 fn valid_but_unsupported_formats_are_not_implemented() {
-    let unsupported: [(&str, [u8; 18]); 6] = [
+    let unsupported: [(&str, [u8; 18]); 3] = [
         ("8-bit PCM", wave(1, 2, 48_000, 48_000 * 2, 2, 8)),
-        ("24-bit PCM", wave(1, 2, 48_000, 48_000 * 6, 6, 24)),
-        ("six channels", wave(1, 6, 48_000, 48_000 * 12, 12, 16)),
-        ("22.05 kHz", pcm16(2, 22_050)),
-        ("ADPCM tag", wave(2, 2, 48_000, 48_000 * 4, 4, 16)),
-        (
-            "WAVE_FORMAT_EXTENSIBLE",
-            wave(0xFFFE, 2, 48_000, 48_000 * 4, 4, 16),
-        ),
+        ("32-bit PCM", wave(1, 2, 48_000, 48_000 * 8, 8, 32)),
+        ("three channels", pcm16(3, 48_000)),
     ];
     for (name, bytes) in unsupported {
         assert!(
@@ -259,6 +265,350 @@ fn valid_but_unsupported_formats_are_not_implemented() {
             WaveFormat::parse(&bytes)
         );
     }
+}
+
+fn extensible(tag: u32, channels: u16, rate: u32, bits: u16, mask: u32) -> Vec<u8> {
+    let align = channels * (bits / 8);
+    let mut header = wave(0xfffe, channels, rate, rate * u32::from(align), align, bits).to_vec();
+    header[16..18].copy_from_slice(&22u16.to_le_bytes());
+    header.extend_from_slice(&bits.to_le_bytes());
+    header.extend_from_slice(&mask.to_le_bytes());
+    header.extend_from_slice(&tag.to_le_bytes());
+    header.extend_from_slice(&[0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+    header
+}
+
+#[test]
+fn canonical_extensible_formats_use_full_container_precision() {
+    for (channels, mask) in [(1, 0), (1, 4), (2, 3), (6, 0), (6, 0x3f), (6, 0x60f)] {
+        for (tag, bits, expected) in [
+            (1, 16, SampleFormat::Pcm16),
+            (1, 24, SampleFormat::Pcm24),
+            (3, 32, SampleFormat::Float32),
+        ] {
+            let header = extensible(tag, channels, 96_000, bits, mask);
+            assert_eq!(WaveFormat::required_size(&header[..18]).unwrap(), 40);
+            let format = WaveFormat::parse(&header).unwrap();
+            assert_eq!(
+                (
+                    format.format,
+                    format.channels,
+                    format.sample_rate,
+                    format.block_align
+                ),
+                (expected, channels, 96_000, channels * bits / 8)
+            );
+            for length in 18..40 {
+                assert!(matches!(
+                    WaveFormat::parse(&header[..length]),
+                    Err(Error::InvalidArg(_))
+                ));
+            }
+        }
+    }
+    let header = extensible(1, 6, 48_000, 24, 0x60f);
+    let format = WaveFormat::parse(&header).unwrap();
+    let bytes = [
+        0, 0, 0x40, 0, 0, 0xc0, 0, 0, 0x20, 0, 0, 0x60, 0, 0, 0x10, 0, 0, 0xf0,
+    ];
+    assert_eq!(
+        format.decode_block(&bytes).unwrap(),
+        [0.5, -0.5, 0.25, 0.75, 0.125, -0.125]
+    );
+}
+
+#[test]
+fn extensible_rejects_malformed_counts_and_unsupported_subtypes_or_layouts() {
+    let header = extensible(1, 2, 48_000, 24, 3);
+    let mut changed = header.clone();
+    changed[16..18].copy_from_slice(&21u16.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::parse(&changed),
+        Err(Error::InvalidArg(_))
+    ));
+    let mut changed = header.clone();
+    changed[18..20].copy_from_slice(&25u16.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::parse(&changed),
+        Err(Error::InvalidArg(_))
+    ));
+    let mut changed = header.clone();
+    changed[18..20].copy_from_slice(&20u16.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::parse(&changed),
+        Err(Error::NotImplemented(_))
+    ));
+    let mut changed = header.clone();
+    changed[20..24].copy_from_slice(&7u32.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::parse(&changed),
+        Err(Error::InvalidArg(_))
+    ));
+    let mut changed = header.clone();
+    changed[20..24].copy_from_slice(&9u32.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::parse(&changed),
+        Err(Error::NotImplemented(_))
+    ));
+    let mut changed = header.clone();
+    changed[24..28].copy_from_slice(&0x10001u32.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::parse(&changed),
+        Err(Error::NotImplemented(_))
+    ));
+    let mut changed = header;
+    changed[39] ^= 1;
+    assert!(matches!(
+        WaveFormat::parse(&changed),
+        Err(Error::NotImplemented(_))
+    ));
+}
+
+fn adpcm(channels: u16) -> Vec<u8> {
+    // 32 decoded samples; 7 header bytes and 15 nibble-pair bytes per channel.
+    let align = 22 * channels;
+    let mut header = wave(2, channels, 48_000, 1500 * u32::from(align), align, 4).to_vec();
+    header[16..18].copy_from_slice(&32u16.to_le_bytes());
+    header.extend_from_slice(&32u16.to_le_bytes()); // wSamplesPerBlock
+    header.extend_from_slice(&7u16.to_le_bytes()); // wNumCoef
+    for (first, second) in [
+        (256i16, 0i16),
+        (512, -256),
+        (0, 0),
+        (192, 64),
+        (240, 0),
+        (460, -208),
+        (392, -232),
+    ] {
+        header.extend_from_slice(&first.to_le_bytes());
+        header.extend_from_slice(&second.to_le_bytes());
+    }
+    header
+}
+
+#[test]
+fn adpcm_extensions_and_decoded_frame_counts_are_checked() {
+    let header = adpcm(1);
+    assert_eq!(WaveFormat::required_size(&header[..18]).unwrap(), 50);
+    for length in 18..50 {
+        assert!(matches!(
+            WaveFormat::parse(&header[..length]),
+            Err(Error::InvalidArg(_))
+        ));
+    }
+    let format = WaveFormat::parse(&header).unwrap();
+    assert_eq!(
+        format.format,
+        SampleFormat::MsAdpcm {
+            samples_per_block: 32
+        }
+    );
+    for rate in [1_000u32, 22_050, 44_100, 96_000, 200_000] {
+        let mut header = header.clone();
+        header[4..8].copy_from_slice(&rate.to_le_bytes());
+        header[8..12].copy_from_slice(&(rate * 22 / 32).to_le_bytes());
+        assert_eq!(WaveFormat::parse(&header).unwrap().sample_rate, rate);
+    }
+    assert_eq!(format.frames_per_block(), 32);
+    assert_eq!(format.frame_count(44).unwrap(), 64);
+    for length in [21, 23, 43] {
+        assert!(matches!(
+            format.frame_count(length),
+            Err(Error::InvalidArg(_))
+        ));
+    }
+    // Changing any of the bounded format parameters invalidates the header.
+    for (offset, replacement) in [
+        (8, 1),
+        (12, 21),
+        (14, 16),
+        (16, 31),
+        (18, 31),
+        (20, 8),
+        (22, 1),
+    ] {
+        let mut malformed = header.clone();
+        malformed[offset..offset + 2].copy_from_slice(&(replacement as u16).to_le_bytes());
+        assert!(
+            matches!(WaveFormat::parse(&malformed), Err(Error::InvalidArg(_))),
+            "offset {offset}"
+        );
+    }
+    let mut malformed = float32(2, 48_000);
+    malformed[16..18].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::parse(&malformed),
+        Err(Error::InvalidArg(_))
+    ));
+}
+
+#[test]
+fn pcm24_and_float_blocks_preserve_six_interleaved_channels() {
+    let format = WaveFormat::parse(&wave(1, 6, 48_000, 864_000, 18, 24)).unwrap();
+    let bytes = [
+        0, 0, 0x80, 0xff, 0xff, 0x7f, 0, 0, 0x40, 0, 0, 0xc0, 0xff, 0xff, 0xff, 1, 0, 0,
+    ];
+    assert_eq!(
+        format.decode_block(&bytes).unwrap(),
+        [
+            -1.0,
+            8_388_607.0 / 8_388_608.0,
+            0.5,
+            -0.5,
+            -1.0 / 8_388_608.0,
+            1.0 / 8_388_608.0
+        ]
+    );
+    assert!(matches!(
+        format.decode_block(&bytes[..17]),
+        Err(Error::InvalidArg(_))
+    ));
+    let format = WaveFormat::parse(&float32(6, 48_000)).unwrap();
+    let expected = [1.0f32, -1.0, 0.5, -0.5, 0.25, -0.25];
+    let mut bytes: Vec<u8> = expected.into_iter().flat_map(f32::to_le_bytes).collect();
+    assert_eq!(format.decode_block(&bytes).unwrap(), expected);
+    bytes[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(matches!(
+        format.decode_block(&bytes),
+        Err(Error::InvalidArg(_))
+    ));
+}
+
+#[test]
+fn mono_adpcm_decodes_seed_order_signed_nibbles_and_adaptation() {
+    // Predictor 0 copies the most recent sample. Delta 32, seed samples
+    // 100 and 200. The first +4 nibble predicts 328 and grows delta to 38.
+    // The next -1 nibble predicts 290 and shrinks delta to 34. Zeros
+    // preserve 290 for the rest of this block.
+    let format = WaveFormat::parse(&adpcm(1)).unwrap();
+    let mut block = vec![0; 22];
+    block[..7].copy_from_slice(&[0, 32, 0, 200, 0, 100, 0]);
+    block[7] = 0x4f;
+    let samples = format.decode_block(&block).unwrap();
+    assert_eq!(samples.len(), 32);
+    assert_eq!(
+        &samples[..4],
+        &[
+            100.0 / 32768.0,
+            200.0 / 32768.0,
+            328.0 / 32768.0,
+            290.0 / 32768.0
+        ]
+    );
+    assert_eq!(&samples[4..], &[290.0 / 32768.0; 28]);
+    block[0] = 7;
+    assert!(matches!(
+        format.decode_block(&block),
+        Err(Error::InvalidArg(_))
+    ));
+    block[0] = 0;
+    block[1] = 0;
+    assert!(matches!(
+        format.decode_block(&block),
+        Err(Error::InvalidArg(_))
+    ));
+}
+
+#[test]
+fn stereo_adpcm_decodes_independent_predictors_and_clipping() {
+    let format = WaveFormat::parse(&adpcm(2)).unwrap();
+    let mut block = vec![0; 44];
+    // Channels have predictors 1 (linear extrapolation) and 2 (zero),
+    // step sizes 16 and 32, first frames (-10, -20), (32760, -100).
+    block[..14].copy_from_slice(&[
+        1, 2, 16, 0, 32, 0, 0xf8, 0x7f, 0x9c, 0xff, 0xf6, 0xff, 0xec, 0xff,
+    ]);
+    block[14] = 0x18; // left positive residual; right -8 * 32
+    let samples = format.decode_block(&block).unwrap();
+    assert_eq!(samples.len(), 64);
+    assert_eq!(
+        &samples[..8],
+        &[
+            -10.0 / 32768.0,
+            -20.0 / 32768.0,
+            32760.0 / 32768.0,
+            -100.0 / 32768.0,
+            32767.0 / 32768.0,
+            -256.0 / 32768.0,
+            32767.0 / 32768.0,
+            0.0
+        ]
+    );
+}
+
+#[test]
+fn xma_metadata_is_bounded_and_decoder_refusal_is_explicit() {
+    let mut header = wave(0x166, 2, 48_000, 24_000, 4, 16).to_vec();
+    header[16..18].copy_from_slice(&34u16.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes()); // streams
+    for field in [3u32, 512, 2048, 0, 512, 0, 0] {
+        header.extend_from_slice(&field.to_le_bytes());
+    }
+    header.extend_from_slice(&[0, 4, 1, 0]); // loop count, encoder version, block count
+    assert_eq!(WaveFormat::required_size(&header[..18]).unwrap(), 52);
+    assert!(matches!(
+        WaveFormat::parse(&header),
+        Err(Error::NotImplemented(_))
+    ));
+    assert!(matches!(
+        WaveFormat::parse(&header[..51]),
+        Err(Error::InvalidArg(_))
+    ));
+    let mut oversized = header.clone();
+    oversized[28..32].copy_from_slice(&0xffff_f800u32.to_le_bytes());
+    oversized[50..52].copy_from_slice(&2u16.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::parse(&oversized),
+        Err(Error::InvalidArg(_))
+    ));
+    let mut invalid_range = header.clone();
+    invalid_range[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::parse(&invalid_range),
+        Err(Error::InvalidArg(_))
+    ));
+    header[16..18].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert!(matches!(
+        WaveFormat::required_size(&header[..18]),
+        Err(Error::InvalidArg(_))
+    ));
+    assert!(matches!(
+        WaveFormat::parse(&wave(0x165, 2, 48_000, 0, 4, 16)),
+        Err(Error::NotImplemented(_))
+    ));
+}
+
+#[test]
+fn adpcm_queue_counts_decoded_frames_and_rejects_partial_blocks() {
+    let mut rt = Runtime::new();
+    let engine = rt.create_engine(0, 1).unwrap();
+    rt.create_mastering_voice(engine, 0, 0, 0, 0, 0, 6).unwrap();
+    let format = WaveFormat::parse(&adpcm(2)).unwrap();
+    let voice = rt
+        .create_source_voice(engine, &format, 0, 2.0, 0, 0, 0)
+        .unwrap();
+    for invalid in [
+        buffer(43, (0, 0), (0, 0, 0), 1),
+        buffer(44, (0, 31), (0, 0, 0), 1),
+        buffer(44, (0, 0), (0, 31, 1), 1),
+    ] {
+        assert!(matches!(
+            rt.submit_source_buffer(voice, &invalid, 0),
+            Err(Error::InvalidArg(_))
+        ));
+    }
+    rt.submit_source_buffer(voice, &buffer(88, (0, 0), (0, 32, 1), 1), 0)
+        .unwrap();
+    rt.start(voice, 0, 0).unwrap();
+    assert_eq!(
+        rt.consume(voice, 96).unwrap(),
+        vec![
+            Event::BufferStart { context: 1 },
+            Event::LoopEnd { context: 1 },
+            Event::BufferEnd { context: 1 }
+        ]
+    );
+    assert_eq!(rt.state(voice, 0).unwrap().samples_played, 96);
 }
 
 #[test]
@@ -600,9 +950,19 @@ fn a_stopped_voice_does_not_advance_and_resumes_where_it_stopped() {
     assert_eq!(rt.state(voice, 0).unwrap().samples_played, 100);
     assert!(matches!(rt.start(voice, 0x1, 0), Err(Error::InvalidArg(_))));
     assert!(matches!(rt.stop(voice, 0x1, 0), Err(Error::InvalidArg(_))));
-    assert!(
-        matches!(rt.start(voice, 0, 5), Err(Error::NotImplemented(_))),
-        "operation sets"
+    rt.stop(voice, 0, 0).unwrap();
+    rt.submit_source_buffer(voice, &buffer(400, (0, 0), (0, 0, 0), 8), 0)
+        .unwrap();
+    rt.start(voice, 0, 5).unwrap();
+    assert!(rt.consume(voice, 100).unwrap().is_empty());
+    let engine = rt.engine_of(voice).unwrap();
+    rt.commit_changes(engine, 5).unwrap();
+    assert_eq!(
+        rt.consume(voice, 100).unwrap(),
+        vec![
+            Event::BufferStart { context: 8 },
+            Event::BufferEnd { context: 8 }
+        ]
     );
 }
 
@@ -796,10 +1156,11 @@ fn volume_and_frequency_ratio_are_bounded() {
             "ratio {r}"
         );
     }
-    assert!(matches!(
-        rt.set_volume(voice, 1.0, 9),
-        Err(Error::NotImplemented(_))
-    ));
+    rt.set_volume(voice, 1.0, 9).unwrap();
+    assert_eq!(rt.volume(voice).unwrap(), -XAUDIO2_MAX_VOLUME_LEVEL);
+    assert_eq!(rt.requested_volume(voice).unwrap(), 1.0);
+    rt.commit_changes(rt.engine_of(voice).unwrap(), 9).unwrap();
+    assert_eq!(rt.volume(voice).unwrap(), 1.0);
 }
 
 #[test]
@@ -909,4 +1270,22 @@ fn engine_and_voice_counts_are_bounded() {
         rt.create_source_voice(engine, &format, 0, 2.0, 0, 0, 0),
         Err(Error::OutOfMemory(_))
     ));
+}
+
+#[test]
+fn flushing_a_started_but_unplayed_source_removes_every_queued_buffer() {
+    let (mut rt, voice) = started_voice();
+    for context in 1..=2 {
+        rt.submit_source_buffer(voice, &buffer(400, (0, 0), (0, 0, 0), context), 0)
+            .unwrap();
+    }
+    assert_eq!(
+        rt.flush_source_buffers(voice).unwrap(),
+        [
+            Event::BufferEnd { context: 1 },
+            Event::BufferEnd { context: 2 }
+        ]
+    );
+    assert_eq!(rt.state(voice, 0).unwrap().buffers_queued, 0);
+    assert_eq!(rt.state(voice, 0).unwrap().samples_played, 0);
 }

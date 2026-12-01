@@ -54,6 +54,19 @@ limitations = "The hosted program uses the Itanium C++ ABI guard services for th
 test = "cargo test --locked -p xenora-loader --test guest_cpp_path"
 
 [[feature]]
+id = "guest-audio-path"
+implementation = "implemented"
+correctness = "native-guest-audio-suite-passed"
+hardware_verification = "verified"
+hardware_target = "Apple M1 Max"
+claims = ["CLAIM-AUDIO-M1-NATIVE-PULL", "CLAIM-GUEST-AUDIO-M1-SCHEDULED", "CLAIM-GUEST-AUDIO-M1-NATIVE-COMBINED"]
+architecture = "arm64 macOS"
+semantics = "Original PE32+ XAudio2 and WASAPI render clients with scheduled audio callbacks, PCM mixing and sample-rate conversion"
+metal_mapping = "Not applicable; native CoreAudio output and headless PCM capture"
+limitations = "Bounded Windows audio interfaces and codecs; no effects, capture, XMA decoding, physical waveform measurement or Xbox execution. Independent acceptance remains pending."
+test = "cargo test --locked -p xenora-loader --test guest_audio_stream; explicit CoreAudio tests in guest_xaudio2_callbacks and guest_audio_stream"
+
+[[feature]]
 id = "xbox-execution"
 implementation = "unsupported"
 correctness = "untested"

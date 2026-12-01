@@ -544,6 +544,65 @@ fn wave37_control(
         _ => Err(NOT_IMPL),
     }
 }
+// Native-name experimental subset, restricted to fixture-issued handles.
+// No decoder, audio output or native HBINK memory layout is implied.
+const WAVE38_OPS: &[&str] = &["BinkGoto", "BinkSetVolume"];
+
+fn wave38_control(
+    s: &mut State,
+    name: &str,
+    handle: u64,
+    arg: u32,
+    flags_or_volume: u32,
+    now: u64,
+) -> R<u64> {
+    let p = s.get(handle)?;
+    match name {
+        "BinkGoto" => {
+            // Only unflagged seeks are supported. Do not guess quick-seek
+            // flags or claim predictive video decoding.
+            if arg == 0 || flags_or_volume != 0 {
+                return Err(INVALID);
+            }
+            p.seek(arg as usize - 1, now)?;
+            Ok(0)
+        }
+        "BinkSetVolume" => {
+            // Match the existing fixture's bounded gain representation.
+            // This stores gain only; compressed audio is not rendered.
+            if flags_or_volume > 32768 || !p.movie.tracks.iter().any(|t| t.id == arg) {
+                return Err(INVALID);
+            }
+            p.volumes.insert(arg, flags_or_volume);
+            Ok(0)
+        }
+        _ => Err(NOT_IMPL),
+    }
+}
+
+fn wave38_register(
+    registry: &mut ImportRegistry,
+    runtime: &Arc<ServicesState>,
+    shared: &Arc<Mutex<State>>,
+) {
+    for &name in WAVE38_OPS {
+        let shared = Arc::clone(shared);
+        let runtime = Arc::clone(runtime);
+        registry.register_with_status(WAVE37_DLL, name, ServiceStatus::Partial, move |a, _, _| {
+            let mut s = shared.lock().expect("Bink fixture state");
+            wave38_control(
+                &mut s,
+                name,
+                a.rcx,
+                a.rdx as u32,
+                a.r8 as u32,
+                runtime.clock.performance_count(),
+            )
+            .map_err(|_| crate::cpu::ExitReason::IllegalInstruction(0xfe))
+        });
+    }
+}
+
 fn wave37_register(
     registry: &mut ImportRegistry,
     runtime: &Arc<ServicesState>,
@@ -570,6 +629,7 @@ fn wave37_register(
 pub(super) fn register(registry: &mut ImportRegistry, runtime: &Arc<ServicesState>) {
     let shared = Arc::new(Mutex::new(State::default()));
     wave37_register(registry, runtime, &shared);
+    wave38_register(registry, runtime, &shared);
     for &name in OPS {
         let s = Arc::clone(&shared);
         let clock = Arc::clone(runtime);
@@ -587,6 +647,113 @@ pub(super) fn register(registry: &mut ImportRegistry, runtime: &Arc<ServicesStat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wave38_audio_fixture() -> Vec<u8> {
+        // Three synthetic packets, one track, no copyrighted media payload.
+        let mut b = vec![0; 108];
+        b[..4].copy_from_slice(b"KB2f");
+        for (pos, v) in [
+            (4, 100u32),
+            (8, 3),
+            (12, 12),
+            (16, 3),
+            (20, 16),
+            (24, 16),
+            (28, 25),
+            (32, 1),
+            (40, 1),
+            (44, 16),
+            (52, 7),
+            (56, 73),
+            (60, 84),
+            (64, 97),
+            (68, 108),
+        ] {
+            b[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b[48..50].copy_from_slice(&8000u16.to_le_bytes());
+        for i in 0..3 {
+            let pos = 72 + 12 * i;
+            b[pos..pos + 4].copy_from_slice(&6u32.to_le_bytes());
+            b[pos + 4..pos + 8].copy_from_slice(&8u32.to_le_bytes());
+            b[pos + 8..pos + 12].copy_from_slice(&[8, 9, i as u8, 42]);
+        }
+        b
+    }
+
+    #[test]
+    fn wave38_seek_invalidates_packet_and_preserves_pause() {
+        let mut s = State::default();
+        let h = s.open(&fixture(), 0).unwrap();
+        s.get(h).unwrap().inspect().unwrap();
+        s.get(h).unwrap().cursor.pause(10).unwrap();
+        assert_eq!(wave38_control(&mut s, "BinkGoto", h, 3, 0, 20), Ok(0));
+        let p = s.get(h).unwrap();
+        assert_eq!(p.cursor.position(), 2);
+        assert_eq!(p.cursor.mode(), Mode::Paused);
+        assert_eq!(p.cursor.generation(), 1);
+        assert_eq!(p.ready(), Err(EMPTY));
+        assert_eq!(
+            wave38_control(&mut s, "BinkGoto", h, 0, 0, 20),
+            Err(INVALID)
+        );
+        assert_eq!(
+            wave38_control(&mut s, "BinkGoto", h, 4, 0, 20),
+            Err(INVALID)
+        );
+        assert_eq!(
+            wave38_control(&mut s, "BinkGoto", h, 1, 1, 20),
+            Err(INVALID)
+        );
+        assert_eq!(s.get(h).unwrap().cursor.position(), 2);
+        assert_eq!(s.get(h).unwrap().cursor.generation(), 1);
+    }
+
+    #[test]
+    fn wave38_seek_busy_and_invalid_handle() {
+        let mut s = State::default();
+        let h = s.open(&fixture(), 0).unwrap();
+        s.start(1).unwrap();
+        s.submit(h, &[1]).unwrap();
+        assert_eq!(wave38_control(&mut s, "BinkGoto", h, 3, 0, 0), Err(BUSY));
+        assert_eq!(s.get(h).unwrap().cursor.position(), 0);
+        assert_eq!(wave38_control(&mut s, "BinkGoto", 0, 1, 0, 0), Err(INVALID));
+        s.wait_job(h).unwrap();
+        assert_eq!(wave38_control(&mut s, "BinkGoto", h, 3, 0, 0), Ok(0));
+    }
+
+    #[test]
+    fn wave38_volume_is_bounded_and_movie_local() {
+        let mut s = State::default();
+        let bytes = wave38_audio_fixture();
+        let h = s.open(&bytes, 0).unwrap();
+        let other = s.open(&bytes, 0).unwrap();
+        assert_eq!(
+            wave38_control(&mut s, "BinkSetVolume", h, 7, 16384, 0),
+            Ok(0)
+        );
+        assert_eq!(s.get(h).unwrap().volumes.get(&7), Some(&16384));
+        assert!(s.get(other).unwrap().volumes.is_empty());
+        assert_eq!(
+            wave38_control(&mut s, "BinkSetVolume", h, 7, 32769, 0),
+            Err(INVALID)
+        );
+        assert_eq!(
+            wave38_control(&mut s, "BinkSetVolume", h, 7, u32::MAX, 0),
+            Err(INVALID)
+        );
+        assert_eq!(
+            wave38_control(&mut s, "BinkSetVolume", h, 8, 1, 0),
+            Err(INVALID)
+        );
+        assert_eq!(s.get(h).unwrap().volumes.get(&7), Some(&16384));
+        assert_eq!(wave38_control(&mut s, "BinkSetVolume", h, 7, 0, 0), Ok(0));
+        assert_eq!(s.get(h).unwrap().volumes.get(&7), Some(&0));
+        assert_eq!(
+            wave38_control(&mut s, "BinkSetVolume", h, 7, 32768, 0),
+            Ok(0)
+        );
+    }
 
     #[test]
     fn wave37_keys() {

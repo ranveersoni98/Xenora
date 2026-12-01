@@ -3535,3 +3535,72 @@ fn wave37_bink_control_exports() {
     assert_eq!(g.u64_at(o + 40), 1);
     g.call("BinkClose", &[h]);
 }
+
+#[test]
+fn wave38_bink_seek_and_volume_exports() {
+    const N: &str = "Bink2Scarlett.dll";
+    const F: &str = "xenora_bink_fixture.dll";
+    let mut g = Guest::new(
+        &[
+            (F, "OpenMemory"),
+            (F, "MovieInfo"),
+            (F, "InspectFrame"),
+            (F, "GetVolume"),
+            (N, "BinkGoto"),
+            (N, "BinkSetVolume"),
+            (N, "BinkPause"),
+            (N, "BinkWait"),
+            (N, "BinkClose"),
+        ],
+        &[],
+    );
+    let p = SCRATCH;
+    let o = p + 256;
+    let mut b = vec![0; 108];
+    b[..4].copy_from_slice(b"KB2f");
+    for (pos, v) in [
+        (4, 100u32),
+        (8, 3),
+        (12, 12),
+        (16, 3),
+        (20, 16),
+        (24, 16),
+        (28, 25),
+        (32, 1),
+        (40, 1),
+        (44, 16),
+        (52, 7),
+        (56, 73),
+        (60, 84),
+        (64, 97),
+        (68, 108),
+    ] {
+        b[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[48..50].copy_from_slice(&8000u16.to_le_bytes());
+    for i in 0..3 {
+        let pos = 72 + 12 * i;
+        b[pos..pos + 4].copy_from_slice(&6u32.to_le_bytes());
+        b[pos + 4..pos + 8].copy_from_slice(&8u32.to_le_bytes());
+        b[pos + 8..pos + 12].copy_from_slice(&[8, 9, i as u8, 42]);
+    }
+    g.memory.write_bytes(p, &b).unwrap();
+    assert_eq!(g.call("OpenMemory", &[p, 108, o]), 0);
+    let h = g.u64_at(o);
+    assert_eq!(g.call("GetVolume", &[h, 7, o]), 0);
+    assert_eq!(g.u64_at(o), 32768);
+    g.call("BinkSetVolume", &[h, 7, 8192]);
+    assert_eq!(g.call("GetVolume", &[h, 7, o]), 0);
+    assert_eq!(g.u64_at(o), 8192);
+    assert_eq!(g.call("InspectFrame", &[h]), 0);
+    g.call("BinkPause", &[h, 1]);
+    g.call("BinkGoto", &[h, 3, 0]);
+    assert_eq!(g.call("MovieInfo", &[h, o]), 0);
+    assert_eq!(g.u64_at(o + 40), 2);
+    assert_eq!(g.call("BinkWait", &[h]), 1);
+    g.call("BinkPause", &[h, 0]);
+    g.call("BinkGoto", &[h, 1, 0]);
+    assert_eq!(g.call("MovieInfo", &[h, o]), 0);
+    assert_eq!(g.u64_at(o + 40), 0);
+    g.call("BinkClose", &[h]);
+}

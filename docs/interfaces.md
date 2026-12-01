@@ -2334,6 +2334,20 @@ independently from the public Metal blend equations.
 optional `Depth32Float` attachment, a chosen clear depth and a per-draw depth
 compare function. Colour and the stored depth are both read back.
 
+`NativeCompute::render_graphics_pass` is the bounded native primitive prepared
+for the guest constant-buffer and multi-target ABI. Trusted MSL may read up to
+four constant buffers in each of the vertex and fragment stages; vertex
+constant slots 1 through 4 are available because slot 0 carries positions,
+while fragment slots 0 through 3 are available. A pass writes one through four
+simultaneous color targets, each `RGBA8Unorm` or `RGBA16Float`, optionally with
+a stored `Depth32Float` attachment. Dimensions are bounded by 1920×1080 and a
+pass accepts at most 16 triangle draws. Color bytes are read back tightly
+packed; RGBA16Float readback preserves the exact binary16 channel bits. Stored
+depth is read back with a grid-stride compute dispatch, so depth readback is
+not limited to the older 4096-word fixture dispatch. This is a trusted-MSL
+primitive only: constant-buffer descriptors, guest command ordering and upload
+or readback rings are not yet exposed to guest code.
+
 These passes are checked on the GPU with Metal validation against expectations
 derived independently from the public semantics; synthetic fixtures only.
 
@@ -2619,6 +2633,13 @@ that every backend performs every check in the same place.
   too large to own is compiled but not cached; source validation still applies.
   This is a compute cache only. No render-pipeline cache, cross-process cache
   or persisted shader artifact is part of this contract.
+- Native offscreen triangle, blend, indexed and depth fixture passes accept
+  at most 4096 output pixels. The newer constant-buffer/multi-target graphics
+  pass is instead bounded by dimensions of 1920×1080, four color targets and
+  16 draws. Blend and depth passes accept at most 16 draws. Indexed passes
+  accept at most 1024 vertices and 4096 indices, and reject index or resolved
+  vertex ranges that leave their buffers. These are bounded fixture paths, not
+  a general Direct3D implementation.
 - Native offscreen render passes accept at most 4096 output pixels. Blend and
   depth passes accept at most 16 draws. Indexed passes accept at most 1024
   vertices and 4096 indices, and reject index or resolved vertex ranges that

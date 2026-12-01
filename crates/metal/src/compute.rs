@@ -27,12 +27,18 @@ use xenora_texture::{
     BptcFormat, BptcUpload, FilterMode, TiledBc1,
 };
 
+#[path = "graphics_pass.rs"]
+mod graphics_pass;
 #[path = "render.rs"]
     MTLResidencySet, MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent,
     MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 
 mod render;
 
+pub use graphics_pass::{
+    ConstantBufferBinding, GraphicsColorFormat, GraphicsColorTarget, GraphicsPass,
+    GraphicsPassDraw, GraphicsPassOutput,
+};
 pub use render::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,

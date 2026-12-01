@@ -677,8 +677,8 @@ pub(crate) struct RuntimeUnloadTask {
     /// into released image memory.
     pub tls_templates: std::sync::Arc<std::sync::Mutex<Vec<crate::module_tls::StaticTlsTemplate>>>,
     /// Remaining batch members to cascade through, in registration order;
-    /// the cascade pops from the end, a valid reverse topological order
-    /// because registration is dependency-first. Each member's batch
+    /// the cascade pops from the end. For circular components this is
+    /// a deterministic batch order. Each member's batch
     /// reference drops once; a member reaching zero detaches and unloads in
     /// turn, while one the guest separately counted stays resident.
     pub cascade: Vec<u64>,

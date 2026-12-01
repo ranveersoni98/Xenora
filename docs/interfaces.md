@@ -357,8 +357,9 @@ when the sequence completes does the teardown run — the catalog entry is
 removed and the image memory releases together with the retained reservation
 span and the image's function table. Batch modules carry no
 process-resident pin: one count is the batch's own reference, matching
-Windows per-load counting. A root unload cascades through the batch in
-reverse registration order. Each member's batch reference drops once, members reaching zero run
+Windows per-load counting. A root unload first detaches and releases the
+root, then cascades through the remaining batch members in reverse
+registration order. Each member's batch reference drops once. Members reaching zero run
 their own detach sequence and unload in turn, and a member the guest
 separately loaded keeps its extra count and stays resident. Cross-cycle
 function calls during detach remain outside the verified scope because image

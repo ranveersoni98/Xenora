@@ -233,6 +233,13 @@ exact revision and known limitations.
   dead `strtok` static fallback is gone: the registration always passed the
   caller-owned context the CRT documents. Guest-visible behavior is unchanged.
 
+- Moved the legacy CRT search, stream-array, clock and identity services —
+  `wcsrchr`, `__iob_func`, both `_time64` forms, `_mkgmtime64`, `_tzset`
+  and `_getpid` — from handwritten registrations into the typed
+  runtime-service catalog. Guest-visible behavior is unchanged; the secure
+  time conversions stay handwritten because they are callback tasks, as do
+  `rand`/`srand` and `_umask` with their captured state.
+
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 
 - `docs/interfaces.md` now documents the verified loader-reentrancy

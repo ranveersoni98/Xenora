@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 769] = [
+pub static SERVICES: [ServiceMetadata; 776] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -8474,6 +8474,83 @@ pub static SERVICES: [ServiceMetadata; 769] = [
         reference: "Microsoft Learn, rand_s — operating-system cryptographic randomness independent of srand",
         tests: &["runtime_crt_utils::rand_s_draws_os_entropy_and_refuses_null"],
     },
+    ServiceMetadata {
+        library: "vcruntime140.dll",
+        symbol: "wcsrchr",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "wanted", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "null when the character does not occur; stops the guest when the scan budget ends without a terminator, as the string is invalid",
+        reference: "cwchar wcsrchr",
+        tests: &["guest_vcruntime_search::guest_resolves_and_calls_the_exact_vcruntime_wide_search_export", "guest_vcruntime_search::wide_search_accepts_the_last_unit_within_its_scan_budget"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "__iob_func",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "stops the guest when the streams cannot be allocated",
+        reference: "stdio.h __iob_func; mingw-w64 _iobuf layout",
+        tests: &["legacy_iob_array_carries_the_standard_descriptors"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_time64",
+        parameters: &[Parameter { name: "destination", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: the hosted clock is UTC and always readable",
+        reference: "time.h _time64",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_time64",
+        parameters: &[Parameter { name: "destination", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-time-l1-1-0.dll"],
+        failure: "never: a time past the documented maximum clamps to -1 rather than failing",
+        reference: "time.h _time64",
+        tests: &["runtime_ucrt_utility_time::original_guest_checks_ucrt_time64_width_optional_output_and_limits"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_mkgmtime64",
+        parameters: &[Parameter { name: "time", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-time-l1-1-0.dll"],
+        failure: "-1 with errno EINVAL for a null pointer or an out-of-range field; the hosted clock is UTC so no zone conversion applies",
+        reference: "time.h _mkgmtime64",
+        tests: &["guest_crt_mkgmtime64::original_guest_composes_and_normalizes_utc_calendar_values"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_tzset",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: the hosted environment is UTC, so there is nothing to compute",
+        reference: "time.h _tzset",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_getpid",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: the process identity always exists",
+        reference: "process.h _getpid",
+        tests: &["crt_getpid_matches_the_process_identity", "legacy_time_pid_mask_and_random_services_run"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -15230,6 +15307,60 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::rand_s_impl(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("vcruntime140.dll", "wcsrchr", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::wcsrchr(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "__iob_func", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::iob_func(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_time64", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::time64_legacy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_time64", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::time64_ucrt(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_mkgmtime64", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mkgmtime64(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_tzset", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::tzset(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_getpid", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::getpid(&mut context)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

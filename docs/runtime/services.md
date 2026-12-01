@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 881 |
+| Services with a declared ABI | 885 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 866 |
-| Unique handler implementations | 793 |
+| Generated adapters | 870 |
+| Unique handler implementations | 797 |
 | Implemented | 196 |
-| Partial | 682 |
+| Partial | 686 |
 | Stub | 3 |
-| Conformance-tested through guest dispatch | 881 |
-| API-set aliases (not services) | 736 |
+| Conformance-tested through guest dispatch | 885 |
+| API-set aliases (not services) | 738 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -900,3 +900,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_errno` | `() -> u64` | partial | never of its own: the answer is the thread errno address exactly as documented |
 | `ucrtbase.dll!_set_errno` | `(value: u64) -> u64` | partial | never of its own: the value lands in the thread errno exactly as documented |
 | `ucrtbase.dll!_get_errno` | `(out: ptr) -> u64` | partial | EINVAL for a null out pointer and stores EINVAL in the thread errno, exactly as documented |
+| `ucrtbase.dll!_getcwd` | `(buffer: ptr, size: u64) -> u64` | partial | 0 with errno ERANGE when the caller buffer is too small, or ENOMEM when the fresh allocation cannot be satisfied, exactly as documented |
+| `ucrtbase.dll!_chdir` | `(path: ptr) -> u64` | partial | -1 with errno ENOENT for a directory the synthetic drive does not contain, exactly as documented |
+| `msvcrt.dll!_getch` | `() -> u64` | partial | never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever |
+| `msvcrt.dll!_getche` | `() -> u64` | partial | never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever |

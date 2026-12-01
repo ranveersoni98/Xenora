@@ -7301,3 +7301,35 @@ service ucrtbase.dll _get_errno(out: ptr) -> u64
     fails EINVAL for a null out pointer and stores EINVAL in the thread errno, exactly as documented
     ref errno.h _get_errno
     test runtime_x15::test_guest_crt_errno_through_iat
+
+# The CRT working-directory forms and the legacy console key input.
+
+service ucrtbase.dll _getcwd(buffer: ptr, size: u64) -> u64
+    handler crt_getcwd
+    status partial
+    alias msvcrt.dll
+    fails 0 with errno ERANGE when the caller buffer is too small, or ENOMEM when the fresh allocation cannot be satisfied, exactly as documented
+    ref direct.h _getcwd
+    test runtime_file_types::crt_working_directory_resolution_and_validation
+
+service ucrtbase.dll _chdir(path: ptr) -> u64
+    handler crt_chdir
+    status partial
+    alias msvcrt.dll
+    fails -1 with errno ENOENT for a directory the synthetic drive does not contain, exactly as documented
+    ref direct.h _chdir
+    test runtime_file_types::crt_working_directory_resolution_and_validation
+
+service msvcrt.dll _getch() -> u64
+    handler crt_getch
+    status partial
+    fails never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever
+    ref conio.h _getch
+    test crt_conio::console_keys_bind_and_stop_the_guest_when_called
+
+service msvcrt.dll _getche() -> u64
+    handler crt_getche
+    status partial
+    fails never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever
+    ref conio.h _getche
+    test crt_conio::console_keys_bind_and_stop_the_guest_when_called

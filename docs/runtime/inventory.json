@@ -9217,7 +9217,7 @@
       "canonical_symbol": "_chdir",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "_chdir"
     },
     {
@@ -9407,7 +9407,7 @@
       "canonical_symbol": "_getcwd",
       "kind": "name",
       "library": "msvcrt.dll",
-      "status": "implemented",
+      "status": "partial",
       "symbol": "_getcwd"
     },
     {
@@ -11450,20 +11450,6 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "_c_exit"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_chdir"
-      },
-      {
-        "kind": "name",
-        "library": "ucrtbase.dll",
-        "source": "manual",
-        "status": "implemented",
-        "symbol": "_getcwd"
       },
       {
         "kind": "name",
@@ -18792,7 +18778,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_getch"
@@ -18802,7 +18788,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_getche"
@@ -19272,9 +19258,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_chdir"
     },
     {
@@ -19662,9 +19648,9 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_getcwd"
     },
     {
@@ -25334,16 +25320,16 @@
     "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 309,
-    "implicit_status_services": 43,
+    "implemented": 307,
+    "implicit_status_services": 41,
     "libraries": 31,
-    "manual_services": 496,
+    "manual_services": 492,
     "ordinal_aliases": 35,
-    "partial": 1065,
+    "partial": 1067,
     "structural_consistency_findings": 4,
     "stub": 3,
-    "typed_registry_entries": 881,
-    "typed_services": 881,
+    "typed_registry_entries": 885,
+    "typed_services": 885,
     "wanted_imports": null,
     "wanted_missing": null
   },

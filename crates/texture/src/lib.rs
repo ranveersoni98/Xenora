@@ -12,6 +12,7 @@ mod bc6h;
 mod bc7;
 mod footprint;
 pub mod sampler;
+pub mod tiling;
 mod upload;
 pub use bc::{
     decode_bc2, decode_bc3, decode_bc4_snorm, decode_bc4_unorm, decode_bc5_snorm, decode_bc5_unorm,
@@ -24,6 +25,10 @@ pub use footprint::{
     BcCopyAlignment, BcFootprint, BcFormat, BcTextureDesc, BcTextureLayout, PackedBcUpload,
 };
 pub use sampler::{AddressMode, FilterMode, SamplerDesc, SamplerError, TextureMetadata};
+pub use tiling::{
+    ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout, detile_to_linear,
+    tile_from_linear,
+};
 pub use upload::{
     Bc1Subresource, Bc1Upload, Bc1UploadDesc, BcAlphaFormat, BcAlphaUpload, BcAlphaUploadDesc,
     BcChannelFormat, BcChannelUpload, BcChannelUploadDesc, BptcFormat, BptcUpload, BptcUploadDesc,

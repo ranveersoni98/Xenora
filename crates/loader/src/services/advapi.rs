@@ -11,6 +11,11 @@
 
 mod bcrypt;
 
+pub(crate) use bcrypt::{
+    bcrypt_close_algorithm_provider_typed, bcrypt_gen_random_typed,
+    bcrypt_open_algorithm_provider_typed,
+};
+
 use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -166,10 +171,6 @@ pub(super) fn get_user_name_a_typed(
         .write_bytes(buffer, name)
         .map_err(ExitReason::MemoryFault)?;
     Ok(1)
-}
-
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    bcrypt::register(registry, state);
 }
 
 // The security-token surface of a machine with exactly one identity.

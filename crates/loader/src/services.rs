@@ -499,6 +499,10 @@ pub struct ServicesState {
     /// The legacy CRT's file creation mask: state without effect today,
     /// which is what makes `_umask` partial.
     pub(crate) crt_umask: Mutex<u64>,
+    /// The live CNG random-generation provider tokens of the process. The
+    /// token values come from a machine-wide atomic so a handle from one
+    /// process can never equal a handle in another's table.
+    pub(crate) cng_providers: Mutex<std::collections::BTreeSet<u64>>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
@@ -704,6 +708,7 @@ impl ServicesState {
             },
             local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
+            cng_providers: Mutex::new(std::collections::BTreeSet::new()),
             crt_rand_legacy: crt_legacy::RandState::default(),
             crt_rand_ucrt: crt_legacy::RandState::default(),
             crt_umask: Mutex::new(0),
@@ -1401,7 +1406,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     file_mapping::register(registry, &state);
     user32::register(registry, &state);
     xinput::register(registry, &state);
-    advapi::register(registry, &state);
     iocp::register(registry, &state);
     advapi::register_tokens(registry, &state);
     advapi::register_safer(registry, &state);
@@ -2886,6 +2890,51 @@ pub(crate) mod handlers {
     /// memory ordering.
     pub fn flush_process_write_buffers(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::process::flush_process_write_buffers_typed(context.state)
+    }
+
+    /// BCryptOpenAlgorithmProvider opens the RNG provider.
+    pub fn bcrypt_open_algorithm_provider(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+        algorithm: u64,
+        implementation: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_open_algorithm_provider_typed(
+            context.state,
+            context.memory,
+            output,
+            algorithm,
+            implementation,
+            flags,
+        )
+    }
+
+    /// BCryptGenRandom fills the buffer with real host entropy.
+    pub fn bcrypt_gen_random(
+        context: &mut ServiceContext<'_>,
+        provider: u64,
+        buffer: u64,
+        length: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_gen_random_typed(
+            context.state,
+            context.memory,
+            provider,
+            buffer,
+            length,
+            flags,
+        )
+    }
+
+    /// BCryptCloseAlgorithmProvider ends the provider's life.
+    pub fn bcrypt_close_algorithm_provider(
+        context: &mut ServiceContext<'_>,
+        provider: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_close_algorithm_provider_typed(context.state, provider, flags)
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.

@@ -11837,7 +11837,7 @@
       "family": "other",
       "kind": "name",
       "library": "bcrypt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "BCryptCloseAlgorithmProvider"
@@ -11847,7 +11847,7 @@
       "family": "other",
       "kind": "name",
       "library": "bcrypt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "BCryptGenRandom"
@@ -11857,7 +11857,7 @@
       "family": "other",
       "kind": "name",
       "library": "bcrypt.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "BCryptOpenAlgorithmProvider"
@@ -25332,13 +25332,13 @@
     "implemented": 306,
     "implicit_status_services": 38,
     "libraries": 31,
-    "manual_services": 472,
+    "manual_services": 469,
     "ordinal_aliases": 35,
     "partial": 1067,
     "structural_consistency_findings": 4,
     "stub": 4,
-    "typed_registry_entries": 905,
-    "typed_services": 905,
+    "typed_registry_entries": 908,
+    "typed_services": 908,
     "wanted_imports": null,
     "wanted_missing": null
   },

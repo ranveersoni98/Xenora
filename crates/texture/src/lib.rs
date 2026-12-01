@@ -37,7 +37,9 @@ pub use footprint::{
     BcCopyAlignment, BcFootprint, BcFormat, BcTextureDesc, BcTextureLayout, PackedBcUpload,
 };
 
-pub use sampler::{AddressMode, FilterMode, SamplerDesc, SamplerError, TextureMetadata};
+pub use sampler::{
+    AddressMode, BorderColor, FilterMode, SamplerDesc, SamplerError, TextureMetadata,
+};
 
 pub use tiled_bc::{
     TiledBcFootprint, TiledBcSubresource, TiledBcTextureDesc, TiledBcTextureLayout, TiledBcUpload,

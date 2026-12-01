@@ -42,40 +42,6 @@ fn count_address(slot: &mut Option<u64>, memory: &mut GuestMemory) -> Result<u64
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let standard_ostreams = Arc::clone(&state.msvc_standard_ostreams);
 
-    // Microsoft x64 locale::facet has a 32-bit reference count at offset 8.
-    // Both calls share a lock so their guest-memory update is indivisible.
-    let facet_lock = Arc::new(Mutex::new(()));
-    for (symbol, increment) in [
-        ("?_Incref@facet@locale@std@@UEAAXXZ", true),
-        ("?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", false),
-    ] {
-        let lock = Arc::clone(&facet_lock);
-        registry.register_with_status(
-            MODULE,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                let _guard = lock.lock().expect("Microsoft facet reference count");
-                let address = field(args.rcx, 8)?;
-                let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
-                let next = if increment {
-                    previous.wrapping_add(1)
-                } else {
-                    previous.wrapping_sub(1)
-                };
-                memory
-                    .write_u32(address, next)
-                    .map_err(ExitReason::MemoryFault)?;
-                Ok(if !increment && next == 0 { args.rcx } else { 0 })
-            },
-        );
-    }
-    registry.register_with_status(
-        MODULE,
-        "?do_widen@?$ctype@D@std@@MEBADD@Z",
-        ServiceStatus::Partial,
-        |args, _, _| Ok(args.rdx & 0xff),
-    );
     register_ostream_flush(registry, state, Arc::clone(&standard_ostreams));
     register_ostream_write(registry, state, Arc::clone(&standard_ostreams));
     register_ostream_put(registry);
@@ -161,43 +127,6 @@ pub(super) fn register_vcruntime_memory(registry: &mut ImportRegistry) {
     for symbol in ["memcpy", "memmove", "memset", "memcmp", "memchr"] {
         registry.alias("vcruntime140.dll", "ucrtbase.dll", symbol);
     }
-}
-
-/// Microsoft STL atomic-wait deadline arithmetic, using the same guest clock
-/// as GetTickCount64. This does not implement atomic waiting or notification.
-pub(super) fn register_atomic_deadlines(
-    registry: &mut ImportRegistry,
-    state: &Arc<super::ServicesState>,
-) {
-    const ATOMIC: &str = "msvcp140_atomic_wait.dll";
-    let clock = Arc::clone(state);
-    registry.register_with_status(
-        ATOMIC,
-        "__std_atomic_wait_get_deadline",
-        ServiceStatus::Partial,
-        move |args, _, _| {
-            Ok(if args.rcx == u64::MAX {
-                u64::MAX
-            } else {
-                clock.uptime_millis().wrapping_add(args.rcx)
-            })
-        },
-    );
-    let clock = Arc::clone(state);
-    registry.register_with_status(
-        ATOMIC,
-        "__std_atomic_wait_get_remaining_timeout",
-        ServiceStatus::Partial,
-        move |args, _, _| {
-            if args.rcx == u64::MAX {
-                return Ok(u64::from(u32::MAX));
-            }
-            Ok(args
-                .rcx
-                .saturating_sub(clock.uptime_millis())
-                .min(864_000_000))
-        },
-    );
 }
 
 const OSTREAM_FLUSH: &str = "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ";
@@ -1301,4 +1230,31 @@ pub(super) fn ctype_do_widen_typed(narrow: u64) -> Result<u64, ExitReason> {
 fn facet_lock() -> &'static Arc<Mutex<()>> {
     static LOCK: std::sync::OnceLock<Arc<Mutex<()>>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| Arc::new(Mutex::new(())))
+}
+
+/// `__std_atomic_wait_get_deadline`: the uptime deadline for a relative
+/// timeout, the infinite sentinel passing through unchanged.
+pub(super) fn atomic_wait_get_deadline_typed(
+    state: &ServicesState,
+    timeout: u64,
+) -> Result<u64, ExitReason> {
+    Ok(if timeout == u64::MAX {
+        u64::MAX
+    } else {
+        state.uptime_millis().wrapping_add(timeout)
+    })
+}
+
+/// `__std_atomic_wait_get_remaining_timeout`: the remaining milliseconds to
+/// a deadline, clamped exactly as the documented contract clamps.
+pub(super) fn atomic_wait_get_remaining_timeout_typed(
+    state: &ServicesState,
+    deadline: u64,
+) -> Result<u64, ExitReason> {
+    if deadline == u64::MAX {
+        return Ok(u64::from(u32::MAX));
+    }
+    Ok(deadline
+        .saturating_sub(state.uptime_millis())
+        .min(864_000_000))
 }

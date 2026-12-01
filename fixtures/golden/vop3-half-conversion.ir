@@ -1,0 +1,10 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = cvt.f16.f32 t0
+0014: t2 = cvt.f32.f16 t1
+001c: t3 = cvt.f16.u16 t0
+0020: t4 = cvt.u16.f16 t3
+0024: t5 = cvt.f16.i16 t0
+0028: t6 = cvt.i16.f16 t5
+002c: t7 = xor.b32 t2, t4
+0030: t8 = xor.b32 t6, t7
+0034: store.u32 output[index], t8

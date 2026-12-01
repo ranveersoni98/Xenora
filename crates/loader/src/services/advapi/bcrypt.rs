@@ -3,13 +3,11 @@
 //! User-mode CNG random number generation backed by host entropy.
 
 use super::{ServicesState, fill_random};
-use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
+use crate::cpu::ExitReason;
 use crate::memory::{DYNAMIC_BUDGET, GuestMemory};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
-const MODULE: &str = "bcrypt.dll";
 const MAX_PROVIDERS: usize = 64;
 const MAX_NAME_UNITS: u64 = 256;
 
@@ -51,22 +49,25 @@ fn provider_name(memory: &GuestMemory, address: u64) -> Result<String, u32> {
 }
 
 fn open(
-    args: &Win64Args,
+    output: u64,
+    algorithm_address: u64,
+    implementation_address: u64,
+    flags: u64,
     memory: &mut GuestMemory,
     providers: &mut BTreeSet<u64>,
 ) -> Result<(), u32> {
-    if args.rcx == 0 || !memory.can_write(args.rcx, size_of::<u64>()) {
+    if output == 0 || !memory.can_write(output, size_of::<u64>()) {
         return Err(STATUS_INVALID_PARAMETER);
     }
     // ULONG uses only the low 32 bits of its argument register on Win64.
-    if args.r9 as u32 != 0 {
+    if flags as u32 != 0 {
         return Err(STATUS_NOT_SUPPORTED);
     }
-    let algorithm = provider_name(memory, args.rdx)?;
-    let implementation = if args.r8 == 0 {
+    let algorithm = provider_name(memory, algorithm_address)?;
+    let implementation = if implementation_address == 0 {
         None
     } else {
-        Some(provider_name(memory, args.r8)?)
+        Some(provider_name(memory, implementation_address)?)
     };
     // Support the exact documented spellings of the RNG and provider names.
     if algorithm != "RNG"
@@ -86,30 +87,33 @@ fn open(
         })
         .map_err(|_| STATUS_NO_MEMORY)?;
     memory
-        .write_u64(args.rcx, handle)
+        .write_u64(output, handle)
         .map_err(|_| STATUS_INVALID_PARAMETER)?;
     providers.insert(handle);
     Ok(())
 }
 
 fn generate(
-    args: &Win64Args,
+    provider: u64,
+    buffer: u64,
+    length: u64,
+    flags: u64,
     memory: &mut GuestMemory,
     providers: &BTreeSet<u64>,
 ) -> Result<(), u32> {
-    let length = args.r8 as u32 as usize;
-    let flags = args.r9 as u32;
+    let length = length as u32 as usize;
+    let flags = flags as u32;
     let system_preferred = flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG != 0;
     // Windows 8 and later ignore BCRYPT_RNG_USE_ENTROPY_IN_BUFFER.
     if flags & !(BCRYPT_RNG_USE_ENTROPY_IN_BUFFER | BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0
-        || (system_preferred && args.rcx != 0)
+        || (system_preferred && provider != 0)
         || length as u64 > DYNAMIC_BUDGET
-        || args.rdx == 0
-        || !memory.can_write(args.rdx, length)
+        || buffer == 0
+        || !memory.can_write(buffer, length)
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    if !system_preferred && args.rcx != BCRYPT_RNG_ALG_HANDLE && !providers.contains(&args.rcx) {
+    if !system_preferred && provider != BCRYPT_RNG_ALG_HANDLE && !providers.contains(&provider) {
         return Err(STATUS_INVALID_HANDLE);
     }
     if length == 0 {
@@ -122,53 +126,78 @@ fn generate(
     bytes.resize(length, 0);
     fill_random(&mut bytes).map_err(|_| STATUS_UNSUCCESSFUL)?;
     memory
-        .write_bytes(args.rdx, &bytes)
+        .write_bytes(buffer, &bytes)
         .map_err(|_| STATUS_INVALID_PARAMETER)
 }
 
-fn close(args: &Win64Args, providers: &mut BTreeSet<u64>) -> Result<(), u32> {
-    if args.rdx as u32 != 0 {
+fn close(provider: u64, flags: u64, providers: &mut BTreeSet<u64>) -> Result<(), u32> {
+    if flags as u32 != 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    if !providers.remove(&args.rcx) {
+    if !providers.remove(&provider) {
         return Err(STATUS_INVALID_HANDLE);
     }
     Ok(())
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    type Handler = fn(&Win64Args, &mut GuestMemory, &mut BTreeSet<u64>) -> Result<(), u32>;
+// ---- typed CNG random-generation services, one per catalog handler ----
 
-    let providers = Arc::new(Mutex::new(BTreeSet::new()));
-    let handlers: [(&str, Handler); 3] = [
-        ("BCryptOpenAlgorithmProvider", open),
-        ("BCryptGenRandom", |args, memory, providers| {
-            generate(args, memory, providers)
-        }),
-        ("BCryptCloseAlgorithmProvider", |args, _, providers| {
-            close(args, providers)
-        }),
-    ];
-    for (symbol, handler) in handlers {
-        let state = Arc::clone(state);
-        let providers = Arc::clone(&providers);
-        registry.register_with_status(
-            MODULE,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, _, memory| {
-                // Serialize with ExitProcess so operations cannot publish a handle
-                // or write random bytes after process teardown starts.
-                let exited = state.exit_status.lock().expect("guest exit status");
-                if exited.is_some() {
-                    return Ok(u64::from(STATUS_PROCESS_IS_TERMINATING));
-                }
-                let mut providers = providers.lock().expect("CNG RNG provider table");
-                let status = handler(args, memory, &mut providers)
-                    .err()
-                    .unwrap_or(STATUS_SUCCESS);
-                Ok(u64::from(status))
-            },
-        );
+/// Run one CNG operation serialized with ExitProcess so it cannot publish a
+/// handle or write random bytes after process teardown starts.
+fn run_cng(
+    state: &ServicesState,
+    operation: impl FnOnce(&mut std::collections::BTreeSet<u64>) -> Result<(), u32>,
+) -> Result<u64, ExitReason> {
+    let exited = state.exit_status.lock().expect("guest exit status");
+    if exited.is_some() {
+        return Ok(u64::from(STATUS_PROCESS_IS_TERMINATING));
     }
+    let mut providers = state.cng_providers.lock().expect("CNG RNG provider table");
+    let status = operation(&mut providers).err().unwrap_or(STATUS_SUCCESS);
+    Ok(u64::from(status))
+}
+
+/// BCryptOpenAlgorithmProvider opens the RNG provider exactly as documented.
+pub(crate) fn bcrypt_open_algorithm_provider_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    output: u64,
+    algorithm: u64,
+    implementation: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    run_cng(state, |providers| {
+        open(output, algorithm, implementation, flags, memory, providers)
+    })
+}
+
+/// BCryptGenRandom fills the buffer with real host entropy exactly as
+/// documented.
+pub(crate) fn bcrypt_gen_random_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    provider: u64,
+    buffer: u64,
+    length: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    let exited = state.exit_status.lock().expect("guest exit status");
+    if exited.is_some() {
+        return Ok(u64::from(STATUS_PROCESS_IS_TERMINATING));
+    }
+    let providers = state.cng_providers.lock().expect("CNG RNG provider table");
+    let status = generate(provider, buffer, length, flags, memory, &providers)
+        .err()
+        .unwrap_or(STATUS_SUCCESS);
+    Ok(u64::from(status))
+}
+
+/// BCryptCloseAlgorithmProvider ends the provider's life exactly as
+/// documented.
+pub(crate) fn bcrypt_close_algorithm_provider_typed(
+    state: &ServicesState,
+    provider: u64,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    run_cng(state, |providers| close(provider, flags, providers))
 }

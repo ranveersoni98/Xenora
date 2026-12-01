@@ -189,6 +189,18 @@ pub enum Operation {
     /// MIMG `image_sample_l`: sample a 2D texture at an explicit level of
     /// detail read from the address tuple.
     ImageSampleL,
+    /// DS indexed dword write.
+    DataShareWrite,
+    /// DS indexed pair of dword writes.
+    DataShareWrite2,
+    /// DS indexed dword read.
+    DataShareRead,
+    /// DS indexed pair of dword reads.
+    DataShareRead2,
+    /// DS indexed wrapping unsigned dword add, optionally returning the old value.
+    DataShareAtomicAdd,
+    /// Synchronize the waves of the synthetic threadgroup.
+    Barrier,
     /// Signed or unsigned 32-bit integer to binary32 (guide 12.8).
     ConvertToF32,
     /// Unsigned byte 0 (bits 7:0) to binary32 (guide 12.8).
@@ -221,6 +233,10 @@ pub enum Operation {
     ConvertF32ToU32,
     /// Binary32 to signed 32-bit integer with truncation and saturation;
     ConvertF32ToI32,
+    /// Binary32 to signed 32-bit integer, nearest with ties toward +infinity.
+    ConvertRpiF32ToI32,
+    /// Binary32 to signed 32-bit integer after rounding toward -infinity.
+    ConvertFlrF32ToI32,
     /// Signed low nibble of S0 to binary32 through the guide's exact table.
     ConvertI4ToF32,
     /// Binary16 rounding toward zero to an integral value (guide 12.8).
@@ -305,6 +321,10 @@ pub enum VectorUnary {
     /// Convert binary32 bits to a 32-bit signed integer with truncation and
     /// saturation and the guide's NaN-to-zero rule.
     ConvertF32ToI32,
+    /// Convert binary32 bits to i32, nearest with ties toward +infinity.
+    ConvertRpiF32ToI32,
+    /// Convert binary32 bits to i32 after rounding toward -infinity.
+    ConvertFlrF32ToI32,
     /// Convert the signed low nibble of S0 to binary32 through the exact
     /// offset table.
     ConvertI4ToF32,
@@ -892,6 +912,17 @@ pub enum OperandRule {
     Vop3F16Ldexp,
     /// VOP1 swap: VDST and SRC0 each read and write a VGPR.
     Vop1Swap,
+    /// DS single-address write or no-return atomic: ADDR and DATA0 are byte-wise
+    /// VGPR fields of the second word; VDST is not an operand.
+    DsWrite,
+    /// DS two-address write: ADDR, DATA0 and DATA1 are byte-wise VGPR fields.
+    DsWrite2,
+    /// DS single-address read: ADDR is a VGPR input and VDST a written VGPR.
+    DsRead,
+    /// DS two-address read: ADDR is a VGPR input and VDST the first of two written VGPRs.
+    DsRead2,
+    /// DS atomic with return: ADDR and DATA0 are VGPR inputs and VDST is written.
+    DsAtomicReturn,
     /// MIMG 2D sample (IMAGE_SAMPLE_LZ and IMAGE_SAMPLE_L): VDATA is the first
     /// destination VGPR, VADDR the first address VGPR, SRSRC the base of an
     /// eight-aligned SGPR resource descriptor and SSAMP the base of a

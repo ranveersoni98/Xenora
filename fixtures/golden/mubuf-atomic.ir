@@ -1,0 +1,13 @@
+0000: t0 = lane.index
+0000: t1 = const.u32 0x00000002
+0004: t2 = lshl.b32 t0, t1
+0008: t3 = const.u32 0x00000001
+000c: t4 = add.u32 t2, t3
+0014: t5 = const.u32 0x00000001
+0018: t6 = buffer.atomic.add.u32 output[t4], t5
+0020: t7 = const.u32 0x00000002
+0024: t8 = add.u32 t2, t7
+002c: t9 = add.u32 t0, t3
+0034: t10 = const.u32 0x00000000
+0038: t11 = buffer.atomic.cmpswap.u32 output[t8], t9, t10
+0044: buffer.store.u32 output[t2 + 0], t11

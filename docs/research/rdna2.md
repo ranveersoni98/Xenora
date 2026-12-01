@@ -84,3 +84,27 @@ Identification is not execution. `xenora shaders coverage` reports forms
 discovered in metadata against forms the semantic decoder accepts
 (`xenora_decoder::SEMANTIC_FORMS`); reference, Metal and native GPU evidence
 per form remains in `docs/status.toml`.
+
+Section 6.9 of the AMD RDNA 2 ISA guide lists VOP1 and VOP2 as compatible
+with data parallel primitives, while its source selector table also mentions
+VOPC. The pinned gfx1030 XML declares no VOPC DPP form, and LLVM's gfx1030
+assembler refuses it, so Xenora conservatively refuses VOPC DPP. The decoder
+reads DPP16 (`SRC0` 250) and DPP8 (`SRC0` 233 and 234) controls on the VOP1 and
+VOP2 forms that declare those extensions. This includes the six register-only
+shift and logic forms, whose DPP control dword supplies the VGPR.
+
+Table 91 describes the 9-bit `DPP_CTRL` quad permutation (`000-0FF`), row
+shifts left (`101-10F`) and right (`111-11F`), row rotate right (`121-12F`),
+row mirror (`140`) and row half mirror (`141`). The rotate wraps the source
+lane within the same row. The [LLVM AMDGPU modifier syntax documentation](https://releases.llvm.org/23.1.0/docs/AMDGPUModifierSyntax.html)
+and gfx1030 assembler establish the row-share (`150-15F`) and row-xmask
+(`160-16F`) controls, including the latter's row-local `n ^ amount` selection.
+Values outside the supported subset are refused, including `100`, `110`,
+`120`, wave controls at `130-13F`, earlier-target row broadcasts at `142-143`,
+`144-14F` and values above `16F`. The unassigned bit 49 and four DPP16
+source-modifier bits are also refused.
+
+The decoder records that control and nothing more. The MSL translator refuses
+a DPP source instead of reading the source lane's own value, and the reference
+interpreter implements neither the DPP control dword nor the lane
+permutations, so a DPP instruction decodes but does not execute.

@@ -674,6 +674,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FlsFree",
+      "kind": "name",
+      "library": "api-ms-win-core-fibers-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "FlsFree"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FlsGetValue",
       "kind": "name",
       "library": "api-ms-win-core-fibers-l1-1-0.dll",
@@ -8584,6 +8594,46 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "bsearch",
+      "kind": "name",
+      "library": "api-ms-win-crt-utility-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "bsearch"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "bsearch_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-utility-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "bsearch_s"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "qsort",
+      "kind": "name",
+      "library": "api-ms-win-crt-utility-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "qsort"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "qsort_s",
+      "kind": "name",
+      "library": "api-ms-win-crt-utility-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "qsort_s"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "rand",
       "kind": "name",
       "library": "api-ms-win-crt-utility-l1-1-0.dll",
@@ -9704,6 +9754,26 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "bsearch",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "bsearch"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "bsearch_s",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "bsearch_s"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "calloc",
       "kind": "name",
       "library": "msvcrt.dll",
@@ -10119,6 +10189,26 @@
       "library": "msvcrt.dll",
       "status": "implemented",
       "symbol": "putchar"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "qsort",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "qsort"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "qsort_s",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "qsort_s"
     },
     {
       "api_set": false,
@@ -12663,6 +12753,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "FlsAlloc"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FlsFree"
     },
     {
       "data_import": false,
@@ -19169,7 +19269,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_cexit"
@@ -19639,7 +19739,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_initterm"
@@ -19649,7 +19749,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_initterm_e"
@@ -20432,6 +20532,26 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "bsearch"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "bsearch_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "calloc"
     },
     {
@@ -20589,7 +20709,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "exit"
@@ -21613,6 +21733,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "putwchar"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "qsort"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "qsort_s"
     },
     {
       "data_import": false,
@@ -25196,21 +25336,21 @@
     }
   ],
   "summary": {
-    "aliases": 1110,
-    "api_set_aliases": 898,
-    "canonical_services": 1374,
+    "aliases": 1119,
+    "api_set_aliases": 903,
+    "canonical_services": 1379,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 309,
     "implicit_status_services": 43,
     "libraries": 32,
-    "manual_services": 552,
+    "manual_services": 548,
     "ordinal_aliases": 35,
-    "partial": 1061,
+    "partial": 1066,
     "structural_consistency_findings": 5,
     "stub": 4,
-    "typed_registry_entries": 822,
-    "typed_services": 822,
+    "typed_registry_entries": 831,
+    "typed_services": 831,
     "wanted_imports": null,
     "wanted_missing": null
   },

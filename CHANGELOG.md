@@ -82,7 +82,7 @@ exact revision and known limitations.
 
 ### Fixed
 
-- Restore the wide MSVC ostream insertion registrations left outside the typed catalog, remove redundant registrations and stale imports from migrated services, and restore missing test annotations and exact LLVM oracle coverage, include the checked-in RGB565 fixture in reproducibility checks, teach the QA inventory to read callback-task declarations, update the x86 mask/table tests to cover the admitted encodings, and repair formatting and generated semantic coverage reports affected by parallel catalog merges (#2346).
+- Restore the wide MSVC ostream insertion registrations left outside the typed catalog, remove redundant registrations and stale imports from migrated services, and restore missing test annotations and exact LLVM oracle coverage, recognize both LLVM assembly comment styles in fixture metadata, include the checked-in RGB565 fixture in reproducibility checks, teach the QA inventory to read callback-task declarations, update the x86 mask/table tests to cover the admitted encodings, and repair formatting and generated semantic coverage reports affected by parallel catalog merges (#2346).
 
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).
 
@@ -346,6 +346,10 @@ exact revision and known limitations.
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 
 ### Changed
+
+- Move the four ANSI and wide console cell-transfer services into the typed runtime catalog, retaining the shared clipping rules, four-byte cell layout and console API-set aliases.
+
+- Move twelve kernel32 volume enumeration, volume information, mount-name and legacy disk-space services into the typed runtime catalog, preserving the bounded synthetic drive and existing API-set aliases.
 - Moved the startup-information and command-line services (`GetStartupInfoA/W`, `GetCommandLineA/W`, `_get_narrow_winmain_command_line`, `_get_wide_winmain_command_line`) into the runtime catalog, extending the validated kernel32 API-set list with the documented processthreads l1-1-3 through l1-1-7, kernel32-legacy and downlevel versions the handwritten registry already aliased.
 - Moved the XTaskQueue handle-lifecycle services (`XTaskQueueCreate`, `XTaskQueueDuplicateHandle`, `XTaskQueueCloseHandle`, `XTaskQueueGetPort`, `XTaskQueueCreateComposite` and the current-process queue pair) into the runtime catalog, with a new witness pinning the process-queue slot; the submission, termination and dispatch services stay handwritten because they reach the thread machinery and task-wait contracts.
 
@@ -363,6 +367,12 @@ exact revision and known limitations.
 - The kernel32 error-mode and debug services `SetErrorMode`, `IsDebuggerPresent` and `OutputDebugStringA/W` now generate from the runtime catalog alongside the other error services, preserving the documented contracts exactly: the error mode exchanging and remembering faithfully so programs that propagate it behave coherently, the false answer of a machine no debugger is ever attached to, and debug output going nowhere exactly as the documentation says it does without one — the text still probed so a bad pointer faults the way it would with a debugger attached. The debug trio carries the implemented status it honestly earns. Verified locally against the synthetic fixtures of `runtime_errors`.
 
 - The pointer encoding pair `EncodePointer` and `DecodePointer` now generates from the runtime catalog, preserving the contract exactly: a deterministic synthetic cookie derived from the guest process id, exactly invertible inside one process without claiming Windows cookie compatibility. Verified locally against the synthetic fixtures of `runtime_services`.
+
+- `ReadFile` and `WriteFile` now generate from the typed runtime catalog using their existing shared transfer implementation. Synchronous file, pipe, standard-input and NUL behavior and bounded offset-based immediate IOCP completions are preserved (#2166).
+
+- The CRT `_fullpath` service now generates from the typed runtime catalog. The existing bounded synthetic path resolution, heap-copy and errno behavior is covered by a focused guest fixture (#2161).
+
+- The three CRT search functions `_findfirst64i32`, `_findnext64i32` and `_findclose` now generate from the typed runtime catalog. They preserve the existing synthetic drive snapshot and errno behavior, with a focused CRT record-layout and enumeration fixture (#2159).
 
 - Six kernel32 file-enumeration services now generate from the typed runtime catalog, preserving the synthetic drive's snapshot, wildcard matching and bounded information-level and filter behavior. The Ex variants have focused selector and output tests (#2152).
 

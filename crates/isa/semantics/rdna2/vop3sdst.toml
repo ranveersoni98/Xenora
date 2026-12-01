@@ -1,0 +1,58 @@
+# VOP3_SDST encodings of gfx1030 semantic-registry forms; included by ../rdna2.toml.
+# Data only; see the root file for the field meanings.
+
+# Carry arithmetic in VOP3_SDST (#1866): the data destination and numeric
+# sources are VGPRs, SRC2 is exactly vcc_lo carry-in, and SDST is exactly
+# vcc_lo carry-out. CLAMP, OMOD and NEG are clear.
+[operand_rules.vop3sdst_carry_vcc]
+family = "VOP3SDST"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+sdst = { field = "SDST", class = "sgpr", min = 106, max = 106 }
+src = [
+  { field = "SRC0", class = "vgpr" },
+  { field = "SRC1", class = "vgpr" },
+  { field = "SRC2", class = "sgpr", min = 106, max = 106 },
+]
+max_literals = 0
+variant_only = true
+unsupported = [
+  "src_sgpr", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_literal", "modifiers",
+]
+
+[[encoding_variant]]
+of = "V_ADD_CO_CI_U32"
+family = "VOP3SDST"
+opcode = 296
+operands = "vop3sdst_carry_vcc"
+spec = [
+  { document = "guide", section = "12.7", page = 134 },
+  { document = "guide", section = "3.9", page = 20 },
+  { document = "xml", section = "1", page = 0 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_SUB_CO_CI_U32"
+family = "VOP3SDST"
+opcode = 297
+operands = "vop3sdst_carry_vcc"
+spec = [
+  { document = "guide", section = "12.7", page = 134 },
+  { document = "guide", section = "3.9", page = 20 },
+  { document = "xml", section = "1", page = 0 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_SUBREV_CO_CI_U32"
+family = "VOP3SDST"
+opcode = 298
+operands = "vop3sdst_carry_vcc"
+spec = [
+  { document = "guide", section = "12.7", page = 134 },
+  { document = "guide", section = "3.9", page = 20 },
+  { document = "xml", section = "1", page = 0 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+

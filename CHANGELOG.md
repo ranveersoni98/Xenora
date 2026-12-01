@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Added
 
+- The four one-time initialization services (`InitOnceInitialize`, `InitOnceBeginInitialize`, `InitOnceComplete`, `InitOnceExecuteOnce`) moved from hand-written registration into the typed runtime-service catalog with `InitOnceExecuteOnce` entering guest initializers via generated callback-task dispatch (#1988).
+
+- The five condition-variable services (`InitializeConditionVariable`, `WakeConditionVariable`, `WakeAllConditionVariable`, `SleepConditionVariableCS`, `SleepConditionVariableSRW`) moved from hand-written registration into the typed runtime-service catalog as canonical `kernel32.dll` entries with generated `api-ms-win-core-synch-l1-2-0.dll` aliases (#1979).
+
 - The spawned-child collection services `_cwait` and `waitpid` moved into the typed runtime-service catalog, with new end-to-end coverage: the guest spawn fixture now exercises `_P_NOWAIT` plus `_cwait` collection exactly once, and a direct dispatch test proves the POSIX argument order of `waitpid` binds the same machine state (#1972).
 
 - The process-exit and initializer-table services (`_cexit`, `exit`, `_initterm`, `_initterm_e`) along with `FlsFree` and the search/sort callbacks (`qsort`, `qsort_s`, `bsearch`, `bsearch_s`) are generated in the typed runtime-service catalog (#1991).
@@ -679,7 +683,7 @@ exact revision and known limitations.
 ### Fixed
 
 - Shader planning now marks forms with no single eligible operand layout as needing operand rules, making that unsupported planning case explicit (#2245).
-
+- The DBT now treats `PUSHFQ` and `POPFQ` as stack instructions that can leave a block, like `PUSH` and `POP`. A `POPFQ` that faulted on an unmapped stack had let dead-flag elimination drop the previous instruction's flags, so the DBT and the interpreter stopped with different RFLAGS. The x86 integer fixture now executes both forms against an independent reference, which restores `every_declared_form_is_executed_by_a_fixture` on `main` (#2049).
 - The VOP3 registry dispatch test now checks binary16 arithmetic, ternary,
   exponent scaling and packing alongside the forms it already covers.
   Each declared form is checked for a unique selector (#2100).

@@ -1,413 +1,260 @@
-# Bounded XAudio2 core
+# Guest audio runtime
 
-`crates/xaudio2` (`xenora-xaudio2`) models the part of the XAudio2 audio API
-a guest program can observe: the lifetime of engines and voices, the buffer
-queue of a source voice, the fixed sample clock, the voice state and the
-result codes the API reports. The crate is pure Rust with no dependencies and
-`#![forbid(unsafe_code)]`.
+Xenora's original audio implementation combines the safe Rust XAudio2 model
+(`crates/xaudio2`), the guest ABI and memory controller (`crates/loader`), and a
+native Apple Silicon PCM output crate (`crates/audio`). The scheduled guest
+runtime renders audio independently of voice state queries. It produces signed
+float stereo at 48 kHz from validated original guest buffers. XAudio2 and the
+bounded Windows Audio Session API (WASAPI) render client share the output.
 
-The model stops at the boundary of the guest address space. A buffer names a
-guest address and a byte count; the crate never reads, copies, mixes or
-resamples samples, and it loads no guest code. Mixing belongs to the audio
-crate that issue #306 owns.
+By default the output is headless. It keeps the most recent two seconds of
+interleaved stereo PCM, accessible to the harness through
+`ServicesState::take_guest_audio_samples`. Set `XENORA_AUDIO_OUTPUT=coreaudio`
+when launching a scheduled guest to request the macOS default audio device.
+Set `XENORA_AUDIO_INTERPOLATION=cubic` to select bounded four-point
+interpolation for source samples. The default is linear. An invalid selection
+or a device initialization failure is reported. The
+native endpoint is opt-in, so ordinary test runs leave the device closed.
 
-Nothing in this crate is audible and nothing in it runs guest code. The
-evidence is the crate's own tests and the acceptance test in
-`crates/xaudio2/tests/boundary.rs`, both run locally on Apple Silicon. No
-comparison with Windows and no console hardware is claimed.
+This is a bounded Windows API research implementation. No comparison with
+Windows or Xbox hardware or compatibility with commercial games is claimed.
 
-Every rule below is marked:
+## Guest ABI
 
-- **Public** means the rule comes from the public XAudio2 documentation on
-  learn.microsoft.com. The pages are the
-  [XAUDIO2_BUFFER structure](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/ns-xaudio2-xaudio2_buffer),
-  the [XAUDIO2_VOICE_STATE structure](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/ns-xaudio2-xaudio2_voice_state),
-  the [boundary values and flags](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-boundary-values-and-flags),
-  the [error codes](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-error-codes),
-  the [operation sets](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-operation-sets)
-  and the interface pages of IXAudio2, IXAudio2MasteringVoice and
-  IXAudio2SourceVoice. The numeric constants come from the public
-  `xaudio2.h` header that those pages describe; no header text is copied
-  into the repository.
-- **Xenora** means the rule is a decision of this project, either because the
-  public documentation is silent or because Xenora models a smaller world
-  than the API does.
+The guest imports `XAudio2Create` or `XAudio2CreateWithVersionInfo` from
+`xaudio2_9.dll`. The loader creates objects and their vtables in the guest
+address space, resolves the handles with generation checks, and retains
+voice tombstones until the engine is released. `IUnknown` methods belong
+only to the engine. The public vtable sizes are 13 entries for `IXAudio2`,
+19 for `IXAudio2Voice` and `IXAudio2SubmixVoice`, 29 for
+`IXAudio2SourceVoice`, and 20 for `IXAudio2MasteringVoice`.
 
-## Guest-visible layouts
+`WAVEFORMATEX` uses an 18-byte header. A PCM voice also accepts the 16-byte
+`PCMWAVEFORMAT` prefix at the end of a readable guest mapping. Compressed and
+extensible formats require the exact supported extension length.
 
-The guest lays the structures out itself, so the model reads them in the x64
-layout: natural alignment, 8-byte pointers and explicit padding.
+Microsoft specifies tight packing for the XAudio2 structures. The loader
+reads these Windows x64 layouts with checked guest-memory accesses.
 
-### WAVEFORMATEX, 18 bytes
+| XAUDIO2_BUFFER field | Offset | Size |
+| --- | ---: | ---: |
+| Flags | 0 | 4 |
+| AudioBytes | 4 | 4 |
+| pAudioData | 8 | 8 |
+| PlayBegin | 16 | 4 |
+| PlayLength | 20 | 4 |
+| LoopBegin | 24 | 4 |
+| LoopLength | 28 | 4 |
+| LoopCount | 32 | 4 |
+| pContext | 36 | 8 |
 
-| Offset | Size | Field |
-| --- | --- | --- |
-| 0 | 2 | Format tag |
-| 2 | 2 | Channel count |
-| 4 | 4 | Sample rate in hertz |
-| 8 | 4 | Average bytes per second |
-| 12 | 2 | Block alignment in bytes |
-| 14 | 2 | Bits per sample |
-| 16 | 2 | Callback size, ignored for both supported tags |
+| XAUDIO2_VOICE_STATE field | Offset | Size |
+| --- | ---: | ---: |
+| pCurrentBufferContext | 0 | 8 |
+| BuffersQueued | 8 | 4 |
+| SamplesPlayed | 12 | 8 |
 
-**Public.** `xaudio2.h` packs every structure it defines to one byte
-("All structures defined in this file use tight field packing"), so neither
-structure below has padding.
+`XAUDIO2_VOICE_SENDS` and `XAUDIO2_SEND_DESCRIPTOR` are each 12 bytes, with a
+32-bit count or flag followed by an 8-byte guest pointer. A null send list
+selects the mastering voice and an empty list disconnects output. Descriptors,
+matrices and channel gains are copied only after pointer and count validation.
 
-### XAUDIO2_BUFFER, 44 bytes
+Public sources: [buffer layout](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/ns-xaudio2-xaudio2_buffer),
+[voice state](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/ns-xaudio2-xaudio2_voice_state),
+[send list](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/ns-xaudio2-xaudio2_voice_sends),
+[voice interfaces](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nn-xaudio2-ixaudio2voice),
+[boundary flags](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-boundary-values-and-flags).
 
-| Offset | Size | Field |
-| --- | --- | --- |
-| 0 | 4 | Flags |
-| 4 | 4 | Audio byte count |
-| 8 | 8 | Guest address of the audio data |
-| 16 | 4 | Play begin, in frames |
-| 20 | 4 | Play length, in frames |
-| 24 | 4 | Loop begin, in frames |
-| 28 | 4 | Loop length, in frames |
-| 32 | 4 | Loop count |
-| 36 | 8 | Client context |
+## Voices and deferred operations
 
-### XAUDIO2_VOICE_STATE, 20 bytes
+An engine has one mastering voice and supports bounded source and submix
+voice tables. Mastering formats support mono, stereo and 5.1 at 44.1 or 48 kHz.
+Submix input rates are multiples of 100 Hz in the documented rate range.
+Xenora bounds an engine to 256 sources, 64 submixes and 32 sends per voice.
+Sources can send to submixes or the mastering voice. Submix sends must point
+to a later processing stage or the mastering voice. All destinations of a
+voice must belong to its engine and have the same input sample rate. Active
+sends keep their destination alive. Effects and send filters are unsupported.
 
-| Offset | Size | Field |
-| --- | --- | --- |
-| 0 | 8 | Client context of the current buffer |
-| 8 | 4 | Number of queued buffers |
-| 12 | 8 | Samples played |
+Xenora validates the finite global gain, channel gain and destination-major
+matrix coefficients against the documented amplitude bounds. Each matrix
+maps source channel S to destination channel D at index `source_channels * D + S`.
+Mastering voices have a global gain. `SetChannelVolumes` and
+`SetOutputMatrix` apply to source and submix voices. A null matrix destination
+is valid when the voice has exactly one send.
 
-## Handles
+`Start`, `Stop`, `ExitLoop`, `SetVolume`, `SetFrequencyRatio`,
+`SetChannelVolumes` and `SetOutputMatrix` support deferred operation sets.
+`CommitChanges` selects the set in submission order as one atomic change.
+Commit zero selects all pending sets. Ordinary calls during an audio pass take
+effect at the next pass boundary. Immediate callback gain and pitch adjustments
+can affect the active buffer, while start, stop and loop-exit remain deferred
+until the next pass. A stopped engine applies new commands immediately and
+stopping it commits pending sets. Getters return recently requested values
+even before commitment, while the renderer uses committed values. Xenora
+limits pending and committed-next-pass operations together to 4,096 per
+engine and refuses rerouting while an output-matrix command is pending for
+that voice. Destruction removes pending commands referencing the destroyed
+voice.
 
-- **Xenora.** A handle is a slot number and a generation. Destroying a voice
-  or releasing an engine frees its slot, and the next object that takes the
-  slot gets a new generation. A slot whose generation reaches `u32::MAX` is
-  retired rather than reused, so a stale handle never names a live object,
-  however many objects a guest creates.
-- **Xenora.** Every use of a destroyed voice, or of a voice whose engine was
-  released, is refused with `InvalidCall` and the result code
-  `XAUDIO2_E_INVALID_CALL`.
-- **Xenora.** A source-only operation (submit, start, stop, flush, state,
-  consume, frequency ratio, source sample rate, ExitLoop) applied to a mastering
-  voice is refused with `InvalidCall`. The volume applies to every voice.
+Public sources: [operation sets](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-operation-sets),
+[submix creation](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2-createsubmixvoice),
+[output voices](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2voice-setoutputvoices),
+[channel gains](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2voice-setchannelvolumes),
+[matrix indexing](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2voice-setoutputmatrix),
+[default channel mapping](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-default-channel-mapping).
 
-## Engine
+## Formats and queued buffers
 
-- **Public.** The engine flags of the public API select the debug engine and
-  other engine behaviour. **Xenora** models no engine flag, so a nonzero flag
-  is refused with `NotImplemented`.
-- **Xenora.** The audio processor is accepted and recorded. The model does not
-  process audio, so the processor changes nothing.
-- **Xenora.** A runtime holds at most `MAX_ENGINES` (8) live engines. The
-  next engine is refused with `OutOfMemory`.
-- **Xenora.** Releasing an engine destroys every voice and buffer the engine
-  owns, and the handles of those voices become stale.
+The supported linear formats are PCM16, packed PCM24 and finite IEEE float32
+in mono, stereo or six-channel 5.1, at source rates from 1,000 to 200,000 Hz.
+Canonical WAVEFORMATEXTENSIBLE PCM and float forms are accepted, with matching
+valid-bit counts and implicit or canonical channel masks. The Microsoft RIFF
+ADPCM subset supports
+mono and stereo full blocks with the seven standard predictors and 32–512
+samples per block. The decoder checks predictor indexes, delta, block and
+sample counts before producing finite normalized PCM. Partial blocks, including
+terminal ADPCM blocks that XAudio2 can silence-pad,
+custom coefficients, WMA and other codecs are outside this implementation. XMA1 is
+unsupported. The XMA2 extension is read only at its fixed public size and
+checked for structural allocation and range bounds before explicit refusal.
+No XMA codec or proprietary DSP is implemented.
 
-## Mastering voice
+The model checks buffer lengths, alignment, offset overflow, play/loop
+regions, flags and the 64-buffer queue limit. Compressed-buffer regions are
+translated from aligned blocks to decoded frame positions. The guest owns
+audio payload bytes until the buffer completes or the voice stops or is
+destroyed. The loader validates the entire readable range on submission;
+the mixer obtains the required bytes through `GuestMemory` during rendering.
+The model stores guest addresses and lengths. Malformed or stale bytes
+produce explicit faults and source callback errors. A failed source does
+not commit its failed render segment.
 
-- **Xenora.** An engine has at most one mastering voice. A second one is
-  refused with `InvalidCall`.
-- **Public.** The channel count must be between 1 and
-  `XAUDIO2_MAX_AUDIO_CHANNELS` (64), and a zero count asks for the platform
-  default. **Xenora** supports mono and stereo only: a count from 3 to 64 is
-  refused with `NotImplemented`, a count above 64 with `InvalidArg`, and a
-  zero count becomes the Xenora default of two channels.
-- **Public.** The sample rate must be between `XAUDIO2_MIN_SAMPLE_RATE`
-  (1000) and `XAUDIO2_MAX_SAMPLE_RATE` (200000) hertz, and a zero rate asks
-  for the platform default. **Xenora** supports 44100 and 48000 hertz: a zero
-  rate becomes the Xenora default of 48000, another rate in range that is a
-  multiple of `XAUDIO2_QUANTUM_DENOMINATOR` (100) is refused with
-  `NotImplemented`, and any other rate with `InvalidArg`.
-- **Xenora.** The flags, the device id and the effect chain of the public
-  call are refused with `NotImplemented` when they are nonzero. The stream
-  category is recorded.
-- **Xenora.** A mastering voice cannot be destroyed while the engine still
-  has source voices, because those voices would lose their destination. The
-  call is refused with `InvalidCall`.
+A completed play region releases the buffer. Finite and infinite loops
+retain exact frame cursors and issue loop events at the boundary. `ExitLoop`
+ends the current loop pass. A stopped voice resumes from its retained cursor;
+a stopped flush removes all queued buffers. A started flush preserves its
+current buffer. A flush which empties the queue discards fractional resampler
+progress. End-of-stream resets the stream sample counter.
 
-## Source voice
+Public sources: [WAVEFORMATEX](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatex),
+[WAVEFORMATEXTENSIBLE](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatextensible),
+[ADPCM overview](https://learn.microsoft.com/en-us/windows/win32/xaudio2/adpcm-overview),
+[Microsoft RIFF multimedia data standards](https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/WAVE/Docs/RIFFNEW.pdf),
+[public wave-format layout notes](https://github.com/microsoft/DirectXTK/wiki/Wave-Formats),
+[buffer ownership](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2sourcevoice-submitsourcebuffer).
 
-- **Xenora.** A source voice needs a live mastering voice on its engine. The
-  call is refused with `InvalidCall` without one.
-- **Xenora.** The voice flags, the notification callback, the send list and
-  the effect chain of the public call are refused with `NotImplemented`
-  when they are nonzero. The callback arrives in a later change.
-- **Public.** The maximum frequency ratio of a voice must be at least
-  `XAUDIO2_MIN_FREQ_RATIO` (1/1024) and at most `XAUDIO2_MAX_FREQ_RATIO`
-  (1024). A ratio outside that range, or a ratio that is not finite, is
-  refused with `InvalidArg`.
-- **Xenora.** An engine holds at most `MAX_SOURCE_VOICES` (256) live source
-  voices. The next one is refused with `OutOfMemory`.
-- **Xenora.** A new voice is stopped, plays at volume 1.0 and at frequency
-  ratio 1.0.
-- **Public.** `IXAudio2SourceVoice::SetSourceSampleRate` accepts every input
-  rate from `XAUDIO2_MIN_SAMPLE_RATE` (1000) through
-  `XAUDIO2_MAX_SAMPLE_RATE` (200000) hertz, rejects every rate outside that
-  range with `InvalidArg`, and requires the voice to have no buffers currently
-  queued. **Xenora** records the new input rate and uses it for later fixed
-  clock steps. Because this runtime currently refuses every source-voice
-  creation flag, no voice can yet carry the public NOPITCH or NOSRC flag that
-  would make the call invalid. The reconfiguration is state and timing only:
-  the model still does not resample, mix or output audio.
+## PCM mixing and output
 
-## Wave formats
+The renderer reads bounded spans of guest PCM or compressed blocks, tracks
+fractional source progress using fixed integer phase arithmetic, and applies
+frequency ratio conversion. The source and submix graph is rendered in
+processing-stage order at the receiving buses' input rates. Linear
+or bounded cubic source interpolation retains the logical loop-neighbor history
+across quanta. Submix and mastering rate conversion uses causal linear
+interpolation, with a one-input-frame delay for unequal rates. The interpolators
+do not include a band-limited anti-alias filter. The device mix is
+stereo at 48 kHz. Xenora's default 5.1 fold-down preserves left and right,
+folds center and surrounds with `1/sqrt(2)` gain, and omits LFE. Custom send
+matrices override voice-level mappings. The mixer accumulates in finite
+wide precision and clips only after combining engines and WASAPI output.
 
-`WaveFormat::parse` reads a WAVEFORMATEX structure. **Xenora** checks the
-fields in this order, and each step refuses with `InvalidArg` or
-`NotImplemented` as it says:
+One quantum contains 480 stereo frames. The cooperative guest scheduler
+uses the monotonic ten-millisecond deadline to schedule a guest-owned
+processing worker. It also considers that deadline when guest threads are
+waiting. After a host stall, the scheduler advances to the next deadline
+on the original timeline and records the skipped periods in `missed_quanta`.
+This bounds catch-up work and avoids a burst of overdue renders. The worker dispatches callbacks through the existing Windows x64
+callback task ABI. The CoreAudio pull callback touches only the lock-free
+PCM ring. It never executes guest code or accesses guest memory. For older
+unscheduled test entry points, a valid `GetState` renders one quantum; in a
+scheduled guest it reads state without causing playback to advance.
 
-1. Fewer than 18 bytes is `InvalidArg`.
-2. The format tag must be 1 (PCM) or 3 (IEEE float). Any other tag, including
-   2 (ADPCM) and 0xFFFE (extensible), is `NotImplemented`.
-3. The channel count must not be zero and must not exceed
-   `XAUDIO2_MAX_AUDIO_CHANNELS`, otherwise `InvalidArg`.
-4. The sample rate must be between `XAUDIO2_MIN_SAMPLE_RATE` and
-   `XAUDIO2_MAX_SAMPLE_RATE`, otherwise `InvalidArg`.
-5. A PCM bit depth must be nonzero and a multiple of 8, and an IEEE float
-   format must be 32 bits, otherwise `InvalidArg`.
-6. The block alignment must equal the channel count times the bit depth
-   divided by 8, otherwise `InvalidArg`.
-7. The average byte rate must equal the sample rate times the block
-   alignment, with checked arithmetic, otherwise `InvalidArg`.
-8. The modelled creation subset is 16-bit PCM or 32-bit float, mono or
-   stereo, at 44100 or 48000 hertz. Everything else that passed the checks
-   above is `NotImplemented`. After creation, `SetSourceSampleRate` may still
-   reconfigure an empty voice to any documented rate from 1000 through
-   200000 hertz, because that call changes the input rate state without
-   changing the encoding, channel count or frame size.
+When a callback is registered, source playback is segmented at buffer and
+loop boundaries. `OnBufferStart` runs before the source bytes are read,
+`OnBufferEnd` before the next buffer is read, and `OnLoopEnd`, `OnStreamEnd`
+and processing-pass start/end are sequenced on the guest worker. A pass-start
+callback can supply queued audio; a buffer-end callback can submit the next
+buffer within the same quantum. The worker checks the live voice handle and
+callback vtable before each invocation. It blocks another guest thread's
+voice destruction or final engine release while a callback is executing.
+Creation and destruction from inside a voice callback are refused.
+Callback-enabled destinations above 48 kHz are explicitly unsupported.
 
-**Public.** The callback size of a WAVEFORMATEX is meaningful only for the
-extensible tag, so it is ignored for both supported tags. **Xenora** ignores
-it in every case.
+The native driver owns a macOS DefaultOutput AudioUnit on a separate thread.
+It configures interleaved float PCM at 48 kHz and uses a fixed-capacity
+single-producer, single-consumer ring with atomic frame slots. Output is
+prefilled before start when possible. The device callback allocates no
+memory, takes no lock, and fills a shortage with silence while counting
+underrun frames. Over-capacity producer submissions count rejected frames.
+Stop, uninitialize and component disposal are performed on the native owner
+thread. The scheduler lets queued frames drain before closing an idle unit.
+The guest completion callbacks report mixer consumption, which can precede
+physical device playback by the bounded ring depth. Stop and reset prevent
+further synthesis or queue consumption. Already mixed frames can still reach
+the device before the ring drains.
 
-## Submitting a buffer
+Public sources: [sample-rate conversions](https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-sample-rate-conversions),
+[buffer start callback](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2voicecallback-onbufferstart),
+[buffer end callback](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2voicecallback-onbufferend),
+[voice destruction](https://learn.microsoft.com/en-us/windows/win32/api/xaudio2/nf-xaudio2-ixaudio2voice-destroyvoice),
+[AudioUnit render callback](https://developer.apple.com/documentation/audiotoolbox/aurendercallback),
+[Apple Audio Unit programming guide](https://developer.apple.com/library/archive/documentation/MusicAudio/Conceptual/AudioUnitProgrammingGuide/TheAudioUnit/TheAudioUnit.html).
 
-`submit_source_buffer` checks in this order:
+## WASAPI shared render client
 
-1. **Public.** WMA buffers are a separate structure and a separate decoder.
-   **Xenora** refuses them with `NotImplemented`.
-2. **Public.** The buffer flags may be zero or `XAUDIO2_END_OF_STREAM`.
-   Any other flag is `InvalidArg`.
-3. **Xenora.** A null audio address is `Pointer`, the result code
-   `E_POINTER`.
-4. **Public.** The byte count must not exceed `XAUDIO2_MAX_BUFFER_BYTES`
-   (2147483648). **Xenora** also refuses a zero byte count and a byte count
-   that is not a whole number of frames, both as `InvalidArg`.
-5. **Xenora.** The address range must not overflow the 64-bit address space,
-   which is `InvalidArg`.
-6. **Public.** A play length of zero plays the whole buffer, and in that case
-   the play begin must be zero as well. Otherwise the play region must end
-   inside the buffer. **Xenora** refuses a violation with `InvalidArg` and
-   does the arithmetic with checked operations.
-7. **Public.** A loop count of zero means no loop region, and then the loop
-   begin and the loop length must be zero. The loop count is at most
-   `XAUDIO2_MAX_LOOP_COUNT` (254), and `XAUDIO2_LOOP_INFINITE` (255) asks
-   for an endless loop. A violation is `InvalidArg`.
-8. **Public.** The loop region must satisfy that the loop begin is smaller
-   than the end of the play region, that the loop begin may be smaller than
-   the play begin, and that the end of the loop region is greater than the
-   play begin. **Xenora** also refuses a loop region that ends after the play
-   region ends and an empty loop region. A loop length of zero means the
-   whole play region is looped, so in that case the end of the loop region
-   equals the end of the play region. The public text says the end of the
-   loop region must be "less than" the end of the play region; the model
-   allows the equal case, because the same paragraph states that a loop
-   length of zero loops the entire sample.
-9. **Xenora.** A queue holds at most `XAUDIO2_MAX_QUEUED_BUFFERS` (64)
-   buffers. A further submission is refused with `InvalidCall`.
+`CoCreateInstance` accepts local activation of `MMDeviceEnumerator` after
+COM apartment initialization. The enumerator returns the synthetic default
+render endpoint for the console, multimedia and communications roles.
+`IMMDevice::Activate` supplies `IAudioClient`. The supported shared-mode
+format is 48 kHz mono or stereo PCM16 or float32, including corresponding
+extensible descriptions. The client allocates a bounded render buffer,
+reports padding and buffer size, and exposes `IAudioRenderClient` through
+`GetService`. `GetBuffer` and `ReleaseBuffer` validate the packet range,
+frame count, outstanding request and calling guest thread. Silence packets
+are supported. `Start`, `Stop` and `Reset` control queued consumption.
 
-## The sample clock
+The WASAPI endpoint feeds the same 48 kHz stereo mixer and scheduled output
+as XAudio2. The implementation does not enumerate physical devices or
+support capture, exclusive mode, event-driven WASAPI, session controls,
+endpoint properties, or cross-apartment marshaling. See [COM services](com.md)
+for the wider activation boundary.
 
-**Xenora.** `consume` advances a fixed sample clock in frames. The clock
-only moves while the voice plays, and the call reports the events it reached
-in order:
+Public sources: [shared initialization](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize),
+[mix format](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getmixformat),
+[render buffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-getbuffer),
+[release buffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer).
 
-- `BufferStart` is reported once, when the voice first plays a buffer.
-- Every frame advances the cursor of the front buffer and the sample count
-  of the voice. Frames beyond the last queued buffer are not counted. The
-  clock jumps from boundary to boundary (loop end or play end) instead of
-  stepping frame by frame, so a call costs time in proportion to its events,
-  and slicing the same span into calls of any size gives the same events and
-  state (`tests/clock.rs`).
-- `LoopEnd` is reported when the cursor reaches the end of the loop region
-  and loops remain, either an endless loop or fewer passes than the loop
-  count asks for. The count of finished passes grows and the cursor jumps
-  back to the loop begin.
-- `BufferEnd` is reported when the cursor reaches the end of the play
-  region, and the buffer leaves the queue. A buffer that was submitted with
-  `XAUDIO2_END_OF_STREAM` is followed by `StreamEnd`, and the sample count
-  restarts at zero for the next stream.
-- When the end of the loop region and the end of the play region are the same
-  frame, the loop end is reported first. A voice with an endless loop over
-  its whole play region therefore never reports a buffer end.
+## Verification and limits
 
-**Public.** `IXAudio2SourceVoice::ExitLoop` stops looping when the voice
-reaches the end of the current loop region; when the cursor is not inside a
-loop region the call does nothing. **Xenora** models the immediate operation
-set only. Because loop entry is the observable point at which a repeated pass
-starts, an exiting voice does not report another `LoopEnd`: it continues from
-its cursor through the rest of the play region and reports `BufferEnd` there.
-The choice affects only the buffer currently at the voice cursor; later
-buffers keep their own loop counts. No audio samples are processed.
+The local CPU tests check hand-derived PCM vectors, deferred operations, graph
+matrix orientation, mono/stereo/5.1 routing, fractional progress, sample-rate
+conversion, loop seams, clipping and inaccessible guest-memory boundaries.
+The guest integration tests compile original PE32+ code and exercise the
+runtime through the ARM64 dynamic binary translation scheduler. The native
+AudioUnit tests are explicit opt-ins separate from the headless suite. On an
+Apple M1 Max running macOS 27.2.1, the scheduled guest test compared nonzero
+PCM from the original callback fixture and confirmed that the CoreAudio
+callback consumed frames from the native ring (class A,
+CLAIM-AUDIO-M1-NATIVE-PULL). The original C++ fixture exercised 24 combined
+XAudio2 and WASAPI quanta with exact PCM readback (class A,
+CLAIM-GUEST-AUDIO-M1-SCHEDULED). With the native device and monotonic clock,
+the combined test also verified all source frames, exact permitted sample
+pairs, overlapping output and native ring consumption (class A,
+CLAIM-GUEST-AUDIO-M1-NATIVE-COMBINED). These are local results and independent
+acceptance remains pending.
 
-**Xenora.** Stopping a voice keeps the buffer it was playing and the sample
-count it reached, so a later start resumes where the voice stopped.
-**Public.** The public documentation ties the sample count to the stream, so
-the model resets it at the end of a stream and nowhere else.
+Reproduce the focused tests with:
 
-## Voice state
+```sh
+cargo test --locked -j 4 -p xenora-xaudio2 -p xenora-audio
+cargo test --locked -j 4 -p xenora-loader --test guest_xaudio2 --test guest_xaudio2_callbacks --test guest_xaudio2_fractional_clock --test guest_xaudio2_pcm_prefix --test xaudio2_services --test guest_wasapi --test wasapi_services --test guest_audio_stream
+XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -j 4 -p xenora-loader --test guest_xaudio2_callbacks guest_xaudio2_samples_reach_native_output -- --ignored
+XENORA_AUDIO_OUTPUT=coreaudio cargo test --locked -j 4 -p xenora-loader --test guest_audio_stream guest_sustains_both_audio_apis_on_native_output -- --ignored
+```
 
-- **Public.** The state flags are zero, or `XAUDIO2_VOICE_NOSAMPLESPLAYED`,
-   which asks for the sample count to be reported as zero. Any other flag is
-   `InvalidArg`.
-- **Public.** The context is the context of the buffer the voice plays, and
-   the queue count includes the playing buffer. **Xenora** reports the
-   context of the front buffer, and zero when the queue is empty.
-
-## Flushing, volume and frequency ratio
-
-- **Xenora.** Flushing removes the buffers of a voice that are not playing
-  and reports a buffer end for each of them, in queue order. A playing voice
-  keeps the buffer it plays; a stopped voice loses every buffer.
-- **Public.** The volume must be at most `XAUDIO2_MAX_VOLUME_LEVEL`
-  (16777216) in absolute value. **Xenora** refuses a volume that is not
-  finite or that exceeds that bound with `InvalidArg`.
-- **Public.** The frequency ratio must be at least
-  `XAUDIO2_MIN_FREQ_RATIO` and at most the maximum ratio the voice was
-  created with. A ratio that is not finite or that leaves the range is
-  `InvalidArg`.
-- **Public.** The operation set argument of a call may be
-  `XAUDIO2_COMMIT_NOW` or a later operation set. **Xenora** models only the
-  immediate commit, so any other operation set is `NotImplemented`.
-- **Xenora.** The start flags must be zero and the stop flags must be zero
-  or `XAUDIO2_PLAY_TAILS`. Another flag is `InvalidArg`.
-
-## Guest memory
-
-**Public.** The documentation of the XAUDIO2_BUFFER structure says that the
-structure itself may be freed as soon as the submission call returns, and
-that the audio data it points to may not be freed until the buffer completes,
-as reported by the buffer-end callback, or until the voice is stopped or
-destroyed.
-
-**Xenora.** The model follows that ownership rule. The glue that will host
-this crate reads guest memory only while a buffer is queued, and it
-validates the address range twice: when the buffer is submitted, against the
-byte count and the address space of the guest, and again when the buffer is
-read for the mixer, because the guest may have moved or unmapped the memory
-in between. The model itself keeps the address and the byte count and never
-touches the bytes, so a stale or unmapped range cannot reach the mixer
-through this crate.
-
-## The guest-visible objects
-
-The loader exposes the bounded model to a guest program. The guest imports
-`xaudio2_9.dll`, calls `XAudio2Create`, and calls the engine and its
-voices through vtables the loader writes into guest memory.
-
-### The module and its exports
-
-- **Public.** `xaudio2_9.dll` is the name of the XAudio2 library on
-  Windows 10 and later. **Xenora** registers two exports in it:
-  `XAudio2Create` and `XAudio2CreateWithVersionInfo`. The public header
-  declares the first one. The export list of `xaudio2_9.dll` in the Wine
-  `xaudio2_9` module specification names the second one with the same
-  arguments and a trailing operating-system version, so **Xenora** accepts
-  that version argument and records it with the engine. The other exports of
-  the real library (`CreateAudioReverb`, `CreateAudioVolumeMeter`,
-  `CreateFX`, `X3DAudioCalculate` and `X3DAudioInitialize`) are not
-  registered.
-- **Xenora.** A null out pointer is `E_POINTER`. A nonzero engine flag is
-  `E_NOTIMPL`, because the model implements no engine flag. The out
-  pointer is set to null before a call that fails, and an out pointer the
-  guest cannot write is `E_POINTER` rather than a fault.
-
-### The interfaces
-
-- **Public.** The vtable of `IXAudio2` holds thirteen entries: the three
-  methods of `IUnknown` and the ten methods of `IXAudio2`. The vtable of
-  `IXAudio2Voice` holds the nineteen methods the voice interfaces share,
-  the vtable of `IXAudio2SourceVoice` holds those nineteen and ten more,
-  and the vtable of `IXAudio2MasteringVoice` holds the nineteen and
-  `GetChannelMask`. **Xenora** writes the vtables in that order, so a
-  guest calls the same method at the same index as the public header
-  describes.
-- **Public.** The voice interfaces do not inherit `IUnknown` in the public
-  header, so they have no `QueryInterface` slot at all. Only the engine
-  answers a query, and it accepts `IID_IUnknown` and `IID_IXAudio2` only.
-  Anything else is `E_NOINTERFACE` with the out pointer set to null; a
-  null out pointer is `E_POINTER`.
-- **Xenora.** `AddRef` and `Release` return the new count. The last
-  `Release` of an engine releases the engine and every voice it owns.
-- **Xenora.** `GetVoiceDetails`, `GetVolume`, `GetFrequencyRatio` and
-  `GetChannelMask` are implemented. The channel mask of a stereo mastering
-  voice is front left and front right, and the mask of a mono one is front
-  center.
-
-### The objects
-
-- **Xenora.** A guest object is one allocation in a private heap the loader
-  owns. The first word of the allocation holds the address of the vtable,
-  and the vtable follows it in the same allocation.
-- **Xenora.** A destroyed voice stays allocated as a tombstone until the
-  engine is released. A call through the vtable of a tombstone is refused
-  with `XAUDIO2_E_INVALID_CALL` and never touches freed memory. A
-  mastering voice that still has source voices cannot be destroyed: the
-  call is void, so it writes nothing and records a diagnostic.
-- **Xenora.** A call that cannot report an error, such as
-  `GetPerformanceData` or `GetChannelVolumes`, writes nothing to its out
-  pointer and records a diagnostic.
-
-### Guest pointers
-
-- **Xenora.** Every structure pointer, out pointer and audio range is
-  checked before the model sees it. An unreadable or unwritable pointer is
-  `E_POINTER`, and the host never faults on a guest pointer. The audio
-  range of a submitted buffer must be mapped and readable when the buffer
-  is submitted. The bytes are named, never copied.
-
-### The clock until the mixer arrives
-
-- **Xenora.** The mixer of issue #306 owns the real clock. Until it lands,
-  every valid `IXAudio2SourceVoice::GetState` call first advances every
-  started source voice of the same engine by one 10 ms quantum. The model
-  converts that quantum from the mastering rate, 480 frames at 48 kHz,
-  to the source rate using the voice's frequency ratio and rounds down.
-  A stopped engine does not move its voices. An unknown flag or an output
-  that cannot hold the complete state leaves the engine clock, queues, and
-  guest memory unchanged. The void call records the failure in diagnostics.
-  `XAUDIO2_VOICE_NOSAMPLESPLAYED` still returns buffer state and advances
-  the clock. The reference clock reads no samples and performs no mixing,
-  resampling or playback.
-
-## Not implemented
-
-- No mixing and no resampling. The audio path of issue #306 owns those, and
-  the engine clock of the loader is a stand-in for it.
-- No notification callbacks, no submix voices, no effect chains, no voice
-  sends, no reverb or EQ effects, no spatial audio and no WMA or ADPCM
-  decoding.
-- No device enumeration, no audio endpoint and no operating system audio
-  client. The engine has no output device.
-- No operation sets beyond the immediate commit, no engine flags, no voice
-  flags and no submix or mastering device id.
-- No sample rate conversion and no volume ramp. The frequency ratio, source
-  input rate and volume are recorded and bounded, and the first two affect
-  only the fixed sample-count clock; no audio samples are converted or heard.
-- The audio processor and the stream category are recorded but are not
-  observable through the bounded API.
-
-## Evidence
-
-- The crate's own unit tests and the acceptance test in
-  `crates/xaudio2/tests/boundary.rs` pass locally on Apple Silicon.
-- The loader runs the original acceptance program of issue #888,
-  `fixtures/pe/xaudio2-voices.cpp`, through the ordinary x64 execution
-  path on Apple Silicon. The program exits with zero, which means every
-  check it makes passed, and the runtime diagnostics report no engine, no
-  voice, no queued buffer and no queued byte afterwards. The service-level
-  tests in `crates/loader/tests/xaudio2_services.rs` cover the calls the
-  program cannot reach.
-- No audio is produced, no behaviour was compared with Windows or with
-  console hardware. The acceptance program declares the structures
-  with the header's one-byte packing.
-- Independent review is pending.
+Engine flags, effects, filters, WMA, XMA decoding, engine callback registration,
+spatial audio, capture and commercial Xbox execution remain unsupported.
+The real-time path has bounded processing and buffering, and the reported
+underrun and reject counters describe the actual output. No general latency
+or zero-xrun guarantee is made.

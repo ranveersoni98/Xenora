@@ -1388,9 +1388,10 @@ malformed-pointer cases, so they are Xenora's memory-safety boundary rather
 than Windows comparison evidence. A connected virtual controller succeeds with
 zero counts and empty strings where capacity exists because Xenora exposes no
 headset endpoint. A disconnected slot returns `ERROR_DEVICE_NOT_CONNECTED`.
-Omitted optional count pointers leave the corresponding buffers untouched. No
-WASAPI endpoint identifier is invented and no audio render/capture path is
-implemented.
+Omitted optional count pointers leave the corresponding buffers untouched.
+These XInput calls expose no controller-specific WASAPI endpoint identifiers or
+headset audio paths. The default guest render endpoint is documented in the
+[guest audio runtime](runtime/xaudio2.md).
 
 `XInputGetDSoundAudioDeviceGuids` is available only on the legacy
 `xinput1_3.dll` and `xinput9_1_0.dll` surfaces, matching public documentation;
@@ -2198,6 +2199,20 @@ documentation of `signal` does not list; they are refused, and whether Windows
 accepts them was not checked. `memcpy` also resolves through
 `api-ms-win-crt-private-l1-1-0.dll`, the API set the mingw-w64 runtime imports
 it from. None of this has been compared with Windows.
+
+## Guest audio path
+
+`xaudio2_9.dll` exposes bounded XAudio2 engine and voice objects, deferred
+operation sets, source/submix routing, validated linear PCM and Microsoft
+RIFF ADPCM. The scheduled loader reads guest audio through its memory
+controller, renders 48 kHz stereo, and dispatches guest voice callbacks
+at playback boundaries. The limited WASAPI default render endpoint uses
+local COM activation and joins the same mix. The native `xenora-audio` crate
+uses an opt-in CoreAudio AudioUnit and a bounded atomic pull ring.
+The headless PCM capture and guest audio diagnostics remain available
+through `ServicesState`. See the [guest audio contract](runtime/xaudio2.md)
+for supported formats, guest ABI, reproducible tests and limits. Commercial
+Xbox execution is unsupported.
 
 ## Synthetic tiled textures
 

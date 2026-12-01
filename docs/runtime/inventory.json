@@ -11363,13 +11363,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "CreateFileA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetTickCount"
       },
       {
@@ -12176,9 +12169,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateFileA"
     },
     {
@@ -12206,7 +12199,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateFileW"
@@ -25318,16 +25311,16 @@
     "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 293,
-    "implicit_status_services": 25,
+    "implemented": 292,
+    "implicit_status_services": 24,
     "libraries": 31,
-    "manual_services": 406,
+    "manual_services": 404,
     "ordinal_aliases": 35,
-    "partial": 1077,
+    "partial": 1078,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 971,
-    "typed_services": 971,
+    "typed_registry_entries": 973,
+    "typed_services": 973,
     "wanted_imports": null,
     "wanted_missing": null
   },

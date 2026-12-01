@@ -11,7 +11,7 @@ mod independent_ref;
 
 use harness::{Case, words};
 
-const FORMS: [(u32, &str); 11] = [
+const FORMS: [(u32, &str); 17] = [
     (265, "v_mul_i32_i24"),
     (266, "v_mul_hi_i32_i24"),
     (267, "v_mul_u32_u24"),
@@ -20,11 +20,17 @@ const FORMS: [(u32, &str); 11] = [
     (274, "v_max_i32"),
     (275, "v_min_u32"),
     (276, "v_max_u32"),
+    (278, "v_lshrrev_b32"),
+    (280, "v_ashrrev_i32"),
+    (282, "v_lshlrev_b32"),
+    (283, "v_and_b32"),
+    (284, "v_or_b32"),
+    (285, "v_xor_b32"),
     (286, "v_xnor_b32"),
     (294, "v_sub_nc_u32"),
     (295, "v_subrev_nc_u32"),
 ];
-const VALUES: [u32; 12] = [
+const VALUES: [u32; 14] = [
     0,
     1,
     2,
@@ -37,6 +43,8 @@ const VALUES: [u32; 12] = [
     0x7fff_ffff,
     0x8000_0000,
     u32::MAX,
+    32,
+    33,
 ];
 const MASKS: [u32; 4] = [u32::MAX, 0x5555_5555, 0x8000_0001, 0];
 
@@ -61,6 +69,18 @@ fn expected(op: u32, a: u32, b: u32) -> u32 {
         275 => a.min(b),
         // D.u32 = (S0.u32 >= S1.u32 ? S0.u32 : S1.u32).
         276 => a.max(b),
+        // D.u32 = S1.u32 >> S0.u32[4:0].
+        278 => b / 2_u32.pow(a % 32),
+        // D.i32 = S1.i32 >> S0.u32[4:0] as floor division by the power of two.
+        280 => i64::from(b as i32).div_euclid(1_i64 << (a % 32)) as u32,
+        // D.u32 = S1.u32 << S0.u32[4:0], reduced modulo 2^32.
+        282 => ((u64::from(b) * 2_u64.pow(a % 32)) % (1_u64 << 32)) as u32,
+        // D.u32 = S0.u32 & S1.u32.
+        283 => a & b,
+        // D.u32 = S0.u32 | S1.u32.
+        284 => a | b,
+        // D.u32 = S0.u32 ^ S1.u32.
+        285 => a ^ b,
         // D.u32 = ~(S0.u32 ^ S1.u32).
         286 => !(a ^ b),
         // D.u32 = S0.u32 - S1.u32.
@@ -168,7 +188,7 @@ fn cases() -> Vec<Case> {
 #[test]
 fn vop3_integer_matches_the_guide() {
     let cases = cases();
-    assert_eq!(cases.len(), 11 * 12 * 5 * 4 * 3);
+    assert_eq!(cases.len(), 17 * 14 * 5 * 4 * 3);
     for case in &cases {
         assert_eq!(
             xenora_ref::execute(&case.code, &case.input).unwrap(),
@@ -227,7 +247,7 @@ fn vop3_integer_rejects_excluded_operands_and_modifiers() {
         }
         check(&[head]);
     }
-    assert_eq!(count, 11 * (13 + 512 + 511 + 1));
+    assert_eq!(count, 17 * (13 + 512 + 511 + 1));
     eprintln!("vop3_integer: {count} rejections per CPU interpreter");
 }
 

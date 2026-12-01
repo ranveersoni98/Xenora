@@ -53,6 +53,12 @@ hexadecimal RGBA bytes on each frame line. A previously delivered frame can
 be followed by a session failure. Consumers should require the terminal
 `done` line and a successful exit status when recording a complete replay.
 
+Add `--present` to replace the line transcript with the bounded binary `XPF1`
+stream that the app's [live guest presentation](live-guest-presentation.md)
+window consumes. It is mutually exclusive with `--pixels` and `--worker`, and
+carries the same frames, sequence numbers and SHA-256 digests without a
+hexadecimal expansion.
+
 The phase deadline defaults to 15 seconds for startup,
 each input-to-frame exchange and shutdown. Use `--phase-seconds <1..=60>` to
 change it. Host stdout writes share the active phase deadline, so a
@@ -135,6 +141,13 @@ completion. Cancel before Finish leaves the requested destination untouched.
 An export that has already been published after Finish remains available.
 The app uses the bundled ARM64 `xenora-pe-session` runner and the
 deterministic guest clock by default.
+
+**File ▸ Open Guest Presentation** (`⇧⌘G`) opens a dedicated window that shows
+the same genuine guest frames live, outside the inspector. It forwards keyboard,
+mouse-button and controller input one frame at a time, supports pause, resume,
+stop and fullscreen, and reports guest cadence and frame intervals. The
+[live guest presentation](live-guest-presentation.md) page documents its
+transport, limits and verification status.
 
 After a successful deterministic manual run, use **Save replay plan…** to
 save the inputs whose frames were verified. A successful run with zero

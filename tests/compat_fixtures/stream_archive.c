@@ -23,7 +23,7 @@ typedef unsigned long long u64;
 #define INVALID_HANDLE_VALUE ((u64)-1)
 #define PAGE_READWRITE 4u
 #define FILE_MAP_WRITE 2u
-#define FNV_OFFSET 1469598103934665603ull
+#define FNV_OFFSET 14695981039346656037ull /* 64-bit FNV-1a, RFC 9923 */
 #define FNV_PRIME 1099511628211ull
 
 typedef struct {
@@ -74,10 +74,10 @@ static u32 compressed_sizes[CHUNKS];
 // produce_chunk below, before this fixture was run.
 static const u32 expected_compressed_sizes[CHUNKS] = {400151u, 400138u, 400098u, 400113u};
 static const u64 expected_checksums[CHUNKS] = {
-    0x6a96c25d4adf64bfull,
-    0x5f7eeebd13020093ull,
-    0x09fde1a325b76796ull,
-    0xe369fba941d8bde7ull,
+    0xf18a0e7cb7f5a6e9ull,
+    0x7434a7cc5e1d84edull,
+    0x11ddc325f9e6619cull,
+    0xe96589ece493b609ull,
 };
 
 static void store16(u8 *at, u16 value) {
@@ -317,6 +317,7 @@ void entry(void) {
         if (checksum(output + chunk * RAW_CHUNK_SIZE, RAW_CHUNK_SIZE) != expected_checksums[chunk])
             ExitProcess(120 + chunk);
         if (load32(header_in + 16 + chunk * 16) != compressed_sizes[chunk] ||
+            load32(header_in + 20 + chunk * 16) != RAW_CHUNK_SIZE ||
             load64(header_in + 24 + chunk * 16) != expected_checksums[chunk])
             ExitProcess(130 + chunk);
     }

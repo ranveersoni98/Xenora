@@ -2224,6 +2224,34 @@ compressed BC1/BC4 and BC2/BC3/BC5/BC6H/BC7 block sizes), and
   and `GB_ADDR_CONFIG` fuse permutations remain unimplemented and fail
   explicitly with `TextureError::InvalidLayout`.
 
+### Bounded RDNA 2 tiled BC arrays and Metal GPU detiling
+
+`TiledBcTextureLayout` composes the single-surface tiling model into a bounded
+BC texture array. Layers are contiguous, mip levels are contiguous inside each
+layer, and every mip is tiled independently as compressed blocks. This covers
+BC1/BC4 (8-byte blocks) and BC2/BC3/BC5/BC6H/BC7 (16-byte blocks). Hardware
+mip-tail packing, non-zero pipe/bank XOR seeds, depth/stencil tiling, and other
+swizzle forms remain outside the contract. `TiledBcUpload::linearize_cpu` is
+the separate CPU comparison path for one subresource.
+
+`NativeCompute::detile_tiled_bc` performs the transform in Metal compute. One
+command buffer contains one bounded dispatch per mip/layer. The trusted MSL
+kernel reconstructs the same macro-tile and Morton element address for each
+compressed block and copies its 8 or 16 bytes into a tightly packed linear
+output. Tile padding is never copied. The pipeline accepts base dimensions up
+to 4096 texels per axis, at most 64 subresources, 16,384 compressed blocks in
+total and 64 MiB in either the tiled or linear payload. Values outside those
+bounds fail before encoding.
+
+`NativeCompute::upload_tiled_bc` allocates a native compressed 2D texture or
+2D texture array with the same logical dimensions, mip count and layer count,
+then uploads every GPU-detiled subresource. The upload currently uses Metal's
+validated compressed-texture `replaceRegion` path from the shared compute
+output after the detile command has completed; it is not a private-storage,
+blit-only or zero-copy upload pipeline. This interface is a synthetic host
+resource bridge. It does not define or interpret a console texture resource
+format.
+
 ## Persistent guest graphics resources (X9)
 
 A separate fixed-base PE32+ test profile exposes `xenora_resource`. RCX

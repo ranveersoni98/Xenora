@@ -11,9 +11,9 @@ mod compute;
 
 pub mod sampler;
 
-pub mod texture_pipeline;
+pub mod texture_detile;
 
-pub mod timeline;
+pub mod texture_pipeline;
 
 pub use compute::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
@@ -24,14 +24,21 @@ pub use compute::{
 
 pub use sampler::MetalSampler;
 
-pub use timeline::{
-    MAX_TIMELINE_DEPENDENCIES, MAX_TIMELINE_IN_FLIGHT, MetalTimeline, MetalTimelineCompletion,
-    MetalTimelineDependency, MetalTimelineQueue, MetalTimelineSubmission,
+pub use texture_detile::{
+    MAX_DETILE_BLOCKS, MAX_DETILE_BYTES, MAX_DETILE_DIMENSION, MAX_DETILE_SUBRESOURCES,
+    MetalBcDetileReport, MetalBcTexture,
 };
 
 pub use texture_pipeline::{
     BindingSlot, BoundSampledTexture, MetalRgba8Texture, Rgba8MipLevel,
     Rgba8TextureDesc as MetalRgba8TextureDesc,
+};
+
+pub mod timeline;
+
+pub use timeline::{
+    MAX_TIMELINE_DEPENDENCIES, MAX_TIMELINE_IN_FLIGHT, MetalTimeline, MetalTimelineCompletion,
+    MetalTimelineDependency, MetalTimelineQueue, MetalTimelineSubmission,
 };
 
 pub mod uma;

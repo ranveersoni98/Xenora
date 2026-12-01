@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 802] = [
+pub static SERVICES: [ServiceMetadata; 790] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -8652,190 +8652,58 @@ pub static SERVICES: [ServiceMetadata; 802] = [
     },
     ServiceMetadata {
         library: "xenora_fixture.dll",
-        symbol: "OpenFixturePlatform",
+        symbol: "SubmitFixtureTask",
+        parameters: &[Parameter { name: "input", kind: "u64" }, Parameter { name: "deadline_ms", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_NOT_ENOUGH_MEMORY when the queue is full",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "CancelFixtureTask",
+        parameters: &[Parameter { name: "id", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: cancelling an unknown task answers false",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "DispatchFixtureWork",
         parameters: &[],
         result: "u64",
         status: ServiceStatus::Implemented,
         aliases: &[],
-        failure: "ERROR_INVALID_STATE when the platform is already open",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
+        failure: "never: dispatching answers how many ran, zero when none are due",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
     },
     ServiceMetadata {
         library: "xenora_fixture.dll",
-        symbol: "CloseFixturePlatform",
+        symbol: "DispatchFixtureBackground",
         parameters: &[],
         result: "u64",
         status: ServiceStatus::Implemented,
         aliases: &[],
-        failure: "ERROR_INVALID_STATE when the platform is not open",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
+        failure: "ERROR_NOT_ENOUGH_MEMORY when the workers cannot start",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
     },
     ServiceMetadata {
         library: "xenora_fixture.dll",
-        symbol: "GetFixtureApplicationId",
-        parameters: &[],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while the platform is closed",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "SetFixtureSetting",
-        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "value", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_ENOUGH_MEMORY when the table is full",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "GetFixtureSetting",
-        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_FOUND for an unknown key, ERROR_NOACCESS for an unwritable pointer",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "GetFixturePlatformCapabilities",
-        parameters: &[],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "GetFixtureSaveQuota",
+        symbol: "DispatchFixtureCompletion",
         parameters: &[Parameter { name: "output", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Implemented,
         aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "WriteFixtureSave",
-        parameters: &[Parameter { name: "slot", kind: "u64" }, Parameter { name: "source", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero slot or an out-of-range size, ERROR_DISK_FULL over the slot or byte quota, ERROR_NOACCESS for an unreadable source",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data", "runtime_platform_saves::save_sizes_follow_replacement_and_survive_reopening_the_platform"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "GetFixtureSaveSize",
-        parameters: &[Parameter { name: "slot", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data", "runtime_platform_saves::save_sizes_follow_replacement_and_survive_reopening_the_platform"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "ReadFixtureSave",
-        parameters: &[Parameter { name: "slot", kind: "u64" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot, ERROR_INSUFFICIENT_BUFFER for a short buffer, ERROR_NOACCESS for an unwritable one",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "DeleteFixtureSave",
-        parameters: &[Parameter { name: "slot", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "CreateFixtureProfile",
-        parameters: &[],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_ENOUGH_MEMORY at the profile bound",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_profile_changes_are_delivered_in_order"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "SelectFixtureProfile",
-        parameters: &[Parameter { name: "next", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for a profile that does not exist, ERROR_NOT_ENOUGH_MEMORY when the change queue is full",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_profile_changes_are_delivered_in_order"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "GetSelectedFixtureProfile",
-        parameters: &[],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_profile_changes_are_delivered_in_order"],
-    },
-    ServiceMetadata {
-        library: "xenora_fixture.dll",
-        symbol: "PollFixtureProfileChange",
-        parameters: &[Parameter { name: "output", kind: "ptr" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &[],
-        failure: "ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record; zero when no change is queued",
-        reference: "xenora fixture — the process-local platform contract",
-        tests: &["runtime_x15::guest_platform_profile_changes_are_delivered_in_order"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "EncodePointer",
-        parameters: &[Parameter { name: "value", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never",
-        reference: "winbase.h EncodePointer",
-        tests: &["runtime_services::pointer_encoding_services_round_trip_through_bound_imports"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "DecodePointer",
-        parameters: &[Parameter { name: "value", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Partial,
-        aliases: &[],
-        failure: "never",
-        reference: "winbase.h DecodePointer",
-        tests: &["runtime_services::pointer_encoding_services_round_trip_through_bound_imports"],
+        failure: "ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending",
+        reference: "xenora fixture — the manual task dispatch contract",
+        tests: &["runtime_x15::guest_manual_tasks_deliver_results_once_through_imports"],
     },
 ];
 
@@ -15729,139 +15597,42 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "OpenFixturePlatform", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::open_fixture_platform(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "CloseFixturePlatform", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::close_fixture_platform(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "GetFixtureApplicationId", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_fixture_application_id(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "SetFixtureSetting", ServiceStatus::Implemented, move |args, cpu, memory| {
+    registry.register_with_status("xenora_fixture.dll", "SubmitFixtureTask", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_fixture_setting(&mut context, a0, a1)?;
+        let result: u64 = handlers::submit_fixture_task(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "GetFixtureSetting", ServiceStatus::Implemented, move |args, cpu, memory| {
+    registry.register_with_status("xenora_fixture.dll", "CancelFixtureTask", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_fixture_setting(&mut context, a0, a1)?;
+        let result: u64 = handlers::cancel_fixture_task(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "GetFixturePlatformCapabilities", ServiceStatus::Implemented, move |args, cpu, memory| {
+    registry.register_with_status("xenora_fixture.dll", "DispatchFixtureWork", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_fixture_platform_capabilities(&mut context)?;
+        let result: u64 = handlers::dispatch_fixture_work(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "GetFixtureSaveQuota", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_fixture_save_quota(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "WriteFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::write_fixture_save(&mut context, a0, a1, a2)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "GetFixtureSaveSize", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_fixture_save_size(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "ReadFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u64(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::read_fixture_save(&mut context, a0, a1, a2)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "DeleteFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::delete_fixture_save(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "CreateFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
+    registry.register_with_status("xenora_fixture.dll", "DispatchFixtureBackground", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::create_fixture_profile(&mut context)?;
+        let result: u64 = handlers::dispatch_fixture_background(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "SelectFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
+    registry.register_with_status("xenora_fixture.dll", "DispatchFixtureCompletion", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::select_fixture_profile(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "GetSelectedFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let _ = args;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_selected_fixture_profile(&mut context)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("xenora_fixture.dll", "PollFixtureProfileChange", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::poll_fixture_profile_change(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "EncodePointer", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::encode_pointer(&mut context, a0)?;
-        Ok(result.place(cpu))
-    });
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "DecodePointer", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::decode_pointer(&mut context, a0)?;
+        let result: u64 = handlers::dispatch_fixture_completion(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

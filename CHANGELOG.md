@@ -246,6 +246,10 @@ exact revision and known limitations.
   settings, capabilities, the bounded save slots and the profile selection
   with its change queue, fifteen services — from handwritten registrations
   into the typed runtime-service catalog. Guest-visible behavior is unchanged.
+- Moved the synthetic manual-task fixture services — `SubmitFixtureTask`,
+  `CancelFixtureTask`, `DispatchFixtureWork`, `DispatchFixtureBackground` and
+  `DispatchFixtureCompletion` — from handwritten registrations into the typed
+  runtime-service catalog. Guest-visible behavior is unchanged.
 
 - Documented repository-local noreply email setup and checks for public commit identities and DCO sign-offs. Existing history requires separate cleanup; configuration and `.mailmap` do not remove stored addresses (#2061).
 

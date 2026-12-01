@@ -66,6 +66,7 @@ dec = { writes = "zf sf of pf af", ref = "sdm DEC" }
 neg = { writes = "cf zf sf of pf af", ref = "sdm NEG" }
 not = { ref = "sdm NOT" }
 mov = { ref = "sdm MOV" }
+movbe = { ref = "sdm MOVBE" }
 movzx = { ref = "sdm MOVZX" }
 movsx = { ref = "sdm MOVSX/MOVSXD" }
 movsxd = { ref = "sdm MOVSX/MOVSXD" }
@@ -1053,6 +1054,22 @@ enc = "rm_unread"
 size = "n"
 register_only = true
 rm = 3
+
+[[form]]
+op = "movbe"
+map = "0f38"
+opcode = 0xF0
+enc = "reg_rm"
+size = "v"
+memory_only = true
+
+[[form]]
+op = "movbe"
+map = "0f38"
+opcode = 0xF1
+enc = "rm_reg"
+size = "v"
+memory_only = true
 
 [[form]]
 op = "movzx"

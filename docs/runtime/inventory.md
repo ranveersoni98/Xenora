@@ -13,17 +13,17 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1377 |
-| Typed registry services | 941 |
-| Manual code registrations | 436 |
+| Typed registry services | 943 |
+| Manual code registrations | 434 |
 | Canonical libraries | 31 |
-| Implemented | 300 |
-| Partial | 1070 |
+| Implemented | 299 |
+| Partial | 1071 |
 | Stub | 7 |
 | Data-import services | 20 |
-| Aliases of every kind | 1125 |
-| API-set aliases | 908 |
+| Aliases of every kind | 1126 |
+| API-set aliases | 909 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 32 |
+| Statuses never explicitly set | 31 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 4 |
 
@@ -36,7 +36,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 3 | 0 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 278 | 94 | 0 | 28 | 337 | 7 | 12 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 280 | 92 | 0 | 27 | 338 | 7 | 11 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -70,7 +70,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 908 |
+| API-set | 909 |
 | Ordinal | 35 |
 | Other module | 182 |
 
@@ -93,7 +93,6 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!CreateSymbolicLinkW (name)</code> | implemented | manual |
 | <code>kernel32.dll!FindFirstFileExA (name)</code> | implemented | manual |
 | <code>kernel32.dll!FindFirstFileExW (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetCompressedFileSizeA (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |

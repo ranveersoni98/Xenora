@@ -33,6 +33,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (KERNEL32, "GetDiskFreeSpaceExW"),
     (KERNEL32, "SetHandleInformation"),
     (KERNEL32, "GetFileSize"),
+    (KERNEL32, "GetFileInformationByHandle"),
     (KERNEL32, "WriteFile"),
     (KERNEL32, "MoveFileExA"),
     (KERNEL32, "LockFileEx"),
@@ -509,6 +510,16 @@ fn handle_information_and_the_size_form() {
     const HIGH: u64 = SCRATCH + 0x810;
     assert_eq!(guest.call("GetFileSize", &[handle, HIGH]), 10);
     assert_eq!(guest.u32_at(HIGH), 0, "ten bytes need no high word");
+    const INFO: u64 = SCRATCH + 0x900;
+    assert_eq!(guest.call("GetFileInformationByHandle", &[handle, INFO]), 1);
+    assert_eq!(guest.u32_at(INFO), 0x80); // FILE_ATTRIBUTE_NORMAL
+    assert_eq!(guest.u32_at(INFO + 28), 0x58414E4F); // synthetic volume serial
+    assert_eq!(guest.u32_at(INFO + 32), 0); // file size high
+    assert_eq!(guest.u32_at(INFO + 36), 10); // file size low
+    assert_eq!(guest.u32_at(INFO + 40), 1); // number of links
+    assert_eq!(guest.u32_at(INFO + 44), 0); // unmodeled file identity
+    assert_eq!(guest.u32_at(INFO + 48), 0);
+
     assert_eq!(guest.call("GetFileSize", &[0xDEAD, 0]), 0xFFFF_FFFF);
     assert_eq!(last_error(&mut guest), ERROR_INVALID_HANDLE);
     assert_eq!(guest.call("CloseHandle", &[handle]), 1);

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 458 |
+| Services with a declared ABI | 462 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 443 |
-| Unique handler implementations | 399 |
+| Generated adapters | 447 |
+| Unique handler implementations | 403 |
 | Implemented | 141 |
-| Partial | 317 |
+| Partial | 321 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 458 |
-| API-set aliases (not services) | 396 |
+| Conformance-tested through guest dispatch | 462 |
+| API-set aliases (not services) | 400 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -477,3 +477,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!MoveFileExW` | `(source: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive |
 | `kernel32.dll!MoveFileExA` | `(source: ptr, target: ptr, flags: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for the delay-until-reboot flag, ERROR_INVALID_NAME for an unreadable or unresolvable path, and the documented rename errors exactly as documented; the replace-existing flag removes the target first and the copy-across-volumes flag is inert with the one drive |
 | `kernel32.dll!DeleteFileW` | `(path: ptr) -> u64` | partial | 0 with ERROR_INVALID_NAME for an unreadable path, ERROR_ACCESS_DENIED for a directory, ERROR_PATH_NOT_FOUND for a missing parent, ERROR_SHARING_VIOLATION for an open file and ERROR_FILE_NOT_FOUND for everything else missing, exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

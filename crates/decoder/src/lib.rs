@@ -14,8 +14,10 @@ pub use xenora_isa::{
 };
 use xenora_isa::{
     BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORDX2, BUFFER_LOAD_DWORDX4,
-    BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32,
-    V_INTERP_P2_F32, V_MOV_B32, VCC_LO,
+    BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP, FLAT_LOAD_DWORD, FLAT_LOAD_DWORDX4,
+    FLAT_STORE_DWORD, FLAT_STORE_DWORDX4, GLOBAL_LOAD_DWORD, GLOBAL_LOAD_DWORDX4,
+    GLOBAL_STORE_DWORD, GLOBAL_STORE_DWORDX4, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
+    V_MOV_B32, VCC_LO,
 };
 
 use xenora_isa::meta::{EncodingFamily, SRC_DPP8, SRC_DPP8_FI, SRC_DPP16};
@@ -354,6 +356,43 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     resource,
                     returning,
                 }
+            };
+            return Ok((instruction, len));
+        }
+    }
+    for (opcode, global, load, dwords) in [
+        (FLAT_LOAD_DWORD, false, true, 1_u8),
+        (FLAT_LOAD_DWORDX4, false, true, 4),
+        (FLAT_STORE_DWORD, false, false, 1),
+        (FLAT_STORE_DWORDX4, false, false, 4),
+        (GLOBAL_LOAD_DWORD, true, true, 1),
+        (GLOBAL_LOAD_DWORDX4, true, true, 4),
+        (GLOBAL_STORE_DWORD, true, false, 1),
+        (GLOBAL_STORE_DWORDX4, true, false, 4),
+    ] {
+        if opcode.matches(first) {
+            let len = opcode.byte_len();
+            let second = word(bytes, len)?;
+            let mnemonic = match (global, load, dwords) {
+                (false, true, 1) => "flat_load_dword",
+                (false, true, _) => "flat_load_dwordx4",
+                (false, false, 1) => "flat_store_dword",
+                (false, false, _) => "flat_store_dwordx4",
+                (true, true, 1) => "global_load_dword",
+                (true, true, _) => "global_load_dwordx4",
+                (true, false, 1) => "global_store_dword",
+                (true, false, _) => "global_store_dwordx4",
+            };
+            let (data, addr) = flat_operands(first, second, mnemonic, load, dwords)?;
+            let instruction = match (global, load, dwords) {
+                (false, true, 1) => Instruction::FlatLoadDword { data, addr },
+                (false, true, _) => Instruction::FlatLoadDwordx4 { data, addr },
+                (false, false, 1) => Instruction::FlatStoreDword { data, addr },
+                (false, false, _) => Instruction::FlatStoreDwordx4 { data, addr },
+                (true, true, 1) => Instruction::GlobalLoadDword { data, addr },
+                (true, true, _) => Instruction::GlobalLoadDwordx4 { data, addr },
+                (true, false, 1) => Instruction::GlobalStoreDword { data, addr },
+                (true, false, _) => Instruction::GlobalStoreDwordx4 { data, addr },
             };
             return Ok((instruction, len));
         }
@@ -1087,6 +1126,61 @@ fn buffer_operands(
     Ok((data, index, resource, returning))
 }
 
+/// FLAT/GLOBAL operand validation for the bounded synthetic subset: zero
+/// immediate offset, null SADDR, no cache-control bits and no LDS aperture.
+fn flat_operands(
+    first: u32,
+    second: u32,
+    mnemonic: &'static str,
+    load: bool,
+    dwords: u8,
+) -> Result<(u8, u8), DecodeErrorKind> {
+    // OFFSET bits 0-11, DLC bit 12, LDS bit 13, GLC bit 16 and SLC bit 17 are
+    // all clear; SEG and OP are covered by the opcode match itself.
+    if first & 0x0003_3fff != 0 {
+        return Err(unsupported(
+            mnemonic,
+            "expected zero offset with cache-control and LDS bits clear",
+        ));
+    }
+    let bytes = second.to_le_bytes();
+    let addr = bytes[0];
+    let data_field = bytes[1];
+    let saddr = bytes[2];
+    let vdst = bytes[3];
+    // SADDR is the null scalar register and its high bit is clear.
+    if saddr != 0x7d {
+        return Err(unsupported(mnemonic, "expected a null scalar address"));
+    }
+    let data = if load {
+        if data_field != 0 {
+            return Err(unsupported(mnemonic, "load encodes a nonzero data field"));
+        }
+        vdst
+    } else {
+        if vdst != 0 {
+            return Err(unsupported(
+                mnemonic,
+                "store encodes a nonzero destination field",
+            ));
+        }
+        data_field
+    };
+    if usize::from(data) + usize::from(dwords) > 256 {
+        return Err(unsupported(
+            mnemonic,
+            "consecutive VGPR range exceeds the register file",
+        ));
+    }
+    if usize::from(addr) + 1 > 255 {
+        return Err(unsupported(
+            mnemonic,
+            "address pair exceeds the register file",
+        ));
+    }
+    Ok((data, addr))
+}
+
 /// VOPC: SRC0 in bits 0-8, VSRC1 in bits 9-16 (RDNA 2 ISA section 12.9). The
 /// destination is implicitly `vcc_lo`. SRC0 excludes inline float constants,
 /// `vcc_hi`, EXEC, M0, TTMPs and the condition selectors (SDWA 249, DPP 250/233).
@@ -1805,7 +1899,7 @@ fn vop3_ldexp_f16(
     ))
 }
 
-const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 22] = [
+const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 30] = [
     ("BUFFER_LOAD_UBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_SBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_USHORT", EncodingFamily::Mubuf),
@@ -1814,6 +1908,14 @@ const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 22] = [
     ("BUFFER_STORE_BYTE", EncodingFamily::Mubuf),
     ("BUFFER_STORE_SHORT", EncodingFamily::Mubuf),
     ("BUFFER_STORE_DWORD", EncodingFamily::Mubuf),
+    ("FLAT_LOAD_DWORD", EncodingFamily::Flat),
+    ("FLAT_LOAD_DWORDX4", EncodingFamily::Flat),
+    ("FLAT_STORE_DWORD", EncodingFamily::Flat),
+    ("FLAT_STORE_DWORDX4", EncodingFamily::Flat),
+    ("GLOBAL_LOAD_DWORD", EncodingFamily::Global),
+    ("GLOBAL_LOAD_DWORDX4", EncodingFamily::Global),
+    ("GLOBAL_STORE_DWORD", EncodingFamily::Global),
+    ("GLOBAL_STORE_DWORDX4", EncodingFamily::Global),
     ("EXP", EncodingFamily::Exp),
     ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),
     ("S_BUFFER_LOAD_DWORDX2", EncodingFamily::Smem),

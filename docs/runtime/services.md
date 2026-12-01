@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 461 |
+| Services with a declared ABI | 475 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 446 |
-| Unique handler implementations | 402 |
-| Implemented | 143 |
-| Partial | 318 |
+| Generated adapters | 460 |
+| Unique handler implementations | 416 |
+| Implemented | 152 |
+| Partial | 323 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 461 |
-| API-set aliases (not services) | 442 |
+| Conformance-tested through guest dispatch | 475 |
+| API-set aliases (not services) | 446 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -480,3 +480,17 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!GetCommandLineW` | `() -> ptr` | partial | never |
 | `ucrtbase.dll!_get_narrow_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the narrow command line, as the CRT winmain startup consumes it |
 | `ucrtbase.dll!_get_wide_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the wide command line |
+| `msvcp140.dll!_Thrd_start` | `(out: ptr, function: ptr, argument: ptr) -> u64` | implemented | with the documented error answer when the launch cannot complete |
+| `msvcp140.dll!_Thrd_join` | `(descriptor: ptr, out: ptr) -> u64` | implemented | with the documented error answer for a descriptor the table does not carry |
+| `msvcp140.dll!_Thrd_detach` | `(descriptor: ptr) -> u64` | implemented | never of its own: THRD_ERROR for an invalid handle is the documented answer, not a failure |
+| `msvcp140.dll!_Thrd_exit` | `(code: u32) -> u64` | implemented | never of its own: the service never returns, unwinding the guest thread exactly as the contract requires |
+| `msvcp140.dll!_Thrd_equal` | `(left: ptr, right: ptr) -> u64` | implemented | with the memory fault unmapped descriptor storage answers |
+| `msvcp140.dll!_Thrd_current` | `(out: ptr) -> u64` | implemented | with the memory fault unwritable descriptor storage answers |
+| `msvcp140.dll!_Thrd_id` | `() -> u64` | implemented | never: the calling thread always has an identifier |
+| `msvcp140.dll!_Thrd_yield` | `() -> u64` | implemented | never: the cooperation hint always succeeds |
+| `msvcp140.dll!_Thrd_sleep` | `(duration: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |
+| `msvcp140.dll!_Thrd_abort` | `() -> u64` | partial | never of its own: the service never returns, ending the process exactly as the contract requires |
+| `msvcp140.dll!_Thrd_hardware_concurrency` | `() -> u64` | partial | never: the clamped processor count is always available |
+| `kernel32.dll!WerRegisterFile` | `(file: ptr, kind: u32, flags: u32) -> i32` | partial | never: registration is accepted and forgotten, since no host WER integration exists |
+| `ucrtbase.dll!_spawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
+| `ucrtbase.dll!_wspawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |

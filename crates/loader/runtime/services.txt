@@ -2970,6 +2970,7 @@ service msvcp140_2.dll __std_smf_hypot3f(x: f32, y: f32, z: f32) -> f32
     fails never: the scaled computation answers every finite or non-finite input, exactly as the contract requires
     ref smf.cpp __std_smf_hypot3f
     test guest_msvc_hypot3::hypot3_follows_the_norm_contract_without_intermediate_overflow
+
 # The MSVCP codecvt locale::id data exports, following the public STL contract:
 # one distinct zero-initialized pointer-sized guest object per specialization,
 # allocated lazily on first binding.
@@ -4035,44 +4036,14 @@ service msvcp140.dll _Thrd_hardware_concurrency() -> u64
     fails never: the clamped processor count is always available
     ref thread.cpp _Thrd_hardware_concurrency
     test guest_msvc_thread_compat::thread_compat_topology_and_abort_follow_the_microsoft_contract
-# The MSVCP codecvt locale::id data exports, following the public STL contract:
-# one distinct zero-initialized pointer-sized guest object per specialization,
-# allocated lazily on first binding.
-
-data msvcp140_codecvt_ids.dll ?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A
-    provider codecvt_id_schar_data
-    status partial
-    ref xlocale codecvt id
-    test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
-
-data msvcp140_codecvt_ids.dll ?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A
-    provider codecvt_id_schar16_data
-    status partial
-    ref xlocale codecvt id
-    test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
-
-data msvcp140_codecvt_ids.dll ?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A
-    provider codecvt_id_uchar_data
-    status partial
-    ref xlocale codecvt id
-    test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
-
-data msvcp140_codecvt_ids.dll ?id@?$codecvt@_U_QU_Mbstatet@@@std@@2V0locale@2@A
-    provider codecvt_id_uchar16_data
-    status partial
-    ref xlocale codecvt id
-    test guest_msvc_codecvt_ids::codecvt_ids_are_distinct_writable_guest_objects
-
-# The MSVCP ostream insertion surface, following the public STL contract:
-# formatted output honoring the stream's flags, width and precision through
-# the guest streambuf.
 
 service kernel32.dll WerRegisterFile(file: ptr, kind: u32, flags: u32) -> i32
     handler wer_register_file
-    status stub
+    status partial
     alias api-ms-win-core-windowserrorreporting-l1-1-0.dll
     fails never: registration is accepted and forgotten, since no host WER integration exists
     ref werapi.h WerRegisterFile
+    test wer_register_file_accepts_and_forgets_the_registration
 
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the

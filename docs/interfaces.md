@@ -3150,3 +3150,35 @@ or a performance claim.
 - Validation isolation: archives record whether `MTL_SHADER_VALIDATION=1` was active when opened or created, and `NativeCompute::attach_binary_archive` / `prepare_compute_pipeline` fail explicitly if the attached archive does not match the active validation state.
 - Scope: accelerates compute pipeline builds on `NativeCompute` (`create_binary_archive`, `open_binary_archive`, `attach_binary_archive`, `save_binary_archive`, `detach_binary_archive`, `binary_archive_stats`). Render pipelines, dynamic libraries, and unkeyed cross-validation archive sharing are outside this interface.
 
+
+### Native bounded presentation surfaces (#2181)
+
+`xenora-metal` exposes `MetalPresenter`, an original bounded presentation
+contract for native ARM64 macOS. A surface is either a configured
+`CAMetalLayer`/`CAMetalDrawable` target using BGRA8Unorm, or a headless
+ring of shared RGBA8Unorm textures. Apple's layer-supported formats are
+listed in [CAMetalLayer.pixelFormat](https://developer.apple.com/documentation/quartzcore/cametallayer/pixelformat). Constructors accept dimensions from 1 through 4096 pixels per
+axis. Frame numbers start at one, and one `MTLSharedEvent` tracks the ordered
+GPU work. Each encoded command waits for the preceding signal. Before frame
+`n` is acquired, the presenter checks that frame `n - 3` reached a successful
+terminal command status; at most three frames are in flight. A texture may be
+reused after completion. The command wait budget is one second per call, and
+failed or unavailable layer acquisition returns an explicit error.
+Layer surfaces may be resized to zero while a native view is minimized;
+acquisition then returns an explicit drawable-loss error. Resize first waits for already
+submitted frames so the three-frame bound survives the target exchange, then
+recreates the headless ring or updates the layer drawable size. `flush` waits
+for all submitted frame numbers and checks terminal command status.
+`finish_and_wait` also uses the bounded completion check. The unsafe RGBA8
+readback helper requires synchronized, non-mutating access and rejects
+mismatched format, storage and extent before calling Metal. Event completion
+records GPU work and provides no display-compositor evidence.
+
+The CLI example `xenora present --mode headless` renders authored RGBA8 clear
+frames into the headless ring and checks exact CPU readback. On native macOS,
+`xenora present --mode window` attaches the layer to a small AppKit window,
+pumps window events, applies bounded positive or zero resize dimensions,
+submits authored color frames and flushes before shutdown. These examples are
+synthetic host-authored frames only: they do not execute a game, do not use a
+compatibility layer, and make no display-compositor, Xbox hardware or
+independent-acceptance claim.

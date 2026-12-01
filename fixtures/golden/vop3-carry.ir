@@ -1,0 +1,15 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = const.u32 0x00000000
+000c: t2 = wave.mask v_cmp_eq_u32_e32 t1, t0 exec=0xffffffff
+0010: t3 = const.u32 0xffffffff
+0014: t4 = vcc.Select t3, t0, t2
+001c: t5 = vcc.AddCarry.flag t4, t0, t2
+001c: t6 = wave.carry t5 exec=0xffffffff
+001c: t7 = vcc.AddCarry t4, t0, t2
+0024: t8 = vcc.SubtractBorrow.flag t7, t0, t6
+0024: t9 = wave.carry t8 exec=0xffffffff
+0024: t10 = vcc.SubtractBorrow t7, t0, t6
+002c: t11 = vcc.SubtractBorrow.flag t7, t10, t9
+002c: t12 = wave.carry t11 exec=0xffffffff
+002c: t13 = vcc.SubtractBorrow t7, t10, t9
+0038: store.u32 output[index], t12

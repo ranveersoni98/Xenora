@@ -47,7 +47,7 @@ TOP_KEYS = {
 # encoding. The rule may redirect the base form's mask to an explicit destination.
 VARIANT_KEYS = {"of", "family", "opcode", "operands", "spec", "verify"}
 # The assembler suffix LLVM prints for a variant's encoding family.
-ASSEMBLY_SUFFIX = {"VOP3": "_e64"}
+ASSEMBLY_SUFFIX = {"VOP3": "_e64", "VOP3SDST": "_e64"}
 
 # Control effects select an existing typed instruction and its operand contract.
 # The XML records SCC as a separate implicit input. VCC and EXEC predicates
@@ -84,9 +84,13 @@ OPERATIONS = {
     "dot2": "Dot2", "dot4": "Dot4", "dot8": "Dot8",
     "med3": "Median", "bfe": "BitfieldExtract",
     "absdiff": "AbsoluteDifference", "lshl_add": "ShiftLeftAdd",
+    "add3": "Add3", "lshl_or": "ShiftLeftOr", "and_or": "AndOr", "or3": "Or3",
+    "bfi": "BitfieldInsert", "lshl_add3": "ShiftLeftAdd3", "add_lshl": "AddShiftLeft",
+    "alignbit": "AlignBit", "alignbyte": "AlignByte",
     "mul24": "Multiply24", "mul_hi24": "MultiplyHigh24",
     "mov": "Move", "cmov": "ConditionalMove", "swap": "Swap",
     "trunc": "Truncate", "ceil": "Ceiling", "rndne": "RoundNearestEven", "floor": "Floor",
+    "bitcmp0": "BitCmp0", "bitcmp1": "BitCmp1",
     # MIMG image sample forms. They have no primitive.rs function: the
     # operation names the texture sample the decoder, reference, interpreters
     # and MSL lowering implement.
@@ -247,15 +251,24 @@ LOGICAL = {
     "and", "or", "xor", "andn2", "orn2", "nand", "nor", "xnor",
     "andn1", "orn1",
     "not", "brev", "bcnt0", "bcnt1", "ff0", "ff1", "cselect", "bfm", "swap",
+    "bitcmp0", "bitcmp1",
 }
 ARITHMETIC = {
     "add", "sub", "min", "max", "mul", "mul_legacy", "mul_hi", "mad", "dot2", "dot4", "dot8",
     "med3", "bfe", "absdiff", "lshl_add", "mul24", "mul_hi24",
 }
 SHIFTS = {"lshl", "lshr", "ashr"}
-# Operations whose S1 is an unsigned control word (a shift count or a bit-field
-# descriptor), so the XML gives it FMT_NUM_U32 whatever the form's signedness.
-CONTROL_S1 = SHIFTS | {"bfe"}
+# Operations whose S1 is an unsigned control word (a shift count, bit-field
+# descriptor or bit index), so the XML gives it FMT_NUM_U32 whatever S0's width.
+CONTROL_S1 = SHIFTS | {"bfe", "bitcmp0", "bitcmp1"}
+# Width-limited control inputs whose XML operand is narrower than the data
+# inputs. The alignment forms read only the low bits of SRC2, so requiring the
+# XML U8 format keeps the reduced width explicit instead of silently widening it.
+CONTROL_FIELD_BITS = {
+    "alignbit": {"SRC2": 8},
+    "alignbyte": {"SRC2": 8},
+}
+
 # Operations that always read SCC: the select condition. They need carry_in scc.
 SCC_READERS = {"cselect", "cmov"}
 # XML number formats a source may have for each declared signedness.
@@ -444,6 +457,9 @@ VECTOR_PRIMITIVES = {
     ("min", "unsigned"): "MinUnsigned",
     ("max", "signed"): "MaxSigned",
     ("max", "unsigned"): "MaxUnsigned",
+    ("mul", "unsigned"): "MulUnsigned",
+    ("mul_hi", "signed"): "MulHiSigned",
+    ("mul_hi", "unsigned"): "MulHiUnsigned",
     ("mul24", "signed"): "Mul24Signed",
     ("mul24", "unsigned"): "Mul24Unsigned",
     ("mul_hi24", "signed"): "MulHi24Signed",
@@ -468,6 +484,23 @@ VECTOR_PRIMITIVES = {
 # VOP3 three-input float forms: (operation, signedness) -> VectorTernary.
 VECTOR_TERNARY_PRIMITIVES = {
     ("med3", "float"): "Med3F32",
+    ("min", "signed"): "Min3I32",
+    ("min", "unsigned"): "Min3U32",
+    ("max", "signed"): "Max3I32",
+    ("max", "unsigned"): "Max3U32",
+    ("med3", "signed"): "Med3I32",
+    ("med3", "unsigned"): "Med3U32",
+    ("bfe", "unsigned"): "BfeU32",
+    ("bfe", "signed"): "BfeI32",
+    ("bfi", "bitwise"): "BfiB32",
+    ("lshl_add3", "unsigned"): "LshlAddU32",
+    ("add_lshl", "unsigned"): "AddLshlU32",
+    ("add3", "unsigned"): "Add3U32",
+    ("lshl_or", "bitwise"): "LshlOrB32",
+    ("and_or", "bitwise"): "AndOrB32",
+    ("or3", "bitwise"): "Or3B32",
+    ("alignbit", "bitwise"): "AlignBitB32",
+    ("alignbyte", "bitwise"): "AlignByteB32",
     ("fma_f16", "float"): "FmaF16",
     ("min3_f16", "float"): "Min3F16",
     ("max3_f16", "float"): "Max3F16",
@@ -532,7 +565,7 @@ UNSUPPORTED_COMBOS = {
 # Every combo name a rule may list (VOP2 also names vcc_hi and NULL sources,
 # which SOP2 groups under src_vcc and src_special).
 # VOP3 rules also name source classes and encoding fields they refuse.
-VOP3_COMBOS = {"src_sgpr", "src_inline", "src_literal", "modifiers", "output_modifiers", "op_sel", "src2"}
+VOP3_COMBOS = {"src_sgpr", "src_inline", "src_literal", "modifiers", "output_modifiers", "op_sel", "src1", "src2"}
 # src_nan: a NaN value in a float source, whose result depends on MODE.IEEE
 # and MODE.DX10_CLAMP (guide 3.5); the translator does not model it.
 ALL_COMBOS = UNSUPPORTED_COMBOS | {"src_vcc_hi", "src_null", "dst_vcc_hi", "src_nan"} | VOP3_COMBOS
@@ -780,6 +813,59 @@ OPERAND_RULES = {
         "unsupported": {combo for combo in UNSUPPORTED_COMBOS if not combo.startswith("dst_")},
         "kind": "compare",
     },
+    "sopc_sgpr": {
+        "rust": "SopcSgpr",
+        "enum": "ScalarBitTestOp",
+        "shape": {
+            "family": "SOPC",
+            "src": [
+                {"field": "SSRC0", "class": "sgpr", "min": 0, "max": 105},
+                {"field": "SSRC1", "class": "sgpr", "min": 0, "max": 105},
+            ],
+            "max_literals": 0,
+        },
+        "unsupported": {
+            combo for combo in UNSUPPORTED_COMBOS
+            if not combo.startswith("dst_") and combo != "two_literals"
+        } | {"src_inline", "src_literal"},
+        "kind": "scalar_bit_test",
+    },
+    "sopc_sgpr_pair_bit": {
+        "rust": "SopcSgprPairBit",
+        "enum": "ScalarBitTestOp",
+        "shape": {
+            "family": "SOPC",
+            "src": [
+                {"field": "SSRC0", "class": "sgpr_pair", "min": 0, "max": 104},
+                {"field": "SSRC1", "class": "sgpr", "min": 0, "max": 105},
+            ],
+            "max_literals": 0,
+        },
+        "unsupported": {
+            combo for combo in UNSUPPORTED_COMBOS
+            if not combo.startswith("dst_") and combo != "two_literals"
+        } | {"src_inline", "src_literal"},
+        "kind": "scalar_bit_test",
+        "width": 64,
+    },
+    "sopc_sgpr_pair": {
+        "rust": "SopcSgprPair",
+        "enum": "ScalarCompareOp",
+        "shape": {
+            "family": "SOPC",
+            "src": [
+                {"field": "SSRC0", "class": "sgpr_pair", "min": 0, "max": 104},
+                {"field": "SSRC1", "class": "sgpr_pair", "min": 0, "max": 104},
+            ],
+            "max_literals": 0,
+        },
+        "unsupported": {
+            combo for combo in UNSUPPORTED_COMBOS
+            if not combo.startswith("dst_") and combo != "two_literals"
+        } | {"src_inline", "src_literal"},
+        "kind": "compare",
+        "width": 64,
+    },
     "sop1_sgpr": {
         "rust": "Sop1Sgpr",
         "enum": "ScalarUnaryOp",
@@ -949,6 +1035,52 @@ OPERAND_RULES = {
         # The generated enum of this rule's variants; base() maps to "enum".
         "variant_enum": "VectorAluVop3Op",
     },
+    "vop3_int2_vgpr": {
+        "rust": "Vop3Int2Vgpr",
+        "enum": "VectorBinaryVop3Op",
+        "shape": {
+            "family": "VOP3",
+            "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255},
+            "src": [
+                {"field": "SRC0", "class": "vgpr"},
+                {"field": "SRC1", "class": "vgpr"},
+            ],
+            "max_literals": 0,
+        },
+        "unsupported": VOP3_VGPR2_UNSUPPORTED,
+        "kind": "vector",
+    },
+    "vop3_unary_vgpr": {
+        "rust": "Vop3UnaryVgpr",
+        "enum": "VectorUnaryOp",
+        "shape": {
+            "family": "VOP3",
+            "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255},
+            "src": [{"field": "SRC0", "class": "vgpr"}],
+            "max_literals": 0,
+            "variant_only": True,
+        },
+        "unsupported": VOP3_VGPR2_UNSUPPORTED | {"src1"},
+        "kind": "vector_unary",
+        "variant_of": "vector_unary",
+        "variant_enum": "VectorUnaryVop3Op",
+    },
+    "vop3_int3_vgpr": {
+        "rust": "Vop3Int3Vgpr",
+        "enum": "VectorIntegerTernaryVop3Op",
+        "shape": {
+            "family": "VOP3",
+            "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255},
+            "src": [
+                {"field": "SRC0", "class": "vgpr"},
+                {"field": "SRC1", "class": "vgpr"},
+                {"field": "SRC2", "class": "vgpr"},
+            ],
+            "max_literals": 0,
+        },
+        "unsupported": VOP3_VGPR2_UNSUPPORTED - {"src2"},
+        "kind": "vector_ternary",
+    },
     "vop3_cmp_vgpr2": {
         "rust": "Vop3CmpVgpr2",
         "enum": "VectorCompareOp",
@@ -969,6 +1101,74 @@ OPERAND_RULES = {
         "variant_of": "vector_compare",
         "variant_enum": "VectorCompareVop3Op",
         "vcc_transition": ("lane_mask", "sdst_lane_mask"),
+    },
+    "vop3_cmp_pair": {
+        "rust": "Vop3CmpPair",
+        "enum": "VectorCompareOp",
+        "shape": {
+            "family": "VOP3",
+            "dst": {"field": "VDST", "class": "sgpr", "min": 0, "max": 106},
+            "src": [
+                {"field": "SRC0", "class": "vgpr_pair"},
+                {"field": "SRC1", "class": "vgpr_pair"},
+            ],
+            "max_literals": 0,
+            "variant_only": True,
+        },
+        "unsupported": VOP3_VGPR2_UNSUPPORTED | {
+            "dst_vcc_hi", "dst_exec", "dst_ttmp", "dst_m0", "dst_null",
+        },
+        "kind": "vector_compare_vop3_pair",
+        "width": 64,
+        "variant_of": "vector_compare",
+        "variant_enum": "VectorCompareVop3PairOp",
+        "vcc_transition": ("lane_mask", "sdst_lane_mask"),
+    },
+    "vop3_cndmask_vgpr": {
+        "rust": "Vop3CndmaskVgpr",
+        "enum": "VectorAluOp",
+        "shape": {
+            "family": "VOP3",
+            "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255},
+            "src": [
+                {"field": "SRC0", "class": "vgpr"},
+                {"field": "SRC1", "class": "vgpr"},
+                {"field": "SRC2", "class": "sgpr", "min": 106, "max": 106},
+            ],
+            "max_literals": 0,
+            "variant_only": True,
+        },
+        # SRC2 is exactly vcc_lo; numeric SRC0/SRC1 remain VGPR-only. The broad
+        # source-class combinations name what the narrowed encoding refuses.
+        "unsupported": VOP3_VGPR2_UNSUPPORTED - {"src2", "src_vcc"},
+        "kind": "vector_cndmask",
+        "variant_of": "vector",
+        "variant_enum": "VectorCndmaskVop3Op",
+    },
+    "vop3sdst_carry_vcc": {
+        "rust": "Vop3SdstCarryVcc",
+        "enum": "VectorAluOp",
+        "shape": {
+            "family": "VOP3SDST",
+            "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255},
+            "sdst": {"field": "SDST", "class": "sgpr", "min": 106, "max": 106},
+            "src": [
+                {"field": "SRC0", "class": "vgpr"},
+                {"field": "SRC1", "class": "vgpr"},
+                {"field": "SRC2", "class": "sgpr", "min": 106, "max": 106},
+            ],
+            "max_literals": 0,
+            "variant_only": True,
+        },
+        # SRC2 is exactly the vcc_lo carry input and SDST exactly the vcc_lo
+        # carry output; numeric SRC0/SRC1 remain VGPR-only.
+        "unsupported": VOP3_VGPR2_UNSUPPORTED - {"src2", "src_vcc"},
+        "kind": "vector_carry_sdst",
+        "variant_of": "vector",
+        "variant_enum": "VectorCarryVop3Op",
+        # SDST is constrained to vcc_lo, so the explicit destination preserves
+        # the base form's lane-mask VCC contract exactly.
+        "vcc_transition": ("lane_mask", "lane_mask"),
     },
     "vop2_vgpr": {
         "rust": "Vop2Vgpr",
@@ -1286,16 +1486,13 @@ U16_MAX = 0xFFFF
 NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 SECTION = re.compile(r"^[0-9]+(\.[0-9]+)*$")
 
-
 class RegistryError(ValueError):
     """A registry file set that cannot be merged into one registry."""
-
 
 # An include names a family file as `<root stem>/<lower-case family>.toml`.
 INCLUDE = re.compile(r"^[a-z0-9_]+/[a-z0-9]+\.toml$")
 # Keys a family file may hold; everything else lives in the root file.
 FAMILY_FILE_KEYS = {"operand_rules", "form", "encoding_variant"}
-
 
 def load_registry(path=REGISTRY):
     """Parse the root registry file and merge its family files into one dict.
@@ -1378,7 +1575,6 @@ def load_registry(path=REGISTRY):
             registry.setdefault("encoding_variant", []).append(variant)
     return registry
 
-
 def load_snapshot(path=SNAPSHOT):
     """Index the normalised XML snapshot: source line, encodings, default variants."""
     source = None
@@ -1396,14 +1592,12 @@ def load_snapshot(path=SNAPSHOT):
                 variants[(record["instruction"], record["encoding"])] = record
     return {"source": source or {}, "encodings": encodings, "variants": variants}
 
-
 def _family_encoding(family):
-    return "ENC_" + family
+    return "VOP3_SDST_ENC" if family == "VOP3SDST" else "ENC_" + family
 
 
 def _rust_family(family):
-    return family[0] + family[1:].lower()
-
+    return "Vop3Sdst" if family == "VOP3SDST" else family[0] + family[1:].lower()
 
 def _check_rule(name, rule, errors):
     implemented = OPERAND_RULES.get(name)
@@ -1425,7 +1619,6 @@ def _check_rule(name, rule, errors):
         errors.append(
             f"operand rule {name}: declaration differs from the decoder's implemented rule"
         )
-
 
 def _check_xml(form, rule, snapshot, errors):
     label = form["name"]
@@ -1469,15 +1662,48 @@ def _check_xml(form, rule, snapshot, errors):
             exec_operands.append((is_input, is_output))
         else:
             implicit.add(kind)
+    def exact_vcc(field):
+        return (
+            isinstance(field, dict)
+            and field.get("class") == "sgpr"
+            and field.get("min") == 106
+            and field.get("max") == 106
+        )
+
+    well_formed = _well_formed(rule)
+    explicit_vcc_input = bool(
+        well_formed
+        and any(
+            exact_vcc(src)
+            and operands.get(src["field"], (None, None, None, None, None))[:2]
+            == ("FMT_NUM_M64", "OPR_SREG")
+            and operands[src["field"]][3:]
+            == (True, False)
+            for src in rule["src"]
+        )
+    )
+    explicit_vcc_output = bool(
+        well_formed
+        and exact_vcc(rule.get("sdst"))
+        and isinstance(rule["sdst"].get("field"), str)
+        and operands.get(rule["sdst"]["field"], (None, None, None, None, None))[:2]
+        == ("FMT_NUM_M64", "OPR_SREG")
+        and operands[rule["sdst"]["field"]][3:]
+        == (False, True)
+    )
+    implicit_vcc_input = vcc_operands.count(("FMT_NUM_M64", 64, True, False))
     if form["carry_in"] == "vcc":
-        if vcc_operands.count(("FMT_NUM_M64", 64, True, False)) != 1:
-            errors.append(f"{label}: carry_in vcc requires one implicit XML VCC input")
+        if implicit_vcc_input + int(explicit_vcc_input) != 1:
+            errors.append(f"{label}: carry_in vcc requires one implicit or explicit XML VCC input")
         if ("FMT_NUM_M64", 64, True, False) in vcc_operands:
             vcc_operands.remove(("FMT_NUM_M64", 64, True, False))
+    implicit_vcc_output = vcc_operands.count(("FMT_NUM_M64", 64, False, True))
     if form["vcc"] == "lane_mask":
-        if vcc_operands != [("FMT_NUM_M64", 64, False, True)]:
-            errors.append(f"{label}: vcc lane_mask but the XML has no implicit VCC output")
-    elif vcc_operands:
+        if implicit_vcc_output + int(explicit_vcc_output) != 1:
+            errors.append(f"{label}: vcc lane_mask but the XML has no implicit or explicit VCC output")
+        if ("FMT_NUM_M64", 64, False, True) in vcc_operands:
+            vcc_operands.remove(("FMT_NUM_M64", 64, False, True))
+    if vcc_operands:
         implicit.add("OPR_VCC")
     if control_mask and mask_inputs != 1:
         errors.append(f"{label}: expected one implicit {control_mask} input in the XML")
@@ -1516,11 +1742,22 @@ def _check_xml(form, rule, snapshot, errors):
         return
     if not _well_formed(rule):
         return  # the rule check already reported the malformed shape
-    fields = [(rule["dst"]["field"], False)] if "dst" in rule else []
+    field_specs = {}
+    if "dst" in rule:
+        field_specs[rule["dst"]["field"]] = rule["dst"]
+    if "sdst" in rule:
+        field_specs[rule["sdst"]["field"]] = rule["sdst"]
+    for src in rule["src"]:
+        field_specs[src["field"]] = src
+    fields = [(field, False) for field in list(field_specs)[: len(field_specs) - len(rule["src"])]]
     fields += [(src["field"], True) for src in rule["src"]]
-    shift = form["operation"] in CONTROL_S1 and len(rule["src"]) > 1
-    # The shift count is S1, or S0 for a form that reads its sources reversed.
-    count_field = rule["src"][0 if SOURCE_ORDER_KEY in form else 1]["field"] if shift else None
+    control_fields = set()
+    if form["operation"] in CONTROL_S1 and len(rule["src"]) > 1:
+        if form["operation"] == "bfe" and len(rule["src"]) >= 3:
+            control_fields = {rule["src"][1]["field"], rule["src"][2]["field"]}
+        else:
+            # The shift count is S1, or S0 for a form that reads its sources reversed.
+            control_fields = {rule["src"][0 if SOURCE_ORDER_KEY in form else 1]["field"]}
     for field, is_source in fields:
         if field not in operands:
             errors.append(f"{label}: XML has no operand {field}")
@@ -1543,8 +1780,12 @@ def _check_xml(form, rule, snapshot, errors):
             if (is_input, is_output) != (True, False):
                 errors.append(f"{label}: {field} direction disagrees with the XML")
             continue
+        field_spec = field_specs[field]
+        mask_field = exact_vcc(field_spec)
         bits = form.get(SOURCE_BITS_KEY) if is_source else None
-        expected = bits if type(bits) is int else form["width"]
+        control_bits = CONTROL_FIELD_BITS.get(form["operation"], {}).get(field)
+        expected = 64 if mask_field else (32 if field in control_fields else (control_bits or (bits if type(bits) is int else form["width"])))
+
         if not is_source and form["vcc"] == "sdst_lane_mask":
             # The XML describes the Wave64 pair. The Wave32 ABI writes one SGPR.
             expected = 64
@@ -1557,7 +1798,15 @@ def _check_xml(form, rule, snapshot, errors):
         direction = (False, True) if _rule_kind(form) == "vector_swap" else (is_source, not is_source)
         if (is_input, is_output) != direction:
             errors.append(f"{label}: {field} direction disagrees with the XML")
-        if field == count_field:
+        if mask_field:
+            if (kind, data_format) != ("OPR_SREG", "FMT_NUM_M64"):
+                errors.append(f"{label}: {field} is not a scalar mask in the XML")
+        elif control_bits:
+            if data_format != f"FMT_NUM_U{control_bits}":
+                errors.append(
+                    f"{label}: control operand {field} has XML format {data_format}, not FMT_NUM_U{control_bits}"
+                )
+        elif field in control_fields:
             wanted = "FMT_NUM_PK2_U16" if _rule_kind(form) == "vector_packed" else "FMT_NUM_U32"
             if data_format != wanted:
                 errors.append(
@@ -1568,7 +1817,9 @@ def _check_xml(form, rule, snapshot, errors):
                 errors.append(f"{label}: {field} has XML format {data_format}, not FMT_NUM_I{bits}")
         elif is_source and data_format not in (
             {f"FMT_NUM_{'I' if form['signedness'] == 'signed' else 'U'}{form['width']}"}
-            if form["operands"] in ("vopc_vcc_half", "vopc_vcc_pair")
+            if form["operands"]
+            in ("vopc_vcc_half", "vopc_vcc_pair", "sopc_sgpr_pair", "sopc_sgpr_pair_bit", "vop3_cmp_vgpr2", "vop3_cmp_pair")
+            and form["signedness"] in ("signed", "unsigned", "bitwise")
             else SOURCE_FORMATS_BY_OPERATION.get(form["operation"], set())
             if form["operation"] in SOURCE_FORMATS_BY_OPERATION
             else {DOT_ACCUMULATOR_FORMATS[form["signedness"]]}
@@ -1586,7 +1837,6 @@ def _check_xml(form, rule, snapshot, errors):
     if extra:
         errors.append(f"{label}: XML operands {extra} are not covered by rule {form['operands']}")
 
-
 def _identifier(encoding, opcode):
     fields = dict((name, ranges) for name, ranges in encoding["fields"])
     ranges = fields["OP"]
@@ -1603,7 +1853,6 @@ def _identifier(encoding, opcode):
     low = opcode & ((1 << size) - 1)
     high = opcode >> size
     return base | (low << offset) | (high << high_offset)
-
 
 def validate(registry, snapshot):
     """Return every error in the registry; an empty list means it is valid."""
@@ -1846,6 +2095,14 @@ def validate(registry, snapshot):
             }[_rule_kind(form)]
             lowering = table.get(key)
             primitive = None if lowering is None else ("unchanged", lowering, False)
+        elif _rule_kind(form) == "scalar_bit_test":
+            if RELATION_KEY in form:
+                errors.append(f"{label}: {RELATION_KEY} on a bit-test operation")
+            if form["operation"] not in ("bitcmp0", "bitcmp1"):
+                errors.append(f"{label}: bit-test rule requires bitcmp0 or bitcmp1")
+            if form["carry_in"] != "none":
+                errors.append(f"{label}: carry_in {form['carry_in']} contradicts bit-test")
+            primitive = ("relation", None, False)
         elif _rule_kind(form) == "image":
             if RELATION_KEY in form:
                 errors.append(f"{label}: {RELATION_KEY} on an image sample operation")
@@ -1890,6 +2147,7 @@ def validate(registry, snapshot):
             else "vector_ternary" if _rule_kind(form) == "vector_ternary"
             else "vector_packed" if _rule_kind(form) == "vector_packed"
             else "vector" if _rule_kind(form) == "vector" and form["operation"] not in UNARY
+            else "scalar_bit_test" if _rule_kind(form) == "scalar_bit_test"
             else "control" if form["operation"] in CONTROL_OPERATIONS
             else "immediate" if _rule_kind(form) == "immediate"
             else "image" if form["operation"] in IMAGE_OPERATIONS
@@ -1911,7 +2169,6 @@ def validate(registry, snapshot):
     _check_variants(registry, rules, documents, snapshot, seen, errors)
     return errors
 
-
 def _well_formed(rule):
     """Whether a rule has the dst/src shape the operand checks read."""
     return (
@@ -1920,7 +2177,6 @@ def _well_formed(rule):
         and all(isinstance(src, dict) and isinstance(src.get("field"), str) for src in rule["src"])
         and ("dst" not in rule or (isinstance(rule["dst"], dict) and isinstance(rule["dst"].get("field"), str)))
     )
-
 
 def variant_row(registry, variant, base=None):
     """The base form re-encoded: its declaration with the variant's identity."""
@@ -1931,7 +2187,6 @@ def variant_row(registry, variant, base=None):
         base, family=variant["family"], opcode=variant["opcode"], operands=variant["operands"],
         vcc=vcc, spec=variant["spec"], verify=variant["verify"],
     )
-
 
 def _check_variants(registry, rules, documents, snapshot, seen, errors):
     forms = {form.get("name"): form for form in registry.get("form", [])}
@@ -2032,23 +2287,19 @@ def _check_variants(registry, rules, documents, snapshot, seen, errors):
                         f"{base_field} format {base_format}"
                     )
 
-
 def _implemented_rule(form):
     operands = form.get("operands")
     return OPERAND_RULES.get(operands) if isinstance(operands, str) else None
-
 
 def _rule_kind(form):
     """The implemented kind of the form's operand rule, or None if unknown."""
     rule = _implemented_rule(form)
     return rule["kind"] if rule else None
 
-
 def _rule_enum(form):
     """The generated enum of the form's operand rule, or None if unknown."""
     rule = _implemented_rule(form)
     return rule["enum"] if rule else None
-
 
 def _check_spec(label, spec, documents, errors):
     has_guide = False
@@ -2072,7 +2323,6 @@ def _check_spec(label, spec, documents, errors):
             has_guide = True
     if not has_guide:
         errors.append(f"{label}: missing a guide section and page reference")
-
 
 def render(registry, snapshot):
     """Return the complete generated Rust source. Requires a valid registry."""
@@ -2177,7 +2427,6 @@ def render(registry, snapshot):
     out += ["];", ""]
     return "\n".join(out)
 
-
 def _render_variants(rule_name, variants, registry, snapshot, positions):
     """One enum per variant rule: exactly its declared variants, with dispatch."""
     base_enum = OPERAND_RULES[rule_name]["enum"]
@@ -2265,7 +2514,6 @@ def _render_variants(rule_name, variants, registry, snapshot, positions):
     out += ["        }]", "    }", "}"]
     return out
 
-
 def _render_image_enum(rule_name, forms, snapshot, positions):
     """One MIMG image-sample enum with the split OP field and the fixed 2D bits.
 
@@ -2352,7 +2600,6 @@ def _render_image_enum(rule_name, forms, snapshot, positions):
         "}",
     ]
     return out
-
 
 def _render_enum(rule_name, forms, snapshot, positions):
     enum = OPERAND_RULES[rule_name]["enum"]
@@ -2734,13 +2981,15 @@ def _render_enum(rule_name, forms, snapshot, positions):
         out += ["        }", "    }", "}"]
         return out
     if kind == "vector":
+        suffix = "" if family == "VOP3" else "_e32"
+        label = "VOP3" if family == "VOP3" else "32-bit (VOP2)"
         out += [
             "",
-            "    /// Assembler name of the 32-bit (VOP2) encoding, as LLVM prints it.",
+            f"    /// Assembler name of the {label} encoding, as LLVM prints it.",
             "    pub const fn assembly_name(self) -> &'static str {",
             "        match self {",
         ]
-        out += [f"            Self::{form['variant']} => \"{form['name'].lower()}_e32\"," for form in forms]
+        out += [f"            Self::{form['variant']} => \"{form['name'].lower()}{suffix}\"," for form in forms]
         out += [
             "        }",
             "    }",
@@ -2803,10 +3052,45 @@ def _render_enum(rule_name, forms, snapshot, positions):
             for form in forms
         ]
         out += ["        }", "    }"]
+    if kind == "scalar_bit_test":
+        out += [
+            "",
+            "    /// Operand width of S0 in bits (`32` or `64`).",
+            "    pub const fn width(self) -> u8 {",
+            "        match self {",
+            *[f"            Self::{form['variant']} => {form['width']}," for form in forms],
+            "        }",
+            "    }",
+            "",
+            "    /// Whether SCC becomes set when the selected bit is `1` (`true`) or `0` (`false`).",
+            "    pub const fn expected_bit(self) -> bool {",
+            "        match self {",
+            *[
+                f"            Self::{form['variant']} => {'true' if form['operation'] == 'bitcmp1' else 'false'},"
+                for form in forms
+            ],
+            "        }",
+            "    }",
+            "",
+            "    /// The SCC: whether the masked bit of `src0` equals `expected_bit()`.",
+            "    pub const fn test_bits(self, src0: u64, bit_index: u32) -> bool {",
+            "        let shift = bit_index & (if self.width() == 64 { 63 } else { 31 });",
+            "        ((src0 >> shift) & 1 != 0) == self.expected_bit()",
+            "    }",
+            "}",
+        ]
+        return out
     if kind in ("compare", "vector_compare"):
         result = "SCC" if kind == "compare" else "per-lane result"
         has_pairs = any(form["width"] == 64 for form in forms)
         out += [
+            "",
+            "    /// Operand width in bits (`16`, `32`, or `64`).",
+            "    pub const fn width(self) -> u8 {",
+            "        match self {",
+            *[f"            Self::{form['variant']} => {form['width']}," for form in forms],
+            "        }",
+            "    }",
             "",
             "    /// The relation tested, with S0 on the left.",
             "    pub const fn relation(self) -> CompareRelation {",
@@ -2828,7 +3112,7 @@ def _render_enum(rule_name, forms, snapshot, positions):
                 "        self.test_bits(src0 as u64, src1 as u64)",
                 "    }",
                 "",
-                "    /// Test raw operand bits at the width declared by this VOPC form.",
+                "    /// Test raw operand bits at the width declared by this compare form.",
                 "    pub const fn test_bits(self, src0: u64, src1: u64) -> bool {",
             ]
         out += ["        match self {"]
@@ -2906,13 +3190,11 @@ def _render_enum(rule_name, forms, snapshot, positions):
     out += ["        }", "    }", "}"]
     return out
 
-
 def _display(path):
     try:
         return path.resolve().relative_to(ROOT)
     except ValueError:
         return path
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -2950,7 +3232,6 @@ def main():
     arguments.output.write_text(text, encoding="utf-8")
     print(f"wrote {_display(arguments.output)}: {count} forms")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

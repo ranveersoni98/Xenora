@@ -4184,6 +4184,59 @@ service kernel32.dll CreateSymbolicLinkA(link: ptr, target: ptr, flags: u64) -> 
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_links::a_symbolic_link_stores_the_target_text_as_written
 
+# The find-files machinery of kernel32. The search root resolves exactly
+# as opening a file does, only the trailing component is the wildcard
+# pattern, and the snapshot a search carries enumerates the directories,
+# files, links and dot entries of the one drive in the synthetic drive's stable order, with modeled dot entries.
+
+service kernel32.dll FindFirstFileW(input: ptr, output: ptr) -> u64
+    handler find_first_file_w
+    status partial
+    fails with the invalid handle value and the invalid-name error for an invalid pattern; unreadable guest memory can fault, the path-gone error for a missing directory, the file-gone error for no match, the memory errors of the snapshot budget and ERROR_NOACCESS for unwritable output in this model
+    ref fileapi.h FindFirstFileW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries
+
+service kernel32.dll FindFirstFileA(input: ptr, output: ptr) -> u64
+    handler find_first_file_a
+    status partial
+    fails with the invalid handle value and the invalid-name error for an invalid pattern; unreadable guest memory can fault, the path-gone error for a missing directory, the file-gone error for no match, the memory errors of the snapshot budget and ERROR_NOACCESS for unwritable output in this model
+    ref fileapi.h FindFirstFileA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll FindFirstFileExW(input: ptr, level: u64, output: ptr, search_op: u64, filter: ptr, flags: u64) -> u64
+    handler find_first_file_ex_w
+    status partial
+    fails with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileW, in this bounded model; filter and flags are unused
+    ref fileapi.h FindFirstFileExW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::find_first_ex_admits_bounded_levels_and_refuses_unknown_selectors
+
+service kernel32.dll FindFirstFileExA(input: ptr, level: u64, output: ptr, search_op: u64, filter: ptr, flags: u64) -> u64
+    handler find_first_file_ex_a
+    status partial
+    fails with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileA, in this bounded model; filter and flags are unused
+    ref fileapi.h FindFirstFileExA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::find_first_ex_admits_bounded_levels_and_refuses_unknown_selectors
+
+service kernel32.dll FindNextFileW(handle: ptr, output: ptr) -> u64
+    handler find_next_file_w
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search, ERROR_NOACCESS for unwritable output and ERROR_NO_MORE_FILES when the snapshot is exhausted
+    ref fileapi.h FindNextFileW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries
+
+service kernel32.dll FindNextFileA(handle: ptr, output: ptr) -> u64
+    handler find_next_file_a
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search, ERROR_NOACCESS for unwritable output and ERROR_NO_MORE_FILES when the snapshot is exhausted
+    ref fileapi.h FindNextFileA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
     status partial

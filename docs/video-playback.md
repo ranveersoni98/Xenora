@@ -1,8 +1,8 @@
 # Native video playback foundation
 
-Xenora's first video middleware slice is a small native macOS playback/decoder
-abstraction in the Swift application layer. It uses only public AVFoundation,
-Core Media and Core Video interfaces. It is not a Bink implementation and does
+Xenora's native macOS video infrastructure lives in the Swift application
+layer. It uses only public AVFoundation,
+Core Media, Core Video, VideoToolbox and Metal interfaces. It is not a Bink implementation and does
 not claim any console-specific or game video compatibility.
 
 ## Current behavior
@@ -10,7 +10,8 @@ not claim any console-specific or game video compatibility.
 `VideoPlayback` loads one local asset, selects its first video track and exposes
 duration, natural size and nominal frame rate. It creates an
 `AVAssetReader`/`AVAssetReaderTrackOutput` pair that decodes video samples to
-32-bit BGRA pixel buffers. The object is main-actor isolated, which serializes
+32-bit BGRA pixel buffers, requesting Metal-compatible IOSurface backing. The
+object is main-actor isolated, which serializes
 state transitions and reader replacement rather than relying on unsynchronized
 shared mutable state.
 
@@ -46,33 +47,113 @@ independently of the sample buffer after `replace` completes. This is upload
 infrastructure only: it does not sample, present, schedule, color-convert or
 synchronize frames.
 
+## Zero-copy texture import and conversion
+
+`VideoTextureCache` provides a separate import path for IOSurface-backed pixel
+buffers up to 4096 by 4096 pixels. It uses
+`CVMetalTextureCacheCreateTextureFromImage`, which creates a live binding to the
+source buffer. The supported mappings are:
+
+| Core Video format | Metal textures |
+| --- | --- |
+| 32-bit BGRA | `bgra8Unorm` |
+| 8-bit two-plane 4:2:0 Y'CbCr (NV12), video range | `r8Unorm` luma, `rg8Unorm` interleaved Cb/Cr |
+| 8-bit two-plane 4:2:0 Y'CbCr (NV12), full range | `r8Unorm` luma, `rg8Unorm` interleaved Cb/Cr |
+
+The importer checks the backing surface, pixel format and actual plane dimensions.
+Unsupported buffers and import errors are reported explicitly. Import performs no
+CPU copy, row replacement or staging upload. Each `ImportedVideoTextures` owns
+its source pixel buffer, Core Video binding objects and Metal textures. Callers
+must retain the entire owner until all Metal commands using those textures have
+completed. The cache can be flushed while an owner remains live. Apple documents
+the live binding and lifetime requirement in its public [Core Video texture cache
+API](https://developer.apple.com/documentation/corevideo/cvmetaltexturecachecreatetexturefromimage(_:_:_:_:_:_:_:_:_:)).
+
+`VideoColorConverter` optionally converts imported NV12 planes into a distinct
+BGRA8 texture with a Metal compute kernel. The caller explicitly selects the
+ITU-R BT.601 or BT.709 matrix; the pixel format identifies the video or full
+range. The kernel uses nearest chroma samples (one pair per 2 by 2 luma block),
+clamps the resulting RGB channels, and writes opaque alpha. This is matrix and
+range conversion of nonlinear Y'CbCr to R'G'B', with no transfer-function,
+primaries, HDR, chroma-location or display color management. Unsupported or
+unknown matrix metadata requires a caller decision; the converter does not infer
+metadata or silently select a default matrix. The conversion allocates a new
+output texture, distinct from the zero-copy import. It allows one in-flight
+command per converter and suspends the caller until Metal reports completion,
+retaining the imported owner throughout. Public standards:
+[BT.601](https://www.itu.int/rec/R-REC-BT.601) and
+[BT.709](https://www.itu.int/rec/R-REC-BT.709).
+
+## Hardware decoding
+
+`VideoHardwareDecoder` is a separate actor for bounded local H.264 video. It
+loads the first video track, accepts a single compressed format description and
+limits the coded dimensions to 4096 by 4096 pixels. AVFoundation reads compressed
+samples. VideoToolbox creates a decompression session with
+`RequireHardwareAcceleratedVideoDecoder`, requesting an IOSurface-backed BGRA or
+NV12 buffer. There is no software-decode fallback. `nextFrame` sends one compressed
+sample (up to 64 MiB) to VideoToolbox. The reader can return marker-only buffers
+with zero samples. This decoder skips at most 64 consecutive markers, as permitted
+by the public [AVAssetReaderOutput API](https://developer.apple.com/documentation/avfoundation/avassetreaderoutput/copynextsamplebuffer()).
+It refuses multi-sample buffers, checks the resulting callback and buffer dimensions,
+and returns retained, read-only frame data in decode order. The presentation timestamp
+must be numeric, and the duration is passed through as delivered, including an
+invalid duration if absent. The actor keeps synchronous decompression separate
+from the main actor. It rejects midstream format changes, decode failures and
+frame drops, closes on error, and has stable end-of-stream and explicit close
+behavior. Callers own presentation-order scheduling and must treat published
+pixel buffers as read-only.
+
+Every successful decoded frame is accompanied by the actual VideoToolbox
+`UsingHardwareAcceleratedVideoDecoder` property, queried after decoding. A session
+creation failure, false property or missing property is an error. Requesting the
+hardware decoder alone is insufficient evidence of successful hardware decoding.
+The public APIs are documented by Apple in
+[VTDecompressionSession](https://developer.apple.com/documentation/videotoolbox/vtdecompressionsession),
+[RequireHardwareAcceleratedVideoDecoder](https://developer.apple.com/documentation/videotoolbox/kvtvideodecoderspecification_requirehardwareacceleratedvideodecoder)
+and [UsingHardwareAcceleratedVideoDecoder](https://developer.apple.com/documentation/videotoolbox/kvtdecompressionpropertykey_usinghardwareacceleratedvideodecoder).
+
 ## Verification
 
-`app/Tests/XenoraTests/VideoPlaybackTests.swift` generates a small H.264 MOV
-fixture at test time using AVAssetWriter. The media is independently generated
-by the test harness and is not committed or copied from another project. The
-tests cover:
+`app/Tests/XenoraTests/VideoPlaybackTests.swift` generates small H.264 MOV
+fixtures at test time using AVAssetWriter. The original controls check playback
+lifecycle, timestamps, seeking and copy upload. New checks cover BGRA playback
+frame import and a 128 by 96 H.264 asset with frame reordering disabled, decoding
+five frames with runtime hardware-use confirmation and native NV12 import,
+conversion and readback. A separate hardware decode test requests BGRA and
+imports one frame. Negative controls include a remote URL and a decoder used
+after close.
 
-- decode order and presentation timestamps for five frames;
-- fallback frame durations and pixel-buffer availability;
-- seeking to a later timestamp and the explicit paused transition;
-- invalid seek-time negative controls;
-- rejection of non-video input;
-- repeated create/close cycles and terminal use-after-close failure;
-- exact row-major texture bytes from an independently generated BGRA control;
-- rejection of a non-BGRA pixel buffer before texture creation;
-- upload of one decoded fixture frame to a native Metal texture.
+`app/Tests/XenoraTests/VideoTextureCacheTests.swift` creates independent,
+IOSurface-backed BGRA and NV12 controls. Native Metal blits compare exact plane
+bytes, including CPU updates visible through existing live bindings after a
+cache flush and caller buffer release. Shader conversion is checked against
+independently expanded CPU matrix coefficients and independently derived known
+color vectors for both ranges and matrices, allowing one quantization unit in
+RGB and requiring exact opaque alpha. Unsupported formats, missing IOSurfaces
+and a 4097-pixel-wide IOSurface are explicit negative controls.
 
-The tests run natively on Apple Silicon through Swift's release test target.
-They are local AVFoundation integration evidence only. They do not establish
-real-time playback behavior, general codec compatibility or console middleware
-compatibility.
+All 15 video tests passed locally on Apple M1 Max with macOS 27.2.1 (class A
+synthetic local evidence), in an ARM64 Swift release test target containing the
+same application video sources and tests. The host reported Metal API and GPU
+validation enabled. Five H.264 NV12 frames and one H.264 BGRA frame returned
+actual hardware-accelerated decoder property confirmation. The test executable
+was confirmed ARM64 by `file` and `lipo`, and its dynamic libraries were checked
+with `otool -L`. The application gate `scripts/build-app.sh --test` also passed on
+the same host with Metal API and GPU validation enabled. It checked the native
+ARM64 bundle and both helper executables, ran 128 Swift tests in 21 suites, and
+completed the bundle lifecycle, audio/VFS and authored PE session smoke checks.
+Independent maintainer acceptance remains open.
+
+The verification scope is controlled local integration, not general codec
+compatibility, real-time behavior or console middleware compatibility.
 
 ## Explicit limitations
 
-This slice does not implement zero-copy texture import, a real-time playback clock,
-frame dropping, audio decoding, audio synchronization, streaming/network input,
-subtitles, multiple video tracks, rotation/transform handling, color-space
-conversion policy, DRM-protected media, Bink video or any undocumented console
-ABI. H.264 is used only as a locally generated controlled codec fixture; codec
-support remains whatever the host AVFoundation installation provides.
+This slice does not implement a real-time playback clock, frame dropping policy,
+audio decoding or synchronization, streaming/network input, subtitles, multiple
+video tracks, rotation/transform handling, complete color management,
+DRM-protected media, Bink video or any undocumented console ABI. Hardware decode
+support is determined at runtime for a requested H.264 session. Other codec
+formats, reordered-frame presentation and additional hardware configurations are
+unverified. Commercial game execution is unsupported.

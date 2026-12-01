@@ -3830,9 +3830,88 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The mutex surface of kernel32. The machine models no named mutexes: a name
-# or security attributes are honestly unsupported in either form, so the
-# narrow and wide entries share one implementation.
+# The drive shape of kernel32 on a machine with exactly one fixed disk.
+# The volume is memory, so the honest capacity is a byte budget rather than
+# a filesystem statistic, and the handle-information call accepts flags it
+# has no child process to honor for.
+
+service kernel32.dll GetLogicalDrives() -> u64
+    handler get_logical_drives
+    status partial
+    fails never of its own: the bitmask of the one fixed disk is a constant
+    ref fileapi.h GetLogicalDrives
+    test runtime_file_types::the_volume_queries_describe_the_one_disk
+
+service kernel32.dll GetDriveTypeA(root: ptr) -> u64
+    handler get_drive_type
+    status partial
+    fails never of its own: whatever the path, the machine's drives are the one fixed disk
+    ref fileapi.h GetDriveTypeA
+    test runtime_file_types::the_volume_queries_describe_the_one_disk
+
+service kernel32.dll GetDriveTypeW(root: ptr) -> u64
+    handler get_drive_type
+    status partial
+    fails never of its own: whatever the path, the machine's drives are the one fixed disk
+    ref fileapi.h GetDriveTypeW
+    test runtime_file_types::the_volume_queries_describe_the_one_disk
+
+service kernel32.dll GetDiskFreeSpaceExA(root: ptr, free_to_user: ptr, total: ptr, total_free: ptr) -> u64
+    handler get_disk_free_space_ex
+    status partial
+    fails 0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented
+    ref fileapi.h GetDiskFreeSpaceExA
+    test runtime_file_types::the_volume_queries_describe_the_one_disk
+
+service kernel32.dll GetDiskFreeSpaceExW(root: ptr, free_to_user: ptr, total: ptr, total_free: ptr) -> u64
+    handler get_disk_free_space_ex
+    status partial
+    fails 0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented
+    ref fileapi.h GetDiskFreeSpaceExW
+    test runtime_file_types::the_volume_queries_describe_the_one_disk
+
+service kernel32.dll SetHandleInformation(handle: ptr, mask: u64, flags: u64) -> u64
+    handler set_handle_information
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented; the flags are accepted and not stored because there is no child process to inherit into
+    ref handleapi.h SetHandleInformation
+    test runtime_file_types::handle_information_and_the_size_form
+
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+# The spawn family. A spawn creates another process, and the machine is one
+# process: there is no loader for a child and no kernel to schedule it, so
+# the child runs synchronously inside the call. Only the program's own image
+# can run; anything else is honestly ENOENT.
 
 service kernel32.dll CreateMutexA(attributes: ptr, initial_owner: u64, name: ptr) -> u64
     handler create_mutex_a
@@ -3873,42 +3952,6 @@ service kernel32.dll ReleaseMutex(handle: ptr) -> u64
     alias api-ms-win-core-synch-l1-1-0.dll
     ref synchapi.h ReleaseMutex
     test runtime_synch::mutexes_are_recursive_for_their_owner_and_exclusive_across_threads
-
-service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
-    handler nexttowardf
-    status partial
-    alias api-ms-win-crt-math-l1-1-0.dll
-    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
-    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
-    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
-
-service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
-    handler wait_on_address
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
-    ref synchapi.h WaitOnAddress
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressSingle(address: ptr) -> void
-    handler wake_by_address_single
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressSingle
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressAll(address: ptr) -> void
-    handler wake_by_address_all
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressAll
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-# The spawn family. A spawn creates another process, and the machine is one
-# process: there is no loader for a child and no kernel to schedule it, so
-# the child runs synchronously inside the call. Only the program's own image
-# can run; anything else is honestly ENOENT.
 
 service kernel32.dll CreateEventA(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64
     handler create_event
@@ -5415,7 +5458,6 @@ service ucrtbase.dll wcsncpy(dst: ptr, src: ptr, count: u64) -> u64
     ref wchar.h wcsncpy
     test crt_probe_strings::wcsncpy_pads_the_remaining_width_with_zeroes
 
-
 service kernel32.dll AreFileApisANSI() -> u64
     handler are_file_apis_ansi
     status partial
@@ -5423,7 +5465,6 @@ service kernel32.dll AreFileApisANSI() -> u64
     ref fileapi.h AreFileApisANSI
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_x15::guest_file_api_mode_disk_space_and_heap_queries
-
 
 service kernel32.dll SetFileApisToANSI() -> u64
     handler set_file_apis_to_ansi
@@ -5433,7 +5474,6 @@ service kernel32.dll SetFileApisToANSI() -> u64
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_x15::guest_file_api_mode_disk_space_and_heap_queries
 
-
 service kernel32.dll SetFileApisToOEM() -> u64
     handler set_file_apis_to_oem
     status partial
@@ -5441,7 +5481,6 @@ service kernel32.dll SetFileApisToOEM() -> u64
     ref fileapi.h SetFileApisToOEM
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_x15::guest_file_api_mode_disk_space_and_heap_queries
-
 
 service kernel32.dll IsDBCSLeadByteEx(test_char: u64, codepage: u64) -> u64
     handler is_dbcs_lead_byte_ex
@@ -5451,7 +5490,6 @@ service kernel32.dll IsDBCSLeadByteEx(test_char: u64, codepage: u64) -> u64
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::narrow_file_operations_are_ansi
 
-
 service kernel32.dll LocalFileTimeToFileTime(input: ptr, output: ptr) -> u64
     handler local_filetime_to_filetime
     status partial
@@ -5460,7 +5498,6 @@ service kernel32.dll LocalFileTimeToFileTime(input: ptr, output: ptr) -> u64
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::narrow_file_operations_are_ansi
 
-
 service kernel32.dll GetFileType(handle: ptr) -> u64
     handler get_file_type
     status partial
@@ -5468,4 +5505,3 @@ service kernel32.dll GetFileType(handle: ptr) -> u64
     ref fileapi.h GetFileType
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::the_file_type_distinguishes_disks_consoles_and_other_objects
-

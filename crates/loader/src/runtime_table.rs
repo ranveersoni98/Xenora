@@ -4956,69 +4956,69 @@ pub static SERVICES: [ServiceMetadata; 459] = [
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "AreFileApisANSI",
+        symbol: "GetLogicalDrives",
         parameters: &[],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "never of its own: the query answers the recorded mode",
-        reference: "fileapi.h AreFileApisANSI",
-        tests: &["runtime_x15::guest_file_api_mode_disk_space_and_heap_queries"],
+        aliases: &[],
+        failure: "never of its own: the bitmask of the one fixed disk is a constant",
+        reference: "fileapi.h GetLogicalDrives",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "SetFileApisToANSI",
-        parameters: &[],
+        symbol: "GetDriveTypeA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "never of its own: the selection is always recorded",
-        reference: "fileapi.h SetFileApisToANSI",
-        tests: &["runtime_x15::guest_file_api_mode_disk_space_and_heap_queries"],
+        aliases: &[],
+        failure: "never of its own: whatever the path, the machine's drives are the one fixed disk",
+        reference: "fileapi.h GetDriveTypeA",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "SetFileApisToOEM",
-        parameters: &[],
+        symbol: "GetDriveTypeW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "never of its own: the selection is always recorded",
-        reference: "fileapi.h SetFileApisToOEM",
-        tests: &["runtime_x15::guest_file_api_mode_disk_space_and_heap_queries"],
+        aliases: &[],
+        failure: "never of its own: whatever the path, the machine's drives are the one fixed disk",
+        reference: "fileapi.h GetDriveTypeW",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "IsDBCSLeadByteEx",
-        parameters: &[Parameter { name: "test_char", kind: "u64" }, Parameter { name: "codepage", kind: "u64" }],
-        result: "u64",
-        status: ServiceStatus::Implemented,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "never of its own: every code page the machine serves is single-byte or UTF-8, so false is the correct answer for every byte rather than a stub",
-        reference: "winnls.h IsDBCSLeadByteEx",
-        tests: &["runtime_file_types::narrow_file_operations_are_ansi"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "LocalFileTimeToFileTime",
-        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        symbol: "GetDiskFreeSpaceExA",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "free_to_user", kind: "ptr" }, Parameter { name: "total", kind: "ptr" }, Parameter { name: "total_free", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for an unreadable input pointer and ERROR_NOACCESS for an unwritable output, exactly as documented",
-        reference: "timezoneapi.h LocalFileTimeToFileTime",
-        tests: &["runtime_file_types::narrow_file_operations_are_ansi"],
+        aliases: &[],
+        failure: "0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented",
+        reference: "fileapi.h GetDiskFreeSpaceExA",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
-        symbol: "GetFileType",
-        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        symbol: "GetDiskFreeSpaceExW",
+        parameters: &[Parameter { name: "root", kind: "ptr" }, Parameter { name: "free_to_user", kind: "ptr" }, Parameter { name: "total", kind: "ptr" }, Parameter { name: "total_free", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-file-l1-1-0.dll"],
-        failure: "with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented",
-        reference: "fileapi.h GetFileType",
-        tests: &["runtime_file_types::the_file_type_distinguishes_disks_consoles_and_other_objects"],
+        aliases: &[],
+        failure: "0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented",
+        reference: "fileapi.h GetDiskFreeSpaceExW",
+        tests: &["runtime_file_types::the_volume_queries_describe_the_one_disk"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetHandleInformation",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "mask", kind: "u64" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented; the flags are accepted and not stored because there is no child process to inherit into",
+        reference: "handleapi.h SetHandleInformation",
+        tests: &["runtime_file_types::handle_information_and_the_size_form"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -8923,50 +8923,58 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "AreFileApisANSI", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "GetLogicalDrives", ServiceStatus::Partial, move |args, cpu, memory| {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::are_file_apis_ansi(&mut context)?;
+        let result: u64 = handlers::get_logical_drives(&mut context)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SetFileApisToANSI", ServiceStatus::Partial, move |args, cpu, memory| {
-        let _ = args;
+    registry.register_with_status("kernel32.dll", "GetDriveTypeA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_file_apis_to_ansi(&mut context)?;
+        let result: u64 = handlers::get_drive_type(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "SetFileApisToOEM", ServiceStatus::Partial, move |args, cpu, memory| {
-        let _ = args;
+    registry.register_with_status("kernel32.dll", "GetDriveTypeW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::set_file_apis_to_oem(&mut context)?;
+        let result: u64 = handlers::get_drive_type(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "IsDBCSLeadByteEx", ServiceStatus::Implemented, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceExA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::is_dbcs_lead_byte_ex(&mut context, a0, a1)?;
+        let result: u64 = handlers::get_disk_free_space_ex(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "LocalFileTimeToFileTime", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "GetDiskFreeSpaceExW", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::local_filetime_to_filetime(&mut context, a0, a1)?;
+        let result: u64 = handlers::get_disk_free_space_ex(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "GetFileType", ServiceStatus::Partial, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "SetHandleInformation", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::get_file_type(&mut context, a0)?;
+        let result: u64 = handlers::set_handle_information(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

@@ -84,6 +84,8 @@ struct Draw {
     offset: usize,
     foreign_device: bool,
     owned_backing: bool,
+    target_alias: bool,
+    start_instance: u32,
 }
 
 impl Draw {
@@ -97,6 +99,8 @@ impl Draw {
             offset: 0,
             foreign_device: false,
             owned_backing: false,
+            target_alias: false,
+            start_instance: 0,
         }
     }
 }
@@ -154,22 +158,30 @@ fn run(state: &ServicesState, draw: &Draw) -> Result<Vec<(usize, usize)>, Graphi
     } else {
         upload
     };
-    let target = graphics
-        .create_committed_resource(
-            device,
-            ResourceDesc {
-                dimension: ResourceDimension::Texture2D,
-                width: WIDTH as u64,
-                height: HEIGHT as u32,
-                depth_or_array_size: 1,
-                mip_levels: 1,
-                format_rgba8: true,
-            },
-            ResourceStates::RENDER_TARGET,
-            None,
-        )
-        .unwrap();
-    let original = graphics.resource_bytes(target).unwrap().to_vec();
+    let (target, original) = if draw.target_alias {
+        assert!(draw.owned_backing);
+        // The recorded copy precedes the draw. The buffer must still contain
+        // the copied vertex bytes after the draw is refused.
+        (buffer, bytes)
+    } else {
+        let target = graphics
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: WIDTH as u64,
+                    height: HEIGHT as u32,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::RENDER_TARGET,
+                None,
+            )
+            .unwrap();
+        let original = graphics.resource_bytes(target).unwrap().to_vec();
+        (target, original)
+    };
     graphics.cmd_set_viewport(list, WIDTH, HEIGHT).unwrap();
     graphics
         .cmd_set_render_targets(list, Some(target), CLEAR)
@@ -183,7 +195,7 @@ fn run(state: &ServicesState, draw: &Draw) -> Result<Vec<(usize, usize)>, Graphi
             draw.vertex_count,
             draw.instance_count,
             draw.start_vertex,
-            0,
+            draw.start_instance,
         )
         .unwrap();
     graphics.close_command_list(list).unwrap();
@@ -249,6 +261,33 @@ fn check_triangle_lists(state: &ServicesState, backend: &str) {
         ),
         ("fewer than three vertices", Draw::new(&[&A], 2, 0), vec![]),
         (
+            "three instances from instance five",
+            Draw {
+                instance_count: 3,
+                start_instance: 5,
+                ..Draw::new(&[&A, &B], 3, 3)
+            },
+            pixels(in_b),
+        ),
+        (
+            "two triangles from the largest start and count",
+            Draw {
+                instance_count: u32::MAX,
+                start_instance: u32::MAX,
+                ..Draw::new(&[&A, &B], 6, 0)
+            },
+            all.clone(),
+        ),
+        (
+            "no instances with nonzero start instance",
+            Draw {
+                instance_count: 0,
+                start_instance: u32::MAX,
+                ..Draw::new(&[&A, &B], 6, 0)
+            },
+            vec![],
+        ),
+        (
             "unbacked trailing vertices are discarded",
             Draw::new(&[&A], 5, 0),
             pixels(in_a),
@@ -288,10 +327,11 @@ fn native_metal_draws_flat_triangle_lists() {
     xenora::hosted_graphics::install_metal(&state).unwrap();
     check_triangle_lists(&state, "metal");
     check_late_nonfinite_vertex(&state);
+    check_aliased_target(&state);
 }
 
 #[test]
-fn draws_past_the_vertex_buffer_or_with_instances_are_refused() {
+fn draws_past_the_vertex_buffer_are_refused() {
     let state = ServicesState::new(Arc::new(MockClock::new(0)));
     // Six vertices are drawn but the buffer holds three.
     assert_eq!(
@@ -303,14 +343,6 @@ fn draws_past_the_vertex_buffer_or_with_instances_are_refused() {
         run(&state, &Draw::new(&[&A], 3, 3)),
         Err(GraphicsError::IndexOutOfRange)
     );
-    let instanced = Draw {
-        instance_count: 2,
-        ..Draw::new(&[&A], 3, 0)
-    };
-    assert!(matches!(
-        run(&state, &instanced),
-        Err(GraphicsError::Unsupported(_))
-    ));
 }
 
 #[test]
@@ -345,7 +377,11 @@ fn invalid_stride_range_and_device_are_refused() {
 }
 
 fn check_late_nonfinite_vertex(state: &ServicesState) {
-    let mut draw = Draw::new(&[&A, &B], 6, 0);
+    let mut draw = Draw {
+        instance_count: 4,
+        start_instance: 3,
+        ..Draw::new(&[&A, &B], 6, 0)
+    };
     draw.corners[5][0] = f32::NAN;
     for owned_backing in [false, true] {
         draw.owned_backing = owned_backing;
@@ -357,4 +393,20 @@ fn check_late_nonfinite_vertex(state: &ServicesState) {
 fn late_nonfinite_vertex_leaves_target_untouched() {
     let state = ServicesState::new(Arc::new(MockClock::new(0)));
     check_late_nonfinite_vertex(&state);
+}
+
+fn check_aliased_target(state: &ServicesState) {
+    let draw = Draw {
+        instance_count: 2,
+        owned_backing: true,
+        target_alias: true,
+        ..Draw::new(&[&A, &B], 6, 0)
+    };
+    assert_eq!(run(state, &draw), Err(GraphicsError::InvalidDescriptor));
+}
+
+#[test]
+fn aliased_vertex_buffer_and_target_are_refused() {
+    let state = ServicesState::new(Arc::new(MockClock::new(0)));
+    check_aliased_target(&state);
 }

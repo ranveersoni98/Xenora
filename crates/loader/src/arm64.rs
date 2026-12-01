@@ -333,11 +333,53 @@ impl Arm64Assembler {
     /// LSLV Xd, Xn, Xm: shift the source left by the amount in Xm.
     /// Panics if a register number exceeds 31.
     pub fn lslv_64(&mut self, xd: u8, xn: u8, xm: u8) {
+        self.lslv(xd, xn, xm, true);
+    }
+
+    /// A data-processing two-source shift. `kind` is 0 for LSLV, 1 for LSRV,
+    /// 2 for ASRV and 3 for RORV.
+    fn variable_shift(&mut self, wide: bool, kind: u32, xd: u8, xn: u8, xm: u8) {
         assert!(
             xd <= XZR && xn <= XZR && xm <= XZR,
-            "LSLV register must be in 0..=31"
+            "variable-shift register must be in 0..=31"
         );
-        self.emit(0x9ac0_2000 | (u32::from(xm) << 16) | (u32::from(xn) << 5) | u32::from(xd));
+        self.emit(
+            (if wide { 0x9ac0_2000 } else { 0x1ac0_2000 })
+                | (kind << 10)
+                | ((u32::from(xm) & 0x1f) << 16)
+                | ((u32::from(xn) & 0x1f) << 5)
+                | (u32::from(xd) & 0x1f),
+        );
+    }
+
+    /// LSLV or LSLV Wd/Wn/Wm when not `wide`.
+    pub fn lslv(&mut self, xd: u8, xn: u8, xm: u8, wide: bool) {
+        self.variable_shift(wide, 0, xd, xn, xm);
+    }
+
+    /// LSRV or LSRV Wd/Wn/Wm when not `wide`.
+    pub fn lsrv(&mut self, xd: u8, xn: u8, xm: u8, wide: bool) {
+        self.variable_shift(wide, 1, xd, xn, xm);
+    }
+
+    /// ASRV or ASRV Wd/Wn/Wm when not `wide`.
+    pub fn asrv(&mut self, xd: u8, xn: u8, xm: u8, wide: bool) {
+        self.variable_shift(wide, 2, xd, xn, xm);
+    }
+
+    /// ROR (immediate), an EXTR alias. The shift must be nonzero and below the
+    /// register width; a zero rotate is a move.
+    pub fn ror_imm(&mut self, xd: u8, xn: u8, shift: u8, wide: bool) {
+        let bits = if wide { 64 } else { 32 };
+        assert!(xd <= XZR && xn <= XZR, "ROR register must be in 0..=31");
+        assert!(shift > 0 && shift < bits, "ROR shift is outside the width");
+        self.emit(
+            (if wide { 0x93c0_0000 } else { 0x1380_0000 })
+                | ((u32::from(xn) & 0x1f) << 16)
+                | ((u32::from(shift) & 0x3f) << 10)
+                | ((u32::from(xn) & 0x1f) << 5)
+                | (u32::from(xd) & 0x1f),
+        );
     }
 
     /// LDR Qt, [Xn, #offset] (offset a multiple of 16)

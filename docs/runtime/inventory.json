@@ -11815,7 +11815,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSecurityInfo"
@@ -12565,7 +12565,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreA"
@@ -12575,7 +12575,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreExA"
@@ -12585,7 +12585,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreExW"
@@ -12595,7 +12595,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreW"
@@ -14655,7 +14655,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenSemaphoreA"
@@ -14665,7 +14665,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenSemaphoreW"
@@ -14935,7 +14935,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseSemaphore"
@@ -25670,13 +25670,13 @@
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 33,
-    "manual_services": 932,
+    "manual_services": 938,
     "ordinal_aliases": 35,
     "partial": 1070,
     "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 460,
-    "typed_services": 460,
+    "typed_registry_entries": 454,
+    "typed_services": 454,
     "wanted_imports": null,
     "wanted_missing": null
   },

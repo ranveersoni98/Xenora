@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Scheduled provisioned runtime DLLs receive thread attach before a newly created worker's entry and thread detach on normal return or ExitThread, including workers that preceded the load. TerminateThread and DLL unload do not send per-thread detach. TLS callbacks and DllMain use each worker's own thread context. Unsupported concurrent and reentrant loader transitions are rejected. The source-built PE fixture passes on both scheduler backends at four quanta in local Apple Silicon testing. Independent acceptance and Windows or Xbox execution remain unverified (#2381).
+
 - Reserve a static TLS pointer array for every scheduled worker, including workers created before any DLL has been loaded. Runtime-loaded PE DLLs initialize independent static TLS storage for every current worker and the main thread before process attach, including suspended workers. Unloading, refused initialization and thread termination release the corresponding runtime TLS storage. The source-built C++ fixture exercises worker-initiated loading, isolation, refusal and repeated reloads at several scheduler quanta on Apple Silicon. Thread attach and detach notifications and independent acceptance are pending (#2369, #2370).
 
 - The cooperative guest scheduler exposes an interpreter entry point using the same import registry, thread lifecycle, wait handling and scheduler reports as the ARM64 dynamic binary translator. Interpreted turns have exact instruction budgets and require no native translation cache (#2375).

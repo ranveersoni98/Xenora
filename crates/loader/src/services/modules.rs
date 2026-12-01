@@ -8,7 +8,8 @@
 //! image behind them. Kernel32 and KernelBase, like the program, are never
 //! unloaded; the UCRT is when its last reference is released. Prepared guest
 //! modules admitted through the crate-internal catalog hook use their image
-//! base as their handle and retain direct dependency references until unload.
+//! base as their handle and are process-resident because unloading does not
+//! exist yet.
 //!
 //! Documented (Microsoft Learn): the meaning of a null name, the appended `.dll`,
 //! case-insensitive comparison, the `GetModuleHandleEx` flags and the exclusion
@@ -28,7 +29,7 @@ use crate::memory::{GuestMemory, MainImage, MemoryError};
 use crate::module_graph::{
     ExportKey, FileNameError, normalize_module_reference, parse_forwarder, validate_file_name,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -220,6 +221,11 @@ struct DynamicModules {
     modules: Vec<DynamicModule>,
     by_name: BTreeMap<String, usize>,
     by_base: BTreeMap<u64, usize>,
+    /// Monotonic publication counter: suspended pre-existing threads never
+    /// receive attach for later loads, even when a base is reused.
+    ready_epoch: u64,
+    /// Held from callback selection until all thread callbacks complete.
+    notifying: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -231,6 +237,7 @@ pub(crate) enum ModulePhase {
 
 struct DynamicModule {
     phase: ModulePhase,
+    ready_epoch: u64,
     /// Logical closed-world file name, with its original ASCII casing.
     name: String,
     base: u64,
@@ -507,8 +514,11 @@ impl Modules {
         let index = dynamic.modules.len();
         dynamic.by_name.insert(canonical_name.clone(), index);
         dynamic.by_base.insert(base, index);
+        dynamic.ready_epoch += 1;
+        let ready_epoch = dynamic.ready_epoch;
         dynamic.modules.push(DynamicModule {
             phase: ModulePhase::Ready,
+            ready_epoch,
             name: registration.name,
             base,
             size,
@@ -516,8 +526,8 @@ impl Modules {
             detach: registration.detach,
             batch_members: registration.batch_members,
         });
-        // The first incoming dependency or explicit load owns this count.
-        // Further incoming edges are published by the runtime load service.
+        // One count is the batch's own reference, matching Windows per-load
+        // counting; batch modules are no longer pinned process-resident.
         references.counts.insert(base, 1);
         Ok(base)
     }
@@ -544,8 +554,73 @@ impl Modules {
     pub(crate) fn set_dynamic_phase(&self, base: u64, phase: ModulePhase) {
         let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
         if let Some(&index) = dynamic.by_base.get(&base) {
+            if phase == ModulePhase::Ready && dynamic.modules[index].phase != ModulePhase::Ready {
+                dynamic.ready_epoch += 1;
+                dynamic.modules[index].ready_epoch = dynamic.ready_epoch;
+            }
             dynamic.modules[index].phase = phase;
         }
+    }
+
+    pub(crate) fn ready_epoch(&self) -> u64 {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .ready_epoch
+    }
+
+    pub(crate) fn notifying(&self) -> bool {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .notifying
+    }
+
+    /// Snapshot callbacks in completed initialization order. For attach,
+    /// consider only modules ready when the worker was created; a clean
+    /// detach considers every module still ready when the thread exits.
+    pub(crate) fn begin_thread_notification(
+        &self,
+        attach_cutoff: Option<u64>,
+    ) -> Result<VecDeque<crate::module_runtime::InitializerCall>, ExitReason> {
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        if dynamic.notifying
+            || dynamic
+                .modules
+                .iter()
+                .any(|m| m.phase != ModulePhase::Ready)
+        {
+            return Err(ExitReason::ServiceAbiViolation);
+        }
+        let mut modules: Vec<_> = dynamic
+            .modules
+            .iter()
+            .filter(|module| attach_cutoff.is_none_or(|cutoff| module.ready_epoch <= cutoff))
+            .collect();
+        modules.sort_by_key(|module| module.ready_epoch);
+        if attach_cutoff.is_none() {
+            modules.reverse();
+        }
+        let reason = if attach_cutoff.is_some() { 2 } else { 3 };
+        let mut calls = VecDeque::new();
+        for module in modules {
+            if let Some(init) = &module.detach {
+                calls.extend(crate::module_runtime::notification_calls(
+                    module.base,
+                    reason,
+                    init,
+                ));
+            }
+        }
+        dynamic.notifying = !calls.is_empty();
+        Ok(calls)
+    }
+
+    pub(crate) fn end_thread_notification(&self) {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .notifying = false;
     }
 
     /// Direct dependency references owned by a module.
@@ -718,6 +793,7 @@ fn export_target(table: &ExportTable, key: &ExportKey) -> Option<ExportTarget> {
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let modules = registry.module_catalog.clone();
+    state.set_thread_module_catalog(modules.clone());
     let catalog = |modules: &ModuleCatalog| modules.clone();
 
     for (symbol, wide) in [("GetModuleHandleA", false), ("GetModuleHandleW", true)] {
@@ -902,6 +978,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             move |args, teb, memory, _scratch| {
                 let catalog_handle = modules.clone();
                 let modules = modules.get().expect("built-in module catalog");
+                if modules.notifying() {
+                    return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
+                }
                 // Already-loaded built-in or dynamic module: count one more reference.
                 let existing = match args.rcx {
                     0 => None,
@@ -974,8 +1053,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     };
                 // Registration publishes each image in the catalog before its
                 // initializer runs, matching the visibility a `DllMain` expects
-                // of its own module. The initializing phase prevents new
-                // owning references until this entire fresh batch completes.
+                // of its own module. Registration pins the module process-resident;
+                // unloading does not exist.
                 let bases: Vec<u64> = preparation
                     .registrations
                     .iter()
@@ -1041,9 +1120,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 // created afterwards initialize correct storage for the
                 // runtime-loaded modules through the shared template list.
                 state.append_static_tls_templates(preparation.tls_templates.clone());
-                // The fresh batch owns each direct incoming dependency edge.
-                // Unload releases a consumer's outgoing references only when
-                // its own last reference goes away.
+                // Batch modules carry no process-resident pin: one count is
+                // the batch's own reference, so the root unloads when the
+                // guest's count reaches zero and the cascade then drops the
+                // batch reference of every member in reverse order.
                 let mut calls: std::collections::VecDeque<_> = preparation.initializers.into();
                 match calls.pop_front() {
                     None => {
@@ -1091,6 +1171,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             }
             let modules = modules.get().expect("built-in module catalog");
+            if modules.notifying() {
+                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+            }
             let handle = match args.rcx {
                 0 => None,
                 name => modules
@@ -1121,7 +1204,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, teb, memory, _scratch| {
             let catalog_handle = release.clone();
             let modules = release.get().expect("built-in module catalog");
-            if !modules.can_acquire_dynamic_reference(args.rcx) {
+            if modules.notifying() || !modules.can_acquire_dynamic_reference(args.rcx) {
                 return release_state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
             }
             let unload_dynamic = {

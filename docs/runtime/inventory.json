@@ -3107,7 +3107,7 @@
       "canonical_symbol": "CreateNamedPipeA",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "CreateNamedPipeA"
     },
     {
@@ -3137,7 +3137,7 @@
       "canonical_symbol": "CreateRemoteThread",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "CreateRemoteThread"
     },
     {
@@ -3317,7 +3317,7 @@
       "canonical_symbol": "ReadDirectoryChangesW",
       "kind": "name",
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "partial",
+      "status": "stub",
       "symbol": "ReadDirectoryChangesW"
     },
     {
@@ -12262,8 +12262,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "CreateNamedPipeA"
     },
@@ -12302,8 +12302,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "CreateRemoteThread"
     },
@@ -14652,8 +14652,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "ReadDirectoryChangesW"
     },
@@ -25297,13 +25297,13 @@
     "implemented": 301,
     "implicit_status_services": 33,
     "libraries": 31,
-    "manual_services": 453,
+    "manual_services": 450,
     "ordinal_aliases": 35,
-    "partial": 1072,
+    "partial": 1069,
     "structural_consistency_findings": 4,
-    "stub": 4,
-    "typed_registry_entries": 924,
-    "typed_services": 924,
+    "stub": 7,
+    "typed_registry_entries": 927,
+    "typed_services": 927,
     "wanted_imports": null,
     "wanted_missing": null
   },

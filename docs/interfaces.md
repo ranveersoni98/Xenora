@@ -2420,10 +2420,12 @@ plus `catch(...)` can cross images. A simple non-inherited class object can
 be caught by const reference or, when its metadata records trivial copying,
 by value: the catch parameter copy is destroyed by the compiler catch funclet
 and the original exception object is destroyed after the handler returns.
-Copy-constructor metadata, inherited or virtual-base shapes, nested, rethrow
-and consolidation cases remain explicit refusals. GNU C++ exception
-propagation is not implemented, so GNU C++ guests are still built with
-`-fno-exceptions`.
+A scalar object active in a catch can be rethrown with `throw;`: Xenora keeps
+one canonical heap object, transfers its ownership to the outer catch and
+destroys it only after the final handler returns. Copy-constructor metadata,
+inherited or virtual-base shapes, distinct nested C++ exceptions and
+consolidation cases remain explicit refusals. GNU C++ exception propagation
+is not implemented, so GNU C++ guests are still built with `-fno-exceptions`.
 
 ## Guest graphics command path
 

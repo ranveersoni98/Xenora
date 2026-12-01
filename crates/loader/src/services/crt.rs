@@ -320,15 +320,17 @@ fn allocation_result(
 
 const ERANGE: u32 = 34;
 
+#[allow(clippy::too_many_arguments)]
 fn parse_integer(
     memory: &mut GuestMemory,
-    args: &Win64Args,
+    address: u64,
+    end: u64,
+    mut radix: u32,
     teb: u64,
     signed: bool,
     wide_result: bool,
     unit: StringUnit,
 ) -> Result<u64, ExitReason> {
-    let (address, end, mut radix) = (args.rcx, args.rdx, args.r8 as u32);
     if address == 0 || (radix != 0 && !(2..=36).contains(&radix)) {
         if end != 0 {
             memory
@@ -413,31 +415,45 @@ fn parse_integer(
     })
 }
 
-pub(super) fn register_conversions(registry: &mut ImportRegistry) {
-    for (symbol, signed, wide_result, unit) in [
-        ("strtol", true, false, StringUnit::Byte),
-        ("strtoul", false, false, StringUnit::Byte),
-        ("wcstol", true, false, StringUnit::Wide),
-        ("wcstoul", false, false, StringUnit::Wide),
-        ("strtoll", true, true, StringUnit::Byte),
-        ("strtoull", false, true, StringUnit::Byte),
-        ("wcstoll", true, true, StringUnit::Wide),
-        ("wcstoull", false, true, StringUnit::Wide),
-        ("_strtoi64", true, true, StringUnit::Byte),
-        ("_strtoui64", false, true, StringUnit::Byte),
-        ("_wcstoi64", true, true, StringUnit::Wide),
-        ("_wcstoui64", false, true, StringUnit::Wide),
-    ] {
-        registry.register(UCRT, symbol, move |args, cpu, memory| {
-            parse_integer(memory, args, cpu.gs_base, signed, wide_result, unit)
-        });
-        registry.alias("api-ms-win-crt-convert-l1-1-0.dll", UCRT, symbol);
-        // The legacy CRT exports the narrow integer parses under the same
-        // names; the wide forms are the legacy CRT's own spellings too.
-        registry.alias(MSVCRT, UCRT, symbol);
-        registry.set_status(UCRT, symbol, ServiceStatus::Partial);
-    }
+// ---- typed integer conversions, one per catalog handler ----
+
+macro_rules! integer_conversion {
+    ($name:ident, $signed:expr, $wide_result:expr, $unit:expr) => {
+        /// The integer parse reads the text, reports the end pointer and the
+        /// conversion errors through errno exactly as documented.
+        pub(super) fn $name(
+            memory: &mut GuestMemory,
+            teb: u64,
+            text: u64,
+            end: u64,
+            radix: u64,
+        ) -> Result<u64, ExitReason> {
+            parse_integer(
+                memory,
+                text,
+                end,
+                radix as u32,
+                teb,
+                $signed,
+                $wide_result,
+                $unit,
+            )
+        }
+    };
 }
+
+integer_conversion!(crt_strtol, true, false, StringUnit::Byte);
+integer_conversion!(crt_strtoul, false, false, StringUnit::Byte);
+integer_conversion!(crt_wcstol, true, false, StringUnit::Wide);
+integer_conversion!(crt_wcstoul, false, false, StringUnit::Wide);
+integer_conversion!(crt_strtoll, true, true, StringUnit::Byte);
+integer_conversion!(crt_strtoull, false, true, StringUnit::Byte);
+integer_conversion!(crt_wcstoll, true, true, StringUnit::Wide);
+integer_conversion!(crt_wcstoull, false, true, StringUnit::Wide);
+integer_conversion!(crt_strtoi64, true, true, StringUnit::Byte);
+integer_conversion!(crt_strtoui64, false, true, StringUnit::Byte);
+integer_conversion!(crt_wcstoi64, true, true, StringUnit::Wide);
+integer_conversion!(crt_wcstoui64, false, true, StringUnit::Wide);
 
 /// `_P_WAIT`: the parent suspends until the child exits, and the spawn
 /// returns the child's exit status. The other modes - nowait, overlay,
@@ -1930,8 +1946,10 @@ fn the_legacy_crt_aliases_the_integer_parses_and_the_console_keys_stop() {
     use crate::import_table::ImportName;
 
     let mut registry = ImportRegistry::new();
-    register_conversions(&mut registry);
-    register_conio(&mut registry);
+    let state = std::sync::Arc::new(super::ServicesState::new(std::sync::Arc::new(
+        super::MockClock::new(0),
+    )));
+    super::register_standard_services(&mut registry, state);
     // The legacy CRT resolves the integer parses through the alias: the
     // strtol family busybox imports from msvcrt.dll is the ucrtbase engine.
     for symbol in [

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 833 |
+| Services with a declared ABI | 842 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 818 |
-| Unique handler implementations | 748 |
+| Generated adapters | 827 |
+| Unique handler implementations | 757 |
 | Implemented | 196 |
-| Partial | 633 |
+| Partial | 642 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 833 |
-| API-set aliases (not services) | 692 |
+| Conformance-tested through guest dispatch | 842 |
+| API-set aliases (not services) | 701 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -852,3 +852,12 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_initterm_e` | `(first: ptr, last: ptr) -> u32` | partial | with the failing initializer's answer, stopping the walk at the first failure |
 | `ucrtbase.dll!_cwait` | `(status: ptr, handle: u64, action: u32) -> u64` | partial | -1 with EINVAL when the handle is not a spawned child awaiting collection |
 | `msvcrt.dll!waitpid` | `(handle: u64, status: ptr, options: u32) -> u64` | partial | -1 with EINVAL when the handle is not a spawned child awaiting collection |
+| `kernel32.dll!InitializeConditionVariable` | `(variable: ptr) -> void` | partial | never |
+| `kernel32.dll!WakeConditionVariable` | `(variable: ptr) -> void` | partial | never |
+| `kernel32.dll!WakeAllConditionVariable` | `(variable: ptr) -> void` | partial | never |
+| `kernel32.dll!SleepConditionVariableCS` | `(variable: ptr, section: ptr, timeout: u32) -> u32` | partial | 0 with ERROR_TIMEOUT when the timeout expires; sleeping on an unheld or doubly-held section is the documented unsupported case |
+| `kernel32.dll!SleepConditionVariableSRW` | `(variable: ptr, lock: ptr, timeout: u32, flags: u32) -> u32` | partial | 0 with ERROR_TIMEOUT when the timeout expires, and 0 with ERROR_INVALID_PARAMETER for unknown lock-mode flags; sleeping on an unheld lock is the documented unsupported case |
+| `kernel32.dll!InitOnceInitialize` | `(once: ptr) -> void` | partial | never for a quiescent cell; reinitializing a pending one is the documented unsupported case |
+| `kernel32.dll!InitOnceBeginInitialize` | `(once: ptr, flags: u32, pending: ptr, context: ptr) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags or a null pending out-parameter, 0 with ERROR_NOT_SUPPORTED for the async form, and 0 with ERROR_GEN_FAILURE for a check-only miss |
+| `kernel32.dll!InitOnceComplete` | `(once: ptr, flags: u32, context: u64) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, the async form or a reserved context, and 0 with ERROR_GEN_FAILURE when the caller owns no pending initialization |
+| `kernel32.dll!InitOnceExecuteOnce` | `(once: ptr, initializer: ptr, parameter: ptr, context: ptr) -> u32` | partial | 0 when the initializer reports failure or produces a reserved context, never an error of its own |

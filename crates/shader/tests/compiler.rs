@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use xenora_shader::{Architecture, CompileError, CompileOptions, compile, compile_with};
+use xenora_shader::{
+    Architecture, CompileError, CompileOptions, ComputeOutputMemory, compile, compile_with,
+};
 
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
 
 #[test]
 fn compiles_original_fixture() {
     let result = compile(Architecture::Gfx1030, FIXTURE).unwrap();
+    assert_eq!(result.compute_output, Some(ComputeOutputMemory::LaneLocal));
     assert_eq!(result.ir, include_str!("../../../fixtures/golden/add.ir"));
     assert_eq!(
         result.msl,
@@ -146,8 +149,16 @@ fn data_share_round_trip_lowers_to_threadgroup_memory() {
     ];
     let code: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
     let shader = compile(Architecture::Gfx1030, &code).unwrap();
-    assert!(shader.msl.contains("[[max_total_threads_per_threadgroup(512)]]"));
-    assert!(shader.msl.contains("threadgroup atomic_uint xenora_lds[4096]"));
+    assert!(
+        shader
+            .msl
+            .contains("[[max_total_threads_per_threadgroup(512)]]")
+    );
+    assert!(
+        shader
+            .msl
+            .contains("threadgroup atomic_uint xenora_lds[4096]")
+    );
     assert!(shader.msl.contains("atomic_store_explicit(&xenora_lds["));
     assert!(shader.msl.contains("atomic_load_explicit(&xenora_lds["));
     assert!(
@@ -2528,4 +2539,120 @@ fn sopc_bit_tests_and_wide_compares_lower_resolved_and_runtime_paths() {
     let cmp64 = compile(Architecture::Gfx1030, &runtime_program(0xbf12_0a08)).unwrap();
     assert!(cmp64.ir.contains("test.uniform Equal.u64"), "{}", cmp64.ir);
     assert!(cmp64.msl.contains("&&"), "{}", cmp64.msl);
+}
+
+#[test]
+fn mubuf_memory_fixtures_match_ir_and_msl_goldens() {
+    macro_rules! golden {
+        ($name:literal) => {{
+            let code = include_bytes!(concat!("../../../fixtures/rdna2/", $name, ".bin"));
+            let compiled = compile(Architecture::Gfx1030, code).unwrap();
+            assert_eq!(
+                compiled.compute_output,
+                Some(ComputeOutputMemory::SharedIndexed)
+            );
+            assert_eq!(
+                compiled.ir,
+                include_str!(concat!("../../../fixtures/golden/", $name, ".ir"))
+            );
+            assert_eq!(
+                compiled.msl,
+                include_str!(concat!("../../../fixtures/golden/", $name, ".metal"))
+            );
+        }};
+    }
+    golden!("mubuf-atomic");
+    golden!("mubuf-load-x2");
+    golden!("mubuf-load-x4");
+    golden!("mubuf-store-x2");
+    golden!("mubuf-store-x4");
+}
+
+#[test]
+fn mubuf_store_dwordx2_accepts_strided_affine_addresses() {
+    let code = words(&[
+        0x7e08_0281, // v_mov_b32_e32 v4, 1
+        0x3402_0104, // v_lshlrev_b32 v1, v4, v0
+        0x7e04_0300, // v_mov_b32_e32 v2, v0
+        0xd525_0003, // v_add_nc_u32_e64 v3, v0, 1
+        0x0202_0900,
+        0xe074_2000, // buffer_store_dwordx2 v[2:3], v1, s[4:7], 0 idxen
+        0x8001_0201,
+        0xbbfd_0000, // s_waitcnt_vscnt null, 0
+        0xbf81_0000, // s_endpgm
+    ]);
+    let compiled = compile(Architecture::Gfx1030, &code).unwrap();
+    assert!(compiled.msl.contains("output[(ulong(t2) + 0ul)] ="));
+    assert!(compiled.msl.contains("output[(ulong(t2) + 1ul)] ="));
+}
+
+#[test]
+fn mubuf_atomics_compile_with_interleaved_static_partitions() {
+    let code = include_bytes!("../../../fixtures/rdna2/mubuf-atomic.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert!(compiled.msl.contains("device atomic_uint* output"));
+    assert!(compiled.msl.contains("atomic_fetch_add_explicit"));
+    assert!(
+        compiled
+            .msl
+            .contains("atomic_compare_exchange_weak_explicit")
+    );
+    assert!(compiled.msl.contains("atomic_store_explicit"));
+}
+
+#[test]
+fn mubuf_rejects_overlapping_output_memory_writes() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/mubuf-atomic.bin");
+
+    // Inline constant 1 becomes 0: the first atomic targets the same word as
+    // the later normal store at the lane-strided base.
+    let mut normal_overlap = fixture.to_vec();
+    normal_overlap[8] = 0x80;
+    assert!(matches!(
+        compile(Architecture::Gfx1030, &normal_overlap),
+        Err(CompileError::Verify {
+            reason: "output store overlaps an atomic output-memory access",
+            ..
+        })
+    ));
+
+    // Inline constant 1 becomes 2: both atomics target the same lane-strided word.
+    let mut atomic_overlap = fixture.to_vec();
+    atomic_overlap[8] = 0x82;
+    assert!(matches!(
+        compile(Architecture::Gfx1030, &atomic_overlap),
+        Err(CompileError::Verify {
+            reason: "atomic output-memory accesses are not statically disjoint",
+            ..
+        })
+    ));
+
+    // A constant index makes every lane target the same word.
+    let mut self_overlap = fixture.to_vec();
+    self_overlap[28] = 3; // first atomic uses constant v3 instead of v2
+    assert!(matches!(
+        compile(Architecture::Gfx1030, &self_overlap),
+        Err(CompileError::Verify {
+            reason: "atomic output-memory access lanes are not statically disjoint",
+            ..
+        })
+    ));
+
+    // The historical index register v0 also participates in the overlap proof.
+    let lane_overlap = words(&[
+        0x7e04_0281, // v_mov_b32_e32 v2, 1
+        0xe0c8_2000, // buffer_atomic_add v2, v0, s[4:7], 0 idxen
+        0x8001_0200,
+        0xe070_2000, // buffer_store_dword v2, v0, s[4:7], 0 idxen
+        0x8001_0200,
+        0xbbfd_0000, // s_waitcnt_vscnt null, 0
+        0xbf81_0000, // s_endpgm
+    ]);
+    assert!(matches!(
+        compile(Architecture::Gfx1030, &lane_overlap),
+        Err(CompileError::Verify {
+            reason: "output store overlaps an atomic output-memory access",
+            ..
+        })
+    ));
 }

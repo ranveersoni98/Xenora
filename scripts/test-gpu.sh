@@ -65,6 +65,13 @@ for target in graphics_fences guest_graphics_fences guest_graphics_path \
         --nocapture --test-threads=1
 done
 
+# Command-order resource clears and whole-resource copies with native draws.
+for target in clear_render_target copy_resource; do
+    cargo test --locked -p xenora --test "$target" --no-run
+    timeout 30s cargo test --locked -p xenora --test "$target" -- \
+        --ignored --nocapture --test-threads=1
+done
+
 # The native app interface runs the trusted fixture's guest draw on Metal.
 cargo test --locked -p xenora-ffi --features gpu-tests --test native_frame --no-run
 timeout 30s cargo test --locked -p xenora-ffi --features gpu-tests --test native_frame -- \

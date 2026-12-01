@@ -43,3 +43,69 @@ libraries, artifact hashes and comparisons in an ignored
 macOS 27.2.1 and QEMU 11.1.3 passed all five cases in all three engines. QEMU
 supplies supplemental software evidence. The pilot leaves other instruction
 forms and hardware behavior unverified. It runs only when requested.
+
+## Native guest performance baseline
+
+The `dbt_bench` CALL/RET workload executes 3,000 guest calls and checks
+15,003 retired instructions, the result register, loop counter and restored
+stack. The commands below run the same original bytes with direct links enabled
+and disabled.
+
+```sh
+for mode in off on; do
+  MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 \
+  XENORA_DBT_BENCH_WORKLOAD=call-return-loop \
+  XENORA_DBT_BENCH_LINKING="$mode" \
+  XENORA_DBT_BENCH_SAMPLES=101 XENORA_DBT_BENCH_WARMUP=10 \
+  XENORA_DBT_BENCH_BUILD_LABEL=bench \
+  XENORA_DBT_BENCH_JSON="artifacts/call-$mode.json" \
+  cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
+done
+XENORA_DBT_BENCH_COMPARE=artifacts/call-off.json,artifacts/call-on.json \
+  cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
+```
+
+Set `XENORA_DBT_BENCH_PROFILE=1` to include a separately instrumented cold and
+warm execution. Translation timing is part of block selection, and native
+dispatch timing includes checked memory helpers. Dispatcher hit rate measures
+lookups that reach Rust. Links followed in native code are counted separately.
+
+An exploratory run against translator revision `f3dbcd58e` used an Apple M1
+Max with macOS 27.2.1, Rust 1.100.0, the bench profile, AC power and validation
+layers off. The machine had substantial concurrent load, so repeat interleaved
+runs on an idle host before drawing elapsed-time conclusions. Both modes
+passed the guest checks for 11 measured samples after two warm-up samples.
+
+| Warm DBT metric | Links off | Links on |
+| --- | ---: | ---: |
+| Median µs | 402.834 | 158.750 |
+| Interquartile range µs | 13.021 | 7.666 |
+| Median million guest instructions/s | 37.24 | 94.51 |
+| Native dispatches in last sample | 9,001 | 3,004 |
+| Native links followed in last sample | 0 | 5,997 |
+| Dispatcher hits / lookups in last sample | 9,001/9,001 | 3,004/3,004 |
+
+These modes measure the static linking already present in that translator. The
+benchmark candidate changes measurement and coverage only.
+
+For import dispatch, run `cargo bench --locked -j 4 -p xenora-loader --bench
+service_dispatch`. On the same host, the synthetic registered import verified
+100,000 measured host calls and zero warm cache misses. The exploratory
+median, minimum and maximum below are wall-clock nanoseconds per guest-loop
+iteration, from ten measured batches of 10,000 iterations after one warm-up.
+The critical-section row includes both acquire and release.
+
+| Workload | Median ns | Min ns | Max ns |
+| --- | ---: | ---: | ---: |
+| Empty loop | 2.6 | 2.6 | 2.6 |
+| Synthetic host trampoline | 152.2 | 146.3 | 243.8 |
+| `GetLastError` | 197.0 | 181.0 | 331.5 |
+| `TlsGetValue` | 244.8 | 237.5 | 371.8 |
+| `GetCurrentThreadId` | 195.2 | 185.8 | 310.0 |
+| `QueryPerformanceCounter` | 255.7 | 240.0 | 361.4 |
+| `EnterCriticalSection` and `LeaveCriticalSection` | 479.7 | 433.9 | 622.4 |
+
+Original synthetic workloads supply these local observations. The mixed
+CPU/Metal benchmark records CPU, submission, GPU and readback phases
+separately. A combined per-frame timing breakdown and performance of actual
+applications remain unverified.

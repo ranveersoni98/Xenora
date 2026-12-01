@@ -1,0 +1,17 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = const.u32 0x00000000
+0010: t2 = const.u32 0x00000007
+0014: t3 = const.u32 0x00000000
+0018: t4 = wave.mask v_cmp_lt_i64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0020: t5 = wave.mask v_cmp_eq_i64_e64 t0:t1, t2:t3 -> s8 exec=0xffffffff
+0028: t6 = wave.mask v_cmp_le_i64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0030: t7 = wave.mask v_cmp_gt_i64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0038: t8 = wave.mask v_cmp_ne_i64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0040: t9 = wave.mask v_cmp_ge_i64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0048: t10 = wave.mask v_cmp_lt_u64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0050: t11 = wave.mask v_cmp_eq_u64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0058: t12 = wave.mask v_cmp_le_u64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0060: t13 = wave.mask v_cmp_gt_u64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0068: t14 = wave.mask v_cmp_ne_u64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+0070: t15 = wave.mask v_cmp_ge_u64_e64 t0:t1, t2:t3 -> vcc_lo exec=0xffffffff
+007c: store.u32 output[index], t15

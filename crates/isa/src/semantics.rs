@@ -172,6 +172,8 @@ pub enum Operation {
     BranchVccZero,
     /// Branch when EXEC is zero.
     BranchExecZero,
+    /// Branch when EXEC is nonzero.
+    BranchExecNonzero,
     /// Complete an outstanding vector load.
     WaitLoad,
     /// Swap the two old per-lane VGPR values (guide 12.8).

@@ -58,6 +58,7 @@ CONTROL_OPERATIONS = {
     "branch_scc_zero": ("BranchSccZero", "sopp_branch", None),
     "branch_vcc_zero": ("BranchVccZero", "sopp_branch", "OPR_VCC"),
     "branch_exec_zero": ("BranchExecZero", "sopp_branch", "OPR_SDST_EXEC"),
+    "branch_exec_nonzero": ("BranchExecNonzero", "sopp_branch", "OPR_SDST_EXEC"),
     "wait_load": ("WaitLoad", "sopp_wait", None),
 }
 

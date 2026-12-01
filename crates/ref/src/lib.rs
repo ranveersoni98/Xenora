@@ -3820,7 +3820,7 @@ fn decode_scalar(
     offset: usize,
 ) -> Result<(Source, usize), ReferenceError> {
     match selector {
-        0..=105 => Ok((Source::Register(selector), 4)),
+        0..=107 => Ok((Source::Register(selector), 4)),
         128..=192 => Ok((Source::Immediate(u32::from(selector - 128)), 4)),
         193..=208 => Ok((
             Source::Immediate(0u32.wrapping_sub(u32::from(selector - 192))),

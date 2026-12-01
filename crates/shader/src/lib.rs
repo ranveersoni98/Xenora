@@ -186,6 +186,13 @@ enum Op {
         active: Value,
         inactive: Value,
     },
+    /// Per-lane select under a run-time EXEC mask: the lane keeps its previous
+    /// value when its bit of the wave-uniform recomputed mask is clear.
+    MergeRuntime {
+        mask: Value,
+        active: Value,
+        inactive: Value,
+    },
     Store {
         value: Value,
         width: BufferStoreWidth,
@@ -307,6 +314,11 @@ impl Op {
             Self::MergeLanes {
                 active, inactive, ..
             } => vec![active, inactive],
+            Self::MergeRuntime {
+                mask,
+                active,
+                inactive,
+            } => vec![mask, active, inactive],
             Self::Store { value, .. } => vec![value],
             Self::LaneMask {
                 src0, src1, high, ..
@@ -513,17 +525,31 @@ impl Op {
                 name(active),
                 name(inactive)
             ),
+            Self::MergeRuntime {
+                mask,
+                active,
+                inactive,
+            } => format!(
+                "(({} >> {lane}) & 1u) != 0u ? {} : {}",
+                name(mask),
+                name(active),
+                name(inactive)
+            ),
             Self::JoinRuntime {
+                test,
                 mask,
                 fallthrough,
                 taken,
-                ..
-            } => format!(
-                "{} != 0u ? {} : {}",
-                name(mask),
-                name(fallthrough),
-                name(taken)
-            ),
+            } => {
+                // `execnz` is the only nonzero-taken test: for it a nonzero mask
+                // selects the taken path instead of the fall-through.
+                let (nonzero, zero) = if test == "execnz" {
+                    (name(taken), name(fallthrough))
+                } else {
+                    (name(fallthrough), name(taken))
+                };
+                format!("{} != 0u ? {} : {}", name(mask), nonzero, zero)
+            }
             Self::ScalarTest64Eq {
                 not_equal,
                 left_lo,
@@ -536,7 +562,7 @@ impl Op {
                 if not_equal {
                     format!("({llo} != {rlo} || {lhi} != {rhi}) ? 1u : 0u")
                 } else {
-                    format!("({llo} == {rlo} && {lhi} == {rhi}) ? 1u : 0u")
+                    format!("({llo} == {rlo} && {lhi} != {rhi}) ? 1u : 0u")
                 }
             }
             Self::ScalarBitTest {
@@ -1695,6 +1721,48 @@ pub fn compile_with(
                 ),
                 format!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
+            Op::ScalarTest64Eq {
+                not_equal,
+                left_lo,
+                left_hi,
+                right_lo,
+                right_hi,
+            } => (
+                format!(
+                    "{dest} = test.uniform {}.u64 [{left_lo}, {left_hi}], [{right_lo}, {right_hi}]",
+                    if not_equal { "NotEqual" } else { "Equal" }
+                ),
+                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            ),
+            Op::ScalarBitTest {
+                expected,
+                low,
+                high,
+                bit_index,
+            } => (
+                match high {
+                    Some(high) => format!(
+                        "{dest} = bittest.uniform.{} [{low}, {high}], {bit_index}",
+                        u32::from(expected)
+                    ),
+                    None => format!(
+                        "{dest} = bittest.uniform.{} {low}, {bit_index}",
+                        u32::from(expected)
+                    ),
+                },
+                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            ),
+            Op::MergeRuntime {
+                mask,
+                active,
+                inactive,
+            } => (
+                format!("{dest} = merge.runtime {mask}, {active}, {inactive}"),
+                format!(
+                    "uint {dest} = {};",
+                    operation.expression(&thread, "", "(index & 31u)")
+                ),
+            ),
             Op::MergeLanes {
                 mask,
                 active,
@@ -2806,6 +2874,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
     // requires the synthetic binding ABI's three descriptor loads.
     let mut descriptor_origin = [None::<u32>; 128];
     let mut exec = u32::MAX; // The fixture starts with full Wave32 EXEC.
+    // `Some` once an EXEC-writing form combined a lane-derived mask: the value
+    // is the wave-uniform recomputed EXEC_LO, and the compile-time `exec`
+    // above no longer describes the mask.
+    let mut exec_runtime: Option<Value> = None;
     scalars[126] = ScalarValue::Known(exec);
     let mut scc = Scc::Uninitialized;
     let mut skip_before = 0;
@@ -3056,13 +3128,29 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 _ => {}
             }
         }
-        if exec != u32::MAX
+        if (exec != u32::MAX || exec_runtime.is_some())
             && matches!(
                 instruction.instruction,
                 Instruction::BufferLoad { .. } | Instruction::BufferStore { .. }
             )
         {
             return Err(error("vector memory requires full Wave32 EXEC"));
+        }
+        if exec_runtime.is_some() {
+            let writes_lane_mask = match instruction.instruction {
+                Instruction::VectorCompare { .. } | Instruction::VectorCompareVop3 { .. } => true,
+                Instruction::VectorAlu { op, .. } => op.writes_vcc(),
+                Instruction::VectorCarryVop3 { .. } => true,
+                _ => false,
+            };
+            if writes_lane_mask {
+                // Lane-mask production under a run-time EXEC needs the
+                // recomputation gate extended to run-time masks: future work,
+                // documented in docs/shaders/exec-divergence.md.
+                return Err(error(
+                    "lane-mask writes under a run-time EXEC are not yet supported",
+                ));
+            }
         }
         if let Instruction::BufferLoad { resource, .. }
         | Instruction::BufferStore { resource, .. } = instruction.instruction
@@ -3199,6 +3287,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     &mut facts,
                     offset,
                     exec,
+                    exec_runtime,
                     value,
                     registers[slot],
                 )?);
@@ -3225,6 +3314,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     &mut facts,
                     offset,
                     exec,
+                    exec_runtime,
                     mask,
                     registers[slot],
                 )?);
@@ -3245,6 +3335,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     &mut facts,
                     offset,
                     exec,
+                    exec_runtime,
                     value,
                     registers[slot],
                 )?);
@@ -3265,6 +3356,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     &mut facts,
                     offset,
                     exec,
+                    exec_runtime,
                     value,
                     registers[slot],
                 )?);
@@ -3578,12 +3670,24 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 dst,
                 src,
             } => {
+                // Restoring a saved run-time mask into EXEC_LO re-enters the
+                // run-time subset; a compile-time source resolves statically.
+                if dst == 126
+                    && let ScalarSource::Register(register) = src
+                    && let ScalarValue::RuntimeMask(saved) = scalars[usize::from(register)]
+                {
+                    exec = u32::MAX;
+                    exec_runtime = Some(saved);
+                    scalars[EXEC_LO] = ScalarValue::RuntimeMask(saved);
+                    continue;
+                }
                 let (value, _, _) = op.evaluate(read_scalar(src)?, exec);
                 if dst < 8 {
                     return Err(error("scalar move would modify a resource descriptor"));
                 }
                 if dst == 126 {
                     exec = value;
+                    exec_runtime = None;
                 }
                 if usize::from(dst) == VCC_LO {
                     lane_vcc = None;
@@ -3596,6 +3700,65 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 continue;
             }
             Instruction::ScalarUnary { op, dst, src } => {
+                if op.writes_exec() {
+                    // Run-time EXEC subset (docs/shaders/exec-divergence.md): the
+                    // source mask or the current EXEC may be lane-derived. Only
+                    // the plain AND/OR/XOR combinations enter this subset.
+                    let runtime_src = match src {
+                        ScalarSource::Register(register) if usize::from(register) == VCC_LO => {
+                            lane_vcc
+                        }
+                        ScalarSource::Register(register) => match scalars[usize::from(register)] {
+                            ScalarValue::RuntimeMask(value) => Some(value),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if runtime_src.is_some() || exec_runtime.is_some() {
+                        let combine = match op {
+                            ScalarUnaryOp::AndSaveExecB32 => VectorBinary::And,
+                            ScalarUnaryOp::OrSaveExecB32 => VectorBinary::Or,
+                            ScalarUnaryOp::XorSaveExecB32 => VectorBinary::Xor,
+                            _ => {
+                                return Err(error(
+                                    "only s_and/or/xor_saveexec_b32 accept a run-time EXEC or source mask",
+                                ));
+                            }
+                        };
+                        if dst < 8 {
+                            return Err(error("scalar unary would modify a resource descriptor"));
+                        }
+                        let src_value = match runtime_src {
+                            Some(value) => value,
+                            None => {
+                                constant(&mut operations, &mut facts, offset, read_scalar(src)?)
+                            }
+                        };
+                        let exec_value = match exec_runtime {
+                            Some(value) => value,
+                            None => constant(&mut operations, &mut facts, offset, exec),
+                        };
+                        let combined = Value(operations.len());
+                        operations.push((
+                            offset,
+                            Op::Binary(Binary::Vector(combine), src_value, exec_value),
+                        ));
+                        facts.push(KnownBits::UNKNOWN);
+                        let slot = scalars.get_mut(usize::from(dst)).ok_or_else(|| {
+                            error("scalar destination exceeds the fixture register file")
+                        })?;
+                        *slot = match exec_runtime {
+                            Some(value) => ScalarValue::RuntimeMask(value),
+                            None => ScalarValue::Known(exec),
+                        };
+                        clear_descriptor_origin(&mut descriptor_origin, usize::from(dst));
+                        scalars[EXEC_LO] = ScalarValue::RuntimeMask(combined);
+                        exec = u32::MAX;
+                        exec_runtime = Some(combined);
+                        scc = Scc::Runtime(combined);
+                        continue;
+                    }
+                }
                 let src = read_scalar(src)?;
                 if dst < 8 {
                     return Err(error("scalar unary would modify a resource descriptor"));
@@ -3943,6 +4106,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             Instruction::Branch { .. }
             | Instruction::BranchSccZero { .. }
             | Instruction::BranchExecZero { .. }
+            | Instruction::BranchExecNonzero { .. }
             | Instruction::BranchVccZero { .. }
             | Instruction::WaitLoad
             | Instruction::EndProgram => {
@@ -3975,6 +4139,14 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             (SoppControlOp::BranchVccZero, Some(mask), _) => Some(("vccz", mask)),
                             (SoppControlOp::BranchSccZero, _, Scc::Runtime(value)) => {
                                 Some(("scc0", value))
+                            }
+                            // EXEC-testing branches are wave-uniform even when
+                            // the mask is run-time: they test EXEC_LO as a whole.
+                            (SoppControlOp::BranchExecZero, _, _) => {
+                                exec_runtime.map(|mask| ("execz", mask))
+                            }
+                            (SoppControlOp::BranchExecNonzero, _, _) => {
+                                exec_runtime.map(|mask| ("execnz", mask))
                             }
                             _ => None,
                         };
@@ -4012,6 +4184,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                                     bits == 0
                                 }
                                 SoppControlOp::BranchExecZero => exec == 0,
+                                SoppControlOp::BranchExecNonzero => exec != 0,
                                 SoppControlOp::WaitLoad | SoppControlOp::EndProgram => {
                                     unreachable!()
                                 }
@@ -4172,6 +4345,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         &mut facts,
                         offset,
                         exec,
+                        exec_runtime,
                         old_src,
                         Some(old_dst),
                     )?);
@@ -4180,6 +4354,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         &mut facts,
                         offset,
                         exec,
+                        exec_runtime,
                         old_dst,
                         Some(old_src),
                     )?);
@@ -4247,6 +4422,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         &mut facts,
                         offset,
                         exec,
+                        exec_runtime,
                         sample,
                         registers[slot],
                     )?);
@@ -4289,6 +4465,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 &mut facts,
                 offset,
                 exec,
+                exec_runtime,
                 produced,
                 registers[slot],
             )?);
@@ -4444,6 +4621,15 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             inactive,
         } => Op::MergeLanes {
             mask,
+            active: map(active),
+            inactive: map(inactive),
+        },
+        Op::MergeRuntime {
+            mask,
+            active,
+            inactive,
+        } => Op::MergeRuntime {
+            mask: map(mask),
             active: map(active),
             inactive: map(inactive),
         },
@@ -4872,10 +5058,11 @@ fn merge_lanes(
     facts: &mut Vec<KnownBits>,
     offset: usize,
     mask: u32,
+    runtime: Option<Value>,
     active: Value,
     inactive: Option<Value>,
 ) -> Result<Value, CompileError> {
-    if mask == u32::MAX {
+    if runtime.is_none() && mask == u32::MAX {
         return Ok(active);
     }
     let inactive = inactive.ok_or(CompileError::Verify {
@@ -4883,6 +5070,22 @@ fn merge_lanes(
         reason: "partial EXEC requires an initialized vector destination",
     })?;
     let next = Value(operations.len());
+    if let Some(mask) = runtime {
+        operations.push((
+            offset,
+            Op::MergeRuntime {
+                mask,
+                active,
+                inactive,
+            },
+        ));
+        facts.push(KnownBits {
+            zero: facts[active.0].zero & facts[inactive.0].zero,
+            one: facts[active.0].one & facts[inactive.0].one,
+            values: None,
+        });
+        return Ok(next);
+    }
     operations.push((
         offset,
         Op::MergeLanes {

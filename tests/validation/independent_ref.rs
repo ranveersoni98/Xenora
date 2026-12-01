@@ -103,6 +103,7 @@ enum CmpSrc {
     Vgpr(u8),
 }
 
+#[derive(Clone, Copy, Debug)]
 enum Insn {
     SMov(u8, Src),
     /// SOP1 unary opcode 7, 11, 13, 15, 17, 19, 21, 23, 25, 26 or 52.
@@ -1744,23 +1745,79 @@ fn lane_step(
             )
         }
         Insn::VPackedMad(opcode, dst, src0, src1, src2, select_low, select_high, clamp) => {
+            check_destination(dst, pending_read, offset)?;
+            (
+                dst,
                 packed_multiply_add(
+                    opcode,
+                    read_v(src0)?,
+                    read_v(src1)?,
                     read_v(src2)?,
+                    select_low,
+                    select_high,
+                    clamp,
+                ),
+            )
+        }
         Insn::VPackedDot(opcode, dst, src0, src1, src2) => {
+            check_destination(dst, pending_read, offset)?;
+            (
+                dst,
                 packed_dot(opcode, read_v(src0)?, read_v(src1)?, read_v(src2)?),
+            )
+        }
         Insn::VPackedF16(
+            opcode,
+            dst,
             src0,
             src1,
             low_neg,
             high_neg,
+            select_low,
+            select_high,
+            clamp,
         ) => {
+            check_destination(dst, pending_read, offset)?;
             let value = packed_f16(
+                opcode,
+                read_v(src0)?,
+                read_v(src1)?,
                 0,
+                low_neg,
+                high_neg,
+                select_low,
+                select_high,
+                clamp,
+            )
             .map_err(|()| format!("{offset:#x}: binary16 operand or result outside domain"))?;
             (dst, value)
+        }
         Insn::VPackedF16Fma(
+            dst,
+            src0,
+            src1,
             src2,
+            low_neg,
+            high_neg,
+            select_low,
+            select_high,
+            clamp,
+        ) => {
+            check_destination(dst, pending_read, offset)?;
+            let value = packed_f16(
                 14,
+                read_v(src0)?,
+                read_v(src1)?,
+                read_v(src2)?,
+                low_neg,
+                high_neg,
+                select_low,
+                select_high,
+                clamp,
+            )
+            .map_err(|()| format!("{offset:#x}: binary16 operand or result outside domain"))?;
+            (dst, value)
+        }
         Insn::VPkrtz(dst, src0, src1) => {
             let a = match src0 {
                 CmpSrc::Sgpr(reg) => read_s(reg)?,
@@ -1772,14 +1829,27 @@ fn lane_step(
             let value = pack_rtz_independent(a, b).ok_or_else(|| {
                 format!("{offset:#x}: NaN conversion input is outside the domain")
             })?;
+            (dst, value)
+        }
         Insn::VF16(opcode, dst, src0, src1) => {
+            check_destination(dst, pending_read, offset)?;
+            let a = match src0 {
+                CmpSrc::Sgpr(reg) => read_s(reg)?,
+                CmpSrc::Vcc => read_vcc()?,
+                CmpSrc::Imm(value) => value,
+                CmpSrc::Vgpr(reg) => read_v(reg)?,
+            };
+            let b = read_v(src1)?;
             let accumulator = if opcode == 54 { read_v(dst)? } else { 0 };
             let value = vector_f16_independent(
+                opcode,
                 (a & 0xffff) as u16,
                 (b & 0xffff) as u16,
                 (accumulator & 0xffff) as u16,
+            )
             .ok_or_else(|| format!("{offset:#x}: binary16 operand or result outside domain"))?;
             (dst, u32::from(value))
+        }
         Insn::VUnary(opcode, dst, src0) => {
             check_destination(dst, pending_read, offset)?;
             let a = match src0 {
@@ -1982,6 +2052,9 @@ fn vector_integer(opcode: u32, a: u32, b: u32) -> u32 {
         10 => product_word(multiply_field(a, b, 24, true), true),
         11 => product_word(multiply_field(a, b, 24, false), false),
         12 => product_word(multiply_field(a, b, 24, false), true),
+        105 => product_word(multiply_field(a, b, 32, false), false),
+        106 => product_word(multiply_field(a, b, 32, false), true),
+        108 => product_word(multiply_field(a, b, 32, true), true),
         17 | 19 => {
             if below(opcode == 17) {
                 a
@@ -2057,13 +2130,6 @@ fn ripple(a: u32, b: u32, carry_in: bool) -> (u32, bool) {
         carry = (x && y) || (carry && (x ^ y));
     }
     (sum, carry)
-}
-
-fn check_destination(dst: u8, load: Option<u8>, offset: usize) -> Result<(), String> {
-    if dst == 0 || load == Some(dst) {
-        return Err(format!("{offset:#x}: write to the index or pending VGPR"));
-    }
-    Ok(())
 }
 
 fn index_of(program: &[(usize, Insn)], target: usize, offset: usize) -> Result<usize, String> {
@@ -2690,22 +2756,35 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
 
     // The synthetic ABI permits only idxen with zero offsets. Only the
     // data VGPR varies across each complete eight-byte encoding.
-    if matches!(first, 0xe030_2000 | 0xe070_2000) {
-        let load = first == 0xe030_2000;
+    if matches!(
+        first,
+        0xe020_2000
+            | 0xe024_2000
+            | 0xe028_2000
+            | 0xe02c_2000
+            | 0xe030_2000
+            | 0xe060_2000
+            | 0xe068_2000
+            | 0xe070_2000
+    ) {
+        let load = first & 0xfffc_ffff < 0xe060_0000;
         let expected = if load { 0x8000_0000 } else { 0x8001_0000 };
         let second = word(code, offset + 4)?;
         if second & 0xffff_00ff != expected {
             return Err(fail("buffer operand outside synthetic ABI"));
         }
         let data = (second >> 8) as u8;
-        return Ok((
-            if load {
-                Insn::Load(data)
-            } else {
-                Insn::Store(data)
-            },
-            8,
-        ));
+        let insn = match first {
+            0xe020_2000 => Insn::Load(data, LoadWidth::U8),
+            0xe024_2000 => Insn::Load(data, LoadWidth::S8),
+            0xe028_2000 => Insn::Load(data, LoadWidth::U16),
+            0xe02c_2000 => Insn::Load(data, LoadWidth::S16),
+            0xe030_2000 => Insn::Load(data, LoadWidth::Dword),
+            0xe060_2000 => Insn::Store(data, StoreWidth::Byte),
+            0xe068_2000 => Insn::Store(data, StoreWidth::Short),
+            _ => Insn::Store(data, StoreWidth::Dword),
+        };
+        return Ok((insn, 8));
     }
     if first & 0xfe01_fe00 == 0x7e00_0200 {
         let dst = (first >> 17) as u8;
@@ -2828,6 +2907,144 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let insn = Insn::VInt(vop2_op, (first >> 17) as u8, src0, (first >> 9) as u8);
         return Ok((insn, len));
     }
+    if first >> 26 == 0b110011 {
+        let dst = first as u8;
+        let mods = (first >> 8) & 0xff;
+        let opcode = (first >> 16) & 0x7f;
+        let second = word(code, offset + 4).map_err(|_| fail("truncated VOP3P"))?;
+        let select_low = ((first >> 11) & 7) as u8;
+        let select_high =
+            (((second >> 27) & 1) | (((second >> 28) & 1) << 1) | (((first >> 14) & 1) << 2)) as u8;
+        let clamp = first & 0x8000 != 0;
+        let low_neg = ((second >> 29) & 7) as u8;
+        let high_neg = (mods & 7) as u8;
+        let f16 = matches!(opcode, 14..=18);
+        let dot = matches!(opcode, 20..=25);
+        if dot {
+            if mods != 0x40 || second >> 27 != 3 {
+                return Err(fail("unsupported VOP3P selection or clamp fields"));
+            }
+        } else {
+            if !f16 && (low_neg != 0 || high_neg != 0) {
+                return Err(fail("unsupported VOP3P negate modifiers"));
+            }
+            if clamp && !matches!(opcode, 0 | 2 | 3 | 9 | 10 | 11 | 14..=18) {
+                return Err(fail("unsupported VOP3P clamp"));
+            }
+        }
+        let src0 = second & 0x1ff;
+        let src1 = (second >> 9) & 0x1ff;
+        let src2 = (second >> 18) & 0x1ff;
+        if src0 < 256 || src1 < 256 {
+            return Err(fail("unsupported VOP3P source"));
+        }
+        if !dot && !matches!(opcode, 0 | 9 | 14) && src2 != 128 {
+            return Err(fail("unsupported VOP3P SRC2 source"));
+        }
+        let (select_low, select_high) = if !dot && !matches!(opcode, 0 | 9 | 14) {
+            (select_low & 0b011, (select_high & 0b011) | 0b100)
+        } else {
+            (select_low, select_high)
+        };
+        if f16 {
+            if opcode == 14 {
+                if src2 < 256 {
+                    return Err(fail("unsupported VOP3P SRC2 source"));
+                }
+                return Ok((
+                    Insn::VPackedF16Fma(
+                        dst,
+                        src0 as u8,
+                        src1 as u8,
+                        src2 as u8,
+                        low_neg,
+                        high_neg,
+                        select_low,
+                        select_high,
+                        clamp,
+                    ),
+                    8,
+                ));
+            }
+            return Ok((
+                Insn::VPackedF16(
+                    opcode,
+                    dst,
+                    src0 as u8,
+                    src1 as u8,
+                    low_neg,
+                    high_neg,
+                    select_low,
+                    select_high,
+                    clamp,
+                ),
+                8,
+            ));
+        }
+        if dot {
+            return Ok((
+                Insn::VPackedDot(opcode, dst, src0 as u8, src1 as u8, src2 as u8),
+                8,
+            ));
+        }
+        if !matches!(opcode, 0..=13) {
+            return Err(fail("unsupported VOP3P opcode"));
+        }
+        if matches!(opcode, 0 | 9) {
+            return Ok((
+                Insn::VPackedMad(
+                    opcode,
+                    dst,
+                    src0 as u8,
+                    src1 as u8,
+                    src2 as u8,
+                    select_low,
+                    select_high,
+                    clamp,
+                ),
+                8,
+            ));
+        }
+        return Ok((
+            Insn::VPacked(
+                opcode,
+                dst,
+                src0 as u8,
+                src1 as u8,
+                select_low,
+                select_high,
+                clamp,
+            ),
+            8,
+        ));
+    }
+    // VOP2 binary16 forms: same fields as the integer forms; inline integer
+    // constants are refused for the float source.
+    if first >> 31 == 0
+        && matches!(vop2_op, 50..=54 | 57 | 58)
+        && (128..=208).contains(&(first & 0x1ff))
+    {
+        return Err(fail("integer inline constant as a binary16 source"));
+    }
+    if first >> 31 == 0 && matches!(vop2_op, 50..=54 | 57 | 58) {
+        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
+        return Ok((
+            Insn::VF16(vop2_op, (first >> 17) as u8, src0, (first >> 9) as u8),
+            len,
+        ));
+    }
+    // VOP2 packed binary16 conversion: integer inline constants are refused
+    // for the binary32 sources.
+    if first >> 31 == 0 && vop2_op == 47 && (128..=208).contains(&(first & 0x1ff)) {
+        return Err(fail("integer inline constant as a binary32 source"));
+    }
+    if first >> 31 == 0 && vop2_op == 47 {
+        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
+        return Ok((
+            Insn::VPkrtz((first >> 17) as u8, src0, (first >> 9) as u8),
+            len,
+        ));
+    }
     // VOP3P (guide 13.3.6, printed pages 263-265): ENCODING 0b110011 in
     // bits 31:26, VDST in bits 7:0, OP[6:0] in bits 22:16, the three 9-bit
     // source selectors and the per-half selection, negate and clamp fields.
@@ -2851,22 +3068,30 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         } else {
             if !f16 && (low_neg != 0 || high_neg != 0) {
                 return Err(fail("unsupported VOP3P negate modifiers"));
+            }
             if clamp && !matches!(opcode, 0 | 2 | 3 | 9 | 10 | 11 | 14..=18) {
                 return Err(fail("unsupported VOP3P clamp"));
+            }
+        }
         let src0 = second & 0x1ff;
         let src1 = (second >> 9) & 0x1ff;
         let src2 = (second >> 18) & 0x1ff;
         if src0 < 256 || src1 < 256 {
             return Err(fail("unsupported VOP3P source"));
+        }
         if !dot && !matches!(opcode, 0 | 9 | 14) && src2 != 128 {
             return Err(fail("unsupported VOP3P SRC2 source"));
+        }
         let (select_low, select_high) = if !dot && !matches!(opcode, 0 | 9 | 14) {
             (select_low & 0b011, (select_high & 0b011) | 0b100)
+        } else {
             (select_low, select_high)
         };
         if f16 {
             if opcode == 14 {
                 if src2 < 256 {
+                    return Err(fail("unsupported VOP3P source"));
+                }
                 return Ok((
                     Insn::VPackedF16Fma(
                         dst,
@@ -2881,31 +3106,65 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                     ),
                     8,
                 ));
+            }
+            return Ok((
                 Insn::VPackedF16(
                     opcode,
+                    dst,
+                    src0 as u8,
+                    src1 as u8,
+                    low_neg,
+                    high_neg,
+                    select_low,
+                    select_high,
+                    clamp,
+                ),
+                8,
+            ));
+        }
+        if dot {
+            if src2 < 256 {
+                return Err(fail("unsupported VOP3P source"));
+            }
+            return Ok((
                 Insn::VPackedDot(opcode, dst, src0 as u8, src1 as u8, src2 as u8),
+                8,
+            ));
+        }
         if !matches!(opcode, 0..=13) {
             return Err(fail("unsupported VOP3P opcode"));
+        }
         if matches!(opcode, 0 | 9) {
+            if src2 < 256 {
+                return Err(fail("unsupported VOP3P source"));
+            }
+            return Ok((
                 Insn::VPackedMad(
+                    opcode,
+                    dst,
+                    src0 as u8,
+                    src1 as u8,
+                    src2 as u8,
+                    select_low,
+                    select_high,
+                    clamp,
+                ),
+                8,
+            ));
+        }
+        return Ok((
             Insn::VPacked(
-    // VOP2 binary16 forms: same fields as the integer forms; inline integer
-    // constants are refused for the float source.
-    if first >> 31 == 0
-        && matches!(vop2_op, 50..=54 | 57 | 58)
-        && (128..=208).contains(&(first & 0x1ff))
-    {
-        return Err(fail("integer inline constant as a binary16 source"));
-    if first >> 31 == 0 && matches!(vop2_op, 50..=54 | 57 | 58) {
-        let (src0, len) = vector_src0(code, offset, first, "VOP2")?;
-            Insn::VF16(vop2_op, (first >> 17) as u8, src0, (first >> 9) as u8),
-            len,
-    // VOP2 packed binary16 conversion: integer inline constants are refused
-    // for the binary32 sources.
-    if first >> 31 == 0 && vop2_op == 47 && (128..=208).contains(&(first & 0x1ff)) {
-        return Err(fail("integer inline constant as a binary32 source"));
-    if first >> 31 == 0 && vop2_op == 47 {
-            Insn::VPkrtz((first >> 17) as u8, src0, (first >> 9) as u8),
+                opcode,
+                dst,
+                src0 as u8,
+                src1 as u8,
+                select_low,
+                select_high,
+                clamp,
+            ),
+            8,
+        ));
+    }
     if first >> 26 == 0b110101 {
         let dst = first as u8;
         let opcode = (first >> 16) & 0x3ff;
@@ -2914,7 +3173,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let src1 = (second >> 9) & 0x1ff;
         let abs = ((first >> 8) & 7) as u8;
         let neg = ((second >> 29) & 7) as u8;
-        let float_compare = matches!(opcode, 1..=6);
+        let float_compare = matches!(opcode, 0..=15);
         if opcode == 315 {
             if first & 0xff00 != 0 || second & 0xf800_0000 != 0 || (second >> 18) & 0x1ff != 128 {
                 return Err(fail("unsupported VOP3A binary16 modifiers"));
@@ -3102,6 +3361,77 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 if literals == 0 { 8 } else { 12 },
             ));
         }
+        if opcode == 257 {
+            if first & 0xff00 != 0
+                || second >> 27 != 0
+                || src0 < 256
+                || src1 < 256
+                || (second >> 18) & 0x1ff != 106
+            {
+                return Err(fail(
+                    "unsupported VOP3A conditional-select modifiers or sources",
+                ));
+            }
+            return Ok((
+                Insn::VIntVcc(1, dst, CmpSrc::Vgpr(src0 as u8), src1 as u8),
+                8,
+            ));
+        }
+        if matches!(opcode, 296..=298) {
+            if first & 0x8000 != 0
+                || (first >> 8) & 0x7f != 106
+                || second >> 27 != 0
+                || src0 < 256
+                || src1 < 256
+                || (second >> 18) & 0x1ff != 106
+            {
+                return Err(fail("unsupported VOP3SDST carry modifiers or sources"));
+            }
+            return Ok((
+                Insn::VIntVcc(opcode - 256, dst, CmpSrc::Vgpr(src0 as u8), src1 as u8),
+                8,
+            ));
+        }
+        if matches!(
+            opcode,
+            328..=330
+                | 334
+                | 335
+                | 338
+                | 339
+                | 341
+                | 342
+                | 344
+                | 345
+                | 838
+                | 839
+                | 877
+                | 879
+                | 881
+                | 882
+        ) {
+            let src2 = (second >> 18) & 0x1ff;
+            if first & 0xff00 != 0 || second >> 27 != 0 || src0 < 256 || src1 < 256 || src2 < 256 {
+                return Err(fail(
+                    "unsupported VOP3A integer ternary modifiers or sources",
+                ));
+            }
+            return Ok((
+                Insn::VInt3(opcode, dst, src0 as u8, src1 as u8, src2 as u8),
+                8,
+            ));
+        }
+        if matches!(opcode, 389 | 390 | 401..=404 | 417..=420 | 439..=443) {
+            if first & 0xff00 != 0
+                || second >> 27 != 0
+                || src0 < 256
+                || src1 != 128
+                || (second >> 18) & 0x1ff != 128
+            {
+                return Err(fail("unsupported VOP3A unary modifiers or sources"));
+            }
+            return Ok((Insn::VUnary(opcode - 384, dst, CmpSrc::Vgpr(src0 as u8)), 8));
+        }
         if first & 0xf800 != 0
             || second & 0x1800_0000 != 0
             || (second >> 18) & 0x1ff != 128
@@ -3117,18 +3447,33 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         // while VOPC uses the destination field for the scalar mask.
         let (src0, src1) = (src0 as u8, src1 as u8);
         let insn = match opcode {
-            128..=135 | 192..=199 if dst <= 106 => Insn::VCmp {
+            128..=135 | 137..=142 | 169..=174 | 192..=199 if dst <= 106 => Insn::VCmp {
                 dst,
                 relation: (opcode % 8) as u8,
-                signed: opcode < 192,
+                signed: opcode < 169,
                 float: false,
-                bits: 32,
+                bits: if matches!(opcode, 137..=142 | 169..=174) {
+                    16
+                } else {
+                    32
+                },
                 src0: CmpSrc::Vgpr(src0),
                 src1,
                 abs,
                 neg,
             },
-            1..=6 if dst <= 106 => Insn::VCmp {
+            160..=167 | 224..=231 if dst <= 106 && src0 != 255 && src1 != 255 => Insn::VCmp {
+                dst,
+                relation: (opcode % 8) as u8,
+                signed: opcode < 200,
+                float: false,
+                bits: 64,
+                src0: CmpSrc::Vgpr(src0),
+                src1,
+                abs,
+                neg,
+            },
+            0..=15 if dst <= 106 => Insn::VCmp {
                 dst,
                 relation: opcode as u8,
                 signed: false,
@@ -3139,8 +3484,22 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 abs,
                 neg,
             },
+            259..=261 | 264 | 271..=272 => Insn::VFloatVop3(
+                opcode - 256,
+                dst,
+                CmpSrc::Vgpr(src0),
+                CmpSrc::Vgpr(src1),
+                0,
+                0,
+            ),
+            278 => Insn::VShiftRight(dst, src0, src1),
+            280 => Insn::VShiftRightArithmetic(dst, src0, src1),
+            282 => Insn::VShiftLeft(dst, src0, src1),
+            283 => Insn::VAnd(dst, src0, src1),
+            284 => Insn::VOr(dst, src0, src1),
+            285 => Insn::VXor(dst, src0, src1),
             293 => Insn::VAddNc(dst, src0, src1),
-            265..=268 | 273..=276 | 286 | 294..=295 => {
+            265..=268 | 273..=276 | 286 | 294..=295 | 361..=362 | 364 => {
                 Insn::VInt(opcode - 256, dst, CmpSrc::Vgpr(src0), src1)
             }
             _ => return Err(fail("unsupported VOP3A opcode or destination")),
@@ -3233,6 +3592,24 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let (sa, la) = scalar_source(code, offset, a)?;
         let (sb, lb) = scalar_source(code, offset, b)?;
         return Ok((Insn::SCmp((first >> 16) & 0x7f, sa, sb), la.max(lb)));
+    }
+    if first >> 23 == 0b1_0111_1110 && matches!((first >> 16) & 0x7f, 12..=15) {
+        let op = (first >> 16) & 0x7f;
+        let a = first as u8;
+        let b = (first >> 8) as u8;
+        if (op >= 14 && (a > 104 || !a.is_multiple_of(2))) || (op < 14 && a > 105) || b > 105 {
+            return Err(fail("unsupported SOPC bit-test operand"));
+        }
+        return Ok((Insn::SBitCmp(op, a, b), 4));
+    }
+    if first >> 23 == 0b1_0111_1110 && matches!((first >> 16) & 0x7f, 18..=19) {
+        let op = (first >> 16) & 0x7f;
+        let a = first as u8;
+        let b = (first >> 8) as u8;
+        if a > 104 || !a.is_multiple_of(2) || b > 104 || !b.is_multiple_of(2) {
+            return Err(fail("unsupported SOPC 64-bit compare operand"));
+        }
+        return Ok((Insn::SCmp64(op, a, b), 4));
     }
     if first & 0xffff_0000 == 0xbf82_0000 {
         return Ok((Insn::Branch(branch_target(first, offset)?), 4));
@@ -4112,7 +4489,7 @@ enum LoadWidth {
 }
 
 /// Width of a byte-granular buffer store.
-
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StoreWidth {
     Byte,
     Short,

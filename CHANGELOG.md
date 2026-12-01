@@ -8,6 +8,11 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Repair the independent shader validation after the corruption merged in #2171: restore the crushed VOP3P match arms and decoder block, the SOPC bit-test/wide-compare decode arms, the VOP3A decode coverage (multiply, carry and conditional-select forms), the missing `vector_integer` multiply opcodes and the dropped enum derives, and read the compiler error by reference in the rejection harnesses. The validation suite compiles again and every CPU test passes.
+
+
+### Fixed
+
 - Restore the handwritten file-service registrations the runtime lost in the catalog migration and remove the handwritten duplicates of catalog-migrated symbols across `files.rs` and `advapi.rs`, so the registry no longer panics on duplicate imports (`CreateDirectoryW`, `OpenProcessToken` and siblings) while non-migrated file services such as `_fullpath` resolve again. Complete the semaphore/security catalog surface: extract the semaphore implementations into typed service functions and add the missing `handlers` wrappers (`create_semaphore_*`, `open_semaphore_*`, `release_semaphore`, `get_security_info`) the generated runtime table references, and drop the orphaned `register_security_query` call.
 
 

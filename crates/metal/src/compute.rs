@@ -312,6 +312,8 @@ pub struct NativeCompute {
     buffer_pool: Mutex<BufferPool>,
     // Least recently used first. In-flight submissions retain their own reference.
     compute_pipelines: Mutex<VecDeque<CachedPipeline>>,
+    // Optional persistent MTLBinaryArchive cache synchronized after compute_pipelines.
+    binary_archive: Mutex<Option<crate::archive::PipelineBinaryArchive>>,
     // Number of buffer barriers encoded by the most recent successful batch.
     batch_barriers: AtomicUsize,
 }
@@ -583,6 +585,7 @@ impl NativeCompute {
                 submissions: Mutex::default(),
                 buffer_pool: Mutex::default(),
                 compute_pipelines: Mutex::default(),
+                binary_archive: Mutex::default(),
                 batch_barriers: AtomicUsize::new(0),
             })
         })
@@ -693,8 +696,77 @@ impl NativeCompute {
 
     /// Access the underlying native Metal command queue protocol object.
     #[inline]
+    /// Returns the Metal command queue used by this context.
     pub fn queue(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
         &self.queue
+    }
+
+    /// Creates an empty archive or opens an existing serialized `MTLBinaryArchive`
+    /// after leaf symlink, regular-file, and bounded-size validation.
+    pub fn create_binary_archive(
+        &self,
+        path: Option<&std::path::Path>,
+    ) -> Result<crate::archive::PipelineBinaryArchive, MetalError> {
+        crate::archive::PipelineBinaryArchive::open_or_create(&self.device, path)
+    }
+
+    /// Opens an existing serialized `MTLBinaryArchive` at `path`.
+    pub fn open_binary_archive(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::archive::PipelineBinaryArchive, MetalError> {
+        crate::archive::PipelineBinaryArchive::open(&self.device, path)
+    }
+
+    /// Attaches a persistent binary archive whose validation mode matches the
+    /// active `MTL_SHADER_VALIDATION` configuration.
+    pub fn attach_binary_archive(
+        &self,
+        archive: crate::archive::PipelineBinaryArchive,
+    ) -> Result<(), MetalError> {
+        let validation = crate::archive::current_shader_validation();
+        if archive.shader_validation() != validation {
+            return Err(MetalError::new(
+                "attach_binary_archive",
+                "binary archive shader validation mode does not match MTL_SHADER_VALIDATION",
+            ));
+        }
+        let mut guard = self
+            .binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(archive);
+        Ok(())
+    }
+
+    /// Detaches and returns the attached binary archive, if any.
+    pub fn detach_binary_archive(&self) -> Option<crate::archive::PipelineBinaryArchive> {
+        self.binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Atomically saves the attached binary archive to `path`, returning `Ok(None)`
+    /// if no archive is attached.
+    pub fn save_binary_archive(&self, path: &std::path::Path) -> Result<Option<u64>, MetalError> {
+        let mut guard = self
+            .binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_mut()
+            .map(|archive| archive.save_to_path(path))
+            .transpose()
+    }
+
+    /// Returns telemetry for the currently attached binary archive, if any.
+    pub fn binary_archive_stats(&self) -> Option<crate::archive::BinaryArchiveStats> {
+        self.binary_archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(crate::archive::PipelineBinaryArchive::stats)
     }
 
     /// Read an original synthetic BC1 subresource with a native Metal texture.
@@ -1977,15 +2049,32 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         let library_seconds = library_start.elapsed().as_secs_f64();
         let function = find_function(&library, entry)?;
         let pipeline_start = Instant::now();
-        let pipeline = self
-            .device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|error| {
-                MetalError::new(
-                    "newComputePipelineStateWithFunction",
-                    error.localizedDescription().to_string(),
-                )
-            })?;
+        let pipeline = {
+            let mut archive_guard = self
+                .binary_archive
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(archive) = archive_guard.as_mut() {
+                if archive.shader_validation() != shader_validation {
+                    return Err(MetalError::new(
+                        "prepare_compute_pipeline",
+                        "attached binary archive validation mode does not match MTL_SHADER_VALIDATION",
+                    ));
+                }
+                let built = archive.compile_compute_pipeline(&self.device, &function)?;
+                archive.add_compute_function(&function)?;
+                built
+            } else {
+                self.device
+                    .newComputePipelineStateWithFunction_error(&function)
+                    .map_err(|error| {
+                        MetalError::new(
+                            "newComputePipelineStateWithFunction",
+                            error.localizedDescription().to_string(),
+                        )
+                    })?
+            }
+        };
         let pipeline_seconds = pipeline_start.elapsed().as_secs_f64();
         if shader_validation {
             verify_shader_validation(&pipeline)?;

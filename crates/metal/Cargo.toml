@@ -33,11 +33,12 @@ xenora-shader = { path = "../shader" }
 xenora-ref = { path = "../ref" }
 xenora-texture = { path = "../texture" }
 objc2 = "=0.6.5"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSString", "NSURL"] }
 objc2-metal = { version = "=0.3.2", default-features = false, features = [
     "std",
     "MTLAllocation",
     "MTLArgument",
+    "MTLBinaryArchive",
     "MTLBlitCommandEncoder",
     "MTLBuffer",
     "MTLCommandBuffer",

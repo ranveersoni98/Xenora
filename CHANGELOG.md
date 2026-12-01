@@ -42,9 +42,10 @@ exact revision and known limitations.
 - The translated graphics stages now accept the VOP3 `_e64` unary encodings
   (`v_cvt_f32_i32/u32/ubyte*`, `v_trunc/ceil/rndne/floor_f32` and the bitwise
   scans) through the existing unary expression and helper path. A new pixel
-  fixture computes ceil(0.25) = 1.0 with `V_CEIL_F32` `_e64` and checks
-  255/255/255/255 pixels; all 29 translated graphics tests pass on the local
-  Apple M1 Max with API and shader validation (#2334).
+  fixture computes ceil(0.25) = 1.0 and rndne(0.25) = 0.0 with `V_CEIL_F32`
+  and `V_RNDNE_F32` `_e64` and checks 255/0/255/255 pixels; all 29 translated
+  graphics tests pass on the local Apple M1 Max with API and shader validation
+  (#2334).
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 

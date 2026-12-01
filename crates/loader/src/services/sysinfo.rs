@@ -7,18 +7,14 @@
 //! separate so detected host hardware is never presented to the guest as its
 //! own, and guest-visible values do not change from one Mac to another.
 
-use super::{ERROR_INVALID_PARAMETER, KERNEL32, ServicesState};
+use super::{ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::{CPUID_CMPXCHG16B, CPUID_CX8, CPUID_TSC, ExitReason};
 
-use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{ALLOCATION_GRANULARITY, DYNAMIC_BUDGET, GuestMemory, MemoryError};
-use std::sync::Arc;
 
 const SYSINFO_API: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
 const SYSINFO_API_2: &str = "api-ms-win-core-sysinfo-l1-2-0.dll";
 const TIMEZONE_API: &str = "api-ms-win-core-timezone-l1-1-0.dll";
-const SYNCH_API: &str = "api-ms-win-core-synch-l1-1-0.dll";
-const SYNCH_API_2: &str = "api-ms-win-core-synch-l1-2-0.dll";
 const REALTIME_API: &str = "api-ms-win-core-realtime-l1-1-0.dll";
 const PROCESS_THREADS_API_1: &str = "api-ms-win-core-processthreads-l1-1-1.dll";
 
@@ -358,29 +354,21 @@ pub(super) fn query_unbiased_interrupt_time_typed(
     Ok(1)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    // No APCs can be queued, so an alertable SleepEx always runs to completion
-    // and returns zero rather than WAIT_IO_COMPLETION.
-    for symbol in ["Sleep", "SleepEx"] {
-        let s = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, _| {
-            let millis = args.rcx as u32;
-            let attached = s.hooks.is_attached();
-            if attached {
-                return s.sleep_thread(cpu.gs_base, millis);
-            }
-            if millis == INFINITE || millis > MAX_SLEEP_MILLIS {
-                return Err(ExitReason::IllegalInstruction(0xFE));
-            }
-            s.clock.sleep(u64::from(millis) * TICKS_PER_MILLI);
-            Ok(0)
-        });
-    }
+// ---- typed sleep services, one per catalog handler ----
 
-    for (symbol, api_set) in [("Sleep", SYNCH_API_2), ("SleepEx", SYNCH_API)] {
-        registry.alias(api_set, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
+/// Sleep and SleepEx suspend the calling thread for the requested
+/// milliseconds. No APCs can be queued, so an alertable SleepEx always runs
+/// to completion exactly as documented; a thread attached to the scheduler
+/// yields through it while a detached one advances the injected clock.
+pub(super) fn sleep_typed(state: &ServicesState, teb: u64, millis: u32) -> Result<u64, ExitReason> {
+    if state.hooks.is_attached() {
+        return state.sleep_thread(teb, millis);
     }
+    if millis == INFINITE || millis > MAX_SLEEP_MILLIS {
+        return Err(ExitReason::IllegalInstruction(0xFE));
+    }
+    state.clock.sleep(u64::from(millis) * TICKS_PER_MILLI);
+    Ok(0)
 }
 
 /// `LocaleNameToLCID`: the locale identifier of the wide-string name. Only the

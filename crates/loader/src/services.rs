@@ -1384,7 +1384,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.set_status(KERNEL32, "DuplicateHandle", ServiceStatus::Partial);
 
     synch::register(registry, &state);
-    sysinfo::register(registry, &state);
     console::register(registry, &state);
     graphics::register(registry, &state);
     msvc_stl::register_vcruntime_memory(registry);
@@ -2864,6 +2863,23 @@ pub(crate) mod handlers {
             context.teb,
             seed,
         )
+    }
+
+    /// Sleep suspends the calling thread for the requested milliseconds.
+    pub fn sleep(context: &mut ServiceContext<'_>, millis: u32) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::sleep_typed(context.state, teb, millis)
+    }
+
+    /// SleepEx is the alertable form; no APCs can be queued, so it always
+    /// runs to completion exactly as documented.
+    pub fn sleep_ex(
+        context: &mut ServiceContext<'_>,
+        millis: u32,
+        _alertable: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::sysinfo::sleep_typed(context.state, teb, millis)
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.

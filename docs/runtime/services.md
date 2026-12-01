@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 902 |
+| Services with a declared ABI | 904 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 887 |
-| Unique handler implementations | 814 |
+| Generated adapters | 889 |
+| Unique handler implementations | 816 |
 | Implemented | 208 |
-| Partial | 690 |
+| Partial | 692 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 902 |
-| API-set aliases (not services) | 752 |
+| Conformance-tested through guest dispatch | 904 |
+| API-set aliases (not services) | 757 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -921,3 +921,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!sinhf` | `(x: f32) -> f32` | implemented | never of its own: the host result can differ from the Universal CRT's by one unit in the last place |
 | `ucrtbase.dll!acosf` | `(x: f32) -> f32` | partial | the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input |
 | `ucrtbase.dll!asinf` | `(x: f32) -> f32` | partial | the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input |
+| `kernel32.dll!Sleep` | `(millis: u32) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |
+| `kernel32.dll!SleepEx` | `(millis: u32, alertable: u64) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |

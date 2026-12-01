@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 902] = [
+pub static SERVICES: [ServiceMetadata; 904] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -6610,7 +6610,7 @@ pub static SERVICES: [ServiceMetadata; 902] = [
         parameters: &[Parameter { name: "filetime", kind: "ptr" }, Parameter { name: "system_time", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-timezone-l1-1-0.dll"],
         failure: "0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented",
         reference: "timezoneapi.h FileTimeToSystemTime",
         tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
@@ -6621,7 +6621,7 @@ pub static SERVICES: [ServiceMetadata; 902] = [
         parameters: &[Parameter { name: "system_time", kind: "ptr" }, Parameter { name: "filetime", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-timezone-l1-1-0.dll"],
         failure: "0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented",
         reference: "timezoneapi.h SystemTimeToFileTime",
         tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
@@ -6632,7 +6632,7 @@ pub static SERVICES: [ServiceMetadata; 902] = [
         parameters: &[Parameter { name: "out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-realtime-l1-1-0.dll"],
         failure: "never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented",
         reference: "realtimeapiset.h QueryUnbiasedInterruptTime",
         tests: &["runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit", "runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock"],
@@ -9937,6 +9937,28 @@ pub static SERVICES: [ServiceMetadata; 902] = [
         failure: "the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input",
         reference: "math.h asinf",
         tests: &["crt_math_special_values_follow_annex_f"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Sleep",
+        parameters: &[Parameter { name: "millis", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported",
+        reference: "synchapi.h Sleep",
+        tests: &["runtime_sysinfo::sleeping_advances_the_injected_clock"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SleepEx",
+        parameters: &[Parameter { name: "millis", kind: "u32" }, Parameter { name: "alertable", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported",
+        reference: "synchapi.h SleepEx",
+        tests: &["runtime_sysinfo::sleeping_advances_the_injected_clock"],
     },
 ];
 
@@ -17842,6 +17864,23 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.f32(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: crate::runtime::Float32 = handlers::asinf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Sleep", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sleep(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SleepEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sleep_ex(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

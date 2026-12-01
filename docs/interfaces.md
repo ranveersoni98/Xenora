@@ -292,8 +292,11 @@ Package startup composes those seams for one explicit set of images.
 layout arena, an import registry and a step budget. It builds the dependency
 graph, plans and maps every image, applies relocations, registers exception
 directories, classifies and binds each import, prepares TLS, then runs TLS
-callbacks and `DllMain` in provider-before-consumer order before the entry
-point. Detach runs in reverse order only for modules whose attach completed.
+callbacks and `DllMain` in provider-before-consumer component order before
+the entry point. Circular components execute their members in deterministic
+package-index order once all import bindings are complete. Incomplete import
+or export inspection still prevents execution. Detach runs in reverse order
+only for modules whose attach completed.
 An export from another package image takes precedence over a same-named host
 registration; a missing module or export, an unresolved API set and an
 explicit stub are refused with structured per-import diagnostics before any
@@ -364,7 +367,8 @@ their own detach sequence and unload in turn, and a member the guest
 separately loaded keeps its extra count and stays resident. Cross-cycle
 function calls during detach remain outside the verified scope because image
 memory releases after each member's detach. Non-root members of a batch
-containing a circular component remain batch-owned. `LoadLibrary`, counting
+containing a circular component remain batch-owned. `LoadLibrary` and its Ex
+forms, counting
 or pinning `GetModuleHandleEx`, and direct `FreeLibrary` on those members
 return `ERROR_NOT_SUPPORTED` without changing their counts. Noncounting
 module handle queries remain available. Reacquiring the root holds the

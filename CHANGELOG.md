@@ -8,6 +8,7 @@ exact revision and known limitations.
 
 ### Added
 
+- Bounded RDNA 2 2D texture swizzle addressing and linear detiling in `xenora-texture::tiling` (#2154): `SwizzleMode` (`Linear`, `Micro256BS`, `Block4KBS`, `Block64KBS`, `Block64KBZ`), `ElementLayout` (`1`/`2`/`4`/`8`/`16` bytes, including BC formats), `TiledSurfaceLayout`, `detile_to_linear`, and `tile_from_linear`, with explicit refusal of non-zero `pipe_bank_xor`, zero/overflowing layouts, out-of-bounds element access, and mismatched byte lengths.
 - Added 840 lane checks for Wave32 bitfield insertion with all one-bit and one-clear-bit selectors, aliased destinations and partial execution masks. Both CPU interpreters and local Metal readback passed (#1897).
 
 - Added 568 lane checks for the two Wave32 shift-add forms. They cover all 32 shift amounts, ignored high bits and a partial final wave. Both CPU interpreters and local Metal readback passed (#1897).
@@ -72,7 +73,6 @@ exact revision and known limitations.
   present. The pixel helper block now starts before the output declaration so
   Metal accepts its floating-point pragmas. A new pixel fixture scales an
   interpolated 0.25 by `2^1` and checks 128/128/128/255 pixels; all 24
-  translated graphics tests pass on the local Apple M1 Max with API and shader
   validation (#2239).
 
 - `V_LDEXP_F16` (315) now works end to end: SRC0 scales by `2^S1` with SRC1's
@@ -140,7 +140,6 @@ exact revision and known limitations.
   The decoded fields flow through the compute expression builders and helper
   arguments; a new pixel render test selects the high halves of two binary16
   constants, computes 1.0 * 0.5 = 0.5 and checks 128/128/128/255 pixels. All 21
-  translated graphics tests pass on the local Apple M1 Max with API and shader
   validation. Independent acceptance remains pending (#2230).
 
 - `V_CVT_PKRTZ_F16_F32` now works end to end on Wave32: both binary32 sources

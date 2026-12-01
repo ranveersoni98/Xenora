@@ -7561,4 +7561,55 @@ pub(crate) mod handlers {
         let _ = (handle, buffer, length, count_out);
         super::console::read_console_input_typed(context.state, teb)
     }
+
+    pub fn get_thread_group_affinity(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::get_thread_group_affinity_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            output,
+        )
+    }
+
+    pub fn set_thread_group_affinity(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        requested: u64,
+        previous: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::set_thread_group_affinity_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            requested,
+            previous,
+        )
+    }
+
+    pub fn get_process_id_of_thread(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::get_process_id_of_thread_typed(context.state, teb, handle)
+    }
+
+    pub fn get_current_thread_stack_limits(
+        context: &mut ServiceContext<'_>,
+        low_out: u64,
+        high_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::get_current_thread_stack_limits_typed(
+            context.memory,
+            teb,
+            low_out,
+            high_out,
+        )
+    }
 }

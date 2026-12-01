@@ -76,6 +76,48 @@ fn shared_memory_mappings_are_zeroed_views_the_program_releases() {
 }
 
 #[test]
+fn copy_on_write_views_keep_writes_private_to_the_view() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let cow = guest.call("CreateFileMappingA", &[INVALID_FILE, 0, 4, 0, 4096, 0]);
+    assert_ne!(cow, 0);
+    let view = guest.call("MapViewOfFile", &[cow, 1, 0, 0, 0]);
+    assert_ne!(view, 0);
+    guest.memory.write_u64(view + 16, 99).unwrap();
+    assert_eq!(guest.call("FlushViewOfFile", &[view, 4096]), 1);
+    assert_eq!(guest.u64_at(view + 16), 99);
+    assert_eq!(guest.call("UnmapViewOfFile", &[view]), 1);
+
+    // Neither the flush nor the unmap wrote the private copy back.
+    let fresh = guest.call("MapViewOfFile", &[cow, 1, 0, 0, 0]);
+    assert_ne!(fresh, 0);
+    assert_eq!(guest.u64_at(fresh + 16), 0);
+    assert_eq!(guest.call("UnmapViewOfFile", &[fresh]), 1);
+    assert_eq!(guest.call("CloseHandle", &[cow]), 1);
+
+    // A PAGE_WRITECOPY object accepts the exact copy access and refuses a
+    // write access this model cannot keep private by protection enforcement.
+    let writecopy = guest.call("CreateFileMappingA", &[INVALID_FILE, 0, 8, 0, 4096, 0]);
+    assert_ne!(writecopy, 0);
+    assert_eq!(guest.call("MapViewOfFile", &[writecopy, 2, 0, 0, 0]), 0);
+    assert_eq!(guest.error(), 87);
+    let copy = guest.call("MapViewOfFile", &[writecopy, 1, 0, 0, 0]);
+    assert_ne!(copy, 0);
+    assert_eq!(guest.call("UnmapViewOfFile", &[copy]), 1);
+    assert_eq!(guest.call("CloseHandle", &[writecopy]), 1);
+
+    // The ordinary read/write object still reconciles through its backing.
+    let shared = guest.call("CreateFileMappingA", &[INVALID_FILE, 0, 4, 0, 4096, 0]);
+    assert_ne!(shared, 0);
+    let first = guest.call("MapViewOfFile", &[shared, 2, 0, 0, 0]);
+    guest.memory.write_u64(first + 16, 42).unwrap();
+    assert_eq!(guest.call("UnmapViewOfFile", &[first]), 1);
+    let second = guest.call("MapViewOfFile", &[shared, 2, 0, 0, 0]);
+    assert_eq!(guest.u64_at(second + 16), 42);
+    assert_eq!(guest.call("UnmapViewOfFile", &[second]), 1);
+    assert_eq!(guest.call("CloseHandle", &[shared]), 1);
+}
+
+#[test]
 fn oversized_view_requests_fail_without_disturbing_the_mapping() {
     for imports in VIEW_IMPORTS {
         let (dll, symbol) = imports[0];

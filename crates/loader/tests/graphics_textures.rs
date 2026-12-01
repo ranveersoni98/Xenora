@@ -536,16 +536,18 @@ fn unsupported_objects_fail_at_creation() {
         (
             SamplerDesc {
                 address_v: 4,
+                border_color: [1.0, 0.0, 0.0, 1.0],
                 ..point
             },
-            "border addressing",
+            "border addressing with a colour Metal cannot represent",
         ),
         (
             SamplerDesc {
                 address_w: 4,
+                border_color: [0.5, 0.5, 0.5, 1.0],
                 ..point
             },
-            "border addressing on W",
+            "border addressing on W with a colour Metal cannot represent",
         ),
         (
             SamplerDesc {
@@ -862,6 +864,97 @@ fn run_indexed(
     ctx.cmd_draw_indexed_instanced(rig.list, count, instances, start, base, 0)?;
     ctx.close_command_list(rig.list)?;
     ctx.execute_command_list(rig.queue, rig.list, &rig.memory)
+}
+
+/// Two full-viewport triangles sample different hand-derived images, so the
+/// second triangle must replace the first. Invalid late UV data must prevent
+/// any target write.
+fn check_textured_indexed_list(rig: &mut Rig) {
+    let bytes: Vec<u8> = [0u16, 1, 2, 3, 4, 5]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let index_addr = INDEX_ADDR + 0x2000;
+    rig.memory
+        .map_region_with_data(index_addr, 0x1000, MemoryPermissions::READ_ONLY, &bytes)
+        .unwrap();
+    let ctx = &mut rig.ctx;
+    let buffer_desc = |width| ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let index = ctx
+        .create_committed_resource(
+            rig.device,
+            buffer_desc(bytes.len() as u64),
+            ResourceStates::INDEX_BUFFER,
+            Some(index_addr),
+        )
+        .unwrap();
+    let outcome = run_indexed(rig, Some((index, 0, R16_UINT)), (6, 1, 0, 0)).unwrap();
+    assert_eq!(outcome.draw_count, 1);
+    assert_eq!(outcome.pixels, clamped_pixels());
+    let mut bad = CLAMP_VERTICES;
+    bad[2][4] = f32::NAN;
+    let vertices: Vec<u8> = VERTICES
+        .into_iter()
+        .chain(bad)
+        .flatten()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let addr = VB_ADDR + 0x2000;
+    rig.memory
+        .map_region_with_data(addr, 0x1000, MemoryPermissions::READ_ONLY, &vertices)
+        .unwrap();
+    let target = rig
+        .ctx
+        .create_committed_texture2d(
+            rig.device,
+            4,
+            4,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            ResourceStates::RENDER_TARGET,
+            None,
+        )
+        .unwrap();
+    let original = rig.ctx.resource_bytes(target).unwrap().to_vec();
+    for (size, expected) in [
+        (vertices.len(), GraphicsError::InvalidDescriptor),
+        (vertices.len() - 16, GraphicsError::IndexOutOfRange),
+    ] {
+        rig.vb = rig
+            .ctx
+            .create_committed_resource(
+                rig.device,
+                buffer_desc(size as u64),
+                ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                Some(addr),
+            )
+            .unwrap();
+        record_binding(rig, SLOT_0).unwrap();
+        let ctx = &mut rig.ctx;
+        ctx.cmd_set_render_targets(rig.list, Some(target), [0, 0, 0, 255])
+            .unwrap();
+        ctx.cmd_set_index_buffer(rig.list, index, 0, R16_UINT)
+            .unwrap();
+        ctx.cmd_draw_indexed_instanced(rig.list, 6, 1, 0, 0, 0)
+            .unwrap();
+        ctx.close_command_list(rig.list).unwrap();
+        assert_eq!(
+            ctx.execute_command_list(rig.queue, rig.list, &rig.memory),
+            Err(expected)
+        );
+        assert_eq!(ctx.resource_bytes(target).unwrap(), original);
+    }
+}
+
+#[test]
+fn textured_indexed_lists_compose_and_preflight_uv() {
+    check_textured_indexed_list(&mut rig());
 }
 
 #[test]
@@ -1395,6 +1488,7 @@ fn native_metal_textured_draw_matches_references() {
         indexed.pixels, reference.pixels,
         "indexed: native vs software"
     );
+    check_textured_indexed_list(&mut rig);
     println!(
         "device={} guest-bound textures: RGBA8 slots 0 and 1 (16 of 16 pixels) and BC1 slot 2 (64 of 64) match",
         gpu.device_name()

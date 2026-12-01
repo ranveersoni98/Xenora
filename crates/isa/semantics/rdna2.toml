@@ -25,16 +25,18 @@ include = [
   "rdna2/vop2.toml",
   "rdna2/vopc.toml",
   "rdna2/vop3.toml",
+  "rdna2/vop3sdst.toml",
   "rdna2/sopp.toml",
   "rdna2/mimg.toml",
   "rdna2/vop3p.toml",
+  "rdna2/ds.toml",
 ]
 
 # Families added to an existing table. They are rendered after the
 # encoding-variant rows so every pre-existing generated form and variant keeps
 # its exact position; this is an additive schema key for #215. VOP3P follows
-# MIMG because it was added later (#2160).
-append_after_variants = ["MIMG", "VOP3P"]
+# MIMG because it was added later (#2160), and DS follows both for #2178.
+append_after_variants = ["MIMG", "VOP3P", "DS"]
 
 # Named public documents that spec references point at.
 [documents.guide]

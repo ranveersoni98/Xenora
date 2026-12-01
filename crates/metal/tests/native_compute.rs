@@ -8,6 +8,8 @@ mod blend_cases;
 mod depth;
 #[path = "support/depth_cases.rs"]
 mod depth_cases;
+#[path = "native/graphics_pass.rs"]
+mod graphics_pass;
 #[path = "native/guest_buffer.rs"]
 mod guest_buffer;
 #[path = "native/indexed.rs"]

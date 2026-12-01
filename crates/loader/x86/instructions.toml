@@ -164,6 +164,7 @@ cpuid = { ref = "sdm CPUID" }
 # EDX:EAX take the guest time-stamp counter, which lives in GuestMemory and
 # never reads a host timer (docs/cpu/instruction-registry.md).
 rdtsc = { ref = "sdm RDTSC" }
+rdtscp = { ref = "sdm RDTSCP" }
 cld = { ref = "sdm CLD" }
 std = { ref = "sdm STD" }
 fninit = { ref = "sdm FINIT/FNINIT" }
@@ -970,6 +971,16 @@ map = "0f"
 opcode = 0x31
 enc = "none"
 size = "n"
+
+[[form]]
+op = "rdtscp"
+map = "0f"
+opcode = 0x01
+digit = 7
+enc = "rm_unread"
+size = "n"
+register_only = true
+rm = 1
 
 [[form]]
 op = "movs"

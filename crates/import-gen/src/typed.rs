@@ -333,6 +333,9 @@ fn validate(
                     ));
                 }
             }
+            if service.result == "void" {
+                return fail("a callback task answers a value even when it is zero".into());
+            }
         }
         if service.parameters.len() > MAX_PARAMETERS {
             return fail("too many parameters".into());
@@ -890,9 +893,20 @@ mod tests {
         let services = parse(source, "fn works()").unwrap();
         assert!(services[0].callback);
         let generated = generate_rust(&services);
-        assert!(generated.contains("registry.register_callback_task("));
-        assert!(generated.contains("handlers::fls_free(&s, memory, teb, scratch, a0)"));
-        assert!(generated.contains("args.get(0, memory)"));
+        assert!(
+            generated.contains(
+                "registry.register_callback_task(\"kernel32.dll\", \"FlsFree\", ServiceStatus::Partial"
+            ),
+            "the registration is the task kind:\n{generated}"
+        );
+        assert!(
+            generated.contains("handlers::fls_free(&s, memory, teb, scratch, a0)"),
+            "the handler receives the task pieces:\n{generated}"
+        );
+        assert!(
+            generated.contains("args.get(0, memory)"),
+            "parameters extract from the argument positions:\n{generated}"
+        );
     }
 
     #[test]

@@ -2933,3 +2933,24 @@ fn guest_file_api_mode_disk_space_and_heap_queries() {
     assert_eq!(rax("FlushViewOfFile", &[0x1234_0000, 0]), 0);
     assert_eq!(rax("GetLastError", &[]), ERROR_INVALID_PARAMETER);
 }
+
+#[test]
+fn guest_gdk_process_queue_slot_stores_and_answers_as_documented() {
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    let call = |symbol, args: &[u64]| {
+        let result = call_service_fixture(&state, "xgameruntime.dll", symbol, args);
+        assert_eq!(result.execution.exit_reason, ExitReason::Halt);
+        result
+    };
+    let output = PROCESS_FIXTURE_STACK_TOP - 0x400;
+    // Nothing set: the documented zero answer.
+    let unset = call("XTaskQueueGetCurrentProcessTaskQueue", &[]);
+    assert_eq!(unset.execution.final_state.get(Register::Rax), 0);
+    // The slot stores the handle as given and answers it back.
+    let created = call("XTaskQueueCreate", &[0, 0, output]);
+    assert_eq!(created.execution.final_state.get(Register::Rax), 0);
+    let queue = created.image.memory.read_u64(output).unwrap();
+    call("XTaskQueueSetCurrentProcessTaskQueue", &[queue]);
+    let answer = call("XTaskQueueGetCurrentProcessTaskQueue", &[]);
+    assert_eq!(answer.execution.final_state.get(Register::Rax), queue);
+}

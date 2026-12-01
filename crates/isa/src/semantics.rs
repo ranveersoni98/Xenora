@@ -23,7 +23,6 @@ pub const SCHEMA: u32 = 1;
 /// any other name, and each primitive has one implementation in `primitive.rs`.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-
 pub enum Operation {
     /// Integer addition.
     Add,

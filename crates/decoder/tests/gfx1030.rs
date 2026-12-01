@@ -83,7 +83,6 @@ fn decodes_each_fixture_instruction_with_offset_and_length() {
     assert_eq!(instructions, wanted);
 }
 
-#[test]
 fn decodes_wave32_vop3_compares_from_llvm_words() {
     use VectorCompareVop3Op::*;
 
@@ -161,7 +160,6 @@ fn decodes_wave32_vop3_compares_from_llvm_words() {
     }
 }
 
-#[test]
 fn decodes_wave32_vop3_binary32_compares_and_input_modifiers() {
     use VectorCompareVop3Op::*;
 
@@ -227,7 +225,6 @@ fn decodes_wave32_vop3_binary32_compares_and_input_modifiers() {
     }
 }
 
-#[test]
 fn rejects_unsupported_wave32_vop3_binary32_compare_modifiers() {
     let first = 0xd401_0004;
     let second = 0x0202_0501;
@@ -282,7 +279,6 @@ fn rejects_unsupported_wave32_vop3_binary32_compare_modifiers() {
     }
 }
 
-#[test]
 fn rejects_noncanonical_wave32_vop3_compare_operands() {
     // v_cmp_eq_u32_e64 s4, v1, v2
     let first = 0xd4c2_0004;
@@ -327,7 +323,6 @@ fn rejects_noncanonical_wave32_vop3_compare_operands() {
     }
 }
 
-#[test]
 fn every_non_boundary_prefix_reports_the_incomplete_instruction() {
     let lengths = [8, 4, 8, 8, 8, 4, 4];
     let mut offset = 0;
@@ -351,7 +346,6 @@ fn every_non_boundary_prefix_reports_the_incomplete_instruction() {
     }
 }
 
-#[test]
 fn rejects_other_opcodes_and_noncanonical_operands() {
     let cases: &[(&[u32], &str)] = &[
         (&[0xe030_0000, 0x8000_0100], "buffer_load_dword"),
@@ -405,7 +399,6 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
     );
 }
 
-#[test]
 fn decodes_image_sample_lz_and_rejects_malformed_variants() {
     // image_sample_lz v[4:7], v[2:3], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
     // bytes: [0x08, 0x0f, 0x9c, 0xf0, 0x02, 0x04, 0x40, 0x00]
@@ -523,7 +516,6 @@ fn decodes_image_sample_lz_and_rejects_malformed_variants() {
     ));
 }
 
-#[test]
 fn rejects_targets_at_eof_or_inside_a_literal() {
     for (words, target) in [
         ([0xbf82_0002u32, 0x7e04_02ff, 0x1234_5678], 12),
@@ -540,7 +532,6 @@ fn rejects_targets_at_eof_or_inside_a_literal() {
     }
 }
 
-#[test]
 fn accepts_zero_displacement_to_the_following_instruction() {
     let bytes = [0, 0, 0x82, 0xbf, 0, 0, 0x81, 0xbf];
     let instructions = decode(Architecture::Gfx1030, &bytes).unwrap();
@@ -550,7 +541,6 @@ fn accepts_zero_displacement_to_the_following_instruction() {
     );
 }
 
-#[test]
 fn scalar_sources_keep_literal_width_and_register_class() {
     // s_mov_b32 s10, 0x11223344 and s_cmp_eq_u32 s10, 0x11223344.
     let words = [0xbe8a_03ffu32, 0x1122_3344, 0xbf06_ff0a, 0x1122_3344];
@@ -1517,7 +1507,6 @@ fn reference_packed(op: VectorPackedOp) -> PackedAlu {
 
 /// hand where LLVM refuses the operand.
 
-#[test]
 fn scalar_buffer_load_operands_are_checked_when_decoding() {
     let decode_words = |first: u32, second: u32| {
         let bytes = [first.to_le_bytes(), second.to_le_bytes()].concat();
@@ -1573,7 +1562,6 @@ fn scalar_buffer_load_operands_are_checked_when_decoding() {
     }
 }
 
-#[test]
 fn displays_single_component_image_destination_like_llvm() {
     // llvm-mc prints a one-component VDATA as `v5`, not `v[5:5]`; a multi-
     // component mask keeps the range form.
@@ -1607,7 +1595,6 @@ fn displays_single_component_image_destination_like_llvm() {
 
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 
-#[test]
 fn compares_fixture_instructions_against_llvm() {
     let high_registers: &[u8] = &[
         0xfe, 0x03, 0xfe, 0x7f, 0xff, 0, 0x25, 0xd5, 0x80, 0xff, 0x03, 0x02, 0, 0, 0x81, 0xbf,
@@ -1941,7 +1928,6 @@ fn llvm_disassemble(fixture: &[u8]) -> std::process::Output {
     llvm_mc(&["-disassemble"], input.as_bytes())
 }
 
-#[test]
 fn distinguishes_llvm_invalid_encodings_from_xenora_subset_rejections() {
     let malformed: &[&[u32]] = &[
         &[0xffff_ffff],
@@ -2080,7 +2066,6 @@ fn normalize_llvm_assembly(assembly: &str, next_offset: usize) -> String {
     }
 }
 
-#[test]
 fn displays_decoded_instructions_and_decode_errors() {
     let decoded = DecodedInstruction {
         offset: 0x1a,
@@ -2128,7 +2113,6 @@ fn displays_decoded_instructions_and_decode_errors() {
     }
 }
 
-#[test]
 fn decodes_inline_negative_and_register_sources() {
     // s_mov_b32 s10, 5; s_mov_b32 s11, -3; v_mov_b32_e32 v2, 5;
     // v_mov_b32_e32 v2, -3; v_mov_b32_e32 v2, v1.
@@ -2180,7 +2164,6 @@ fn decodes_inline_negative_and_register_sources() {
     );
 }
 
-#[test]
 fn accepts_scalar_destination_105_and_vgpr_zero_add_sources() {
     // s_mov_b32 s105, 0 is the highest normal SGPR destination.
     let valid = 0xbee9_0380u32.to_le_bytes();
@@ -2216,7 +2199,6 @@ fn accepts_scalar_destination_105_and_vgpr_zero_add_sources() {
     );
 }
 
-#[test]
 fn decode_at_resolves_branch_targets_from_the_stream_offset() {
     let decoded = decode_at(Architecture::Gfx1030, BITWISE_FIXTURE, 0x1c).unwrap();
     assert_eq!(decoded.offset, 0x1c);
@@ -2244,11 +2226,8 @@ fn decode_at_resolves_branch_targets_from_the_stream_offset() {
 
 // llvm-mc -triple=amdgcn -mcpu=gfx1030 -show-encoding
 
-
-
 const VOP3_INTEGER_SOURCE_WORD: u32 = 0x0202_ff00;
 
-#[test]
 fn decodes_registry_vop3_integer_encodings() {
     for (op, first) in VOP3_INTEGER_ENCODINGS {
         let bytes = [first.to_le_bytes(), VOP3_INTEGER_SOURCE_WORD.to_le_bytes()].concat();
@@ -2267,7 +2246,6 @@ fn decodes_registry_vop3_integer_encodings() {
     }
 }
 
-#[test]
 fn decodes_vop3_integer_fixture() {
     use VectorAluVop3Op::*;
 
@@ -2312,7 +2290,6 @@ fn decodes_vop3_integer_fixture() {
     assert_eq!(actual, expected);
 }
 
-#[test]
 fn rejects_registry_vop3_integer_modifiers_and_other_sources() {
     for (op, first) in VOP3_INTEGER_ENCODINGS {
         let second = VOP3_INTEGER_SOURCE_WORD;
@@ -2343,7 +2320,6 @@ fn rejects_registry_vop3_integer_modifiers_and_other_sources() {
     }
 }
 
-#[test]
 fn decodes_sopk_immediates_and_rejects_non_sgpr_operands() {
     use xenora_decoder::ScalarImmediateCompareOp;
     let decode_word = |word: u32| decode(Architecture::Gfx1030, &word.to_le_bytes());

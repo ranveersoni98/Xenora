@@ -26,33 +26,12 @@ pub use rdna2::{
 };
 
 pub use semantics_gen::{
-    ImageSampleOp,
-    ScalarAluOp,
-    ScalarBitTestOp,
-    ScalarCompareOp,
-    ScalarImmediateCompareOp,
-    ScalarImmediateOp,
-    ScalarUnaryOp,
-    SoppControlOp,
-    VectorAluOp,
-    VectorAluVop3Op,
-    VectorCompareOp,
-    VectorCompareVop3Op,
-    VectorFloatAluVop3Op,
-    VectorSwapOp,
-    VectorTernaryVop3Op,
-    VectorUnaryOp,
-    VectorBinaryVop3Op,
-    VectorCarryVop3Op,
-    VectorCndmaskVop3Op,
-    VectorCompareVop3PairOp,
-    VectorF16TernaryVop3Op,
-    VectorF16Vop3Op,
-    VectorIntegerTernaryVop3Op,
-    VectorLdexpF16Vop3Op,
-    VectorPackF16Vop3Op,
-    VectorPackedOp,
-    VectorUnaryVop3Op,
+    ImageSampleOp, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp,
+    ScalarImmediateOp, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op,
+    VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
+    VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op,
+    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op,
+    VectorPackedOp, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
 };
 
 impl VectorAluOp {
@@ -74,7 +53,6 @@ pub const VCC_LO: u8 = 106;
 /// Selects the instruction encoding independently of the container and execution ABI.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-
 pub enum Architecture {
     /// LLVM's gfx1030 target for AMD RDNA 2.
     Gfx1030,
@@ -260,9 +238,8 @@ impl PackedSelect {
 
 /// The buffer `resource` is the first SGPR of its four-word descriptor.
 
-#[allow(missing_docs)]
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(missing_docs)]
 pub enum Instruction {
     /// Indexed buffer read into a VGPR, zero- or sign-extended for sub-dword widths.
     BufferLoad {

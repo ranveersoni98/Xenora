@@ -3,17 +3,20 @@
 use std::fmt;
 
 pub use xenora_isa::{
-    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, ExportTarget,
-    ImageSampleOp, Instruction, InterpolationPhase, PackedSelect, ScalarAluOp,
-    ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarSource, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op,
-    VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op,
-    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op,
-    VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp, VectorSource,
-    VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
+    Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, ExportTarget, ImageSampleOp,
+    Instruction, InterpolationPhase, PackedSelect, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp,
+    ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp, SoppControlOp,
+    VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op,
+    VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op,
+    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op,
+    VectorPackF16Vop3Op, VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op,
+    VectorUnaryOp, VectorUnaryVop3Op,
 };
-use xenora_isa::{EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32, V_MOV_B32, VCC_LO};
+use xenora_isa::{
+    BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
+    V_MOV_B32, VCC_LO,
+};
+
 use xenora_isa::meta::EncodingFamily;
 use xenora_isa::semantics::{FORM_IDS, OperandRule};
 pub use xenora_isa::semantics::{
@@ -25,6 +28,7 @@ pub use xenora_isa::semantics::{
 /// the semantic registry ([`xenora_isa::semantics::FORM_IDS`]). Operand
 /// restrictions are listed in docs/status.toml; every other form in
 /// [`xenora_isa::meta::FORMS`] is rejected as unsupported.
+
 pub const SEMANTIC_FORMS: [(&str, EncodingFamily); HANDWRITTEN_FORMS.len() + FORM_IDS.len()] =
     concat_forms();
 
@@ -43,25 +47,6 @@ const fn concat_forms<const N: usize>() -> [(&'static str, EncodingFamily); N] {
 }
 
 /// Decoded forms not yet described by the semantic registry.
-
-const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 16] = [
-    ("BUFFER_LOAD_UBYTE", EncodingFamily::Mubuf),
-    ("BUFFER_LOAD_SBYTE", EncodingFamily::Mubuf),
-    ("BUFFER_LOAD_USHORT", EncodingFamily::Mubuf),
-    ("BUFFER_LOAD_SSHORT", EncodingFamily::Mubuf),
-    ("BUFFER_LOAD_DWORD", EncodingFamily::Mubuf),
-    ("BUFFER_STORE_BYTE", EncodingFamily::Mubuf),
-    ("BUFFER_STORE_SHORT", EncodingFamily::Mubuf),
-    ("BUFFER_STORE_DWORD", EncodingFamily::Mubuf),
-    ("EXP", EncodingFamily::Exp),
-    ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),
-    ("S_BUFFER_LOAD_DWORDX2", EncodingFamily::Smem),
-    ("S_BUFFER_LOAD_DWORDX4", EncodingFamily::Smem),
-    ("S_WAITCNT_VSCNT", EncodingFamily::Sopk),
-    ("V_INTERP_P1_F32", EncodingFamily::Vintrp),
-    ("V_INTERP_P2_F32", EncodingFamily::Vintrp),
-    ("V_MOV_B32", EncodingFamily::Vop1),
-];
 
 /// A successfully decoded instruction and its location in the input stream.
 
@@ -98,7 +83,7 @@ impl fmt::Display for DecodedInstruction {
 
 /// Decoder failures classified for callers.
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DecodeErrorKind {
     /// An instruction, second word or literal extends past the available input.
     Truncated {
@@ -128,7 +113,7 @@ pub enum DecodeErrorKind {
 
 /// A decoder error and the offset of the offending instruction.
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodeError {
     /// Byte offset from the start of the stream.
     pub offset: usize,
@@ -1618,6 +1603,24 @@ fn vop3_ldexp_f16(
     ))
 }
 
+const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 16] = [
+    ("BUFFER_LOAD_UBYTE", EncodingFamily::Mubuf),
+    ("BUFFER_LOAD_SBYTE", EncodingFamily::Mubuf),
+    ("BUFFER_LOAD_USHORT", EncodingFamily::Mubuf),
+    ("BUFFER_LOAD_SSHORT", EncodingFamily::Mubuf),
+    ("BUFFER_LOAD_DWORD", EncodingFamily::Mubuf),
+    ("BUFFER_STORE_BYTE", EncodingFamily::Mubuf),
+    ("BUFFER_STORE_SHORT", EncodingFamily::Mubuf),
+    ("BUFFER_STORE_DWORD", EncodingFamily::Mubuf),
+    ("EXP", EncodingFamily::Exp),
+    ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),
+    ("S_BUFFER_LOAD_DWORDX2", EncodingFamily::Smem),
+    ("S_BUFFER_LOAD_DWORDX4", EncodingFamily::Smem),
+    ("S_WAITCNT_VSCNT", EncodingFamily::Sopk),
+    ("V_INTERP_P1_F32", EncodingFamily::Vintrp),
+    ("V_INTERP_P2_F32", EncodingFamily::Vintrp),
+    ("V_MOV_B32", EncodingFamily::Vop1),
+];
 
 fn vop3_unary_vgpr(
     op: VectorUnaryVop3Op,

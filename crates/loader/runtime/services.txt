@@ -3643,40 +3643,20 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
 
-# The process-query services of kernel32. The machine's processes are its
-# one process and its spawned children: opening one is a rights-checked
-# handle, reading its memory is the guest memory itself, nothing runs under
-# WOW64, and its times are the clock's now with no exit time while it lives.
+# The device control of kernel32. Device drivers need devices the machine
+# does not have — except the one control code the file system itself
+# answers: FSCTL_GET_REPARSE_POINT on a handle opened through the
+# reparse-point flag serializes the symlink exactly as the
+# IO_REPARSE_TAG_SYMLINK buffer of Windows lays it out, which is the
+# entire readlink chain of a mingw guest.
 
-service kernel32.dll OpenProcess(access: u64, inherit: u64, pid: u64) -> u64
-    handler open_process
+service kernel32.dll DeviceIoControl(handle: ptr, code: u64, in_buffer: ptr, in_size: u64, out_buffer: ptr, out_size: u64, returned: ptr, overlapped: ptr) -> u64
+    handler device_io_control
     status partial
-    fails 0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented
-    ref processthreadsapi.h OpenProcess
-    alias api-ms-win-core-processthreads-l1-1-0.dll
-    test runtime_snapshot::open_process_and_read_process_memory_see_the_one_process
-
-service kernel32.dll ReadProcessMemory(handle: ptr, source: ptr, dest: ptr, count: u64, read_out: ptr) -> u64
-    handler read_process_memory
-    status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented
-    ref memoryapi.h ReadProcessMemory
-    alias api-ms-win-core-processthreads-l1-1-0.dll
-    test runtime_snapshot::open_process_and_read_process_memory_see_the_one_process
-
-service kernel32.dll IsWow64Process(handle: ptr, output: ptr) -> u64
-    handler is_wow64_process
-    status partial
-    fails 0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout
-    ref processthreadsapi.h IsWow64Process
-    test runtime_snapshot::nothing_runs_under_wow64
-
-service kernel32.dll GetProcessTimes(handle: ptr, creation_out: ptr, exit_out: ptr, kernel_out: ptr, user_out: ptr) -> u64
-    handler get_process_times
-    status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented
-    ref processthreadsapi.h GetProcessTimes
-    test runtime_snapshot::the_process_times_of_the_one_process
+    fails 0 with ERROR_INVALID_HANDLE for a handle the machine does not know, ERROR_NOT_SUPPORTED for every control code but the reparse-point read and for objects that are not reparse-opened files, the file-gone error for a link no longer on the drive, and ERROR_INVALID_PARAMETER for an output too small for the serialization, exactly as documented for the machine's one answer
+    ref winioctl.h DeviceIoControl
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::device_control_library_ex_and_the_fixed_environment
 
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
@@ -3890,11 +3870,14 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The console input and codepage services of kernel32. The machine has no
-# keyboard: the input buffer stays empty, counting and peeking it are exact,
-# reading it is honestly unsupported rather than a silent hang, the code
-# pages are UTF-8, and control events never fire because nothing generates
-# them.
+# The security-token surface of advapi32 on a machine with exactly one
+# identity. There is one user, one logon session, one token: every process
+# token is that token, duplication yields the same identity, and the
+# information classes answer its fixed contents. AccessCheck follows the
+# same machine truth: nothing on the machine is restricted, so the one fully
+# trusted identity is never denied. That is not security theater - it is
+# what unrestricted execution on a machine without privilege separation
+# truthfully answers.
 
 service kernel32.dll GetStartupInfoA(output: ptr) -> void
     handler get_startup_info_a
@@ -3979,6 +3962,85 @@ service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
     fails never; the argument tail of the wide command line
     ref Microsoft CRT startup source, _get_wide_winmain_command_line
     test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service advapi32.dll OpenProcessToken(process: ptr, access: u64, output: ptr) -> u64
+    handler open_process_token
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for anything but the current-process pseudo-handle, because there is exactly one process
+    ref processthreadsapi.h OpenProcessToken
+    test guest_token_user_layout::token_user_reports_a_complete_amd64_header_and_sid
+
+service advapi32.dll DuplicateToken(token: ptr, access: u64, output: ptr) -> u64
+    handler duplicate_token
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a token other than the machine's one exactly as documented
+    ref securitybaseapi.h DuplicateToken
+    test advapi_token_family::duplicate_and_membership_answer_the_one_identity
+
+service advapi32.dll GetTokenInformation(token: ptr, class: u64, output: ptr, length: u64, return_length: ptr) -> u64
+    handler get_token_information
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a foreign token, ERROR_INVALID_PARAMETER for a class other than TokenUser and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size written first exactly as documented
+    ref securitybaseapi.h GetTokenInformation
+    test guest_token_user_layout::token_user_reports_a_complete_amd64_header_and_sid
+
+service advapi32.dll EqualSid(left: ptr, right: ptr) -> u64
+    handler equal_sid
+    status partial
+    fails never of its own: a malformed SID on either side answers 0 rather than failing
+    ref securitybaseapi.h EqualSid
+    test advapi_token_family::equal_sid_compares_byte_for_byte
+
+service advapi32.dll AccessCheck(descriptor: ptr, token: ptr, desired: u64, mapping: ptr, privilege_set: ptr, privilege_length: ptr, granted_out: ptr, status_out: ptr) -> u64
+    handler access_check
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a null structural pointer, ERROR_INVALID_HANDLE for a token other than the machine's one and ERROR_INSUFFICIENT_BUFFER for a short privilege set with the required size written first, exactly as documented
+    ref securitybaseapi.h AccessCheck
+    test advapi_token_family::access_check_grants_through_the_generic_mapping
+
+service advapi32.dll CheckTokenMembership(token: ptr, sid: ptr, output: ptr) -> u64
+    handler check_token_membership
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a token other than null or the machine's one and ERROR_INVALID_PARAMETER for a null SID or output, exactly as documented
+    ref securitybaseapi.h CheckTokenMembership
+    test advapi_token_family::duplicate_and_membership_answer_the_one_identity
+
+service advapi32.dll SetTokenInformation(token: ptr, class: u64, info: ptr, length: u64) -> u64
+    handler set_token_information
+    status implemented
+    fails 0 with ERROR_INVALID_HANDLE for a foreign token and ERROR_NOT_SUPPORTED always: reprogramming the machine's one fixed identity is honestly refused rather than silently accepted
+    ref securitybaseapi.h SetTokenInformation
+    test advapi_token_family::set_token_information_is_honestly_unsupported
+
+service kernel32.dll OpenProcess(access: u64, inherit: u64, pid: u64) -> u64
+    handler open_process
+    status partial
+    fails 0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented
+    ref processthreadsapi.h OpenProcess
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::open_process_and_read_process_memory_see_the_one_process
+
+service kernel32.dll ReadProcessMemory(handle: ptr, source: ptr, dest: ptr, count: u64, read_out: ptr) -> u64
+    handler read_process_memory
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented
+    ref memoryapi.h ReadProcessMemory
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::open_process_and_read_process_memory_see_the_one_process
+
+service kernel32.dll IsWow64Process(handle: ptr, output: ptr) -> u64
+    handler is_wow64_process
+    status partial
+    fails 0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout
+    ref processthreadsapi.h IsWow64Process
+    test runtime_snapshot::nothing_runs_under_wow64
+
+service kernel32.dll GetProcessTimes(handle: ptr, creation_out: ptr, exit_out: ptr, kernel_out: ptr, user_out: ptr) -> u64
+    handler get_process_times
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented
+    ref processthreadsapi.h GetProcessTimes
+    test runtime_snapshot::the_process_times_of_the_one_process
 
 service kernel32.dll GetProcessIdOfThread(handle: ptr) -> u64
     handler get_process_id_of_thread
@@ -5989,3 +6051,107 @@ service ucrtbase.dll _wstat64(name: ptr, output: ptr) -> i32
     fails -1 with errno EINVAL or ENOENT
     ref Microsoft CRT stat functions; mingw-w64 struct _stat64
     test runtime_file_types::wave4_stat64_layout
+
+service advapi32.dll SaferCreateLevel(scope: u64, level: u64, flags: u64, output: ptr, reserved: u64) -> u64
+    handler safer_create_level
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a scope outside user and machine, a level outside the five documented trust steps, unknown flags, a nonzero reserved parameter or a null output, and with ERROR_NOT_SUPPORTED beyond the process table, exactly as documented
+    ref winsafer.h SaferCreateLevel
+    test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
+
+service advapi32.dll SaferComputeTokenFromLevel(level: ptr, token: ptr, output: ptr, flags: u64, reserved: u64) -> u64
+    handler safer_compute_token_from_level
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a null output and ERROR_INVALID_HANDLE for a foreign level handle or an input token other than the machine's one, exactly as documented
+    ref winsafer.h SaferComputeTokenFromLevel
+    test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
+
+service advapi32.dll SaferCloseLevel(level: ptr) -> u64
+    handler safer_close_level
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle this process never opened or already closed, exactly as documented
+    ref winsafer.h SaferCloseLevel
+    test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
+
+
+service xgameruntime.dll XTaskQueueDuplicateHandle(handle: ptr, output: ptr) -> u32
+    handler xtask_queue_duplicate_handle
+    status partial
+    fails HRESULT 0x80070006 for a handle no live queue owns; the duplicate shares the object and its modes
+    ref Microsoft GameCore XTaskQueueDuplicateHandle
+    test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
+
+
+service xgameruntime.dll XTaskQueueCloseHandle(handle: ptr) -> void
+    handler xtask_queue_close_handle
+    status implemented
+    fails never; closing is unconditional and waiters observe the change
+    ref Microsoft GameCore XTaskQueueCloseHandle
+    test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
+
+
+service xgameruntime.dll XTaskQueueGetPort(handle: ptr, port_index: u32, output: ptr) -> u32
+    handler xtask_queue_get_port
+    status partial
+    fails HRESULT 0x80070006 for a dead handle, 0x80070057 for a port index outside the pair or a null output
+    ref Microsoft GameCore XTaskQueueGetPort
+    test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
+
+
+service xgameruntime.dll XTaskQueueCreateComposite(work_port: ptr, completion_port: ptr, output: ptr) -> u32
+    handler xtask_queue_create_composite
+    status partial
+    fails HRESULT 0x80070006 when either port belongs to no live queue
+    ref Microsoft GameCore XTaskQueueCreateComposite — one queue forwarding onto two existing ports
+    test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
+
+
+service xgameruntime.dll XTaskQueueGetCurrentProcessTaskQueue() -> ptr
+    handler xtask_queue_get_current_process
+    status implemented
+    fails never; zero when nothing was set, as a null pointer answers there
+    ref Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — the machine-wide slot blockless XAsync operations fall back to
+    test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
+
+
+service xgameruntime.dll XTaskQueueSetCurrentProcessTaskQueue(handle: ptr) -> void
+    handler xtask_queue_set_current_process
+    status implemented
+    fails never; the handle is stored as given and a dead one simply fails the operations that later resolve through it
+    ref Microsoft GameCore XTaskQueueSetCurrentProcessTaskQueue — void on Windows and validated by nothing
+    test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
+
+
+
+service xgameruntime.dll XNetworkingGetConnectivityHint(output: ptr) -> u64
+    handler xnetworking_get_connectivity_hint
+    status implemented
+    fails the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented
+    ref xnetworking.h XNetworkingGetConnectivityHint
+    test runtime_xnetworking::the_connectivity_hint_describes_the_bounded_loopback_machine
+
+
+service xgameruntime.dll XNetworkingQueryStatistics(statistics_type: u32, output: ptr) -> u64
+    handler xnetworking_query_statistics
+    status implemented
+    fails the invalid-parameter HRESULT for a type beyond the documented range, a null output or one the guest cannot write, exactly as documented
+    ref xnetworking.h XNetworkingQueryStatistics
+    test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
+
+
+service xgameruntime.dll XNetworkingQueryConfigurationSetting(setting: u32, output: ptr) -> u64
+    handler xnetworking_query_configuration_setting
+    status implemented
+    fails the invalid-parameter HRESULT for a setting beyond the documented range, a null output or one the guest cannot write, exactly as documented
+    ref xnetworking.h XNetworkingQueryConfigurationSetting
+    test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
+
+
+service xgameruntime.dll XNetworkingQueryPreferredLocalUdpMultiplayerPort(output: ptr) -> u64
+    handler xnetworking_query_preferred_local_udp_multiplayer_port
+    status implemented
+    fails the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented
+    ref xnetworking.h XNetworkingQueryPreferredLocalUdpMultiplayerPort
+    test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
+
+

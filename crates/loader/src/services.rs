@@ -256,6 +256,7 @@ enum GuestObject {
     FileMapping {
         size: u64,
         backing: Arc<Mutex<Vec<u8>>>,
+        protection: u32,
     },
     Pipe {
         state: Arc<Mutex<files::PipeState>>,
@@ -292,8 +293,8 @@ impl ChildProcess {
 }
 
 /// The live views of file mappings machine-wide: guest base address to
-/// view length and the object's backing store.
-type MappingViews = BTreeMap<u64, (u64, Arc<Mutex<Vec<u8>>>)>;
+/// view length, the object's backing store and whether the view is copy-on-write.
+type MappingViews = BTreeMap<u64, (u64, Arc<Mutex<Vec<u8>>>, bool)>;
 
 #[derive(Default)]
 struct ObjectState {
@@ -482,6 +483,9 @@ pub struct ServicesState {
     /// Lazy guest cells for the four codecvt locale identifiers.
     codecvt_ids: Mutex<[Option<u64>; 4]>,
     /// Lazy guest lock slots shared by the MSVC lock services.
+    /// The live SAFER level handles of the process, as the handle lifecycle
+    /// the level services model in the process table.
+    pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
     /// Per-process locale and sparse iostream state.
     pub(crate) msvc_locale_shared: msvc_locale::Shared,
@@ -654,6 +658,7 @@ impl ServicesState {
                 };
                 Arc::new(Mutex::new(objects))
             },
+            safer_levels: Mutex::new(advapi::SaferLevels::default()),
             provisioned_modules: Mutex::new(None),
             last_errors: Mutex::default(),
             error_mode: Mutex::new(0),
@@ -1218,7 +1223,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
-    msvc_streambuf::register(registry, locale_state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
 
@@ -1399,23 +1403,12 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
     crt::register_directories(registry, &state);
-    crt_callbacks::register(registry, &state);
-    environment::register(registry, &state);
-    errors::register(registry, &state);
-    registry::register(registry, &state);
-    file_mapping::register(registry, &state);
-    user32::register(registry, &state);
-    xinput::register(registry, &state);
-    advapi::register(registry, &state);
     advapi::register_tokens(registry, &state);
     advapi::register_safer(registry, &state);
     advapi::register_security_query(registry, &state);
     // The legacy CRT's printf family, which the variadic calling convention
     // keeps out of the typed table (#459).
     crt_streams::register_legacy(registry, &state);
-    crt_legacy::register(registry, &state);
-    heap::register(registry, &state);
-    cxx::register(registry, &state);
 
     let s = state.clone();
     registry.register(
@@ -1806,6 +1799,109 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    /// XNetworkingGetConnectivityHint answers the bounded loopback truth.
+    pub fn xnetworking_get_connectivity_hint(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(super::xnetworking::connectivity_hint_typed(
+            context.memory,
+            output,
+        ))
+    }
+
+    /// XNetworkingQueryStatistics answers the honestly zeroed counters.
+    pub fn xnetworking_query_statistics(
+        context: &mut ServiceContext<'_>,
+        statistics_type: u32,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(super::xnetworking::query_statistics_typed(
+            context.memory,
+            statistics_type,
+            output,
+        ))
+    }
+
+    /// XNetworkingQueryConfigurationSetting answers the exact machine limit.
+    pub fn xnetworking_query_configuration_setting(
+        context: &mut ServiceContext<'_>,
+        setting: u32,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(super::xnetworking::query_configuration_setting_typed(
+            context.memory,
+            setting,
+            output,
+        ))
+    }
+
+    /// XNetworkingQueryPreferredLocalUdpMultiplayerPort answers the fixed loopback default.
+    pub fn xnetworking_query_preferred_local_udp_multiplayer_port(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(
+            super::xnetworking::query_preferred_local_udp_multiplayer_port_typed(
+                context.memory,
+                output,
+            ),
+        )
+    }
+
+    pub(crate) use super::gdk_queue::{
+        xtask_queue_close_handle, xtask_queue_create, xtask_queue_create_composite,
+        xtask_queue_duplicate_handle, xtask_queue_get_current_process, xtask_queue_get_port,
+        xtask_queue_set_current_process,
+    };
+
+    pub fn safer_create_level(
+        context: &mut ServiceContext<'_>,
+        scope: u64,
+        level: u64,
+        flags: u64,
+        output: u64,
+        reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::safer_create_level_typed(
+            context.state,
+            context.memory,
+            teb,
+            scope,
+            level,
+            flags,
+            output,
+            reserved,
+        )
+    }
+
+    /// SaferComputeTokenFromLevel answers the machine's one token.
+    pub fn safer_compute_token_from_level(
+        context: &mut ServiceContext<'_>,
+        level: u64,
+        token: u64,
+        output: u64,
+        _flags: u64,
+        _reserved: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::safer_compute_token_from_level_typed(
+            context.state,
+            context.memory,
+            teb,
+            level,
+            token,
+            output,
+        )
+    }
+
+    /// SaferCloseLevel ends the handle's life.
+    pub fn safer_close_level(context: &mut ServiceContext<'_>, level: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::safer_close_level_typed(context.state, teb, level)
+    }
 
     /// AreFileApisANSI answers the selected file API mode.
     pub fn are_file_apis_ansi(context: &mut ServiceContext<'_>) -> Outcome<u64> {
@@ -7964,5 +8060,130 @@ pub(crate) mod handlers {
         let teb = context.teb;
         let _ = handle;
         super::process::is_wow64_process_typed(context.state, context.memory, teb, output)
+    }
+
+    pub fn duplicate_token(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        _access: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::duplicate_token_typed(context.state, context.memory, teb, token, output)
+    }
+
+    pub fn open_process_token(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        _access: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::open_process_token_typed(context.state, context.memory, teb, process, output)
+    }
+
+    pub fn check_token_membership(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        sid: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::check_token_membership_typed(
+            context.state,
+            context.memory,
+            teb,
+            token,
+            sid,
+            output,
+        )
+    }
+
+    pub fn set_token_information(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        _class: u64,
+        _info: u64,
+        _length: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::set_token_information_typed(context.state, teb, token)
+    }
+
+    pub fn access_check(
+        context: &mut ServiceContext<'_>,
+        descriptor: u64,
+        token: u64,
+        desired: u64,
+        mapping: u64,
+        privilege_set: u64,
+        privilege_length: u64,
+        granted_out: u64,
+        status_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::access_check_typed(
+            context.state,
+            context.memory,
+            teb,
+            descriptor,
+            token,
+            desired,
+            mapping,
+            privilege_set,
+            privilege_length,
+            granted_out,
+            status_out,
+        )
+    }
+
+    pub fn get_token_information(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        class: u64,
+        output: u64,
+        length: u64,
+        return_length: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::get_token_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            token,
+            class,
+            output,
+            length,
+            return_length,
+        )
+    }
+
+    pub fn equal_sid(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::advapi::equal_sid_typed(context.memory, left, right)
+    }
+
+    pub fn device_io_control(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        code: u64,
+        in_buffer: u64,
+        in_size: u64,
+        out_buffer: u64,
+        out_size: u64,
+        returned: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (in_buffer, in_size, overlapped);
+        super::files::device_io_control_typed(
+            context.state,
+            teb,
+            context.memory,
+            handle,
+            code,
+            out_buffer,
+            out_size,
+            returned,
+        )
     }
 }

@@ -261,9 +261,6 @@ SHIFTS = {"lshl", "lshr", "ashr"}
 # Operations whose S1 is an unsigned control word (a shift count, bit-field
 # descriptor or bit index), so the XML gives it FMT_NUM_U32 whatever S0's width.
 CONTROL_S1 = SHIFTS | {"bfe", "bitcmp0", "bitcmp1"}
-# Operations whose S1 is an unsigned control word (a shift count or a bit-field
-# descriptor), so the XML gives it FMT_NUM_U32 whatever the form's signedness.
-CONTROL_S1 = SHIFTS | {"bfe"}
 # Width-limited control inputs whose XML operand is narrower than the data
 # inputs. The alignment forms read only the low bits of SRC2, so requiring the
 # XML U8 format keeps the reduced width explicit instead of silently widening it.
@@ -1786,7 +1783,7 @@ def _check_xml(form, rule, snapshot, errors):
         mask_field = exact_vcc(field_spec)
         bits = form.get(SOURCE_BITS_KEY) if is_source else None
         control_bits = CONTROL_FIELD_BITS.get(form["operation"], {}).get(field)
-        expected = 64 if mask_field else (control_bits or (bits if type(bits) is int else form["width"]))
+        expected = 64 if mask_field else (32 if field in control_fields else (control_bits or (bits if type(bits) is int else form["width"])))
 
         if form["operands"] == "sopc_sgpr_pair_bit" and field == "SSRC1":
             expected = 32

@@ -8059,3 +8059,36 @@ service kernel32.dll GetDiskFreeSpaceW(root: ptr, sectors_out: ptr, bytes_out: p
     ref fileapi.h GetDiskFreeSpaceW
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs
+
+service kernel32.dll WriteConsoleOutputW(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler write_console_output_w
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest
+    ref wincon.h WriteConsoleOutputW
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+service kernel32.dll WriteConsoleOutputA(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler write_console_output_a
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest
+    ref wincon.h WriteConsoleOutputA
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+service kernel32.dll ReadConsoleOutputW(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler read_console_output_w
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest
+    ref wincon.h ReadConsoleOutputW
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+service kernel32.dll ReadConsoleOutputA(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler read_console_output_a
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest
+    ref wincon.h ReadConsoleOutputA
+    note The synthetic model copies the existing 16-bit cell character unchanged on either read width.
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer

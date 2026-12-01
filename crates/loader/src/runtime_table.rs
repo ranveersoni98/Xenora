@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 969] = [
+pub static SERVICES: [ServiceMetadata; 973] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10677,6 +10677,51 @@ pub static SERVICES: [ServiceMetadata; 969] = [
         reference: "fileapi.h GetDiskFreeSpaceW",
         tests: &["runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WriteConsoleOutputW",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest",
+        reference: "wincon.h WriteConsoleOutputW",
+        tests: &["runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WriteConsoleOutputA",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest",
+        reference: "wincon.h WriteConsoleOutputA",
+        tests: &["runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleOutputW",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest",
+        reference: "wincon.h ReadConsoleOutputW",
+        tests: &["runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReadConsoleOutputA",
+        parameters: &[Parameter { name: "console", kind: "handle" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "dimensions", kind: "u64" }, Parameter { name: "origin", kind: "u64" }, Parameter { name: "region", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        // The synthetic model copies the existing 16-bit cell character unchanged on either read width.
+        aliases: &["api-ms-win-core-console-l2-1-0.dll"],
+        failure: "zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest",
+        reference: "wincon.h ReadConsoleOutputA",
+        tests: &["runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -19259,6 +19304,54 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_disk_free_space_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WriteConsoleOutputW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::write_console_output_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WriteConsoleOutputA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::write_console_output_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadConsoleOutputW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_console_output_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReadConsoleOutputA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_console_output_a(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

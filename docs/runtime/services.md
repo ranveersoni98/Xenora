@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 969 |
+| Services with a declared ABI | 973 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 954 |
-| Unique handler implementations | 879 |
+| Generated adapters | 958 |
+| Unique handler implementations | 883 |
 | Implemented | 208 |
-| Partial | 754 |
+| Partial | 758 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 969 |
-| API-set aliases (not services) | 821 |
+| Conformance-tested through guest dispatch | 973 |
+| API-set aliases (not services) | 825 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -988,3 +988,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!GetVolumePathNamesForVolumeNameA` | `(name: ptr, out: ptr, capacity: u64) -> u64` | partial | 0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model |
 | `kernel32.dll!GetDiskFreeSpaceA` | `(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64` | partial | 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter |
 | `kernel32.dll!GetDiskFreeSpaceW` | `(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64` | partial | 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter |
+| `kernel32.dll!WriteConsoleOutputW` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
+| `kernel32.dll!WriteConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
+| `kernel32.dll!ReadConsoleOutputW` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |
+| `kernel32.dll!ReadConsoleOutputA` | `(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64` | partial | zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest |

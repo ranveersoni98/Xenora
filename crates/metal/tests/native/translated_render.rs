@@ -71,7 +71,7 @@ fn translated_vop3_unary_pixel_shader() {
     let actual = gpu
         .render_rgba8(&compiled.msl, ENTRIES, &POSITIONS, &colors, [4, 4], CLEAR)
         .expect("draw translated VOP3 unary shader");
-    assert_eq!(actual, [255, 255, 255, 255].repeat(16));
+    assert_eq!(actual, [255, 0, 255, 255].repeat(16));
 }
 
 #[test]

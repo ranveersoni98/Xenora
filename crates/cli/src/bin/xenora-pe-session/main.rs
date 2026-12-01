@@ -2,6 +2,7 @@
 
 mod host_output;
 mod input;
+mod present;
 mod supervisor;
 mod wire;
 mod worker;
@@ -17,7 +18,7 @@ use xenora::startup_environment::EnvironmentOptions;
 use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
 use xenora_loader::services::MAX_PROGRAM_ARGUMENT_BYTES;
 
-const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--stdin-file <path>] [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels] [--deterministic-clock] [--replay <path>] [-- <guest arguments>...]";
+const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--stdin-file <path>] [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels | --present] [--deterministic-clock] [--replay <path>] [-- <guest arguments>...]";
 const DEFAULT_STEPS: usize = 2_000_000;
 const MAX_STEPS: usize = 10_000_000;
 const DEFAULT_SECONDS: u64 = 15;
@@ -48,6 +49,9 @@ struct Options {
     phase_limit: Duration,
     steps: usize,
     pixels: bool,
+    /// Stream binary frames instead of the line protocol. Mutually exclusive
+    /// with `--pixels`: the binary frame always carries its pixels.
+    present: bool,
     deterministic_clock: bool,
     replay: Option<PathBuf>,
     worker: bool,
@@ -57,7 +61,7 @@ impl Options {
     fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         let mut args = args.into_iter().peekable();
         let (mut path, mut digest, mut seconds, mut steps) = (None, None, None, None);
-        let (mut experimental, mut pixels, mut worker) = (false, false, false);
+        let (mut experimental, mut pixels, mut present, mut worker) = (false, false, false, false);
         let mut deterministic_clock = false;
         let mut companions = Vec::new();
         let mut environment = EnvironmentOptions::default();
@@ -145,6 +149,7 @@ impl Options {
                 }
                 Some("--experimental") if !experimental => experimental = true,
                 Some("--pixels") if !pixels => pixels = true,
+                Some("--present") if !present => present = true,
                 Some("--deterministic-clock") if !deterministic_clock => deterministic_clock = true,
                 Some("--worker") if !worker => worker = true,
                 Some("--") => {
@@ -173,6 +178,12 @@ impl Options {
         if worker && replay.is_some() {
             return Err("--replay applies to the session supervisor".into());
         }
+        if worker && present {
+            return Err("--present applies to the session supervisor".into());
+        }
+        if present && pixels {
+            return Err("--present already carries pixels; do not add --pixels".into());
+        }
         environment.validate()?;
         match &export {
             Some(GuestExport::Host { .. }) if worker => {
@@ -197,6 +208,7 @@ impl Options {
             phase_limit: Duration::from_secs(seconds.unwrap_or(DEFAULT_SECONDS)),
             steps: steps.unwrap_or(DEFAULT_STEPS),
             pixels,
+            present,
             deterministic_clock: deterministic_clock || replay.is_some(),
             replay,
             worker,

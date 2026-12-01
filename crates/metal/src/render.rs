@@ -486,7 +486,7 @@ impl NativeCompute {
     }
 }
 
-fn verify_render_validation(
+pub(crate) fn verify_render_validation(
     pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
 ) -> Result<(), MetalError> {
     if std::env::var("MTL_SHADER_VALIDATION").as_deref() != Ok("1") {
@@ -559,7 +559,7 @@ pub enum DepthCompare {
 }
 
 impl DepthCompare {
-    fn metal(self) -> MTLCompareFunction {
+    pub(crate) fn metal(self) -> MTLCompareFunction {
         match self {
             Self::Never => MTLCompareFunction::Never,
             Self::Less => MTLCompareFunction::Less,

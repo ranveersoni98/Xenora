@@ -1064,14 +1064,14 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             // 13), MOVBE (ECX bit 22) and POPCNT (ECX bit 23); leaf 7 subleaf
             // 0 reports only the complete BMI1 family (EBX bit 3), with EAX zero as the highest
             // subleaf; leaves 2 through 6 are zero; LAHF/SAHF, LZCNT and long
-            // mode appear in leaf 0x8000_0001.
+            // mode and RDTSCP appear in leaf 0x8000_0001.
             let word = |text: &[u8; 4]| u32::from_le_bytes(*text);
             let values = match m.gpr[RAX] as u32 {
                 0 => [7, word(b"Xeno"), word(b"uest"), word(b"ra g")],
                 1 => [0, 0, 1 << 13 | 1 << 22 | 1 << 23, 1 << 4 | 1 << 8 | 1 << 15],
                 7 if m.gpr[RCX] as u32 == 0 => [0, 1 << 3, 0, 0],
                 0x8000_0000 => [0x8000_0001, 0, 0, 0],
-                0x8000_0001 => [0, 0, 1 | 1 << 5, 1 << 29],
+                0x8000_0001 => [0, 0, 1 | 1 << 5, 1 << 27 | 1 << 29],
                 _ => [0; 4],
             };
             // EAX, EBX, ECX and EDX, each zero-extended.
@@ -1080,13 +1080,18 @@ fn reference(m: &mut Machine, text: &str) -> Outcome {
             }
             Outcome::Done(none)
         }
-        "rdtsc" => {
-            // Intel SDM Vol. 2B, "RDTSC": EDX takes the high-order 32 bits of
-            // the counter and EAX the low-order 32, and the high-order 32 bits
-            // of RAX and RDX are cleared. Xenora's counter then counts this
-            // read, modulo 2^64.
+        "rdtsc" | "rdtscp" => {
+            // Intel SDM Vol. 2B, "RDTSC" and "RDTSCP": EDX takes the
+            // high-order 32 bits of the counter and EAX the low-order 32, and
+            // the high-order 32 bits of RAX and RDX are cleared. Xenora's
+            // counter then counts this read, modulo 2^64.
             m.gpr[0] = m.tsc % (1 << 32);
             m.gpr[2] = m.tsc / (1 << 32);
+            if name == "rdtscp" {
+                // RDTSCP also returns IA32_TSC_AUX in ECX. Xenora's documented
+                // contract fixes that synthetic value to zero, so the write clears RCX.
+                m.gpr[1] = 0;
+            }
             m.tsc = m.tsc.wrapping_add(1);
             Outcome::Done(none)
         }
@@ -1259,7 +1264,7 @@ fn every_fixture_instruction_matches_the_reference_in_both_engines() {
                 "{text} from {cpu:x?}"
             );
             assert_eq!(bytes(&dbt_memory), bytes(&memory), "{text}");
-            // Only RDTSC moves the counter, also when an instruction faults.
+            // Only RDTSC/RDTSCP moves the counter, also when an instruction faults.
             for (engine, counter) in [
                 ("interpreter", memory.time_stamp_counter()),
                 ("DBT", dbt_memory.time_stamp_counter()),

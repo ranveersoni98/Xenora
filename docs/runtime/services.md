@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 776 |
+| Services with a declared ABI | 780 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 761 |
-| Unique handler implementations | 691 |
-| Implemented | 178 |
-| Partial | 594 |
+| Generated adapters | 765 |
+| Unique handler implementations | 695 |
+| Implemented | 181 |
+| Partial | 595 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 775 |
-| API-set aliases (not services) | 647 |
+| Conformance-tested through guest dispatch | 779 |
+| API-set aliases (not services) | 654 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -795,3 +795,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_mkgmtime64` | `(time: ptr) -> u64` | partial | -1 with errno EINVAL for a null pointer or an out-of-range field; the hosted clock is UTC so no zone conversion applies |
 | `msvcrt.dll!_tzset` | `() -> u64` | implemented | never: the hosted environment is UTC, so there is nothing to compute |
 | `msvcrt.dll!_getpid` | `() -> u64` | implemented | never: the process identity always exists |
+| `kernel32.dll!SetErrorMode` | `(mode: u64) -> u64` | partial | never: every mode value exchanges and answers the previous one, the stored value faithfully propagating to programs that pass it on, exactly as documented |
+| `kernel32.dll!IsDebuggerPresent` | `() -> u64` | implemented | never: the answer is false because no debugger is attached to a Xenora guest, exactly as documented |
+| `kernel32.dll!OutputDebugStringA` | `(text: ptr) -> u64` | implemented | never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached |
+| `kernel32.dll!OutputDebugStringW` | `(text: ptr) -> u64` | implemented | never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached |

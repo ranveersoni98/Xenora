@@ -1646,6 +1646,27 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// SetErrorMode exchanges the error mode, answering the previous one.
+    pub fn set_error_mode(context: &mut ServiceContext<'_>, mode: u64) -> Outcome<u64> {
+        super::errors::set_error_mode_typed(context.state, mode)
+    }
+
+    /// IsDebuggerPresent answers false: no debugger is attached.
+    pub fn is_debugger_present(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let _ = context;
+        super::errors::is_debugger_present_typed()
+    }
+
+    /// OutputDebugStringA drops the narrow text with no debugger attached.
+    pub fn output_debug_string_a(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::errors::output_debug_string_typed(context.memory, text, 1)
+    }
+
+    /// OutputDebugStringW drops the wide text with no debugger attached.
+    pub fn output_debug_string_w(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::errors::output_debug_string_typed(context.memory, text, 2)
+    }
+
     /// wcsrchr: the last occurrence of the wide character, scanning the
     /// string once within its unit budget.
     pub fn wcsrchr(context: &mut ServiceContext<'_>, input: u64, wanted: u32) -> Outcome<u64> {

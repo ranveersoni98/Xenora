@@ -7,17 +7,13 @@ use xenora_isa::semantics::{
 };
 use xenora_isa::{
     CompareRelation, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp,
-    ScalarImmediateOp, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorFloatAluVop3Op, VectorTernaryVop3Op,
+    ScalarImmediateOp, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op,
+    VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp,
+    VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op,
+    VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorTernaryVop3Op, VectorUnaryVop3Op,
 };
 
 #[test]
-    CompareRelation, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCndmaskVop3Op,
-    VectorCompareOp, VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op,
-    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op,
-    VectorPackF16Vop3Op, VectorTernaryVop3Op, VectorUnaryVop3Op,
-
 fn generated_tables_match_the_schema_and_the_metadata_forms() {
     assert_eq!(GENERATED_SCHEMA, SCHEMA);
     assert_eq!(FORM_IDS.len(), FORMS.len());

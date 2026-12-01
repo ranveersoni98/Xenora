@@ -18,6 +18,7 @@ pub struct Parameter {
     pub kind: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Service {
     pub library: String,
     pub symbol: String,

@@ -1896,7 +1896,7 @@ mod tests {
 
     /// Run one guest draw through the software reference backend and return
     /// the service state, the guest memory and the render target handle.
-    fn executed_draw() -> (Arc<ServicesState>, GuestMemory, u64) {
+    fn executed_draw(instance_count: u32) -> (Arc<ServicesState>, GuestMemory, u64) {
         let state = state();
         let mut memory = memory();
         memory
@@ -2021,7 +2021,7 @@ mod tests {
         let draw_args = Win64Args {
             rcx: list,
             rdx: 3,
-            r8: 1,
+            r8: u64::from(instance_count),
             r9: 0,
             rsp: 0,
         };
@@ -2060,32 +2060,34 @@ mod tests {
 
     #[test]
     fn software_reference_round_trip() {
-        let (state, mut memory, target) = executed_draw();
-        let readback_args = Win64Args {
-            rcx: target,
-            rdx: READBACK_ADDRESS,
-            r8: 48,
-            r9: 0,
-            rsp: 0,
-        };
-        assert_eq!(
-            xenora_readback_resource(&state, &readback_args, &mut memory)
-                .expect("service call succeeds"),
-            ok()
-        );
-        let mut pixels = [0u8; 48];
-        memory
-            .read_bytes(READBACK_ADDRESS, &mut pixels)
-            .expect("readback bytes");
-        assert_eq!(pixels.len(), 4 * 3 * 4);
-        for pixel in pixels.as_chunks::<4>().0 {
-            assert_eq!(*pixel, [255u8, 0, 0, 255]);
+        for count in [1, 3, u32::MAX] {
+            let (state, mut memory, target) = executed_draw(count);
+            let readback_args = Win64Args {
+                rcx: target,
+                rdx: READBACK_ADDRESS,
+                r8: 48,
+                r9: 0,
+                rsp: 0,
+            };
+            assert_eq!(
+                xenora_readback_resource(&state, &readback_args, &mut memory)
+                    .expect("service call succeeds"),
+                ok()
+            );
+            let mut pixels = [0u8; 48];
+            memory
+                .read_bytes(READBACK_ADDRESS, &mut pixels)
+                .expect("readback bytes");
+            assert_eq!(pixels.len(), 4 * 3 * 4);
+            for pixel in pixels.as_chunks::<4>().0 {
+                assert_eq!(*pixel, [255u8, 0, 0, 255]);
+            }
         }
     }
 
     #[test]
     fn last_frame_info_reports_the_executed_draw() {
-        let (state, mut memory, _target) = executed_draw();
+        let (state, mut memory, _target) = executed_draw(1);
         let info_args = Win64Args {
             rcx: HANDLE_SLOT + 48,
             rdx: 0,

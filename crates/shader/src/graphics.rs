@@ -271,6 +271,7 @@ pub fn compile_graphics(
         disassembly,
         ir,
         msl,
+        compute_output: None,
     })
 }
 

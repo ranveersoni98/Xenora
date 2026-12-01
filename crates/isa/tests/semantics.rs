@@ -28,11 +28,8 @@ fn generated_tables_match_the_schema_and_the_metadata_forms() {
 }
 
 /// Every word of `family` that the XML metadata identifies selects an operation
-
 /// exactly when the registry declares that form, and no 32-bit word of another
-
 /// family selects one.
-
 fn dispatch_selects_exactly(family: EncodingFamily, select: impl Fn(u32) -> Option<&'static str>) {
     let declared: Vec<_> = FORMS.iter().filter(|row| row.family == family).collect();
     let mut selected = 0;
@@ -73,6 +70,7 @@ fn scalar_alu_dispatch_selects_exactly_the_registry_sop2_forms() {
     });
 }
 
+#[test]
 fn scalar_compare_dispatch_selects_exactly_the_registry_sopc_forms() {
     for op in ScalarCompareOp::ALL {
         let row = op.semantics();
@@ -93,6 +91,7 @@ fn scalar_compare_dispatch_selects_exactly_the_registry_sopc_forms() {
     });
 }
 
+#[test]
 fn scalar_immediate_dispatch_selects_exactly_the_registry_sopk_forms() {
     for op in ScalarImmediateOp::ALL {
         let row = op.semantics();
@@ -116,6 +115,7 @@ fn scalar_immediate_dispatch_selects_exactly_the_registry_sopk_forms() {
     });
 }
 
+#[test]
 fn scalar_immediate_evaluation_extends_simm16_as_the_form_declares() {
     // SIMM16 = 0x8000 is -32768 signed and 32768 unsigned.
     let d = 0xffff_8000;
@@ -149,6 +149,7 @@ fn scalar_immediate_evaluation_extends_simm16_as_the_form_declares() {
     assert!(!ScalarImmediateCompareOp::CmpkGtI32.test(d, 0xffff));
 }
 
+#[test]
 fn scalar_unary_dispatch_selects_exactly_the_registry_sop1_forms() {
     for op in ScalarUnaryOp::ALL {
         let row = op.semantics();
@@ -161,6 +162,7 @@ fn scalar_unary_dispatch_selects_exactly_the_registry_sop1_forms() {
     });
 }
 
+#[test]
 fn vector_alu_dispatch_selects_exactly_the_registry_vop2_forms() {
     for op in VectorAluOp::ALL {
         let row = op.semantics();
@@ -177,6 +179,7 @@ fn vector_alu_dispatch_selects_exactly_the_registry_vop2_forms() {
     });
 }
 
+#[test]
 fn vector_compare_dispatch_selects_exactly_the_registry_vopc_forms() {
     const OPERANDS16: [u64; 6] = [
         0xaaaa_0000,
@@ -256,6 +259,7 @@ fn vector_compare_dispatch_selects_exactly_the_registry_vopc_forms() {
     });
 }
 
+#[test]
 fn vop3_variant_dispatch_selects_exactly_the_registry_vop3_rows() {
     for op in VectorAluVop3Op::ALL {
         let (row, base) = (op.semantics(), op.base().semantics());
@@ -416,11 +420,8 @@ fn vop3_variant_dispatch_selects_exactly_the_registry_vop3_rows() {
 }
 
 /// VOPC binary32 compares (#786): the per-lane test against IEEE 754 order on
-
 /// NaNs (quiet, signalling, either sign), both zeros, both infinities,
-
 /// subnormals and ordinary values; guide 12.9 Table 61, pages 152-153.
-
 fn check_binary32_compare(op: VectorCompareOp) {
     use std::cmp::Ordering;
     const VALUES: [u32; 14] = [

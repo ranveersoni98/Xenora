@@ -415,6 +415,7 @@ exact revision and known limitations.
 ### Added
 - `advapi32.dll` now generates `GetSecurityInfo` from the typed runtime-service catalog, completing the library's handwritten registration surface: the owner and group answers allocate the fixed machine SID from the process heap exactly as documented, the ACL and full-descriptor shapes keep their honest refusal, and the service keeps answering the error code itself rather than zero on failure. **New witness coverage written first**: `advapi_security_info.rs` pins the invalid-parameter, refusal and allocation contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 - `kernel32.dll` now generates the semaphore surface from the typed runtime-service catalog: both `CreateSemaphore` forms, both extended forms with their documented API-set forwarders including the ANSI set, both `OpenSemaphore` forms and `ReleaseSemaphore`. The process-scoped named-semaphore identity now rides on a weak self-reference the one registration path populates, so the cataloged creations keep the exact sharing semantics: a name colliding with a live semaphore shares its count and records `ERROR_ALREADY_EXISTS`, a spawned child does not find the parent's names. The documented validation and `ERROR_TOO_MANY_POSTS` contracts are unchanged. The compiled sharing, extended-counts and open-by-name guests pass unchanged. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
 - Added `NativeCompute::render_graphics_pass`, a bounded native Metal render
   primitive for the upcoming guest constant-buffer/multi-target ABI: trusted
   MSL can use stage-visible constant buffers, one through four simultaneous
@@ -458,6 +459,17 @@ exact revision and known limitations.
   nothing. The draw preflights all complete vertex data and refuses input
   resources aliased with the target or from another device. The single-
   instance limit remains (#2172).
+- Native ARM64 macOS gains a bounded presentation API with BGRA8Unorm
+  `CAMetalLayer` drawables and a headless RGBA8Unorm texture ring. Ordered
+  shared-event signals and bounded terminal-command waits enforce three
+  frames in flight, handle resize and surface drawable loss or command
+  errors. `xenora present` exercises authored synthetic clear frames using
+  exact headless readback or a native AppKit window. Ten focused local native
+  Metal tests, including metadata refusal and asynchronous ring readback, a
+  ten-frame exact headless readback and a three-frame window submission
+  passed with API and GPU validation enabled. Display-compositor
+  and independent-acceptance evidence remain absent (#2181).
+
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 

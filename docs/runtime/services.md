@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 455 |
+| Services with a declared ABI | 459 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 440 |
-| Unique handler implementations | 396 |
+| Generated adapters | 444 |
+| Unique handler implementations | 400 |
 | Implemented | 141 |
-| Partial | 314 |
+| Partial | 318 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 455 |
-| API-set aliases (not services) | 402 |
+| Conformance-tested through guest dispatch | 459 |
+| API-set aliases (not services) | 406 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -474,3 +474,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!FindFirstFileExA` | `(input: ptr, level: u64, output: ptr, search_op: u64, filter: ptr, flags: u64) -> u64` | partial | with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileA, as documented; the flags are performance hints the answers do not depend on |
 | `kernel32.dll!FindNextFileW` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search, and ERROR_NO_MORE_FILES when the snapshot is exhausted, exactly as documented |
 | `kernel32.dll!FindNextFileA` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a search, and ERROR_NO_MORE_FILES when the snapshot is exhausted, exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

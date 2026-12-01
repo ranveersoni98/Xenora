@@ -535,6 +535,21 @@ def avx2_cases():
     byte, word, dword, quad = (w + place for w in ("byte", "word", "dword", "qword"))
     out = []
 
+    for op in ("vpand", "vpandn", "vpor", "vpxor"):
+        out += [f"{op} ymm3, ymm9, ymm10", f"{op} ymm3, ymm9, {whole['ymm']}",
+                f"{op} ymm3, ymm9, ymm3"]
+    for family in ("vpmovsx", "vpmovzx"):
+        for suffix, width in (("bw", whole["xmm"]), ("bd", quad), ("bq", dword),
+                              ("wd", whole["xmm"]), ("wq", quad), ("dq", whole["xmm"])):
+            op = family + suffix
+            out += [f"{op} ymm3, xmm9", f"{op} ymm3, {width}", f"{op} ymm3, xmm3"]
+    for op, controls in (("vpalignr", (0, 5, 15, 16, 31, 32, 255)),
+                         ("vpblendw", (0, 0xA5, 255)),
+                         ("vmpsadbw", (0, 7, 0x38, 0x15, 63, 255))):
+        for imm in controls:
+            out += [f"{op} ymm3, ymm9, ymm10, {imm}",
+                    f"{op} ymm3, ymm9, {whole['ymm']}, {imm}"]
+
     for op in ("vpermd", "vpermps"):
         out += [f"{op} ymm3, ymm9, ymm10", f"{op} ymm3, ymm9, {whole['ymm']}",
                 f"{op} ymm2, ymm2, ymm2", f"{op} ymm3, ymm9, ymm3"]

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 475] = [
+pub static SERVICES: [ServiceMetadata; 484] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -5240,6 +5240,105 @@ pub static SERVICES: [ServiceMetadata; 475] = [
         reference: "process.h _wspawnve",
         tests: &["guest_spawn::a_spawned_child_runs_shares_the_drive_and_returns_its_status", "guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment"],
     },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "atoll",
+        parameters: &[Parameter { name: "input", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-convert-l1-1-0.dll"],
+        failure: "never of its own: a non-numeric input answers zero; stops the guest for memory it cannot read",
+        reference: "stdlib.h atoll",
+        tests: &["crt_probe_strings::atoll_parses_digits_signs_and_saturation_edges"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "strtof",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "endptr", kind: "ptr" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-convert-l1-1-0.dll"],
+        failure: "zero for a non-numeric input; stops the guest for memory it cannot read or write",
+        reference: "stdlib.h strtof",
+        tests: &["crt_probe_strings::strtof_answers_in_xmm0_and_reports_the_end"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_wcsicoll",
+        parameters: &[Parameter { name: "a", kind: "ptr" }, Parameter { name: "b", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-string-l1-1-0.dll"],
+        failure: "never of its own; stops the guest for memory it cannot read",
+        reference: "string.h _wcsicoll",
+        tests: &["crt_probe_strings::wcsicoll_compares_case_insensitively_with_length_fallback"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "strcpy_s",
+        parameters: &[Parameter { name: "dst", kind: "ptr" }, Parameter { name: "dstsz", kind: "u64" }, Parameter { name: "src", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-string-l1-1-0.dll"],
+        failure: "EINVAL for a null argument, ERANGE with the destination emptied when the text does not fit",
+        reference: "string.h strcpy_s",
+        tests: &["crt_probe_strings::strcpy_s_copies_or_empty_string_on_range"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "strcat_s",
+        parameters: &[Parameter { name: "dst", kind: "ptr" }, Parameter { name: "dstsz", kind: "u64" }, Parameter { name: "src", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-string-l1-1-0.dll"],
+        failure: "EINVAL for a null argument, ERANGE with the destination emptied when the concatenation does not fit",
+        reference: "string.h strcat_s",
+        tests: &["crt_probe_strings::strcat_s_appends_within_the_declared_size"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "strncpy_s",
+        parameters: &[Parameter { name: "dst", kind: "ptr" }, Parameter { name: "dstsz", kind: "u64" }, Parameter { name: "src", kind: "ptr" }, Parameter { name: "reserved", kind: "u64" }, Parameter { name: "count", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-string-l1-1-0.dll"],
+        failure: "EINVAL for a null argument, ERANGE with the destination emptied when the counted copy does not fit",
+        reference: "string.h strncpy_s — the probe binaries pass the count as the fifth argument, on the stack",
+        tests: &["crt_probe_strings::strncpy_s_counts_from_the_fifth_stack_argument"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "strtok_s",
+        parameters: &[Parameter { name: "s", kind: "ptr" }, Parameter { name: "delim", kind: "ptr" }, Parameter { name: "ctx", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-string-l1-1-0.dll"],
+        failure: "null when the input is exhausted; stops the guest for memory it cannot read or write",
+        reference: "string.h strtok_s",
+        tests: &["crt_probe_strings::strtok_s_sequences_tokens_through_the_caller_context"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "wcscat_s",
+        parameters: &[Parameter { name: "dst", kind: "ptr" }, Parameter { name: "dstsz", kind: "u64" }, Parameter { name: "src", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-string-l1-1-0.dll"],
+        failure: "EINVAL for a null argument, ERANGE with the destination emptied when the concatenation does not fit",
+        reference: "wchar.h wcscat_s",
+        tests: &["crt_probe_strings::wcscat_s_appends_wide_within_the_declared_size"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "wcsncpy",
+        parameters: &[Parameter { name: "dst", kind: "ptr" }, Parameter { name: "src", kind: "ptr" }, Parameter { name: "count", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-string-l1-1-0.dll"],
+        failure: "never of its own: the copy zero-pads the remaining width exactly as the CRT documents; stops the guest for memory it cannot read or write",
+        reference: "wchar.h wcsncpy",
+        tests: &["crt_probe_strings::wcsncpy_pads_the_remaining_width_with_zeroes"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -9316,6 +9415,94 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::wspawnve(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "atoll", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::atoll_s(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "strtof", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::strtof_s(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_wcsicoll", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::wcsicoll_s(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "strcpy_s", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::strcpy_s_s(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "strcat_s", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::strcat_s_s(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "strncpy_s", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::strncpy_s_s(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "strtok_s", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::strtok_s_s(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "wcscat_s", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::wcscat_s_s(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "wcsncpy", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::wcsncpy_s(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

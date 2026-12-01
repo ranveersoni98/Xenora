@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 475 |
+| Services with a declared ABI | 484 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 460 |
-| Unique handler implementations | 416 |
-| Implemented | 152 |
+| Generated adapters | 469 |
+| Unique handler implementations | 425 |
+| Implemented | 161 |
 | Partial | 322 |
 | Stub | 1 |
-| Conformance-tested through guest dispatch | 474 |
-| API-set aliases (not services) | 447 |
+| Conformance-tested through guest dispatch | 483 |
+| API-set aliases (not services) | 456 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -494,3 +494,12 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!WerRegisterFile` | `(file: ptr, kind: u32, flags: u32) -> i32` | stub | never: registration is accepted and forgotten, since no host WER integration exists |
 | `ucrtbase.dll!_spawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
 | `ucrtbase.dll!_wspawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
+| `ucrtbase.dll!atoll` | `(input: ptr) -> u64` | implemented | never of its own: a non-numeric input answers zero; stops the guest for memory it cannot read |
+| `ucrtbase.dll!strtof` | `(input: ptr, endptr: ptr) -> f32` | implemented | zero for a non-numeric input; stops the guest for memory it cannot read or write |
+| `ucrtbase.dll!_wcsicoll` | `(a: ptr, b: ptr) -> u64` | implemented | never of its own; stops the guest for memory it cannot read |
+| `ucrtbase.dll!strcpy_s` | `(dst: ptr, dstsz: u64, src: ptr) -> u64` | implemented | EINVAL for a null argument, ERANGE with the destination emptied when the text does not fit |
+| `ucrtbase.dll!strcat_s` | `(dst: ptr, dstsz: u64, src: ptr) -> u64` | implemented | EINVAL for a null argument, ERANGE with the destination emptied when the concatenation does not fit |
+| `ucrtbase.dll!strncpy_s` | `(dst: ptr, dstsz: u64, src: ptr, reserved: u64, count: u64) -> u64` | implemented | EINVAL for a null argument, ERANGE with the destination emptied when the counted copy does not fit |
+| `ucrtbase.dll!strtok_s` | `(s: ptr, delim: ptr, ctx: ptr) -> u64` | implemented | null when the input is exhausted; stops the guest for memory it cannot read or write |
+| `ucrtbase.dll!wcscat_s` | `(dst: ptr, dstsz: u64, src: ptr) -> u64` | implemented | EINVAL for a null argument, ERANGE with the destination emptied when the concatenation does not fit |
+| `ucrtbase.dll!wcsncpy` | `(dst: ptr, src: ptr, count: u64) -> u64` | implemented | never of its own: the copy zero-pads the remaining width exactly as the CRT documents; stops the guest for memory it cannot read or write |

@@ -1165,7 +1165,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_stl::register(registry, &state);
     msvc_thread::register(registry, &state);
     msvc_mutex::register(registry, &state);
-    msvc_yarn::register(registry);
     msvc_condition::register(registry, &state);
     msvc_thread_create::register(registry, &state);
     msvc_xnotify::register(registry, &state);
@@ -1175,13 +1174,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
-    msvc_ostream_insert::register(registry);
-    crt_probe_strings::register(registry);
     msvc_streambuf::register(registry, locale_state);
     msvc_stl::register_atomic_deadlines(registry, &state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
-    xnetworking::register(registry);
 
     let s = state.clone();
     registry.register(KERNEL32, "GetThreadId", move |args, cpu, mem| {
@@ -1310,17 +1306,14 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     files::register(registry, &state);
     console::register(registry, &state);
     graphics::register(registry, &state);
-    crt::register(registry);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
     crt::register_errno(registry);
     crt::register_conversions(registry);
-    crt_float::register(registry);
     crt::register_conio(registry);
 
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
-    crt_fpenv::register(registry);
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
     environment::register(registry, &state);
@@ -1675,6 +1668,13 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    // The probe string and conversion services; `crt_probe_strings.rs`
+    // documents the secure-copy and tokenizing contracts.
+    pub use super::crt_probe_strings::{
+        atoll_s, strcat_s_s, strcpy_s_s, strncpy_s_s, strtof_s, strtok_s_s, wcscat_s_s, wcsicoll_s,
+        wcsncpy_s,
+    };
     use super::*;
     use crate::runtime::{Float32, Float64, OutPtr, ServiceContext};
     use crate::softfloat::{Control, F32, F64, square_root};

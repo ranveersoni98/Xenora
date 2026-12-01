@@ -7826,4 +7826,29 @@ pub(crate) mod handlers {
     pub fn equal_sid(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
         super::advapi::equal_sid_typed(context.memory, left, right)
     }
+
+    pub fn device_io_control(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        code: u64,
+        in_buffer: u64,
+        in_size: u64,
+        out_buffer: u64,
+        out_size: u64,
+        returned: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (in_buffer, in_size, overlapped);
+        super::files::device_io_control_typed(
+            context.state,
+            teb,
+            context.memory,
+            handle,
+            code,
+            out_buffer,
+            out_size,
+            returned,
+        )
+    }
 }

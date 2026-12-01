@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 468 |
+| Services with a declared ABI | 463 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 453 |
-| Unique handler implementations | 407 |
+| Generated adapters | 448 |
+| Unique handler implementations | 404 |
 | Implemented | 141 |
-| Partial | 324 |
-| Stub | 3 |
-| Conformance-tested through guest dispatch | 468 |
-| API-set aliases (not services) | 451 |
+| Partial | 322 |
+| Stub | 0 |
+| Conformance-tested through guest dispatch | 463 |
+| API-set aliases (not services) | 445 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,6 +443,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!GetProcessIdOfThread` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread and ERROR_ACCESS_DENIED without the query rights, exactly as documented |
+| `kernel32.dll!GetCurrentThreadStackLimits` | `(low_out: ptr, high_out: ptr) -> u64` | partial | never with a last error: the bounds come from the calling thread's own TEB, and an output the guest cannot write stops it with a memory fault instead, exactly as documented for a service that returns nothing |
+| `kernel32.dll!GetThreadGroupAffinity` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the query rights and ERROR_NOACCESS for an unwritable output, exactly as documented |
+| `kernel32.dll!SetThreadGroupAffinity` | `(handle: ptr, requested: ptr, previous: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the set and query rights, ERROR_NOACCESS for an unreadable request or unwritable previous, ERROR_INVALID_PARAMETER for a mask outside the one group or nonzero reserved words, and ERROR_NOT_SUPPORTED for a restriction that has no meaning when guest threads take turns on one host thread, exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `xinput1_3.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput1_4.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput9_1_0.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
@@ -468,19 +476,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!GetNumberOfConsoleInputEvents` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for a null count output, exactly as documented |
-| `kernel32.dll!PeekConsoleInputA` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing |
-| `kernel32.dll!PeekConsoleInputW` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the input device and ERROR_NOACCESS for an unwritable count, exactly as documented; the empty buffer succeeds reading nothing |
-| `kernel32.dll!ReadConsoleInputA` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | stub | 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang |
-| `kernel32.dll!ReadConsoleInputW` | `(handle: ptr, buffer: ptr, length: u64, count_out: ptr) -> u64` | stub | 0 with ERROR_NOT_SUPPORTED always: reading would block forever on a machine with no keyboard, and blocking the only executor deadlocks it, so the read is honestly unsupported rather than a silent hang |
-| `kernel32.dll!SetConsoleCP` | `(codepage: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented |
-| `kernel32.dll!SetConsoleOutputCP` | `(codepage: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for any code page other than UTF-8, which would contradict the UTF-8 capture; setting UTF-8 is a correct no-op exactly as documented |
-| `kernel32.dll!SetConsoleCtrlHandler` | `(handler: ptr, add: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null handler being added, exactly as documented; handlers never fire because the machine generates no control events, which is correct rather than a missing feature |
-| `kernel32.dll!GenerateConsoleCtrlEvent` | `(event: u64, process_group: u64) -> u64` | stub | 0 with ERROR_NOT_SUPPORTED always: generating a control event would need asynchronous delivery to the one process, machinery the machine does not have |
-| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
-| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
-| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
-| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
 | `kernel32.dll!GetStartupInfoW` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
 | `kernel32.dll!GetCommandLineA` | `() -> ptr` | partial | never; the process code page is always UTF-8 |

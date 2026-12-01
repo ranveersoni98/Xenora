@@ -327,7 +327,7 @@
       "canonical_symbol": "GenerateConsoleCtrlEvent",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "GenerateConsoleCtrlEvent"
     },
     {
@@ -377,7 +377,7 @@
       "canonical_symbol": "ReadConsoleInputA",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "ReadConsoleInputA"
     },
     {
@@ -387,7 +387,7 @@
       "canonical_symbol": "ReadConsoleInputW",
       "kind": "name",
       "library": "api-ms-win-core-console-l2-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "ReadConsoleInputW"
     },
     {
@@ -13085,8 +13085,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "stub",
+      "source": "manual",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "GenerateConsoleCtrlEvent"
     },
@@ -13295,7 +13295,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCurrentThreadStackLimits"
@@ -13705,7 +13705,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetNumberOfConsoleInputEvents"
@@ -13765,7 +13765,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcessIdOfThread"
@@ -13905,7 +13905,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetThreadGroupAffinity"
@@ -14705,7 +14705,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "PeekConsoleInputA"
@@ -14715,7 +14715,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "PeekConsoleInputW"
@@ -14835,8 +14835,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "stub",
+      "source": "manual",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ReadConsoleInputA"
     },
@@ -14845,8 +14845,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "stub",
+      "source": "manual",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "ReadConsoleInputW"
     },
@@ -15055,7 +15055,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleCP"
@@ -15065,7 +15065,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleCtrlHandler"
@@ -15095,7 +15095,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetConsoleOutputCP"
@@ -15335,7 +15335,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "SetThreadGroupAffinity"
@@ -25670,13 +25670,13 @@
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 33,
-    "manual_services": 924,
+    "manual_services": 929,
     "ordinal_aliases": 35,
-    "partial": 1067,
+    "partial": 1070,
     "structural_consistency_findings": 8,
-    "stub": 3,
-    "typed_registry_entries": 468,
-    "typed_services": 468,
+    "stub": 0,
+    "typed_registry_entries": 463,
+    "typed_services": 463,
     "wanted_imports": null,
     "wanted_missing": null
   },

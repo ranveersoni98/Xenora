@@ -8924,4 +8924,69 @@ pub(crate) mod handlers {
     ) -> Result<crate::imports::CallbackStart, ExitReason> {
         super::crt_callbacks::initterm_typed(memory, first, last, true)
     }
+
+    /// InitOnceInitialize: zero the caller's cell.
+    pub fn init_once_initialize(context: &mut ServiceContext<'_>, once: u64) -> Outcome<()> {
+        super::synch::init_once_initialize(context.state, context.memory, once)
+    }
+
+    /// InitOnceBeginInitialize: begin or observe the initialization.
+    pub fn init_once_begin_initialize(
+        context: &mut ServiceContext<'_>,
+        once: u64,
+        flags: u32,
+        pending: u64,
+        context_out: u64,
+    ) -> Outcome<u32> {
+        super::synch::init_once_begin_initialize(
+            context.state,
+            context.memory,
+            context.teb,
+            once,
+            flags,
+            pending,
+            context_out,
+        )
+    }
+
+    /// InitOnceComplete: finish the pending initialization the caller owns.
+    pub fn init_once_complete(
+        context: &mut ServiceContext<'_>,
+        once: u64,
+        flags: u32,
+        context_value: u64,
+    ) -> Outcome<u32> {
+        super::synch::init_once_complete(
+            context.state,
+            context.memory,
+            context.teb,
+            once,
+            flags,
+            context_value,
+        )
+    }
+
+    /// InitOnceExecuteOnce: the callback form - run the initializer through
+    /// the task machinery when the cell is fresh.
+    pub fn init_once_execute_once(
+        state: &Arc<ServicesState>,
+        memory: &mut crate::memory::GuestMemory,
+        teb: u64,
+        scratch: u64,
+        once: u64,
+        initializer: u64,
+        parameter: u64,
+        context_out: u64,
+    ) -> Result<crate::imports::CallbackStart, crate::cpu::ExitReason> {
+        super::synch::init_once_execute_once(
+            state,
+            memory,
+            teb,
+            scratch,
+            once,
+            initializer,
+            parameter,
+            context_out,
+        )
+    }
 }

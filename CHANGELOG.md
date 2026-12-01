@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The four one-time initialization services (`InitOnceInitialize`, `InitOnceBeginInitialize`, `InitOnceComplete`, `InitOnceExecuteOnce`) moved from hand-written registration into the typed runtime-service catalog with `InitOnceExecuteOnce` entering guest initializers via generated callback-task dispatch (#1988).
+
 - The five condition-variable services (`InitializeConditionVariable`, `WakeConditionVariable`, `WakeAllConditionVariable`, `SleepConditionVariableCS`, `SleepConditionVariableSRW`) moved from hand-written registration into the typed runtime-service catalog as canonical `kernel32.dll` entries with generated `api-ms-win-core-synch-l1-2-0.dll` aliases (#1979).
 
 - The spawned-child collection services `_cwait` and `waitpid` moved into the typed runtime-service catalog, with new end-to-end coverage: the guest spawn fixture now exercises `_P_NOWAIT` plus `_cwait` collection exactly once, and a direct dispatch test proves the POSIX argument order of `waitpid` binds the same machine state (#1972).

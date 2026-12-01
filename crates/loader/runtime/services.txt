@@ -6941,4 +6941,38 @@ service kernel32.dll SleepConditionVariableSRW(variable: ptr, lock: ptr, timeout
     ref synchronization.h SleepConditionVariableSRW
     test runtime_synch::srw_locks_allow_shared_readers_or_one_writer_and_condition_sleeps_time_out
 
+# One-time initialization documented in synchronization.h: the cell carries
+# the state machine, pending initializations park observers in the wait
+# machinery.
 
+service kernel32.dll InitOnceInitialize(once: ptr) -> void
+    handler init_once_initialize
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never for a quiescent cell; reinitializing a pending one is the documented unsupported case
+    ref synchronization.h InitOnceInitialize
+    test runtime_synch::init_once_runs_one_initializer_and_publishes_its_context
+
+service kernel32.dll InitOnceBeginInitialize(once: ptr, flags: u32, pending: ptr, context: ptr) -> u32
+    handler init_once_begin_initialize
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails 0 with ERROR_INVALID_PARAMETER for unknown flags or a null pending out-parameter, 0 with ERROR_NOT_SUPPORTED for the async form, and 0 with ERROR_GEN_FAILURE for a check-only miss
+    ref synchronization.h InitOnceBeginInitialize
+    test runtime_synch::init_once_runs_one_initializer_and_publishes_its_context
+
+service kernel32.dll InitOnceComplete(once: ptr, flags: u32, context: u64) -> u32
+    handler init_once_complete
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails 0 with ERROR_INVALID_PARAMETER for unknown flags, the async form or a reserved context, and 0 with ERROR_GEN_FAILURE when the caller owns no pending initialization
+    ref synchronization.h InitOnceComplete
+    test runtime_synch::init_once_runs_one_initializer_and_publishes_its_context
+
+callback kernel32.dll InitOnceExecuteOnce(once: ptr, initializer: ptr, parameter: ptr, context: ptr) -> u32
+    handler init_once_execute_once
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails 0 when the initializer reports failure or produces a reserved context, never an error of its own
+    ref synchronization.h InitOnceExecuteOnce
+    test runtime_synch::init_once_runs_one_initializer_and_publishes_its_context

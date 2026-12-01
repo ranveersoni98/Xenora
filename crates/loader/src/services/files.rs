@@ -1331,22 +1331,38 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let attributes = Arc::clone(state);
     registry.register(KERNEL32, "GetFileAttributesW", move |args, cpu, memory| {
         const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
+        let tracing = std::env::var_os("XENORA_LOADER_TRACE").is_some();
         let Some(path) =
             kernel32_path_w(&attributes, memory, args.rcx).map_err(ExitReason::MemoryFault)?
         else {
+            if tracing {
+                eprintln!("[file-result] api=GetFileAttributesW error={INVALID_NAME} reason=invalid_guest_path");
+            }
             return attributes.fail(cpu.gs_base, INVALID_NAME, INVALID_ATTRIBUTES);
         };
+        if tracing {
+            eprintln!("[file-lookup] api=GetFileAttributesW path={path:?} scope=guest_vfs");
+        }
         let objects = attributes.objects.lock().expect("guest object state");
         if objects.directories.contains(&path) {
+            if tracing {
+                eprintln!("[file-result] api=GetFileAttributesW attributes=0x10");
+            }
             return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
         }
         if objects.symlinks.contains_key(&path) {
             // FILE_ATTRIBUTE_REPARSE_POINT over the normal bits, exactly as
             // the link answers on Windows - and what busybox-w32's own
             // is_symlink reads to tell the link from the file.
+            if tracing {
+                eprintln!("[file-result] api=GetFileAttributesW attributes=0x480");
+            }
             return Ok(0x80 | 0x400);
         }
         if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
+            if tracing {
+                eprintln!("[file-result] api=GetFileAttributesW attributes=0x80");
+            }
             return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
         }
         let parent = parent(&path);
@@ -1355,28 +1371,47 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         } else {
             PATH_NOT_FOUND
         };
+        if tracing {
+            eprintln!("[file-result] api=GetFileAttributesW error={error} reason=guest_vfs_miss");
+        }
         attributes.fail(cpu.gs_base, error, INVALID_ATTRIBUTES)
     });
 
     let attributes_a = Arc::clone(state);
     registry.register(KERNEL32, "GetFileAttributesA", move |args, cpu, memory| {
         const INVALID_ATTRIBUTES: u64 = u32::MAX as u64;
+        let tracing = std::env::var_os("XENORA_LOADER_TRACE").is_some();
         let Some(path) =
             kernel32_path_a(&attributes_a, memory, args.rcx).map_err(ExitReason::MemoryFault)?
         else {
+            if tracing {
+                eprintln!("[file-result] api=GetFileAttributesA error={INVALID_NAME} reason=invalid_guest_path");
+            }
             return attributes_a.fail(cpu.gs_base, INVALID_NAME, INVALID_ATTRIBUTES);
         };
+        if tracing {
+            eprintln!("[file-lookup] api=GetFileAttributesA path={path:?} scope=guest_vfs");
+        }
         let objects = attributes_a.objects.lock().expect("guest object state");
         if objects.directories.contains(&path) {
+            if tracing {
+                eprintln!("[file-result] api=GetFileAttributesA attributes=0x10");
+            }
             return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
         }
         if objects.symlinks.contains_key(&path) {
             // FILE_ATTRIBUTE_REPARSE_POINT over the normal bits, exactly as
             // the link answers on Windows - and what busybox-w32's own
             // is_symlink reads to tell the link from the file.
+            if tracing {
+                eprintln!("[file-result] api=GetFileAttributesA attributes=0x480");
+            }
             return Ok(0x80 | 0x400);
         }
         if objects.files.contains_key(&path) || objects.hardlinks.contains_key(&path) {
+            if tracing {
+                eprintln!("[file-result] api=GetFileAttributesA attributes=0x80");
+            }
             return Ok(0x80); // FILE_ATTRIBUTE_NORMAL
         }
         let parent = parent(&path);
@@ -1385,6 +1420,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         } else {
             PATH_NOT_FOUND
         };
+        if tracing {
+            eprintln!("[file-result] api=GetFileAttributesA error={error} reason=guest_vfs_miss");
+        }
         attributes_a.fail(cpu.gs_base, error, INVALID_ATTRIBUTES)
     });
 

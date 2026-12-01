@@ -1469,6 +1469,14 @@ fn wave53_fault_diagnostic(memory: &GuestMemory, rip: u64) -> String {
     format!("rip={rip:#x} window={window:02x?} consumed={consumed} decoded={decoded:?}")
 }
 
+// Diagnose a verified single-byte breakpoint at a decode stop, not an
+// arbitrary unsupported opcode or a host-service failure. Do not advance RIP.
+fn wave58_is_int3(phase: &str, reason: &ExitReason, rip: u64, memory: &GuestMemory) -> bool {
+    phase == "decode"
+        && matches!(reason, ExitReason::IllegalInstruction(0xcc))
+        && matches!(memory.fetch_instruction_byte(rip), Ok(0xcc))
+}
+
 fn wave53_trace_fault(phase: &str, reason: &ExitReason, cpu: &CpuState, memory: &GuestMemory) {
     if std::env::var_os("XENORA_DECODE_TRACE").is_some()
         && matches!(
@@ -1482,6 +1490,12 @@ fn wave53_trace_fault(phase: &str, reason: &ExitReason, cpu: &CpuState, memory: 
             "[dbt-fault] phase={phase} reason={reason:?} {}",
             wave53_fault_diagnostic(memory, cpu.rip)
         );
+        if wave58_is_int3(phase, reason, cpu.rip, memory) {
+            eprintln!(
+                "[guest-breakpoint] rip={:#x} opcode=0xcc policy=stop status=unhandled",
+                cpu.rip
+            );
+        }
     }
 }
 
@@ -3698,6 +3712,26 @@ mod tests {
         assert_eq!(engine.metrics.blocks_compiled, 3);
         assert_eq!(engine.metrics.cache_misses, 3);
         assert_eq!(engine.metrics.cache_hits, 2);
+    }
+
+    #[test]
+    fn wave58_breakpoint_diagnostics_do_not_confuse_other_faults() {
+        let mut memory = GuestMemory::new();
+        let bytes = [0xcc, 0x90];
+        memory
+            .map_region_with_data(ENTRY, bytes.len(), MemoryPermissions::READ_EXECUTE, &bytes)
+            .unwrap();
+        let reason = ExitReason::IllegalInstruction(0xcc);
+        assert!(wave58_is_int3("decode", &reason, ENTRY, &memory));
+        assert!(!wave58_is_int3("execute", &reason, ENTRY, &memory));
+        assert!(!wave58_is_int3("decode", &reason, ENTRY + 1, &memory));
+        assert!(!wave58_is_int3("decode", &reason, ENTRY + 2, &memory));
+        assert!(!wave58_is_int3(
+            "decode",
+            &ExitReason::IllegalInstruction(0xfe),
+            ENTRY,
+            &memory
+        ));
     }
 
     #[test]

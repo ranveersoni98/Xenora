@@ -307,6 +307,20 @@ fn read_name(
     Ok(None)
 }
 
+// Opt-in diagnostics use the same bounded name reader as module resolution.
+// A diagnostic read must never change the actual API result.
+fn wave58_module_request(
+    memory: &GuestMemory,
+    address: u64,
+    wide: bool,
+) -> Result<Option<String>, MemoryError> {
+    if address == 0 {
+        Ok(None)
+    } else {
+        read_name(memory, address, wide)
+    }
+}
+
 impl Modules {
     /// Handle of a module a normalized closed-world reference names. Built-in
     /// identities are checked first because provisioned stores refuse a module
@@ -950,7 +964,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         let state = Arc::clone(state);
         let modules = catalog(&modules);
         registry.register(KERNEL32, symbol, move |args, cpu, memory| {
+            let tracing = std::env::var_os("XENORA_LOADER_TRACE").is_some();
+            if tracing {
+                eprintln!(
+                    "[loader-lookup] api={symbol} name={:?} hfile={:#x} flags={:#x}",
+                    wave58_module_request(memory, args.rcx, wide), args.rdx, args.r8
+                );
+            }
             if args.rdx != 0 {
+                if tracing {
+                    eprintln!("[loader-result] api={symbol} error={ERROR_INVALID_PARAMETER} reason=non_null_hfile");
+                }
                 return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             }
             let modules = modules.get().expect("built-in module catalog");
@@ -961,11 +985,20 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     .map_err(ExitReason::MemoryFault)?,
             };
             let Some(handle) = handle else {
+                if tracing {
+                    eprintln!("[loader-result] api={symbol} error={MODULE_NOT_FOUND} reason=no_catalog_match");
+                }
                 return state.fail(cpu.gs_base, MODULE_NOT_FOUND, 0);
             };
             let mut references = modules.references.lock().expect("module references");
             if !references.add(handle) {
+                if tracing {
+                    eprintln!("[loader-result] api={symbol} error={ERROR_NOT_ENOUGH_MEMORY} reason=reference_limit");
+                }
                 return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
+            }
+            if tracing {
+                eprintln!("[loader-result] api={symbol} handle={handle:#x} source=catalog");
             }
             Ok(handle)
         });
@@ -1205,6 +1238,35 @@ mod tests {
     use crate::memory::MemoryPermissions;
     use crate::module_graph::{ModuleGraph, PackageModule};
     use crate::services::{MockClock, register_standard_services};
+
+    #[test]
+    fn wave58_module_request_reads_bounded_guest_names() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, 16, MemoryPermissions::READ_WRITE, b"fixture.dll\0")
+            .unwrap();
+        assert_eq!(
+            wave58_module_request(&memory, 0x1000, false)
+                .unwrap()
+                .as_deref(),
+            Some("fixture.dll")
+        );
+        assert_eq!(wave58_module_request(&memory, 0, false).unwrap(), None);
+        assert!(wave58_module_request(&memory, 0x9000, false).is_err());
+        let units: Vec<u8> = "test.dll\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        memory
+            .map_region_with_data(0x2000, units.len(), MemoryPermissions::READ_WRITE, &units)
+            .unwrap();
+        assert_eq!(
+            wave58_module_request(&memory, 0x2000, true)
+                .unwrap()
+                .as_deref(),
+            Some("test.dll")
+        );
+    }
 
     const OPTIONAL: usize = 0x98;
     const CODE_RVA: u32 = 0x1000;

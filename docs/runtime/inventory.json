@@ -11848,6 +11848,66 @@
   "services": [
     {
       "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ApuAlloc"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ApuCreateHeap"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ApuFree"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ApuIsVirtualAddressValid"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ApuMapApuAddress"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "acphal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ApuMapVirtualAddress"
+    },
+    {
+      "data_import": false,
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
@@ -29340,15 +29400,15 @@
   "summary": {
     "aliases": 1117,
     "api_set_aliases": 901,
-    "canonical_services": 1749,
+    "canonical_services": 1755,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 326,
     "implicit_status_services": 78,
-    "libraries": 59,
-    "manual_services": 1388,
+    "libraries": 60,
+    "manual_services": 1394,
     "ordinal_aliases": 35,
-    "partial": 1350,
+    "partial": 1356,
     "structural_consistency_findings": 16,
     "stub": 73,
     "typed_registry_entries": 361,

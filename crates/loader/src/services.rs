@@ -10,6 +10,7 @@
 //! - Xbox physical memory: `XMemAlloc`, `XMemFree`
 
 mod advapi;
+mod apu_memory;
 mod audio_hal_fixture;
 mod bink_allocator;
 mod bink_container;
@@ -1399,6 +1400,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     bink_playback_fixture::register(registry, &state);
     bink_workers::register(registry);
     audio_hal_fixture::register(registry);
+    apu_memory::register(registry);
     ffx_loader_public::register(registry);
     d3d_root_blob::register(registry);
     if registry

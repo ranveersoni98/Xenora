@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1749 |
+| Canonical services | 1755 |
 | Typed registry services | 361 |
-| Manual code registrations | 1388 |
-| Canonical libraries | 59 |
+| Manual code registrations | 1394 |
+| Canonical libraries | 60 |
 | Implemented | 326 |
-| Partial | 1350 |
+| Partial | 1356 |
 | Stub | 73 |
 | Data-import services | 23 |
 | Aliases of every kind | 1117 |
@@ -31,6 +31,7 @@ independent acceptance or compatibility claims.
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| <code>acphal.dll</code> | <code>other</code> | 6 | 0 | 6 | 0 | 0 | 6 | 0 | 0 |
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 0 | 24 | 0 | 1 | 23 | 0 | 0 |
 | <code>amd_fidelityfx_loader_xbox.dll</code> | <code>other</code> | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
 | <code>api-ms-win-core-localization-l1-2-0.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |

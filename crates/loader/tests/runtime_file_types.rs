@@ -3604,3 +3604,48 @@ fn wave38_bink_seek_and_volume_exports() {
     assert_eq!(g.u64_at(o + 40), 0);
     g.call("BinkClose", &[h]);
 }
+
+#[test]
+fn wave39_native_apu_memory() {
+    const D: &str = "AcpHal.dll";
+    let mut g = Guest::new(
+        &[
+            (D, "ApuCreateHeap"),
+            (D, "ApuAlloc"),
+            (D, "ApuFree"),
+            (D, "ApuMapVirtualAddress"),
+            (D, "ApuMapApuAddress"),
+            (D, "ApuIsVirtualAddressValid"),
+        ],
+        &[],
+    );
+    let out = SCRATCH + 64;
+    assert_eq!(g.call("ApuCreateHeap", &[4096, 256]), 0);
+    assert_eq!(g.call("ApuAlloc", &[out, 0, 128, 64]), 0);
+    let p = g.u64_at(out);
+    assert_ne!(p, 0);
+    assert_eq!(p % 64, 0);
+    assert_eq!(g.u64_at(p), 0);
+    g.memory.write_bytes(p + 8, &[1, 2, 3, 4]).unwrap();
+    let dev = g.call("ApuMapVirtualAddress", &[p]);
+    assert_ne!(dev, 0);
+    assert_eq!(g.call("ApuMapVirtualAddress", &[p + 8]), dev + 8);
+    assert_eq!(g.call("ApuMapApuAddress", &[dev + 8]), p + 8);
+    assert_eq!(g.call("ApuIsVirtualAddressValid", &[p + 8, 4]), 1);
+    assert_eq!(g.call("ApuIsVirtualAddressValid", &[p + 2, 4]), 0);
+    assert_eq!(g.call("ApuIsVirtualAddressValid", &[p, 6]), 0);
+    assert_eq!(g.call("ApuMapVirtualAddress", &[p + 128]), 0);
+    assert_eq!(g.call("ApuMapApuAddress", &[dev + 128]), 0);
+    assert_eq!(g.call("ApuAlloc", &[out, 0, 4096, 64]), 0x8007000e);
+    assert_eq!(g.u64_at(out), p);
+    assert_eq!(g.call("ApuAlloc", &[out, out + 8, 8, 4]), 0x80004001);
+    assert_eq!(g.u64_at(out), p);
+    g.call("ApuFree", &[p]);
+    assert_eq!(g.call("ApuMapVirtualAddress", &[p]), 0);
+    assert_eq!(g.call("ApuMapApuAddress", &[dev]), 0);
+    assert_eq!(g.call("ApuIsVirtualAddressValid", &[p, 4]), 0);
+    assert_eq!(g.call("ApuAlloc", &[out, 0, 128, 64]), 0);
+    let second = g.u64_at(out);
+    assert_ne!(g.call("ApuMapVirtualAddress", &[second]), dev);
+    g.call("ApuFree", &[second]);
+}

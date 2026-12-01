@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 975] = [
+pub static SERVICES: [ServiceMetadata; 982] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10744,6 +10744,83 @@ pub static SERVICES: [ServiceMetadata; 975] = [
         reference: "wincon.h ReadConsoleOutputA",
         tests: &["runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer"],
     },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_key_create",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "destructor", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 when the key is minted, 11 (EAGAIN) when the bounded table of 1024 keys is full; destructors are accepted and never called; unwritable output can fault",
+        reference: "winpthreads pthread_key_create; statically linked mingw guests use keys for CRT and C++ thread-local state",
+        tests: &["pthread_services::keys_mint_in_order_and_thread_values_are_independent", "pthread_services::key_budget_returns_mingw_eagain_and_fresh_process_starts_empty"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_getspecific",
+        parameters: &[Parameter { name: "key", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never; a key never set answers zero",
+        reference: "winpthreads pthread_getspecific; the value belongs to the calling thread",
+        tests: &["pthread_services::keys_mint_in_order_and_thread_values_are_independent"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_setspecific",
+        parameters: &[Parameter { name: "key", kind: "u32" }, Parameter { name: "value", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "22 (EINVAL) for a key the table does not know",
+        reference: "winpthreads pthread_setspecific",
+        tests: &["pthread_services::keys_mint_in_order_and_thread_values_are_independent"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_init",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }, Parameter { name: "attributes", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "stops the guest for a non-null attribute pointer: recursive and error-checking types are not modelled",
+        reference: "winpthreads pthread_mutex_init",
+        tests: &["pthread_services::mutex_attributes_stop_the_guest", "pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_lock",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest",
+        reference: "winpthreads pthread_mutex_lock",
+        tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_unlock",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "1 (EPERM) when the calling thread does not own the mutex",
+        reference: "winpthreads pthread_mutex_unlock",
+        tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
+    ServiceMetadata {
+        library: "libwinpthread-1.dll",
+        symbol: "pthread_mutex_destroy",
+        parameters: &[Parameter { name: "mutex", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "16 (EBUSY) while the mutex is locked",
+        reference: "winpthreads pthread_mutex_destroy",
+        tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -19398,6 +19475,65 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a4 = call.u64(4)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::read_console_output_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_key_create", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_key_create(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_getspecific", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::pthread_getspecific(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_setspecific", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_setspecific(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_init", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_init(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_lock", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_lock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_unlock", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_unlock(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("libwinpthread-1.dll", "pthread_mutex_destroy", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::pthread_mutex_destroy(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

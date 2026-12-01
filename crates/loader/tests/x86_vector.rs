@@ -674,10 +674,12 @@ fn three_byte_opcodes_decode_by_the_general_rules() {
             );
         }
     }
-    // Nothing is fetched after an escape that cannot start a declared form.
+    // Unprefixed 0F 38 has MOVBE forms, so the decoder must fetch the third
+    // opcode byte before it can decide whether one is present. The other
+    // escapes still cannot start a declared form, so nothing is fetched.
+    assert!(matches!(at(&[0x0F, 0x38]), Err(DecodeError::Fetch(()))));
     for code in [
-        &[0x0F, 0x38][..],
-        &[0xF3, 0x66, 0x0F, 0x3A],
+        &[0xF3, 0x66, 0x0F, 0x3A][..],
         &[0xF3, 0x0F, 0x38],
         &[0xF2, 0x0F, 0x3A],
     ] {

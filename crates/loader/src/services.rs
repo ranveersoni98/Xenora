@@ -6517,4 +6517,82 @@ pub(crate) mod handlers {
     pub fn sb_wide_sync(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
         super::msvc_streambuf::sb_wide_sync_typed(context.state, context.memory, object)
     }
+
+    pub fn crt_strnlen(context: &mut ServiceContext<'_>, text: u64, bound: u64) -> Outcome<u64> {
+        super::crt::crt_strnlen(context.memory, text, bound)
+    }
+
+    pub fn crt_wcscmp(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_wcscmp(context.memory, left, right)
+    }
+
+    pub fn crt_wcsncmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        bound: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_wcsncmp(context.memory, left, right, bound)
+    }
+
+    pub fn crt_memmove(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memcpy(context.memory, dest, source, count)
+    }
+
+    pub fn crt_memcpy(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        source: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memcpy(context.memory, dest, source, count)
+    }
+
+    pub fn crt_memset(
+        context: &mut ServiceContext<'_>,
+        dest: u64,
+        value: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memset(context.memory, dest, value, count)
+    }
+
+    pub fn crt_strlen(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_strlen(context.memory, text)
+    }
+
+    pub fn crt_strncmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        bound: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_strncmp(context.memory, left, right, bound)
+    }
+
+    pub fn crt_memcmp(
+        context: &mut ServiceContext<'_>,
+        left: u64,
+        right: u64,
+        count: u64,
+    ) -> Outcome<u64> {
+        super::crt::crt_memcmp(context.memory, left, right, count)
+    }
+
+    pub fn crt_strcmp(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::crt::crt_strcmp(context.memory, left, right)
+    }
+
+    pub fn crt_wcslen(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u64> {
+        super::crt::crt_wcslen(context.memory, text)
+    }
+
+    pub fn crt_wcsnlen(context: &mut ServiceContext<'_>, text: u64, bound: u64) -> Outcome<u64> {
+        super::crt::crt_wcsnlen(context.memory, text, bound)
+    }
 }

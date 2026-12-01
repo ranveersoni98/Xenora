@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 725 |
+| Services with a declared ABI | 726 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 710 |
-| Unique handler implementations | 640 |
+| Generated adapters | 711 |
+| Unique handler implementations | 641 |
 | Implemented | 164 |
-| Partial | 557 |
+| Partial | 558 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 724 |
-| API-set aliases (not services) | 586 |
+| Conformance-tested through guest dispatch | 725 |
+| API-set aliases (not services) | 587 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -443,6 +443,11 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Tolower` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `msvcp140.dll!_Toupper` | `(c: u64, locale: u64) -> u64` | partial | with the limit answer a named locale vector meets, exactly as the documented quirk requires |
 | `ucrtbase.dll!_get_stream_buffer_pointers` | `(file: ptr, out_a: ptr, out_b: ptr, out_c: ptr) -> u64` | partial | never of its own: the EINVAL answer on a null file is the documented contract |
+| `kernel32.dll!DeviceIoControl` | `(handle: ptr, code: u64, in_buffer: ptr, in_size: u64, out_buffer: ptr, out_size: u64, returned: ptr, overlapped: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle the machine does not know, ERROR_NOT_SUPPORTED for every control code but the reparse-point read and for objects that are not reparse-opened files, the file-gone error for a link no longer on the drive, and ERROR_INVALID_PARAMETER for an output too small for the serialization, exactly as documented for the machine's one answer |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `xinput1_3.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput1_4.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
 | `xinput9_1_0.dll!XInputGetState` | `(user_index: u32, state: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for a bad index or output |
@@ -468,6 +473,12 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
+| `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
+| `kernel32.dll!GetStartupInfoW` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
+| `kernel32.dll!GetCommandLineA` | `() -> ptr` | partial | never; the process code page is always UTF-8 |
+| `kernel32.dll!GetCommandLineW` | `() -> ptr` | partial | never |
+| `ucrtbase.dll!_get_narrow_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the narrow command line, as the CRT winmain startup consumes it |
+| `ucrtbase.dll!_get_wide_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the wide command line |
 | `advapi32.dll!OpenProcessToken` | `(process: ptr, access: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for anything but the current-process pseudo-handle, because there is exactly one process |
 | `advapi32.dll!DuplicateToken` | `(token: ptr, access: u64, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a token other than the machine's one exactly as documented |
 | `advapi32.dll!GetTokenInformation` | `(token: ptr, class: u64, output: ptr, length: u64, return_length: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign token, ERROR_INVALID_PARAMETER for a class other than TokenUser and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size written first exactly as documented |
@@ -475,20 +486,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `advapi32.dll!AccessCheck` | `(descriptor: ptr, token: ptr, desired: u64, mapping: ptr, privilege_set: ptr, privilege_length: ptr, granted_out: ptr, status_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null structural pointer, ERROR_INVALID_HANDLE for a token other than the machine's one and ERROR_INSUFFICIENT_BUFFER for a short privilege set with the required size written first, exactly as documented |
 | `advapi32.dll!CheckTokenMembership` | `(token: ptr, sid: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a token other than null or the machine's one and ERROR_INVALID_PARAMETER for a null SID or output, exactly as documented |
 | `advapi32.dll!SetTokenInformation` | `(token: ptr, class: u64, info: ptr, length: u64) -> u64` | implemented | 0 with ERROR_INVALID_HANDLE for a foreign token and ERROR_NOT_SUPPORTED always: reprogramming the machine's one fixed identity is honestly refused rather than silently accepted |
-| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
-| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
-| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
-| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `kernel32.dll!OpenProcess` | `(access: u64, inherit: u64, pid: u64) -> u64` | partial | 0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented |
 | `kernel32.dll!ReadProcessMemory` | `(handle: ptr, source: ptr, dest: ptr, count: u64, read_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented |
 | `kernel32.dll!IsWow64Process` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout |
 | `kernel32.dll!GetProcessTimes` | `(handle: ptr, creation_out: ptr, exit_out: ptr, kernel_out: ptr, user_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented |
-| `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
-| `kernel32.dll!GetStartupInfoW` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
-| `kernel32.dll!GetCommandLineA` | `() -> ptr` | partial | never; the process code page is always UTF-8 |
-| `kernel32.dll!GetCommandLineW` | `() -> ptr` | partial | never |
-| `ucrtbase.dll!_get_narrow_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the narrow command line, as the CRT winmain startup consumes it |
-| `ucrtbase.dll!_get_wide_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the wide command line |
 | `kernel32.dll!GetProcessIdOfThread` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread and ERROR_ACCESS_DENIED without the query rights, exactly as documented |
 | `kernel32.dll!GetCurrentThreadStackLimits` | `(low_out: ptr, high_out: ptr) -> u64` | partial | never with a last error: the bounds come from the calling thread's own TEB, and an output the guest cannot write stops it with a memory fault instead, exactly as documented for a service that returns nothing |
 | `kernel32.dll!GetThreadGroupAffinity` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a thread, ERROR_ACCESS_DENIED without the query rights and ERROR_NOACCESS for an unwritable output, exactly as documented |

@@ -15,10 +15,13 @@ use crate::meta::EncodingFamily;
 pub use crate::semantics_gen::{FORM_IDS, FORMS, GENERATED_SCHEMA};
 
 /// Version of the registry schema this crate was generated against.
+
 pub const SCHEMA: u32 = 1;
 
 /// Reusable semantic primitive selected by a form. Closed: the generator rejects
+
 /// any other name, and each primitive has one implementation in `primitive.rs`.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     /// Integer addition.
@@ -133,6 +136,24 @@ pub enum Operation {
     AbsoluteDifference,
     /// `(S0 << shift_amount) + S1`.
     ShiftLeftAdd,
+    /// `(S0 << S1[4:0]) + S2`, modulo 2^32.
+    ShiftLeftAdd3,
+    /// `(S0 + S1) << S2[4:0]`, modulo 2^32.
+    AddShiftLeft,
+    /// `S0 + S1 + S2`, modulo 2^32.
+    Add3,
+    /// `(S0 << S1[4:0]) | S2`.
+    ShiftLeftOr,
+    /// `(S0 & S1) | S2`.
+    AndOr,
+    /// `S0 | S1 | S2`.
+    Or3,
+    /// Low 32 bits of `{S0, S1} >> S2[4:0]`, with S0 the high dword.
+    AlignBit,
+    /// Low 32 bits of `{S0, S1} >> (8 * S2[1:0])`, with S0 the high dword.
+    AlignByte,
+    /// `(S0 & S1) | (!S0 & S2)`.
+    BitfieldInsert,
     /// Low 32 bits of the product of S0[23:0] and S1[23:0] (sign-extended when signed).
     Multiply24,
     /// Bits 63:32 of the product of S0[23:0] and S1[23:0] (sign-extended when signed).
@@ -168,6 +189,18 @@ pub enum Operation {
     /// MIMG `image_sample_l`: sample a 2D texture at an explicit level of
     /// detail read from the address tuple.
     ImageSampleL,
+    /// DS indexed dword write.
+    DataShareWrite,
+    /// DS indexed pair of dword writes.
+    DataShareWrite2,
+    /// DS indexed dword read.
+    DataShareRead,
+    /// DS indexed pair of dword reads.
+    DataShareRead2,
+    /// DS indexed wrapping unsigned dword add, optionally returning the old value.
+    DataShareAtomicAdd,
+    /// Synchronize the waves of the synthetic threadgroup.
+    Barrier,
     /// Signed or unsigned 32-bit integer to binary32 (guide 12.8).
     ConvertToF32,
     /// Unsigned byte 0 (bits 7:0) to binary32 (guide 12.8).
@@ -178,6 +211,10 @@ pub enum Operation {
     ConvertByte2ToF32,
     /// Unsigned byte 3 (bits 31:24) to binary32 (guide 12.8).
     ConvertByte3ToF32,
+    /// SOPC bit test: SCC = (S0[S1[4:0] or S1[5:0]] == 0).
+    BitCmp0,
+    /// SOPC bit test: SCC = (S0[S1[4:0] or S1[5:0]] == 1).
+    BitCmp1,
     /// Binary16 in the low 16 bits to binary32 (guide 12.8).
     ConvertF16ToF32,
     /// Binary32 to binary16 with round-to-nearest-even and denormals allowed
@@ -195,8 +232,11 @@ pub enum Operation {
     /// NaN converts to zero (guide 12.8).
     ConvertF32ToU32,
     /// Binary32 to signed 32-bit integer with truncation and saturation;
-    /// NaN converts to zero (guide 12.8).
     ConvertF32ToI32,
+    /// Binary32 to signed 32-bit integer, nearest with ties toward +infinity.
+    ConvertRpiF32ToI32,
+    /// Binary32 to signed 32-bit integer after rounding toward -infinity.
+    ConvertFlrF32ToI32,
     /// Signed low nibble of S0 to binary32 through the guide's exact table.
     ConvertI4ToF32,
     /// Binary16 rounding toward zero to an integral value (guide 12.8).
@@ -225,7 +265,9 @@ pub enum Operation {
 }
 
 /// Per-lane operation with one input and one result: integer and bit forms,
+
 /// binary32 rounding to an integral value and integer to binary32 conversion.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorUnary {
     /// Bitwise complement.
@@ -279,6 +321,10 @@ pub enum VectorUnary {
     /// Convert binary32 bits to a 32-bit signed integer with truncation and
     /// saturation and the guide's NaN-to-zero rule.
     ConvertF32ToI32,
+    /// Convert binary32 bits to i32, nearest with ties toward +infinity.
+    ConvertRpiF32ToI32,
+    /// Convert binary32 bits to i32 after rounding toward -infinity.
+    ConvertFlrF32ToI32,
     /// Convert the signed low nibble of S0 to binary32 through the exact
     /// offset table.
     ConvertI4ToF32,
@@ -307,8 +353,11 @@ pub enum VectorUnary {
 }
 
 /// The per-lane integer operation a vector form lowers to. One reusable MSL
+
 /// template exists per variant; a form selects it through its declared
+
 /// operation and signedness, never through its opcode.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorBinary {
     /// Wrapping `a + b`.
@@ -333,6 +382,12 @@ pub enum VectorBinary {
     MulHi24Signed,
     /// Bits 63:32 of `a[23:0] * b[23:0]`.
     MulHi24Unsigned,
+    /// Low 32 bits of `a * b`.
+    MulUnsigned,
+    /// Bits 63:32 of unsigned `u64(a) * u64(b)`.
+    MulHiUnsigned,
+    /// Bits 63:32 of signed `i64(a as i32) * i64(b as i32)`.
+    MulHiSigned,
     /// `a & b`.
     And,
     /// `a | b`.
@@ -432,10 +487,45 @@ impl VectorBinary {
 }
 
 /// Per-lane operation with three inputs and one result.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorTernary {
     /// Binary32 median under the guide 12.12 V_MED3_F32 pseudocode.
     Med3F32,
+    /// Unsigned bit-field extract without sign extension.
+    BfeU32,
+    /// Signed bit-field extract with sign extension from the selected width.
+    BfeI32,
+    /// Bit-field insert: `(S0 & S1) | (!S0 & S2)`.
+    BfiB32,
+    /// `(S0 << S1[4:0]) + S2`, modulo 2^32.
+    LshlAddU32,
+    /// `(S0 + S1) << S2[4:0]`, modulo 2^32.
+    AddLshlU32,
+    /// `S0 + S1 + S2`, modulo 2^32.
+    Add3U32,
+    /// `(S0 << S1[4:0]) | S2`.
+    LshlOrB32,
+    /// `(S0 & S1) | S2`.
+    AndOrB32,
+    /// `S0 | S1 | S2`.
+    Or3B32,
+    /// Low 32 bits of `{S0, S1}` shifted right logically by `S2[4:0]`; S0 is high.
+    AlignBitB32,
+    /// Low 32 bits of `{S0, S1}` shifted right logically by `8 * S2[4:0]`; S0 is high.
+    AlignByteB32,
+    /// Signed minimum of the three inputs.
+    Min3I32,
+    /// Unsigned minimum of the three inputs.
+    Min3U32,
+    /// Signed maximum of the three inputs.
+    Max3I32,
+    /// Unsigned maximum of the three inputs.
+    Max3U32,
+    /// Signed median of the three inputs.
+    Med3I32,
+    /// Unsigned median of the three inputs.
+    Med3U32,
     /// Binary16 fused multiply-add: `a * b + c` on the low halves.
     FmaF16,
     /// Binary16 minimum of three low halves.
@@ -447,13 +537,21 @@ pub enum VectorTernary {
 }
 
 /// Per-lane packed 16-bit operation selected by the VOP3P registry forms.
+
 ///
+
 /// Guide 12.10, printed pages 162-164: each variant operates on both 16-bit
+
 /// halves of the dword. The integer results wrap at 16 bits; CLAMP, which
+
 /// would saturate, is outside the first batch. The operand order matches the
+
 /// encoding fields: for the three shift variants S0 carries the per-half
+
 /// count (`S0.u[3:0]` for the low half, `S0.u[19:16]` for the high half) and
+
 /// S1 the shifted value, because the guide pseudocode is `D = S1 op S0`.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorPacked {
     /// Unsigned 16-bit addition of each half.
@@ -567,6 +665,7 @@ impl VectorPacked {
 }
 
 /// How the operands are interpreted. `Bitwise` exactly when the operation is logical.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Signedness {
     /// Unsigned integers.
@@ -580,6 +679,7 @@ pub enum Signedness {
 }
 
 /// Per-lane VOP2 operation selected by the semantic registry.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorLowering {
     /// Two explicit operands, with no implicit lane input.
@@ -589,6 +689,7 @@ pub enum VectorLowering {
 }
 
 /// VOP2 primitives with an implicit per-lane VCC input.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorVcc {
     /// Choose S1 when the VCC bit is set, otherwise S0.
@@ -600,6 +701,7 @@ pub enum VectorVcc {
 }
 
 /// Implicit condition or carry input.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CarryIn {
     /// No implicit condition or carry input.
@@ -611,6 +713,7 @@ pub enum CarryIn {
 }
 
 /// What a form writes to SCC.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SccEffect {
     /// SCC is not written.
@@ -630,6 +733,7 @@ pub enum SccEffect {
 }
 
 /// Where a form writes its lane mask, if any.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaskEffect {
     /// Not written.
@@ -650,6 +754,7 @@ pub enum MaskEffect {
 }
 
 /// Wave-size restriction.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wave {
     /// Behaviour does not depend on the wave size.
@@ -659,6 +764,7 @@ pub enum Wave {
 }
 
 /// Shared operand rule. The decoder implements each rule once.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperandRule {
     /// SOP2: SDST is s0-s105; SSRC0/SSRC1 are s0-s105, inline integers -16..64
@@ -667,6 +773,15 @@ pub enum OperandRule {
     /// SOPC: no destination; SSRC0/SSRC1 as for SOP2 sources (s0-s105, inline
     /// integers -16..64 or one literal word). Everything else is rejected.
     SopcScalar,
+    /// SOPC 32-bit bit test: no destination; SSRC0 and SSRC1 are normal SGPRs
+    /// (s0-s105), with no inline constants, special registers or literals.
+    SopcSgpr,
+    /// SOPC 64-bit bit test: no destination; SSRC0 is an aligned even normal
+    /// SGPR pair (s[0:1]..s[104:105]) and SSRC1 is a normal SGPR (s0-s105).
+    SopcSgprPairBit,
+    /// SOPC 64-bit integer compare: no destination; SSRC0 and SSRC1 are aligned
+    /// even normal SGPR pairs (s[0:1]..s[104:105]).
+    SopcSgprPair,
     /// SOP1 unary: SDST is s0-s105; SSRC0 is s0-s105, an inline integer -16..64 or
     /// a literal word. Everything else is rejected as unsupported.
     Sop1Sgpr,
@@ -704,10 +819,30 @@ pub enum OperandRule {
     /// VOP3 encoding of a VOP2 vector form: VDST is v0-v255, SRC0 and SRC1 are
     /// VGPRs, no input or output modifiers, SRC2 unused. Everything else is
     /// rejected as unsupported.
+    /// VOP3A unary vector form: VDST is v0-v255, SRC0 is a VGPR, unused
+    /// SRC1/SRC2 encode inline zero, and all modifiers are clear.
+    Vop3UnaryVgpr,
+    /// VOP3A native three-input integer form: VDST and SRC0/SRC1/SRC2 are
+    /// VGPRs and every modifier field is clear.
+    Vop3Int3Vgpr,
     Vop3Vgpr2,
+    /// VOP3 standalone integer binary: VGPR VDST, two VGPRs, unused SRC2
+    /// inline zero, all modifiers clear.
+    Vop3Int2Vgpr,
     /// VOP3A compare: VDST encodes s0-s105 or `vcc_lo`; SRC0 and SRC1 are
     /// VGPRs, SRC2 is unused and all modifiers are clear.
     Vop3CmpVgpr2,
+    /// VOP3A 64-bit compare: VDST encodes s0-s105 or `vcc_lo`; SRC0 and SRC1
+    /// are VGPR pairs with neither base v255, SRC2 is unused and all modifiers
+    /// are clear.
+    Vop3CmpPair,
+    /// VOP3A conditional select: VDST and numeric SRC0/SRC1 are VGPRs, SRC2 is
+    /// exactly `vcc_lo`, and all modifiers are clear.
+    Vop3CndmaskVgpr,
+    /// VOP3_SDST carry arithmetic: VDST and numeric SRC0/SRC1 are VGPRs,
+    /// SRC2 and the scalar carry-out destination are exactly `vcc_lo`, and all
+    /// modifiers are clear.
+    Vop3SdstCarryVcc,
     /// VOP2 vector: VDST is v0-v255; SRC0 is a VGPR, s0-s105, `vcc_lo`, an inline
     /// integer -16..64 or a literal word; VSRC1 is a VGPR. Everything else is
     /// rejected as unsupported.
@@ -753,7 +888,6 @@ pub enum OperandRule {
     /// integer source domain.
     Vop1HalfFromInt,
     /// VOP1 binary16-to-integer conversion: the 16-bit result is written to
-    /// the low half of VGPR VDST and zero-extended; SRC0 uses the narrowed
     /// binary16 source domain.
     Vop1HalfToInt,
     /// VOP1 binary16 rounding to an integral value: the 16-bit result is
@@ -778,6 +912,17 @@ pub enum OperandRule {
     Vop3F16Ldexp,
     /// VOP1 swap: VDST and SRC0 each read and write a VGPR.
     Vop1Swap,
+    /// DS single-address write or no-return atomic: ADDR and DATA0 are byte-wise
+    /// VGPR fields of the second word; VDST is not an operand.
+    DsWrite,
+    /// DS two-address write: ADDR, DATA0 and DATA1 are byte-wise VGPR fields.
+    DsWrite2,
+    /// DS single-address read: ADDR is a VGPR input and VDST a written VGPR.
+    DsRead,
+    /// DS two-address read: ADDR is a VGPR input and VDST the first of two written VGPRs.
+    DsRead2,
+    /// DS atomic with return: ADDR and DATA0 are VGPR inputs and VDST is written.
+    DsAtomicReturn,
     /// MIMG 2D sample (IMAGE_SAMPLE_LZ and IMAGE_SAMPLE_L): VDATA is the first
     /// destination VGPR, VADDR the first address VGPR, SRSRC the base of an
     /// eight-aligned SGPR resource descriptor and SSAMP the base of a
@@ -787,6 +932,7 @@ pub enum OperandRule {
 }
 
 /// Evidence a form needs before it counts as verified.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Evidence {
     /// `crates/ref` lockstep reference.
@@ -800,6 +946,7 @@ pub enum Evidence {
 }
 
 /// Public document a [`SpecRef`] points at.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Document {
     /// AMD RDNA 2 ISA reference guide (PDF).
@@ -809,7 +956,7 @@ pub enum Document {
 }
 
 /// One public specification reference.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+
 pub struct SpecRef {
     /// Source document.
     pub document: Document,
@@ -820,7 +967,7 @@ pub struct SpecRef {
 }
 
 /// One validated registry row, emitted as a static table by the generator.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+
 pub struct FormSemantics {
     /// XML instruction name, the stable form identity.
     pub name: &'static str,

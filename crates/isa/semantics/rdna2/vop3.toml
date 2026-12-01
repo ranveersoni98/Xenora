@@ -20,6 +20,25 @@ unsupported = [
   "src_float_inline", "src_special", "src_literal", "modifiers", "src2",
 ]
 
+
+# Wave32 64-bit integer compares in VOP3A (#1889/#1893): both source operands
+# are VGPR pairs, so neither base register may be v255. SRC2 is inline zero and
+# every modifier is clear.
+[operand_rules.vop3_cmp_pair]
+family = "VOP3"
+dst = { field = "VDST", class = "sgpr", min = 0, max = 106 }
+src = [
+  { field = "SRC0", class = "vgpr_pair" },
+  { field = "SRC1", class = "vgpr_pair" },
+]
+max_literals = 0
+variant_only = true
+unsupported = [
+  "dst_vcc_hi", "dst_exec", "dst_ttmp", "dst_m0", "dst_null",
+  "src_sgpr", "src_vcc", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_literal", "modifiers", "src2",
+]
+
 # VOPC binary32 compares in VOP3A (#976). The shared operand rule still
 # describes the integer subset exactly; for these float forms the decoder
 # accepts only the documented ABS/NEG input modifiers on SRC0/SRC1 and refuses
@@ -92,6 +111,94 @@ spec = [
 verify = ["reference", "independent", "metal", "llvm_encoding"]
 
 # Opcodes come from the pinned XML's default ENC_VOP3 records.
+[[encoding_variant]]
+of = "V_CMP_O_F32"
+family = "VOP3"
+opcode = 7
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_U_F32"
+family = "VOP3"
+opcode = 8
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NGE_F32"
+family = "VOP3"
+opcode = 9
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NLG_F32"
+family = "VOP3"
+opcode = 10
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NGT_F32"
+family = "VOP3"
+opcode = 11
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NLE_F32"
+family = "VOP3"
+opcode = 12
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NEQ_F32"
+family = "VOP3"
+opcode = 13
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NLT_F32"
+family = "VOP3"
+opcode = 14
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
 [[encoding_variant]]
 of = "V_CMP_LT_I32"
 family = "VOP3"
@@ -277,6 +384,36 @@ verify = ["reference", "independent", "metal", "llvm_encoding"]
 # Two VGPR sources, VGPR destination, no modifiers (ABS, OP_SEL, CLAMP, OMOD
 # and NEG clear) and SRC2 the assembler's unused inline zero. This is the
 # subset the decoder accepted for v_add_nc_u32_e64 before the registry.
+
+# V_CNDMASK_B32 in VOP3A (#1866): numeric sources are VGPRs and SRC2 is exactly
+# vcc_lo, the explicit Wave32 select mask. Modifiers are clear.
+[operand_rules.vop3_cndmask_vgpr]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vgpr" },
+  { field = "SRC1", class = "vgpr" },
+  { field = "SRC2", class = "sgpr", min = 106, max = 106 },
+]
+max_literals = 0
+variant_only = true
+unsupported = [
+  "src_sgpr", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_literal", "modifiers",
+]
+
+[[encoding_variant]]
+of = "V_CNDMASK_B32"
+family = "VOP3"
+opcode = 257
+operands = "vop3_cndmask_vgpr"
+spec = [
+  { document = "guide", section = "12.7", page = 131 },
+  { document = "guide", section = "3.9", page = 20 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
 [operand_rules.vop3_vgpr2]
 family = "VOP3"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
@@ -432,6 +569,971 @@ spec = [
 ]
 verify = ["reference", "independent", "metal", "llvm_encoding"]
 
+# VOP3 encodings of unary vector forms: VDST is a VGPR, SRC0 is a VGPR,
+# unused SRC1/SRC2 encode inline zero, and every modifier is clear.
+[operand_rules.vop3_unary_vgpr]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vgpr" },
+]
+max_literals = 0
+variant_only = true
+unsupported = [
+  "src_sgpr", "src_vcc", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_literal", "modifiers", "src1", "src2",
+]
+
+# Three-input integer forms native to VOP3A. Every source is a VGPR and all
+# modifier fields are clear.
+[operand_rules.vop3_int3_vgpr]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vgpr" },
+  { field = "SRC1", class = "vgpr" },
+  { field = "SRC2", class = "vgpr" },
+]
+max_literals = 0
+unsupported = [
+  "src_sgpr", "src_vcc", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_literal", "modifiers",
+]
+
+[[encoding_variant]]
+of = "V_ADD_F32"
+family = "VOP3"
+opcode = 259
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 131 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_SUB_F32"
+family = "VOP3"
+opcode = 260
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 132 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_SUBREV_F32"
+family = "VOP3"
+opcode = 261
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 132 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_MUL_F32"
+family = "VOP3"
+opcode = 264
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 132 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_MIN_F32"
+family = "VOP3"
+opcode = 271
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 132 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_MAX_F32"
+family = "VOP3"
+opcode = 272
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 133 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_LSHRREV_B32"
+family = "VOP3"
+opcode = 278
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 133 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_ASHRREV_I32"
+family = "VOP3"
+opcode = 280
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 133 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_LSHLREV_B32"
+family = "VOP3"
+opcode = 282
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 133 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_AND_B32"
+family = "VOP3"
+opcode = 283
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 133 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_OR_B32"
+family = "VOP3"
+opcode = 284
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 133 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_XOR_B32"
+family = "VOP3"
+opcode = 285
+operands = "vop3_vgpr2"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 133 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_LT_U16"
+family = "VOP3"
+opcode = 169
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_EQ_U16"
+family = "VOP3"
+opcode = 170
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_LE_U16"
+family = "VOP3"
+opcode = 171
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_GT_U16"
+family = "VOP3"
+opcode = 172
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NE_U16"
+family = "VOP3"
+opcode = 173
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_GE_U16"
+family = "VOP3"
+opcode = 174
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F32_I32"
+family = "VOP3"
+opcode = 389
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F32_U32"
+family = "VOP3"
+opcode = 390
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F32_UBYTE0"
+family = "VOP3"
+opcode = 401
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F32_UBYTE1"
+family = "VOP3"
+opcode = 402
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F32_UBYTE2"
+family = "VOP3"
+opcode = 403
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F32_UBYTE3"
+family = "VOP3"
+opcode = 404
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_RPI_I32_F32"
+family = "VOP3"
+opcode = 396
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_FLR_I32_F32"
+family = "VOP3"
+opcode = 397
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F32_F16"
+family = "VOP3"
+opcode = 395
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F16_F32"
+family = "VOP3"
+opcode = 394
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 138 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F16_U16"
+family = "VOP3"
+opcode = 464
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 146 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F16_I16"
+family = "VOP3"
+opcode = 465
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 146 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_U16_F16"
+family = "VOP3"
+opcode = 466
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 146 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_I16_F16"
+family = "VOP3"
+opcode = 467
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 146 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_FREXP_MANT_F16"
+family = "VOP3"
+opcode = 473
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 147 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_FREXP_EXP_I16_F16"
+family = "VOP3"
+opcode = 474
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 147 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_FLOOR_F16"
+family = "VOP3"
+opcode = 475
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 147 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CEIL_F16"
+family = "VOP3"
+opcode = 476
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 147 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_TRUNC_F16"
+family = "VOP3"
+opcode = 477
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 147 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_RNDNE_F16"
+family = "VOP3"
+opcode = 478
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 147 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_FRACT_F16"
+family = "VOP3"
+opcode = 479
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 147 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_TRUNC_F32"
+family = "VOP3"
+opcode = 417
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 139 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CEIL_F32"
+family = "VOP3"
+opcode = 418
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 139 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_RNDNE_F32"
+family = "VOP3"
+opcode = 419
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 139 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_FLOOR_F32"
+family = "VOP3"
+opcode = 420
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 139 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_NOT_B32"
+family = "VOP3"
+opcode = 439
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 139 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_BFREV_B32"
+family = "VOP3"
+opcode = 440
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 139 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_FFBH_U32"
+family = "VOP3"
+opcode = 441
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 139 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_FFBL_B32"
+family = "VOP3"
+opcode = 442
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 139 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_FFBH_I32"
+family = "VOP3"
+opcode = 443
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.7", page = 139 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_LT_I16"
+family = "VOP3"
+opcode = 137
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_EQ_I16"
+family = "VOP3"
+opcode = 138
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_LE_I16"
+family = "VOP3"
+opcode = 139
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_GT_I16"
+family = "VOP3"
+opcode = 140
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NE_I16"
+family = "VOP3"
+opcode = 141
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_GE_I16"
+family = "VOP3"
+opcode = 142
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_BFE_U32"
+family = "VOP3"
+opcode = 328
+variant = "BfeU32"
+operation = "bfe"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 169 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_BFE_I32"
+family = "VOP3"
+opcode = 329
+variant = "BfeI32"
+operation = "bfe"
+signedness = "signed"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 169 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_BFI_B32"
+family = "VOP3"
+opcode = 330
+variant = "BfiB32"
+operation = "bfi"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 169 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_ALIGNBIT_B32"
+family = "VOP3"
+opcode = 334
+variant = "AlignBitB32"
+operation = "alignbit"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 170 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_ALIGNBYTE_B32"
+family = "VOP3"
+opcode = 335
+variant = "AlignByteB32"
+operation = "alignbyte"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 170 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MIN3_I32"
+family = "VOP3"
+opcode = 338
+variant = "Min3I32"
+operation = "min"
+signedness = "signed"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 170 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MIN3_U32"
+family = "VOP3"
+opcode = 339
+variant = "Min3U32"
+operation = "min"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 170 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MAX3_I32"
+family = "VOP3"
+opcode = 341
+variant = "Max3I32"
+operation = "max"
+signedness = "signed"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 170 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MAX3_U32"
+family = "VOP3"
+opcode = 342
+variant = "Max3U32"
+operation = "max"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 170 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MED3_I32"
+family = "VOP3"
+opcode = 344
+variant = "Med3I32"
+operation = "med3"
+signedness = "signed"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 171 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MED3_U32"
+family = "VOP3"
+opcode = 345
+variant = "Med3U32"
+operation = "med3"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 171 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_LSHL_ADD_U32"
+family = "VOP3"
+opcode = 838
+variant = "LshlAddU32"
+operation = "lshl_add3"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 181 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_ADD_LSHL_U32"
+family = "VOP3"
+opcode = 839
+variant = "AddLshlU32"
+operation = "add_lshl"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 181 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_ADD3_U32"
+family = "VOP3"
+opcode = 877
+variant = "Add3U32"
+operation = "add3"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 185 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_LSHL_OR_B32"
+family = "VOP3"
+opcode = 879
+variant = "LshlOrB32"
+operation = "lshl_or"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 185 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_AND_OR_B32"
+family = "VOP3"
+opcode = 881
+variant = "AndOrB32"
+operation = "and_or"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 185 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_OR3_B32"
+family = "VOP3"
+opcode = 882
+variant = "Or3B32"
+operation = "or3"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int3_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 185 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
 # DX9 legacy binary32 multiply: the narrowed VOP3 source domain mirrors the
 # VOP2 float rule, per-source ABS/NEG are decoded, and OP_SEL, CLAMP, OMOD and
 # the unused SRC2 stay refused rather than dropped.
@@ -493,13 +1595,225 @@ operands = "vop3_f32_ternary"
 spec = [{ document = "guide", section = "12.12", page = 170 }]
 verify = ["reference", "independent", "metal", "llvm_encoding"]
 
+# 64-bit integer compare re-encodings (#1889/#1893).
 
-# ---- VOP3 binary16 arithmetic encodings (#2231) ----
-# The VOP3 encodings of the VOP2 binary16 add/subtract/reversed-subtract and
-# multiply forms (guide 12.7 page 135 and 12.12 page 167). Only the default
-# modifier fields are in scope: ABS/NEG clear, no OP_SEL, no CLAMP, no OMOD and
-# SRC2 inline zero. Sources use the narrowed float domain.
+[[encoding_variant]]
+of = "V_CMP_LT_I64"
+family = "VOP3"
+opcode = 161
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
 
+[[encoding_variant]]
+of = "V_CMP_EQ_I64"
+family = "VOP3"
+opcode = 162
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_LE_I64"
+family = "VOP3"
+opcode = 163
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_GT_I64"
+family = "VOP3"
+opcode = 164
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NE_I64"
+family = "VOP3"
+opcode = 165
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_GE_I64"
+family = "VOP3"
+opcode = 166
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_LT_U64"
+family = "VOP3"
+opcode = 225
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_EQ_U64"
+family = "VOP3"
+opcode = 226
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_LE_U64"
+family = "VOP3"
+opcode = 227
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_GT_U64"
+family = "VOP3"
+opcode = 228
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_NE_U64"
+family = "VOP3"
+opcode = 229
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_GE_U64"
+family = "VOP3"
+opcode = 230
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# Constant compare re-encodings completing the VOPC compare space (#1895).
+
+[[encoding_variant]]
+of = "V_CMP_F_F32"
+family = "VOP3"
+opcode = 0
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_TRU_F32"
+family = "VOP3"
+opcode = 15
+operands = "vop3_cmp_vgpr2"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_F_I64"
+family = "VOP3"
+opcode = 160
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_T_I64"
+family = "VOP3"
+opcode = 167
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_F_U64"
+family = "VOP3"
+opcode = 224
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CMP_T_U64"
+family = "VOP3"
+opcode = 231
+operands = "vop3_cmp_pair"
+spec = [
+  { document = "guide", section = "12.9", page = 150 },
+  { document = "guide", section = "3.9", page = 19 },
+  { document = "guide", section = "13.3.4", page = 257 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
 [operand_rules.vop3_f16]
 family = "VOP3"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
@@ -763,4 +2077,70 @@ spec = [
   { document = "guide", section = "12.7", page = 135 },
   { document = "guide", section = "12.12", page = 167 },
 ]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+# ---- Wave32 VOP3 32-bit integer multiply (#2100) ----
+# Two VGPR sources, VGPR destination, modifiers clear and unused SRC2 zero.
+[operand_rules.vop3_int2_vgpr]
+family = "VOP3"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [
+  { field = "SRC0", class = "vgpr" },
+  { field = "SRC1", class = "vgpr" },
+]
+max_literals = 0
+unsupported = [
+  "src_sgpr", "src_vcc", "src_exec", "src_m0", "src_ttmp", "src_null", "src_inline",
+  "src_float_inline", "src_special", "src_literal", "modifiers", "src2",
+]
+
+[[form]]
+name = "V_MUL_LO_U32"
+family = "VOP3"
+opcode = 361
+variant = "MulLoU32"
+operation = "mul"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int2_vgpr"
+spec = [{ document = "guide", section = "12.12", page = 175 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MUL_HI_U32"
+family = "VOP3"
+opcode = 362
+variant = "MulHiU32"
+operation = "mul_hi"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int2_vgpr"
+spec = [{ document = "guide", section = "12.12", page = 174 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "V_MUL_HI_I32"
+family = "VOP3"
+opcode = 364
+variant = "MulHiI32"
+operation = "mul_hi"
+signedness = "signed"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "any"
+operands = "vop3_int2_vgpr"
+spec = [{ document = "guide", section = "12.12", page = 174 }]
 verify = ["reference", "independent", "metal", "llvm_encoding"]

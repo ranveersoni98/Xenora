@@ -8,33 +8,63 @@
 #![forbid(unsafe_code)]
 
 mod bc;
+
 mod bc6h;
+
 mod bc7;
+
 mod footprint;
+
 pub mod sampler;
+
+mod tiled_bc;
+
+pub mod tiling;
+
 mod upload;
+
 pub use bc::{
     decode_bc2, decode_bc3, decode_bc4_snorm, decode_bc4_unorm, decode_bc5_snorm, decode_bc5_unorm,
 };
+
 pub use bc6h::{
     BC6H_SUPPORTED_MODES, Bc6hError, bc6h_mode, decode_bc6h_sfloat, decode_bc6h_ufloat,
 };
+
 pub use bc7::{BC7_SUPPORTED_MODES, bc7_mode, decode_bc7};
+
 pub use footprint::{
     BcCopyAlignment, BcFootprint, BcFormat, BcTextureDesc, BcTextureLayout, PackedBcUpload,
 };
-pub use sampler::{AddressMode, FilterMode, SamplerDesc, SamplerError, TextureMetadata};
+
+pub use sampler::{
+    AddressMode, BorderColor, FilterMode, SamplerDesc, SamplerError, TextureMetadata,
+};
+
+pub use tiled_bc::{
+    TiledBcFootprint, TiledBcSubresource, TiledBcTextureDesc, TiledBcTextureLayout, TiledBcUpload,
+};
+
+pub use tiling::{
+    ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout, detile_to_linear,
+    tile_from_linear,
+};
+
 pub use upload::{
     Bc1Subresource, Bc1Upload, Bc1UploadDesc, BcAlphaFormat, BcAlphaUpload, BcAlphaUploadDesc,
     BcChannelFormat, BcChannelUpload, BcChannelUploadDesc, BptcFormat, BptcUpload, BptcUploadDesc,
 };
 
 const BLOCK_BYTES: usize = 8;
+
 const TILE_BLOCKS: usize = 2;
+
 const TILE_ROW_BYTES: usize = TILE_BLOCKS * BLOCK_BYTES;
+
 const TILE_BYTES: usize = TILE_BLOCKS * TILE_ROW_BYTES;
 
 #[derive(Debug, PartialEq, Eq)]
+
 pub enum TextureError {
     InvalidLayout,
     SizeOverflow,
@@ -44,6 +74,7 @@ pub enum TextureError {
 }
 
 #[derive(Debug)]
+
 pub struct TiledBc1<'a> {
     bytes: &'a [u8],
     width: usize,
@@ -178,7 +209,9 @@ fn mip_bytes(width: usize, height: usize, mip: u32) -> Result<usize, TextureErro
 }
 
 /// Expands a BC1 block to 16 row-major RGBA8 texels using integer interpolation.
+
 /// See Microsoft's Direct3D 10 documentation for the BC1 palette and indices.
+
 pub fn decode_bc1(block: [u8; BLOCK_BYTES]) -> [[u8; 4]; 16] {
     let [a, b, c, d, i, j, k, l] = block;
     let first = u16::from_le_bytes([a, b]);
@@ -216,6 +249,7 @@ fn rgb565(color: u16) -> [u8; 4] {
 }
 
 #[cfg(test)]
+
 mod tests {
     use super::*;
 

@@ -8,6 +8,8 @@ mod blend_cases;
 mod depth;
 #[path = "support/depth_cases.rs"]
 mod depth_cases;
+#[path = "native/graphics_pass.rs"]
+mod graphics_pass;
 #[path = "native/guest_buffer.rs"]
 mod guest_buffer;
 #[path = "native/indexed.rs"]
@@ -30,8 +32,12 @@ mod texture_bc_alpha;
 mod texture_bc_channel;
 #[path = "native/texture_bptc.rs"]
 mod texture_bptc;
+#[path = "native/texture_detile.rs"]
+mod texture_detile;
 #[path = "native/texture_sampling.rs"]
 mod texture_sampling;
+#[path = "native/timeline.rs"]
+mod timeline;
 #[path = "native/translated_bc1.rs"]
 mod translated_bc1;
 #[path = "native/translated_render.rs"]

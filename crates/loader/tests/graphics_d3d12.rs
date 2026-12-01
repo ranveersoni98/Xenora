@@ -81,7 +81,7 @@ fn test_d3d12_device_and_resource_lifecycle() {
     ctx.cmd_set_viewport(cmd_list, 64, 64).expect("viewport");
     ctx.cmd_set_render_targets(cmd_list, Some(rt), [0, 0, 0, 255])
         .expect("render target");
-    ctx.cmd_set_vertex_buffer(cmd_list, vb, 0, 48)
+    ctx.cmd_set_vertex_buffer(cmd_list, vb, 0, 16)
         .expect("vertex buffer");
     ctx.cmd_draw_instanced(cmd_list, 3, 1, 0, 0).expect("draw");
 
@@ -348,7 +348,7 @@ fn test_d3d12_native_metal_missing_backend_fails() {
     ctx.cmd_set_viewport(list, 4, 3).unwrap();
     ctx.cmd_set_render_targets(list, None, [0, 0, 0, 255])
         .unwrap();
-    ctx.cmd_set_vertex_buffer(list, vb, 0, 48).unwrap();
+    ctx.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
     ctx.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
     ctx.close_command_list(list).unwrap();
 
@@ -625,6 +625,7 @@ fn indexed_vertices() -> Vec<u8> {
 }
 
 struct IndexedRig {
+    device: GraphicsHandle,
     ctx: GraphicsContext,
     memory: GuestMemory,
     queue: GraphicsHandle,
@@ -686,6 +687,7 @@ fn indexed_rig() -> IndexedRig {
             .unwrap();
     }
     IndexedRig {
+        device,
         ctx,
         memory,
         queue,
@@ -824,17 +826,13 @@ fn test_d3d12_indexed_draw_errors() {
             (3, 1, 0, 0),
             GraphicsError::InvalidResourceHandle,
         ),
+        // Since #2125 a longer count is a triangle list; this one reads
+        // past the eight indices of the buffer.
         (
-            "count not one triangle",
+            "list past the index buffer",
             (ib16, 0, R16_UINT),
-            (6, 1, 0, 0),
-            GraphicsError::InvalidDescriptor,
-        ),
-        (
-            "bad count with zero instances",
-            (ib16, 0, R16_UINT),
-            (6, 0, 0, 0),
-            GraphicsError::InvalidDescriptor,
+            (9, 1, 0, 0),
+            GraphicsError::IndexOutOfRange,
         ),
         (
             "two instances",
@@ -916,7 +914,7 @@ fn test_d3d12_indexed_draw_errors() {
     );
     // An index buffer whose guest backing would wrap the address space is
     // rejected, not read at a wrapped address.
-    let device = ctx.create_device().unwrap();
+    let device = rig.device;
     // The read's start wraps (start 8 at 2 bytes each), then only its end does.
     for (guest_addr, start) in [(u64::MAX - 8, 8), (u64::MAX - 2, 0)] {
         let wrapping = rig

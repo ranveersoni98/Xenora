@@ -27,6 +27,9 @@ if [ -z "$clang" ]; then
 fi
 flavor=
 linker=$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../../scripts/find-win64-linker.sh")
+case "${linker##*/}" in
+    rust-lld) flavor="-flavor link" ;;
+esac
 for tool in "$clang" "$linker"; do
     [ -x "$tool" ] || { echo "missing tool: $tool" >&2; exit 1; }
 done

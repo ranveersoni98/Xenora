@@ -37,6 +37,12 @@ pub fn resolve_api_set_canonical(module: &str) -> &'static str {
 pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
     match canonical {
         "kernel32.dll" => &[
+            // The heap sets carry the heapapi.h allocation services
+            // (HeapAlloc, HeapFree, GetProcessHeap and the obsolete
+            // Global/Local allocation family) and forward to kernel32 in the
+            // Windows API-set schema.
+            "api-ms-win-core-heap-l1-1-0.dll",
+            "api-ms-win-core-heap-obsolete-l1-1-0.dll",
             // The processthreads set versions l1-1-0 through l1-1-8 all ship
             // in the Windows API-set schema and forward to kernel32; the
             // handwritten registry aliased the full range for the startup

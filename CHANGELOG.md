@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- The runtime catalog generation validates again: the kernel32 heap API sets (`api-ms-win-core-heap-l1-1-0` and the obsolete heap set) are registered as kernel32 compatibility targets, and the generated runtime table is regenerated to match the current catalog.
+
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-shader` (#2275): the valid pre-batch base carried no SOPC bit-test or 64-bit compare lowering because the merge resolution had dropped it, and the vop3p golden files were born corrupt in their originating branch. The reconstruction restores the `ScalarBitTest` and `ScalarTest64Eq` IR operations with their lowering, emission and mapping arms from the surviving fragments, regenerates the goldens against the intact `.ir` pins, and passes the full compiler suite (94/94) including the SOPC fixture battery.
 
 ### Added

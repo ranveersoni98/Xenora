@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Normal synthetic guest process shutdown notifies initialized runtime-loaded DLLs in reverse completion order, including pinned modules and shared providers, before releasing their images, TLS storage and references. Abrupt self-termination releases runtime ownership without detach notifications. The completed Win32 process-shutdown path refuses new owning module loads, signals its caller and preserves the first explicit exit status. Independent source review accepted the bounded Win32 path; callbacks that fault can leave shutdown incomplete (#2384).
+
 - Reserve a static TLS pointer array for every scheduled worker, including workers created before any DLL has been loaded. Runtime-loaded PE DLLs initialize independent static TLS storage for every current worker and the main thread before process attach, including suspended workers. Unloading, refused initialization and thread termination release the corresponding runtime TLS storage. The source-built C++ fixture exercises worker-initiated loading, isolation, refusal and repeated reloads at several scheduler quanta on Apple Silicon. Thread attach and detach notifications and independent acceptance are pending (#2369, #2370).
 
 - The cooperative guest scheduler exposes an interpreter entry point using the same import registry, thread lifecycle, wait handling and scheduler reports as the ARM64 dynamic binary translator. Interpreted turns have exact instruction budgets and require no native translation cache (#2375).

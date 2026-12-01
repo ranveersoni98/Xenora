@@ -5053,6 +5053,16 @@
     {
       "api_set": true,
       "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WerRegisterFile",
+      "kind": "name",
+      "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+      "status": "stub",
+      "symbol": "WerRegisterFile"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_i64toa",
       "kind": "name",
@@ -6569,6 +6579,26 @@
       "library": "api-ms-win-crt-private-l1-1-0.dll",
       "status": "partial",
       "symbol": "strrchr"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_spawnve",
+      "kind": "name",
+      "library": "api-ms-win-crt-process-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_spawnve"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_wspawnve",
+      "kind": "name",
+      "library": "api-ms-win-crt-process-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_wspawnve"
     },
     {
       "api_set": true,
@@ -9524,6 +9554,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_spawnve",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "_spawnve"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_strdup",
       "kind": "name",
       "library": "msvcrt.dll",
@@ -11164,31 +11204,10 @@
       },
       {
         "kind": "name",
-        "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "WerRegisterFile"
-      },
-      {
-        "kind": "name",
         "library": "api-ms-win-crt-process-l1-1-0.dll",
         "source": "manual",
         "status": "partial",
         "symbol": "_cwait"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-process-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_spawnve"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-crt-process-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "_wspawnve"
       }
     ],
     "conflicting_resolution_keys": [],
@@ -12032,16 +12051,6 @@
     },
     {
       "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "WerRegisterFile"
-    },
-    {
-      "data_import": false,
       "family": "c-runtime",
       "kind": "name",
       "library": "api-ms-win-crt-process-l1-1-0.dll",
@@ -12049,26 +12058,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_cwait"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-process-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_spawnve"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "api-ms-win-crt-process-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_wspawnve"
     },
     {
       "data_import": false,
@@ -15795,8 +15784,8 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "WerRegisterFile"
     },
@@ -18605,7 +18594,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Thrd_abort"
@@ -18625,7 +18614,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_current"
@@ -18635,7 +18624,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_detach"
@@ -18645,7 +18634,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_equal"
@@ -18655,7 +18644,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_exit"
@@ -18665,7 +18654,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_Thrd_hardware_concurrency"
@@ -18675,7 +18664,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_id"
@@ -18685,7 +18674,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_join"
@@ -18695,7 +18684,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_sleep"
@@ -18705,7 +18694,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_start"
@@ -18715,7 +18704,7 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "_Thrd_yield"
@@ -19169,16 +19158,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_setjmp"
-    },
-    {
-      "data_import": false,
-      "family": "c-runtime",
-      "kind": "name",
-      "library": "msvcrt.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "_spawnve"
     },
     {
       "data_import": false,
@@ -20425,7 +20404,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_spawnve"
@@ -20685,7 +20664,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_wspawnve"
@@ -25672,21 +25651,21 @@
     }
   ],
   "summary": {
-    "aliases": 1113,
-    "api_set_aliases": 898,
-    "canonical_services": 1392,
+    "aliases": 1117,
+    "api_set_aliases": 901,
+    "canonical_services": 1388,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 322,
     "implicit_status_services": 78,
-    "libraries": 33,
-    "manual_services": 931,
+    "libraries": 32,
+    "manual_services": 913,
     "ordinal_aliases": 35,
-    "partial": 1070,
-    "structural_consistency_findings": 8,
-    "stub": 0,
-    "typed_registry_entries": 461,
-    "typed_services": 461,
+    "partial": 1065,
+    "structural_consistency_findings": 5,
+    "stub": 1,
+    "typed_registry_entries": 475,
+    "typed_services": 475,
     "wanted_imports": null,
     "wanted_missing": null
   },

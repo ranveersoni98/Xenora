@@ -4,6 +4,7 @@ constexpr Guid legacy_class{0x58713751, 0x7490, 0x414e, {0xa0, 0x58, 0x63, 0x6f,
 constexpr Guid value_class{0x58713751, 0x7490, 0x414e, {0xa0, 0x58, 0x63, 0x6f, 0x6d, 0, 0, 2}};
 constexpr Guid value_iid{0x58713752, 0x7490, 0x414e, {0xa0, 0x58, 0x63, 0x6f, 0x6d, 0, 0, 2}};
 constexpr Guid absent_class{0x58713751, 0x7490, 0x414e, {0xa0, 0x58, 0x63, 0x6f, 0x6d, 0, 0, 3}};
+constexpr i32 wrong_thread = static_cast<i32>(0x8001010eu);
 struct Value : Unknown { virtual i32 GetValue(u32*) = 0; };
 
 static u32 worker(void*) {
@@ -30,6 +31,29 @@ static u32 shared_worker(void* argument) {
     CHECK(32, value->AddRef() == 3 && value->Release() == 2);
     CHECK(33, value->Release() == 1);
     CoUninitialize();
+    return 0;
+}
+
+static u32 wrong_apartment_worker(void* argument) {
+    auto* value = static_cast<Value*>(argument);
+    void* result = value;
+    CHECK(46, value->QueryInterface(&unknown_iid, &result) == not_initialized && !result);
+    CHECK(47, CoInitializeEx(nullptr, 2) == 0);
+    result = value;
+    CHECK(48, value->QueryInterface(&unknown_iid, &result) == wrong_thread && !result);
+    u32 actual = 0;
+    CHECK(49, value->GetValue(&actual) == wrong_thread);
+    CoUninitialize();
+    return 0;
+}
+
+static u32 abandoning_sta(void*) {
+    CHECK(50, CoInitializeEx(nullptr, 2) == 0);
+    for (u32 i = 0; i < 256; ++i) {
+        void* result = nullptr;
+        CHECK(51, CoCreateInstance(&value_class, nullptr, 1, &value_iid, &result) == 0 && result);
+    }
+    // Intentionally leave the apartment and its references unbalanced.
     return 0;
 }
 
@@ -81,12 +105,21 @@ extern "C" void entry() {
     CHECK(34, CoInitializeEx(nullptr, 0) == 0);
     CHECK(35, CoCreateInstance(&value_class, nullptr, 1, &value_iid, &result) == 0 && result);
     value = static_cast<Value*>(result);
+    thread = CreateThread(nullptr, 0, wrong_apartment_worker, value, 0, nullptr);
+    CHECK(52, thread && WaitForSingleObject(thread, ~0u) == 0);
+    CHECK(53, GetExitCodeThread(thread, &status) && status == 0 && CloseHandle(thread));
     CHECK(36, value->AddRef() == 2);
     thread = CreateThread(nullptr, 0, shared_worker, value, 0, nullptr);
     CHECK(37, thread && WaitForSingleObject(thread, ~0u) == 0);
     CHECK(38, GetExitCodeThread(thread, &status) && status == 0 && CloseHandle(thread));
     CHECK(39, value->GetValue(&actual) == 0 && actual == 42);
     CHECK(40, value->Release() == 0 && DllCanUnloadNow() == 0);
+    thread = CreateThread(nullptr, 0, abandoning_sta, nullptr, 0, nullptr);
+    CHECK(54, thread && WaitForSingleObject(thread, ~0u) == 0);
+    CHECK(55, GetExitCodeThread(thread, &status) && status == 0 && CloseHandle(thread));
+    CHECK(56, DllCanUnloadNow() == 0);
+    CHECK(57, CoCreateInstance(&value_class, nullptr, 1, &value_iid, &result) == 0 && result);
+    CHECK(58, static_cast<Value*>(result)->Release() == 0);
     CoUninitialize();
     ExitProcess(0);
 }

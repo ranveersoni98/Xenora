@@ -158,6 +158,20 @@ extern "C" void entry() {
     CHECK(47, object->Release() == 0);
     RoUninitialize();
     CHECK(32, RoActivateInstance(name, &object) == not_initialized && !object);
+    // A COM-only member can keep the process MTA generation alive while the
+    // WinRT-activated object is transferred from a departing RoInitialize member.
+    CHECK(73, CoInitializeEx(nullptr, 0) == 0);
+    transfer.object = nullptr;
+    thread = CreateThread(nullptr, 0, creating_worker, &transfer, 0, nullptr);
+    CHECK(74, thread && WaitForSingleObject(thread, ~0u) == 0);
+    CHECK(75, GetExitCodeThread(thread, &status) && status == 0 && CloseHandle(thread));
+    CHECK(76, RoActivateInstance(name, &object) == not_initialized && !object);
+    // The model preserves the underlying COM HRESULT for the mixed API sequence.
+    CHECK(77, RoInitialize(1) == 1);
+    CHECK(78, transfer.object && transfer.object->GetTrustLevel(&trust) == 0 && trust == 0);
+    CHECK(79, transfer.object->Release() == 0);
+    RoUninitialize();
+    CoUninitialize();
     CHECK(33, WindowsDeleteString(name) == 0);
     ExitProcess(0);
 }

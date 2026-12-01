@@ -4,17 +4,21 @@
 //! (RoInitialize, RoActivateInstance, RoGetActivationFactory, HSTRING,
 //! IInspectable and IActivationFactory). No metadata discovery, marshaling,
 //! string references, activation of system classes or native WinRT is modeled.
-//! The fixture requires balanced RoInitialize/RoUninitialize; mixing COM and
-//! WinRT uninitialization calls is outside this bounded apartment contract.
-//! Release interfaces before the last apartment member uninitializes. Abandoned
-//! interfaces are retired when their owning apartment ends.
+//! Each successful RoInitialize requires a matching RoUninitialize on the same
+//! thread, separately from calls to CoInitializeEx/CoUninitialize. Only threads
+//! with outstanding Ro initializations can activate or use fixture interfaces.
+//! COM and WinRT share apartment identities: a COM-only MTA member can keep an
+//! apartment's interfaces alive until another Ro-initialized member uses them.
+//! Release interfaces before the last COM apartment member uninitializes;
+//! abandoned interfaces are retired on the next WinRT service call.
+//! Substituting CoUninitialize for RoUninitialize is outside this contract.
 
 use super::super::{ServicesState, com};
 use crate::cpu::{CpuState, ExitReason};
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::GuestMemory;
 use crate::runtime::ServiceContext;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 const DLL: &str = "combase.dll";
@@ -54,14 +58,14 @@ impl Kind {
 
 struct Object {
     kind: Kind,
-    owner: u64,
+    owner: com::ApartmentIdentity,
     references: u32,
 }
 
 #[derive(Clone, Copy)]
-struct Apartment {
-    generation: u64,
-    multi_threaded: bool,
+struct RoInitialization {
+    identity: com::ApartmentIdentity,
+    membership: u64,
     references: u32,
 }
 
@@ -79,8 +83,7 @@ struct Runtime {
     next_string: u64,
     objects: BTreeMap<u64, Object>,
     methods: [u64; 7],
-    apartments: BTreeMap<(u64, u32), Apartment>,
-    next_generation: u64,
+    initializations: BTreeMap<u64, RoInitialization>,
 }
 
 impl Runtime {
@@ -182,7 +185,7 @@ impl Runtime {
         if self.objects.len() >= LIMIT {
             return Ok(E_OUTOFMEMORY);
         }
-        let owner = self.apartment(context).ok_or(INVALID)?.generation;
+        let owner = self.initialization(context).ok_or(INVALID)?.identity;
         let memory = &mut *context.memory;
         let count = if kind == Kind::Factory { 7 } else { 6 };
         let mut bytes = vec![0; (count + 1) * 8];
@@ -212,48 +215,42 @@ impl Runtime {
         Ok(0)
     }
 
-    fn thread_key(context: &ServiceContext<'_>) -> (u64, u32) {
-        (context.teb, context.state.thread_id_of(context.teb))
-    }
-
     fn object(
         &mut self,
         context: &ServiceContext<'_>,
         address: u64,
     ) -> Result<&mut Object, ExitReason> {
-        let owner = self.apartment(context).ok_or(INVALID)?.generation;
+        let owner = self.initialization(context).ok_or(INVALID)?.identity;
         self.objects
             .get_mut(&address)
             .filter(|object| object.owner == owner)
             .ok_or(INVALID)
     }
 
-    fn apartment(&self, context: &ServiceContext<'_>) -> Option<&Apartment> {
-        self.apartments.get(&Self::thread_key(context))
+    fn initialization(&self, context: &ServiceContext<'_>) -> Option<&RoInitialization> {
+        self.initializations.get(&context.teb)
     }
 
     fn prune_apartments(&mut self, context: &mut ServiceContext<'_>) -> Result<(), ExitReason> {
-        self.apartments.retain(|&(_, id), _| {
-            if id == context.state.thread_id {
-                context.state.main_thread_alive()
-            } else {
-                context.state.worker_object(id).is_some()
-            }
-        });
-        self.retire_objects(context.memory)
+        let active = {
+            let com = context.state.com();
+            self.initializations.retain(|&teb, initialization| {
+                com.membership(teb) == Some((initialization.identity, initialization.membership))
+            });
+            com.active_identities()
+        };
+        self.retire_objects(context.memory, &active)
     }
 
-    fn retire_objects(&mut self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
+    fn retire_objects(
+        &mut self,
+        memory: &mut GuestMemory,
+        active: &BTreeSet<com::ApartmentIdentity>,
+    ) -> Result<(), ExitReason> {
         let abandoned: Vec<_> = self
             .objects
             .iter()
-            .filter_map(|(&address, object)| {
-                (!self
-                    .apartments
-                    .values()
-                    .any(|apartment| apartment.generation == object.owner))
-                .then_some(address)
-            })
+            .filter_map(|(&address, object)| (!active.contains(&object.owner)).then_some(address))
             .collect();
         for address in abandoned {
             self.free(memory, address)?;
@@ -273,7 +270,7 @@ impl Runtime {
         if !clear_pointer(context.memory, output)? {
             return Ok(E_POINTER);
         }
-        if !self.apartments.contains_key(&Self::thread_key(context)) {
+        if self.initialization(context).is_none() {
             return Ok(E_NOTINITIALIZED);
         }
         if !self.units(class)?.iter().copied().eq(CLASS.encode_utf16()) {
@@ -396,37 +393,24 @@ fn ro_initialize(
         1 => 0,
         _ => return Ok(E_INVALIDARG),
     };
-    let key = Runtime::thread_key(context);
-    if !runtime.apartments.contains_key(&key) && runtime.apartments.len() >= LIMIT {
+    let key = context.teb;
+    if !runtime.initializations.contains_key(&key) && runtime.initializations.len() >= LIMIT {
         return Ok(E_OUTOFMEMORY);
     }
-    let current = runtime.apartments.get(&key).copied();
-    let multi_threaded = model == 0;
-    let references = current
-        .map_or(0, |apartment| apartment.references)
+    let references = runtime
+        .initializations
+        .get(&key)
+        .map_or(0, |initialization| initialization.references)
         .checked_add(1)
         .ok_or(INVALID)?;
-    let existing_generation = current.map(|apartment| apartment.generation).or_else(|| {
-        runtime
-            .apartments
-            .values()
-            .find(|apartment| multi_threaded && apartment.multi_threaded)
-            .map(|apartment| apartment.generation)
-    });
-    let generation = match existing_generation {
-        Some(generation) => generation,
-        None => runtime.next_generation.checked_add(1).ok_or(INVALID)?,
-    };
     let hr = com::co_initialize_ex(context, 0, model)?;
     if hr >= 0 {
-        // A successful initialization either joins the existing apartment or
-        // opens a new identity which cannot revive earlier interfaces.
-        runtime.next_generation = runtime.next_generation.max(generation);
-        runtime.apartments.insert(
+        let (identity, membership) = context.state.com().membership(context.teb).ok_or(INVALID)?;
+        runtime.initializations.insert(
             key,
-            Apartment {
-                generation,
-                multi_threaded,
+            RoInitialization {
+                identity,
+                membership,
                 references,
             },
         );
@@ -439,14 +423,14 @@ fn ro_uninitialize(
     context: &mut ServiceContext<'_>,
     _: &Win64Args,
 ) -> ResultValue {
-    let key = Runtime::thread_key(context);
-    if let Some(apartment) = runtime.apartments.get_mut(&key) {
+    let key = context.teb;
+    if let Some(initialization) = runtime.initializations.get_mut(&key) {
         com::co_uninitialize(context)?;
-        apartment.references -= 1;
-        if apartment.references == 0 {
-            runtime.apartments.remove(&key);
-            runtime.retire_objects(context.memory)?;
+        initialization.references -= 1;
+        if initialization.references == 0 {
+            runtime.initializations.remove(&key);
         }
+        runtime.prune_apartments(context)?;
     }
     Ok(0)
 }

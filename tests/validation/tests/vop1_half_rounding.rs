@@ -38,6 +38,16 @@ fn vgpr(index: u32) -> u32 {
     256 + index
 }
 
+/// VOP3 unary encoding: encoding 0b110101 in bits 31-26, VDST 7:0 and OP
+/// 25:16 in the first word; the VGPR source and inline-zero unused fields in
+/// the second.
+fn vop3_unary(op: u32, dst: u32, source: u32) -> [u32; 2] {
+    [
+        0xd400_0000 | (op << 16) | dst,
+        source | (128 << 9) | (128 << 18),
+    ]
+}
+
 fn vop1(op: u32, dst: u32, source: u32) -> Vec<u32> {
     vec![0x7e00_0000 | dst << 17 | op << 9 | (source & 0x1ff)]
 }
@@ -353,6 +363,73 @@ fn all_cases() -> Vec<Case> {
         input,
         expected,
     ));
+    // VOP3 encodings of the same rounding forms (VGPR-only source domain).
+    for (op1, op3, name, mode) in [
+        (93u32, 477u32, "v_trunc_f16_vop3", 0u8),
+        (91, 475, "v_floor_f16_vop3", 1),
+        (92, 476, "v_ceil_f16_vop3", 2),
+        (94, 478, "v_rndne_f16_vop3", 3),
+    ] {
+        for block in 0..16u32 {
+            let input: Vec<u32> = (0..4096u32)
+                .map(|lane| {
+                    let half = (block * 4096 + lane) as u16;
+                    u32::from(if half & 0x7c00 == 0x7c00 && half & 0x03ff != 0 {
+                        0x7c00
+                    } else {
+                        half
+                    })
+                })
+                .collect();
+            let expected: Vec<u32> = input
+                .iter()
+                .map(|&raw| u32::from(rounding_expected(raw as u16, mode).unwrap()))
+                .collect();
+            cases.push(case(
+                name,
+                format!("{name} sweep {block}"),
+                &vop3_unary(op3, 2, vgpr(1)),
+                input,
+                expected,
+            ));
+        }
+        let _ = op1;
+    }
+    // VOP3 encodings of the fract/frexp forms.
+    for (op1, op3, name) in [
+        (95u32, 479u32, "v_fract_f16_vop3"),
+        (89, 473, "v_frexp_mant_f16_vop3"),
+        (90, 474, "v_frexp_exp_i16_f16_vop3"),
+    ] {
+        for block in 0..16u32 {
+            let input: Vec<u32> = (0..4096u32)
+                .map(|lane| {
+                    let raw = (block * 4096 + lane) as u16;
+                    let refused = match op1 {
+                        95 => raw & 0x7c00 == 0x7c00,
+                        89 => raw & 0x7c00 == 0x7c00 && raw & 0x03ff != 0,
+                        _ => false,
+                    };
+                    u32::from(if refused { 0x3c00u16 } else { raw })
+                })
+                .collect();
+            let expected: Vec<u32> = input
+                .iter()
+                .map(|&raw| match op1 {
+                    95 => fract_expected(raw as u16).unwrap(),
+                    89 => mant_expected(raw as u16).unwrap(),
+                    _ => exp_expected(raw as u16),
+                })
+                .collect();
+            cases.push(case(
+                name,
+                format!("{name} sweep {block}"),
+                &vop3_unary(op3, 2, vgpr(1)),
+                input,
+                expected,
+            ));
+        }
+    }
     // Fract/frexp forms: exhaustive binary16 sweeps with the patterns the form
     // refuses replaced by an allowed value, plus directed literals.
     for (op, name) in FRACT_FREXP {
@@ -441,7 +518,7 @@ fn check_cpu_interpreters(cases: &[Case]) {
 #[test]
 fn half_rounding_and_packing_match_the_exact_model_on_both_cpu_interpreters() {
     let cases = all_cases();
-    assert_eq!(cases.len(), 4 * (16 + 8) + 4 + 1 + 3 * (16 + 8));
+    assert_eq!(cases.len(), 4 * (16 + 8) + 4 + 1 + 3 * (16 + 8) + 7 * 16);
     check_cpu_interpreters(&cases);
     eprintln!(
         "vop1_half_rounding: {} CPU cases per interpreter",
@@ -498,7 +575,7 @@ fn unsupported_half_rounding_encodings_are_refused() {
             );
         }
     }
-    for op in [0u32, 2, 3, 4, 9, 12, 13, 15, 16, 21, 25] {
+    for op in [0u32, 2, 3, 4, 9, 15, 16, 21, 25, 26, 27] {
         reject(
             format!("unsupported VOP1 opcode {op}"),
             vop1(op, 2, vgpr(1)),

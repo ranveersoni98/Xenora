@@ -40,6 +40,12 @@ exact revision and known limitations.
 
 - The process-exit and initializer-table services (`_cexit`, `exit`, `_initterm`, `_initterm_e`) along with `FlsFree` and the search/sort callbacks (`qsort`, `qsort_s`, `bsearch`, `bsearch_s`) are generated in the typed runtime-service catalog (#1991).
 
+- `V_CVT_FLR_I32_F32` and `V_CVT_RPI_I32_F32` now have VOP1 and VOP3
+  implementations. FLR rounds down and RPI rounds to nearest with ties toward
+  positive infinity before the bounded saturating i32 conversion. The CPU and
+  native Metal regression cases include half ties and large exact inputs.
+  Independent acceptance remains pending (#2344).
+
 - `RtlVirtualUnwind` now fills the optional x64 `KNONVOLATILE_CONTEXT_POINTERS` slots for nonvolatile integer and XMM registers actually restored during virtual unwinding, including prolog, chained metadata and recognized epilog pops. Slots for registers not restored remain caller-owned; machine-frame unwinding does not invent nonvolatile pointers (#2312).
 
 
@@ -84,6 +90,13 @@ exact revision and known limitations.
   and `V_RNDNE_F32` `_e64` and expects 255/0/255/255 pixels (#2334). The native
   timeline test harness also constructs its errors through their public fields,
   restoring compilation of the shared native GPU test target.
+
+- The VOP3 `_e64` encodings of six binary16 conversions and seven binary16
+  rounding, fract and frexp operations now reuse the VOP1 kernels through the
+  bounded VGPR-only unary path in the compiler and both CPU references. The
+  translated graphics stages admit these encodings, and new compute and pixel
+  fixtures exercise the conversion and rounding paths. Independent acceptance
+  remains pending (#2336).
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 

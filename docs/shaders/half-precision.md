@@ -209,6 +209,18 @@ Metal against independently computed expected values for all 36,866 binary16
 encodings with magnitude at most 8. Omitting any one of the 13 terms changes
 the expected output for at least one of 12 directed inputs.
 
+## VOP3 conversion encodings
+
+`V_CVT_F32_F16` (395), `V_CVT_F16_F32` (394) and the four binary16/integer
+conversions (464–467) also decode in the VOP3 `_e64` encodings with one VGPR
+source and default modifier fields. They reuse the exact VOP1 conversion
+kernels. Seven binary16 rounding, fract and frexp forms (473–479) use the same
+bounded unary rule. SGPR and literal sources remain unsupported in these VOP3
+encodings. The conversion and rounding suites exercise both encodings against
+independent expectations on CPU and native Metal. The translated graphics
+fixtures check binary16 rounding and a narrow/widen round trip. Independent
+acceptance remains pending.
+
 ## Graphics stages
 
 The translated vertex and pixel stages accept the three half-precision

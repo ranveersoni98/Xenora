@@ -233,6 +233,7 @@ enum GuestObject {
     FileMapping {
         size: u64,
         backing: Arc<Mutex<Vec<u8>>>,
+        protection: u32,
     },
     Pipe {
         state: Arc<Mutex<files::PipeState>>,
@@ -269,8 +270,8 @@ impl ChildProcess {
 }
 
 /// The live views of file mappings machine-wide: guest base address to
-/// view length and the object's backing store.
-type MappingViews = BTreeMap<u64, (u64, Arc<Mutex<Vec<u8>>>)>;
+/// view length, the object's backing store and whether the view is copy-on-write.
+type MappingViews = BTreeMap<u64, (u64, Arc<Mutex<Vec<u8>>>, bool)>;
 
 #[derive(Default)]
 struct ObjectState {

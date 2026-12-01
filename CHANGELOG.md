@@ -407,14 +407,21 @@ exact revision and known limitations.
   vertex, reads one `float4` position per vertex at the bound vertex buffer
   view's stride, and draws every complete triangle in order, discarding a
   trailing partial triangle. A flat draw with fewer than three vertices still
-  draws nothing and is not counted, and a flat draw with other than one
-  instance is still refused. Flat draws require a vertex buffer on the
+  draws nothing and is not counted. Flat draws require a vertex buffer on the
   command list and queue device with a stride of at least 16 bytes. They
   check that every complete vertex fits in the resource, is readable and
   contains a finite position before drawing any triangle. Synthetic
   pixel tests and late non-finite rejection passed locally on the software
   reference and native Apple Silicon Metal with validation enabled; other
   rejection tests passed locally on the software path (#2101).
+- A flat (untextured) draw accepts any instance count. The bounded flat
+  pipeline has no per-instance inputs or instance-dependent shader behavior,
+  so each positive count draws the same image as one instance and is counted
+  once. The host command API also accepts any start instance. Zero instances
+  draw nothing. Textured and indexed draws retain their instance limits.
+  Synthetic pixel and range/rejection tests passed locally, including
+  native Apple Silicon Metal with validation enabled, and the guest service
+  round trip passed for instance counts 1, 3 and the largest `u32` (#2106).
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 

@@ -569,6 +569,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Shader planning now marks forms with no single eligible operand layout as needing operand rules, making that unsupported planning case explicit (#2245).
+
 - The VOP3 registry dispatch test now checks binary16 arithmetic, ternary,
   exponent scaling and packing alongside the forms it already covers.
   Each declared form is checked for a unique selector (#2100).

@@ -2487,6 +2487,90 @@ decoded = true
 llvm = "three-way blocked by the decoder test harness on main"
 
 [[instruction]]
+form = "v_frexp_mant_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = normalized mantissa of S0.f16 in [0.5, 1) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d1d90002 02010101`"
+lowering = "per-thread exact binary16 frexp mantissa through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_frexp_exp_i16_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.i16 = unbiased exponent of S0.f16 (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d1da0002 02010101`"
+lowering = "per-thread exact binary16 frexp exponent through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_floor_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = floor(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d1db0002 02010101`"
+lowering = "per-thread exact binary16 floor through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_ceil_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = ceil(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d1dc0002 02010101`"
+lowering = "per-thread exact binary16 ceiling through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_trunc_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = trunc(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d1dd0002 02010101`"
+lowering = "per-thread exact binary16 truncation through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_rndne_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = round-to-nearest-even integral(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d1de0002 02010101`"
+lowering = "per-thread exact binary16 round-to-nearest-even through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_fract_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = S0.f16 - floor(S0.f16) (guide 12.8 page 147, 12.12 page 167)"
+representation = "`d1df0002 02010101`"
+lowering = "per-thread exact binary16 fractional part through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
 form = "v_cvt_f32_f16_e64"
 encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 SRC0 with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f32 = flt16_to_flt32(S0.f16) with denormals created (guide 12.8 page 138, 12.12 page 167)"
 representation = "`d58b0002 02010101`"

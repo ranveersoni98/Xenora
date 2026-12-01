@@ -209,7 +209,9 @@ VGPR source and the default modifier fields. They reuse the same exact
 conversion kernels as the VOP1 forms; SGPR and literal sources stay outside
 the bounded VOP3 rule. The conversion suite grows to 204 CPU cases per
 interpreter, including sixteen VOP3 sweeps for each of the six forms, and 204
-native Metal cases in 108 programs. The translated graphics stages
+native Metal cases in 108 programs. The rounding/fract/frexp suite likewise
+grows to 285 CPU cases per interpreter and 285 native Metal cases in 173
+programs through the VOP3 encodings. The translated graphics stages
 accept the same VOP3 encodings; the render test
 `translated_vop3_conversion_pixel_shader` narrows an interpolated 0.25 to
 binary16 and widens it back (64/64/64/255).

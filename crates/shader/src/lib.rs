@@ -3905,7 +3905,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             let high = ((bits as i32) >> 31) as u32;
                             constant(&mut operations, &mut facts, high)
                         }
-                        // The decoder refuses DPP on a VOPC source (guide 6.9).
+                        // The gfx1030 decoder conservatively refuses VOPC DPP.
                         VectorSource::Dpp(_) => {
                             return Err(error("DPP-modified source is unsupported in MSL"));
                         }
@@ -3931,7 +3931,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         read_uniform(register, &mut operations, &mut facts)?
                     }
                     VectorSource::Immediate(bits) => constant(&mut operations, &mut facts, bits),
-                    // The decoder refuses DPP on a VOPC source (guide 6.9).
+                    // The gfx1030 decoder conservatively refuses VOPC DPP.
                     VectorSource::Dpp(_) => {
                         return Err(error("DPP-modified source is unsupported in MSL"));
                     }

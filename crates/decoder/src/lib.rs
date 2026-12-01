@@ -982,9 +982,9 @@ fn vector_compare(
             "expected a VGPR, normal SGPR, vcc_lo or literal binary32 source",
         ));
     }
-    // AMD RDNA 2 ISA guide 6.9: "DPP is compatible only with: VOP1 and VOP2."
-    // The pinned XML has no VOPC DPP form and llvm-mc refuses one, so a DPP
-    // selector here is refused before it can reach `vector_src0`.
+    // Guide section 6.9 lists VOP1 and VOP2; the selector table also mentions
+    // VOPC. The pinned gfx1030 XML has no VOPC DPP form and llvm-mc refuses it,
+    // so this decoder conservatively refuses VOPC DPP selectors.
     if matches!(first & 0x1ff, SRC_DPP8 | SRC_DPP8_FI | SRC_DPP16) {
         return Err(unsupported(
             mnemonic,
@@ -1059,8 +1059,8 @@ fn dpp_source(
                 "DPP16 source modifiers are unsupported",
             ));
         }
-        // Table 91 names the controls gfx1030 defines; the rest of the 9-bit
-        // DPP_CTRL is reserved or belongs to another target.
+        // Table 91 and the LLVM gfx1030 assembler establish the supported
+        // control values. Other values are refused.
         let Some(control_value) = Dpp16Control::decode(((control >> 8) & 0x1ff) as u16) else {
             return Err(unsupported(mnemonic, "reserved DPP16 control value"));
         };

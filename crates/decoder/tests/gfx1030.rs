@@ -358,7 +358,7 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0x7d02_047e], "v_cmp_lt_i32_e32"), // EXEC_LO source.
         (&[0x7d02_04f0], "v_cmp_lt_i32_e32"), // Inline 0.5 source.
         (&[0x7d84_04f9, 0x0606_0601], "v_cmp_eq_u32_e32"), // SDWA.
-        // Guide 6.9 keeps DPP off VOPC, and llvm-mc rejects this word as well.
+        // The pinned gfx1030 XML lacks VOPC DPP and llvm-mc rejects this word.
         (&[0x7d84_04fa, 0], "v_cmp_eq_u32_e32"), // DPP16.
         (&[0xd525_8001, 0x0202_0501], "v_add_nc_u32_e64"),
         (&[0xd525_0001, 0x0202_0480], "v_add_nc_u32_e64"),
@@ -402,7 +402,9 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
 /// Every word below was assembled by `llvm-mc -mcpu=gfx1030` from the source
 /// line quoted above it, and each expected field is read from AMD's public
 /// RDNA 2 ISA guide: Table 90 for the DPP16 control dword, Table 91 for the
-/// 9-bit `DPP_CTRL` value and Table 92 for the eight DPP8 lane selectors.
+/// standard `DPP_CTRL` values and Table 92 for the DPP8 lane selectors.
+/// Row-share and row-xmask are identified by LLVM's public modifier syntax
+/// and gfx1030 assembler.
 #[test]
 fn decodes_dpp8_and_dpp16_sources() {
     // v_mov_b32_dpp v0, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
@@ -526,7 +528,7 @@ fn decodes_dpp8_and_dpp16_sources() {
                 src: VectorSource::Dpp(DppSource {
                     register: 1,
                     kind: DppKind::Dpp16 {
-                        // Table 91: 0x150 is DPP_ROW_SHARE with a count of zero.
+                        // LLVM gfx1030 assembles row_share:0 to 0x150.
                         control: Dpp16Control::RowShare(0),
                         fetch_inactive: false,
                         bound_control: false,
@@ -555,7 +557,7 @@ fn decodes_dpp8_and_dpp16_sources() {
                 src: VectorSource::Dpp(DppSource {
                     register: 1,
                     kind: DppKind::Dpp16 {
-                        // Table 91: 0x16F is DPP_ROW_XMASK with a count of 15.
+                        // LLVM gfx1030 assembles row_xmask:15 to 0x16F.
                         control: Dpp16Control::RowXMask(15),
                         fetch_inactive: false,
                         bound_control: false,
@@ -648,12 +650,45 @@ fn assembles_dpp_register_only_vop2_forms_against_llvm() {
     let encodings: Vec<_> = listing
         .lines()
         .filter_map(|line| line.split_once("; encoding: ["))
-        .map(|(_, bytes)| encoding_bytes(bytes))
         .collect();
     assert_eq!(encodings.len(), expected.len());
-    for (actual, words) in encodings.iter().zip(expected) {
+    for ((assembly, actual), words) in encodings.into_iter().zip(expected) {
         let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        assert_eq!(actual, &bytes);
+        assert_eq!(encoding_bytes(actual), bytes);
+        let decoded = decode(Architecture::Gfx1030, &bytes).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].instruction.to_string(), assembly.trim());
+    }
+}
+
+/// LLVM's public AMDGPU modifier syntax documents these two controls; run its
+/// gfx1030 assembler for every row-local selector in each range.
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn assembles_dpp_row_share_and_xmask_against_llvm() {
+    for (modifier, base) in [("row_share", 0x150_u32), ("row_xmask", 0x160_u32)] {
+        let mut assembly = String::new();
+        for selector in 0..=15 {
+            assembly.push_str(&format!(
+                "v_mov_b32_dpp v0, v1 {modifier}:{selector} row_mask:0xf bank_mask:0xf\n"
+            ));
+        }
+        let output = llvm_mc(&[], assembly.as_bytes());
+        assert_llvm_success(&output);
+        let listing = String::from_utf8(output.stdout).unwrap();
+        let encodings: Vec<_> = listing
+            .lines()
+            .filter_map(|line| line.split_once("; encoding: ["))
+            .collect();
+        assert_eq!(encodings.len(), 16);
+        for (selector, (assembly, encoding)) in encodings.into_iter().enumerate() {
+            let words = [0x7e00_02fa_u32, 0xff00_0001 | ((base + selector as u32) << 8)];
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            assert_eq!(encoding_bytes(encoding), bytes);
+            let decoded = decode(Architecture::Gfx1030, &bytes).unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0].instruction.to_string(), assembly.trim());
+        }
     }
 }
 
@@ -694,8 +729,7 @@ fn rejects_reserved_dpp_control_values() {
             &[0x7e00_02fa, 0xff80_b101],
             "DPP16 source modifiers are unsupported",
         ),
-        // Guide 6.9 keeps DPP off VOPC, and llvm-mc reports this word as an
-        // invalid encoding too.
+        // The pinned XML has no VOPC DPP form; llvm-mc rejects this word.
         (&[0x7d84_04fa, 0], "DPP is not available on a VOPC source"),
     ];
     for (words, message) in cases {

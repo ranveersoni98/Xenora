@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 472 |
+| Services with a declared ABI | 462 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 457 |
-| Unique handler implementations | 411 |
+| Generated adapters | 447 |
+| Unique handler implementations | 403 |
 | Implemented | 141 |
-| Partial | 331 |
+| Partial | 321 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 472 |
+| Conformance-tested through guest dispatch | 462 |
 | API-set aliases (not services) | 442 |
 | Independently accepted | 0 |
 
@@ -354,19 +354,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Cnd_register_at_thread_exit` | `(cnd: ptr, mtx: ptr, res: ptr) -> u64` | implemented | never: recording the notification always succeeds |
 | `msvcp140.dll!_Cnd_unregister_at_thread_exit` | `(mtx: ptr) -> u64` | implemented | never: dropping the registrations always succeeds |
 | `msvcp140.dll!_Cnd_do_broadcast_at_thread_exit` | `() -> u64` | implemented | never of its own: the drain delivers each registered notification, exactly as the documented thread-exit behavior requires |
-| `msvcp140.dll!?rdstate@ios_base@std@@QEBAHXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?good@ios_base@std@@QEBA_NXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?eof@ios_base@std@@QEBA_NXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?fail@ios_base@std@@QEBA_NXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?bad@ios_base@std@@QEBA_NXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?clear@ios_base@std@@QEAAXH@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?clear@ios_base@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?setstate@ios_base@std@@QEAAXH@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?setstate@ios_base@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?exceptions@ios_base@std@@QEBAHXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
-| `msvcp140.dll!?exceptions@ios_base@std@@QEAAXH@Z` | `(ios: ptr, mask: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_SDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_S_QU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
 | `msvcp140_codecvt_ids.dll!?id@?$codecvt@_UDU_Mbstatet@@@std@@2V0locale@2@A` | `variable` | partial | never called |
@@ -384,6 +371,9 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z` | `(ostream: ptr, value: f64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z` | `(ostream: ptr, value: f64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
 | `msvcp140.dll!??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z` | `(ostream: ptr, value: u64) -> u64` | partial | with the memory fault the write answers on invalid object or buffer storage |
+| `msvcp140.dll!?_Incref@facet@locale@std@@UEAAXXZ` | `(facet: ptr) -> u64` | partial | with the memory fault unmapped count storage answers |
+| `msvcp140.dll!?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ` | `(facet: ptr) -> u64` | partial | with the memory fault unmapped count storage answers |
+| `msvcp140.dll!?do_widen@?$ctype@D@std@@MEBADD@Z` | `(facet: ptr, narrow: u64) -> u64` | partial | never: the identity widening always answers |
 | `msvcp140.dll!?_Init_cnt@Init@ios_base@std@@0HA` | `variable` | partial | never called |
 | `msvcp140.dll!?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ` | `() -> u64` | partial | never of its own: the lazy allocation answers the cell, exactly as the documented contract requires |
 | `msvcp140.dll!?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A` | `variable` | partial | never called |

@@ -1268,3 +1268,37 @@ pub(super) fn ios_exceptions_set_typed(
     replace_state(memory, ios, current, false)?;
     Ok(0)
 }
+
+pub(super) fn facet_decref_typed(memory: &mut GuestMemory, facet: u64) -> Result<u64, ExitReason> {
+    let _guard = facet_lock()
+        .lock()
+        .expect("Microsoft facet reference count");
+    let address = field(facet, 8)?;
+    let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    let next = previous.wrapping_sub(1);
+    memory
+        .write_u32(address, next)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(if next == 0 { facet } else { 0 })
+}
+
+pub(super) fn facet_incref_typed(memory: &mut GuestMemory, facet: u64) -> Result<u64, ExitReason> {
+    let _guard = facet_lock()
+        .lock()
+        .expect("Microsoft facet reference count");
+    let address = field(facet, 8)?;
+    let previous = memory.read_u32(address).map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u32(address, previous.wrapping_add(1))
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(0)
+}
+
+pub(super) fn ctype_do_widen_typed(narrow: u64) -> Result<u64, ExitReason> {
+    Ok(narrow & 0xff)
+}
+
+fn facet_lock() -> &'static Arc<Mutex<()>> {
+    static LOCK: std::sync::OnceLock<Arc<Mutex<()>>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(Mutex::new(())))
+}

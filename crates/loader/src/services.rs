@@ -6223,4 +6223,20 @@ pub(crate) mod handlers {
     pub fn ios_eof(context: &mut ServiceContext<'_>, ios: u64) -> Outcome<u64> {
         super::msvc_stl::ios_eof_typed(context.memory, ios)
     }
+
+    pub fn facet_incref(context: &mut ServiceContext<'_>, facet: u64) -> Outcome<u64> {
+        super::msvc_stl::facet_incref_typed(context.memory, facet)
+    }
+
+    pub fn facet_decref(context: &mut ServiceContext<'_>, facet: u64) -> Outcome<u64> {
+        super::msvc_stl::facet_decref_typed(context.memory, facet)
+    }
+
+    pub fn ctype_do_widen(
+        _context: &mut ServiceContext<'_>,
+        _facet: u64,
+        narrow: u64,
+    ) -> Outcome<u64> {
+        super::msvc_stl::ctype_do_widen_typed(narrow)
+    }
 }

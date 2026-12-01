@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The cooperative guest scheduler exposes an interpreter entry point using the same import registry, thread lifecycle, wait handling and scheduler reports as the ARM64 dynamic binary translator. Interpreted turns have exact instruction budgets and require no native translation cache (#2375).
+
 - Extend the dependency-chain fixture with guest-observed unload ordering and exact-once release. The original load checksum remains required, and both module handles must disappear after the root cascade. A second consumer verifies that a separately referenced dependency stays callable after root release and unloads after its own final release (#2066).
 
 - Generate the module-query, procedure-address and `LoadLibraryExA/W` services from the typed runtime catalog. The adapters retain each import registry’s module catalog and dynamic service trampolines, preserving module-reference behavior, existing API-set aliases and independent registry instances. The callback-based `LoadLibraryA/W` and `FreeLibrary` retain guest attach and detach handling. The QA inventory identifies module-service entries separately from callback tasks.

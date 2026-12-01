@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- `ucrtbase.dll` now generates the three errno accessors from the typed runtime-service catalog: `_errno`, `_set_errno` and `_get_errno`, each resolving through the runtime API set and the legacy `msvcrt.dll` spelling (#2078).
+
 - `ucrtbase.dll` now generates the twelve integer parse services from the typed runtime-service catalog: `strtol`, `strtoul`, `wcstol`, `wcstoul`, `strtoll`, `strtoull`, `wcstoll`, `wcstoull` and the legacy underscore spellings `_strtoi64`, `_strtoui64`, `_wcstoi64`, `_wcstoui64`, each resolving through the convert API set and the legacy `msvcrt.dll` spelling (#2074).
 
 - The MSVCP ios lifecycle surface moved into the typed runtime-service catalog as seventeen partial-status entries: the ios_base and basic_ios constructor/destructor pairs, the stream buffer binding and replacement operations, and the istream/iostream constructor-destructor pairs in narrow and wide spellings (#2031).

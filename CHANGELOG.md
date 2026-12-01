@@ -82,6 +82,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- `XAsyncGetStatus` with `wait=TRUE` now blocks only the calling guest thread. A waiting query returns `GuestBlocked` and the scheduler retries it when `XAsyncComplete` signals, allowing another guest thread to complete the operation. The synthetic two-thread fixture exercises this path at three scheduler quanta (#2156).
+
 - The `vop3-f16` compute fixture now keeps all 13 operation results live through its final store and folds them with wrapping 32-bit addition. Independent expected-value tests cover both CPU references and native Metal readback over a bounded binary16 input range (#2229).
 
 - Classify `WerRegisterFile` as a partial runtime service: the synthetic guest receives `S_OK` and the registration is forgotten because Xenora provides no host Windows Error Reporting integration. The conformance fixture checks both documented file kinds and the API-set alias. Remove stale CRT spawn comments and an unused local (#2247).

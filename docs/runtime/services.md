@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 461 |
+| Services with a declared ABI | 648 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 446 |
-| Unique handler implementations | 402 |
-| Implemented | 141 |
-| Partial | 320 |
-| Stub | 0 |
-| Conformance-tested through guest dispatch | 461 |
-| API-set aliases (not services) | 442 |
+| Generated adapters | 633 |
+| Unique handler implementations | 568 |
+| Implemented | 161 |
+| Partial | 486 |
+| Stub | 1 |
+| Conformance-tested through guest dispatch | 647 |
+| API-set aliases (not services) | 545 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -468,15 +468,202 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!ReadFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero with ERROR_NOT_SUPPORTED for the overlapped form or a blocking pipe read the synchronous world cannot serve, ERROR_ACCESS_DENIED for a write-end read, a read without access or a directory handle, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer or count the guest cannot write, and the broken-pipe error when the read end is gone, exactly as documented |
-| `kernel32.dll!WriteFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero with ERROR_NOT_SUPPORTED for the overlapped form, ERROR_ACCESS_DENIED for a read-end write or a write without access, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer the guest cannot read, and disk-full when the transfer would exceed the machine's byte budget, exactly as documented |
+| `kernel32.dll!CreateMutexA` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateMutexW` | `(attributes: ptr, initial_owner: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateMutexExA` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!CreateMutexExW` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the mutex set and ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!ReleaseMutex` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-mutex handle and ERROR_NOT_OWNER for a thread that does not own the recursion, exactly as documented |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
 | `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!CreateEventA` | `(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateEventW` | `(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented |
+| `kernel32.dll!CreateEventExA` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!CreateEventExW` | `(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented |
+| `kernel32.dll!SetEvent` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented |
+| `kernel32.dll!ResetEvent` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign or non-event handle and ERROR_ACCESS_DENIED without EVENT_MODIFY_STATE exactly as documented |
+| `kernel32.dll!GetSystemInfo` | `(out: ptr) -> u64` | partial | never of its own: the system-information structure of the simulated guest machine is written exactly as documented |
+| `kernel32.dll!GetNativeSystemInfo` | `(out: ptr) -> u64` | partial | never of its own: the native structure equals the emulated one on the simulated machine exactly as documented |
+| `kernel32.dll!GlobalMemoryStatusEx` | `(status: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented |
+| `kernel32.dll!GetSystemTime` | `(out: ptr) -> u64` | partial | never of its own: the injected clock system-time fields are written exactly as documented |
+| `kernel32.dll!GetLocalTime` | `(out: ptr) -> u64` | partial | never of its own: the guest time zone is UTC, so local time equals system time exactly as documented |
+| `kernel32.dll!GetSystemTimePreciseAsFileTime` | `(out: ptr) -> u64` | partial | never of its own: the injected clock file time is written exactly as documented |
+| `kernel32.dll!GetWindowsDirectoryA` | `(buffer: ptr, size: u32) -> u64` | partial | never of its own: a small buffer answers the required size, terminator included, exactly as documented |
+| `kernel32.dll!GetSystemDirectoryA` | `(buffer: ptr, size: u32) -> u64` | partial | never of its own: a small buffer answers the required size, terminator included, exactly as documented |
+| `kernel32.dll!GetVersionExW` | `(info: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented |
+| `kernel32.dll!GetVersionExA` | `(info: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a mis-sized structure exactly as documented |
+| `kernel32.dll!GetComputerNameW` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented |
+| `kernel32.dll!GetComputerNameA` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_BUFFER_OVERFLOW for a small buffer, the required count written, exactly as documented |
+| `kernel32.dll!GetCurrentProcessorNumber` | `() -> u64` | partial | never of its own: the answer is zero, the one virtual processor of the simulated machine |
+| `kernel32.dll!GetActiveProcessorCount` | `(group: u32) -> u64` | partial | never of its own: the answer is one for the one group and the all-groups selector, zero otherwise, exactly as documented |
+| `kernel32.dll!GetProcessAffinityMask` | `(process: ptr, process_mask: ptr, system_mask: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for any process but the current one exactly as documented |
+| `kernel32.dll!SetThreadAffinityMask` | `(thread: ptr, mask: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a zero mask or bits outside the one processor exactly as documented |
+| `kernel32.dll!IsProcessorFeaturePresent` | `(feature: u32) -> u64` | partial | never of its own: the answer reflects the guest CPUID table, never the Apple host, exactly as documented |
+| `kernel32.dll!GetLogicalProcessorInformation` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented |
+| `kernel32.dll!GetLogicalProcessorInformationEx` | `(relation: u32, buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INSUFFICIENT_BUFFER for a small buffer, the required size written, exactly as documented |
 | `kernel32.dll!GetStartupInfoA` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
 | `kernel32.dll!GetStartupInfoW` | `(output: ptr) -> void` | partial | never; the structure that cannot be written stops the guest — no window, console or handle follows from it |
 | `kernel32.dll!GetCommandLineA` | `() -> ptr` | partial | never; the process code page is always UTF-8 |
 | `kernel32.dll!GetCommandLineW` | `() -> ptr` | partial | never |
 | `ucrtbase.dll!_get_narrow_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the narrow command line, as the CRT winmain startup consumes it |
 | `ucrtbase.dll!_get_wide_winmain_command_line` | `() -> ptr` | partial | never; the argument tail of the wide command line |
+| `kernel32.dll!FileTimeToSystemTime` | `(filetime: ptr, system_time: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented |
+| `kernel32.dll!SystemTimeToFileTime` | `(system_time: ptr, filetime: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented |
+| `kernel32.dll!QueryUnbiasedInterruptTime` | `(out: ptr) -> u64` | partial | never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented |
+| `ucrtbase.dll!malloc` | `(size: u64) -> u64` | partial | 0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented |
+| `ucrtbase.dll!calloc` | `(count: u64, size: u64) -> u64` | partial | 0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented |
+| `ucrtbase.dll!realloc` | `(address: ptr, size: u64) -> u64` | partial | 0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented |
+| `ucrtbase.dll!free` | `(address: ptr) -> u64` | partial | never of its own: a null address is a no-op exactly as documented; releasing a non-allocation stops the guest with the memory fault |
+| `ucrtbase.dll!memset` | `(dest: ptr, value: u64, count: u64) -> u64` | partial | never of its own: the fill writes the low byte of the value and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!memcpy` | `(dest: ptr, source: ptr, count: u64) -> u64` | partial | never of its own: the copy reads the whole source before writing, so overlap resolves as memmove requires, and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!memmove` | `(dest: ptr, source: ptr, count: u64) -> u64` | partial | never of its own: the copy tolerates overlap in either direction and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!memcmp` | `(left: ptr, right: ptr, count: u64) -> u64` | partial | never of its own: the answer is the zero-extended difference of the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!strlen` | `(text: ptr) -> u64` | partial | never of its own: the answer is the length in bytes before the terminator; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!strnlen` | `(text: ptr, bound: u64) -> u64` | partial | never of its own: the answer is the length in bytes capped at the bound; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!strcmp` | `(left: ptr, right: ptr) -> u64` | partial | never of its own: the answer orders the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!strncmp` | `(left: ptr, right: ptr, bound: u64) -> u64` | partial | never of its own: the answer orders the first mismatching byte pair within the bound; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!wcslen` | `(text: ptr) -> u64` | partial | never of its own: the answer is the length in 16-bit units before the terminator; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!wcsnlen` | `(text: ptr, bound: u64) -> u64` | partial | never of its own: the answer is the length in 16-bit units capped at the bound; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!wcscmp` | `(left: ptr, right: ptr) -> u64` | partial | never of its own: the answer orders the first mismatching 16-bit unit pair; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!wcsncmp` | `(left: ptr, right: ptr, bound: u64) -> u64` | partial | never of its own: the answer orders the first mismatching 16-bit unit pair within the bound; an unmappable guest pointer stops the guest with the memory fault |
+| `msvcp140.dll!?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the base lock answer is the whole documented contract |
+| `msvcp140.dll!?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the base unlock answer is the whole documented contract |
+| `msvcp140.dll!?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z` | `(object: ptr) -> u64` | partial | never of its own: the base overflow answer is the whole documented contract |
+| `msvcp140.dll!?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z` | `(object: ptr) -> u64` | partial | never of its own: the base pbackfail answer is the whole documented contract |
+| `msvcp140.dll!?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ` | `(object: ptr) -> u64` | partial | never of its own: the base showmanyc answer is the whole documented contract |
+| `msvcp140.dll!?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ` | `(object: ptr) -> u64` | partial | never of its own: the base underflow answer is the whole documented contract |
+| `msvcp140.dll!?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ` | `(object: ptr) -> u64` | partial | never of its own: the base sync answer is the whole documented contract |
+| `msvcp140.dll!?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z` | `(object: ptr) -> u64` | partial | never of its own: the base imbue answer is the whole documented contract |
+| `msvcp140.dll!?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z` | `(object: ptr, buffer: ptr, count: u64) -> u64` | partial | never of its own: the base answers the object itself is the whole documented contract |
+| `msvcp140.dll!?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z` | `(object: ptr, result: ptr, a: u64, b: u64, c: u64) -> u64` | partial | never of its own: the base seeks fail with the zeroed position answer is the whole documented contract |
+| `msvcp140.dll!?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z` | `(object: ptr, result: ptr, a: u64, b: u64) -> u64` | partial | never of its own: the base seeks fail with the zeroed position answer is the whole documented contract |
+| `msvcp140.dll!?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the eback accessor reads the indirect pointer field is the whole documented contract |
+| `msvcp140.dll!?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the gptr accessor reads the indirect pointer field is the whole documented contract |
+| `msvcp140.dll!?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the pbase accessor reads the indirect pointer field is the whole documented contract |
+| `msvcp140.dll!?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the pptr accessor reads the indirect pointer field is the whole documented contract |
+| `msvcp140.dll!?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the egptr accessor is the whole documented contract |
+| `msvcp140.dll!?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the epptr accessor is the whole documented contract |
+| `msvcp140.dll!?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z` | `(object: ptr, offset: u64) -> u64` | partial | never of its own: the gbump adjustment is the whole documented contract |
+| `msvcp140.dll!?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z` | `(object: ptr, offset: u64) -> u64` | partial | never of its own: the pbump adjustment is the whole documented contract |
+| `msvcp140.dll!?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z` | `(object: ptr, first: ptr, next: ptr, last: ptr) -> u64` | partial | never of its own: the setg range setter is the whole documented contract |
+| `msvcp140.dll!?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z` | `(object: ptr, first: ptr, last: ptr) -> u64` | partial | never of its own: the two-pointer setp setter is the whole documented contract |
+| `msvcp140.dll!?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z` | `(object: ptr, first: ptr, next: ptr, last: ptr) -> u64` | partial | never of its own: the three-pointer setp setter is the whole documented contract |
+| `msvcp140.dll!?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the GNDEC internal pointer operation is the whole documented contract |
+| `msvcp140.dll!?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the GNINC internal pointer operation is the whole documented contract |
+| `msvcp140.dll!?_Gnpreinc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the GNPREINC internal pointer operation is the whole documented contract |
+| `msvcp140.dll!?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ` | `(object: ptr) -> u64` | partial | never of its own: the PNINC internal pointer operation is the whole documented contract |
+| `msvcp140.dll!?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ` | `(object: ptr) -> u64` | partial | never of its own: the GNAVAIL availability query is the whole documented contract |
+| `msvcp140.dll!?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ` | `(object: ptr) -> u64` | partial | never of its own: the PNAVAIL availability query is the whole documented contract |
+| `msvcp140.dll!?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the no-argument _Init range initialization is the whole documented contract |
+| `msvcp140.dll!?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z` | `(object: ptr, gf: ptr, gn: ptr, gc: ptr, pf: ptr, pn: ptr, pc: ptr) -> u64` | partial | never of its own: the six-field _Init form writes the documented ranges is the whole documented contract |
+| `msvcp140.dll!??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the wide compatibility constructor is the whole documented contract |
+| `msvcp140.dll!??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ` | `(object: ptr) -> u64` | partial | never of its own: the wide compatibility destructor is the whole documented contract |
+| `msvcp140.dll!?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z` | `(object: ptr) -> u64` | partial | never of its own: the wide base answer is the whole documented contract |
+| `msvcp140.dll!?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z` | `(object: ptr, buffer: ptr, count: u64) -> u64` | partial | never of its own: the wide base answers the object itself is the whole documented contract |
+| `msvcp140.dll!?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z` | `(object: ptr, buffer: ptr, count: u64) -> u64` | partial | never of its own: the wide xsputn compatibility answer is the whole documented contract |
+| `msvcp140.dll!?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ` | `(object: ptr) -> u64` | partial | never of its own: the wide _Pninc internal operation is the whole documented contract |
+| `msvcp140.dll!?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ` | `(result: ptr, object: ptr) -> u64` | partial | never of its own: the getloc locale query is the whole documented contract |
+| `msvcp140.dll!?_Incref@facet@locale@std@@UEAAXXZ` | `(facet: ptr) -> u64` | partial | with the memory fault unmapped count storage answers |
+| `msvcp140.dll!?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ` | `(facet: ptr) -> u64` | partial | with the memory fault unmapped count storage answers |
+| `msvcp140.dll!?do_widen@?$ctype@D@std@@MEBADD@Z` | `(facet: ptr, narrow: u64) -> u64` | partial | never: the identity widening always answers |
+| `msvcp140.dll!?rdstate@ios_base@std@@QEBAHXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?good@ios_base@std@@QEBA_NXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?eof@ios_base@std@@QEBA_NXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?fail@ios_base@std@@QEBA_NXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?bad@ios_base@std@@QEBA_NXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?clear@ios_base@std@@QEAAXH@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?clear@ios_base@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?setstate@ios_base@std@@QEAAXH@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?setstate@ios_base@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?exceptions@ios_base@std@@QEBAHXZ` | `(ios: ptr) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!?exceptions@ios_base@std@@QEAAXH@Z` | `(ios: ptr, mask: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `msvcp140.dll!??0?$_Yarn@D@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the constructor fault behavior on unwritable object storage |
+| `msvcp140.dll!??0?$_Yarn@D@std@@QEAA@PEBD@Z` | `(object: ptr, source: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!??0?$_Yarn@D@std@@QEAA@AEBV01@@Z` | `(object: ptr, source_object: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!??1?$_Yarn@D@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with never of its own: releasing the owned copy always succeeds for valid storage |
+| `msvcp140.dll!??4?$_Yarn@D@std@@QEAAAEAV01@AEBV01@@Z` | `(object: ptr, source_object: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z` | `(object: ptr, source: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!?empty@?$_Yarn@D@std@@QEBA_NXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?_Empty@?$_Yarn@D@std@@QEBA_NXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?c_str@?$_Yarn@D@std@@QEBAPEBDXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?_C_str@?$_Yarn@D@std@@QEBAPEBDXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?_Tidy@?$_Yarn@D@std@@AEAAXXZ` | `(object: ptr) -> u64` | partial | with never of its own: releasing the owned copy always succeeds for valid storage |
+| `msvcp140.dll!??0?$_Yarn@_W@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the constructor fault behavior on unwritable object storage |
+| `msvcp140.dll!??0?$_Yarn@_W@std@@QEAA@PEB_W@Z` | `(object: ptr, source: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!??0?$_Yarn@_W@std@@QEAA@AEBV01@@Z` | `(object: ptr, source_object: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!??1?$_Yarn@_W@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with never of its own: releasing the owned copy always succeeds for valid storage |
+| `msvcp140.dll!??4?$_Yarn@_W@std@@QEAAAEAV01@AEBV01@@Z` | `(object: ptr, source_object: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!??4?$_Yarn@_W@std@@QEAAAEAV01@PEB_W@Z` | `(object: ptr, source: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!?empty@?$_Yarn@_W@std@@QEBA_NXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?_Empty@?$_Yarn@_W@std@@QEBA_NXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?c_str@?$_Yarn@_W@std@@QEBAPEB_WXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?_C_str@?$_Yarn@_W@std@@QEBAPEB_WXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?_Tidy@?$_Yarn@_W@std@@AEAAXXZ` | `(object: ptr) -> u64` | partial | with never of its own: releasing the owned copy always succeeds for valid storage |
+| `msvcp140.dll!??0?$_Yarn@G@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with the constructor fault behavior on unwritable object storage |
+| `msvcp140.dll!??0?$_Yarn@G@std@@QEAA@PEBG@Z` | `(object: ptr, source: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!??0?$_Yarn@G@std@@QEAA@AEBV01@@Z` | `(object: ptr, source_object: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!??1?$_Yarn@G@std@@QEAA@XZ` | `(object: ptr) -> u64` | partial | with never of its own: releasing the owned copy always succeeds for valid storage |
+| `msvcp140.dll!??4?$_Yarn@G@std@@QEAAAEAV01@AEBV01@@Z` | `(object: ptr, source_object: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!??4?$_Yarn@G@std@@QEAAAEAV01@PEBG@Z` | `(object: ptr, source: ptr) -> u64` | partial | with the fault behavior the copy answers on unreadable source storage |
+| `msvcp140.dll!?empty@?$_Yarn@G@std@@QEBA_NXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?_Empty@?$_Yarn@G@std@@QEBA_NXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?c_str@?$_Yarn@G@std@@QEBAPEBGXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?_C_str@?$_Yarn@G@std@@QEBAPEBGXZ` | `(object: ptr) -> u64` | partial | with the fault behavior unmapped object storage answers |
+| `msvcp140.dll!?_Tidy@?$_Yarn@G@std@@AEAAXXZ` | `(object: ptr) -> u64` | partial | with never of its own: releasing the owned copy always succeeds for valid storage |
+| `kernel32.dll!WaitForSingleObject` | `(handle: u64, timeout: u32) -> u32` | partial | WAIT_FAILED for a handle the object table does not carry, exactly as the wait machinery validates it |
+| `kernel32.dll!WaitForSingleObjectEx` | `(handle: u64, timeout: u32, alertable: u32) -> u32` | partial | WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, which the cooperative surface does not carry |
+| `kernel32.dll!SignalObjectAndWait` | `(signal: u64, wait: u64, timeout: u32, alertable: u32) -> u32` | partial | WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED for a handle the object table does not carry |
+| `kernel32.dll!WaitForMultipleObjects` | `(count: u32, address: ptr, all: u32, timeout: u32) -> u32` | partial | WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array, and WAIT_FAILED for a handle the object table does not carry |
+| `kernel32.dll!WaitForMultipleObjectsEx` | `(count: u32, address: ptr, all: u32, timeout: u32, alertable: u32) -> u32` | partial | WAIT_FAILED with ERROR_NOT_SUPPORTED for a nonzero alertable, and WAIT_FAILED with ERROR_INVALID_PARAMETER for a count outside 1 through 64 or a null array |
+| `kernel32.dll!InitializeCriticalSection` | `(section: ptr) -> void` | partial | never for a fresh cell; reinitializing live state is the documented unsupported case |
+| `kernel32.dll!InitializeCriticalSectionAndSpinCount` | `(section: ptr, spin: u32) -> u32` | partial | 0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete |
+| `kernel32.dll!InitializeCriticalSectionEx` | `(section: ptr, spin: u32, flags: u32) -> u32` | partial | 0 with ERROR_INVALID_PARAMETER for unknown flags, and 0 with ERROR_NOT_ENOUGH_MEMORY when the initialization cannot complete |
+| `kernel32.dll!EnterCriticalSection` | `(section: ptr) -> void` | partial | never: contention blocks inside the guest wait machinery rather than failing |
+| `kernel32.dll!TryEnterCriticalSection` | `(section: ptr) -> u32` | partial | never: contention is the documented zero answer, not an error |
+| `kernel32.dll!LeaveCriticalSection` | `(section: ptr) -> void` | partial | never for a section the caller owns; leaving unowned state is the documented unsupported case |
+| `kernel32.dll!DeleteCriticalSection` | `(section: ptr) -> void` | partial | never for an initialized section; deleting one never initialized is the documented unsupported case |
+| `kernel32.dll!SetCriticalSectionSpinCount` | `(section: ptr, spin: u32) -> u32` | partial | never for an initialized section |
+| `kernel32.dll!InitializeSRWLock` | `(lock: ptr) -> void` | partial | never for a free or absent lock; reinitializing live state is the documented unsupported case |
+| `kernel32.dll!AcquireSRWLockExclusive` | `(lock: ptr) -> void` | partial | never: contention blocks inside the guest wait machinery rather than failing |
+| `kernel32.dll!AcquireSRWLockShared` | `(lock: ptr) -> void` | partial | never: contention blocks inside the guest wait machinery rather than failing |
+| `kernel32.dll!TryAcquireSRWLockExclusive` | `(lock: ptr) -> u32` | partial | never: contention is the documented zero answer, not an error |
+| `kernel32.dll!TryAcquireSRWLockShared` | `(lock: ptr) -> u32` | partial | never: contention is the documented zero answer, not an error |
+| `kernel32.dll!ReleaseSRWLockExclusive` | `(lock: ptr) -> void` | partial | never for a lock the caller holds; releasing unheld state is the documented unsupported case |
+| `kernel32.dll!ReleaseSRWLockShared` | `(lock: ptr) -> void` | partial | never for a lock the caller holds; releasing unheld state is the documented unsupported case |
+| `msvcp140_2.dll!__std_smf_hypot3` | `(x: f64, y: f64, z: f64) -> f64` | implemented | never: the scaled computation answers every finite or non-finite input, exactly as the contract requires |
+| `msvcp140_2.dll!__std_smf_hypot3f` | `(x: f32, y: f32, z: f32) -> f32` | implemented | never: the scaled computation answers every finite or non-finite input, exactly as the contract requires |
+| `msvcp140.dll!_Thrd_start` | `(out: ptr, function: ptr, argument: ptr) -> u64` | implemented | with the documented error answer when the launch cannot complete |
+| `msvcp140.dll!_Thrd_join` | `(descriptor: ptr, out: ptr) -> u64` | implemented | with the documented error answer for a descriptor the table does not carry |
+| `msvcp140.dll!_Thrd_detach` | `(descriptor: ptr) -> u64` | implemented | never of its own: THRD_ERROR for an invalid handle is the documented answer, not a failure |
+| `msvcp140.dll!_Thrd_exit` | `(code: u32) -> u64` | implemented | never of its own: the service never returns, unwinding the guest thread exactly as the contract requires |
+| `msvcp140.dll!_Thrd_equal` | `(left: ptr, right: ptr) -> u64` | implemented | with the memory fault unmapped descriptor storage answers |
+| `msvcp140.dll!_Thrd_current` | `(out: ptr) -> u64` | implemented | with the memory fault unwritable descriptor storage answers |
+| `msvcp140.dll!_Thrd_id` | `() -> u64` | implemented | never: the calling thread always has an identifier |
+| `msvcp140.dll!_Thrd_yield` | `() -> u64` | implemented | never: the cooperation hint always succeeds |
+| `msvcp140.dll!_Thrd_sleep` | `(duration: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |
+| `msvcp140.dll!_Thrd_abort` | `() -> u64` | partial | never of its own: the service never returns, ending the process exactly as the contract requires |
+| `msvcp140.dll!_Thrd_hardware_concurrency` | `() -> u64` | partial | never: the clamped processor count is always available |
+| `kernel32.dll!WerRegisterFile` | `(file: ptr, kind: u32, flags: u32) -> i32` | stub | never: registration is accepted and forgotten, since no host WER integration exists |
+| `ucrtbase.dll!_spawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
+| `ucrtbase.dll!_wspawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
+| `ucrtbase.dll!atoll` | `(input: ptr) -> u64` | implemented | never of its own: a non-numeric input answers zero; stops the guest for memory it cannot read |
+| `ucrtbase.dll!strtof` | `(input: ptr, endptr: ptr) -> f32` | implemented | zero for a non-numeric input; stops the guest for memory it cannot read or write |
+| `ucrtbase.dll!_wcsicoll` | `(a: ptr, b: ptr) -> u64` | implemented | never of its own; stops the guest for memory it cannot read |
+| `ucrtbase.dll!strcpy_s` | `(dst: ptr, dstsz: u64, src: ptr) -> u64` | implemented | EINVAL for a null argument, ERANGE with the destination emptied when the text does not fit |
+| `ucrtbase.dll!strcat_s` | `(dst: ptr, dstsz: u64, src: ptr) -> u64` | implemented | EINVAL for a null argument, ERANGE with the destination emptied when the concatenation does not fit |
+| `ucrtbase.dll!strncpy_s` | `(dst: ptr, dstsz: u64, src: ptr, reserved: u64, count: u64) -> u64` | implemented | EINVAL for a null argument, ERANGE with the destination emptied when the counted copy does not fit |
+| `ucrtbase.dll!strtok_s` | `(s: ptr, delim: ptr, ctx: ptr) -> u64` | implemented | null when the input is exhausted; stops the guest for memory it cannot read or write |
+| `ucrtbase.dll!wcscat_s` | `(dst: ptr, dstsz: u64, src: ptr) -> u64` | implemented | EINVAL for a null argument, ERANGE with the destination emptied when the concatenation does not fit |
+| `ucrtbase.dll!wcsncpy` | `(dst: ptr, src: ptr, count: u64) -> u64` | implemented | never of its own: the copy zero-pads the remaining width exactly as the CRT documents; stops the guest for memory it cannot read or write |
+| `kernel32.dll!ReadFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero with ERROR_NOT_SUPPORTED for the overlapped form or a blocking pipe read the synchronous world cannot serve, ERROR_ACCESS_DENIED for a write-end read, a read without access or a directory handle, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer or count the guest cannot write, and the broken-pipe error when the read end is gone, exactly as documented |
+| `kernel32.dll!WriteFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero with ERROR_NOT_SUPPORTED for the overlapped form, ERROR_ACCESS_DENIED for a read-end write or a write without access, ERROR_INVALID_HANDLE for a handle that is not a file, ERROR_NOACCESS for a buffer the guest cannot read, and disk-full when the transfer would exceed the machine's byte budget, exactly as documented |

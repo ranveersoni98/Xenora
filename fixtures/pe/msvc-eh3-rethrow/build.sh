@@ -50,7 +50,22 @@ done
 "$clang" --target=x86_64-pc-windows-msvc -c "$here/../msvc-eh3-scalar/inert_type_info_vtable.s" -o type-info.obj
 compile "$here/witness.cpp" -o rethrow.obj
 compile "$here/noactive.cpp" -o noactive.obj
+compile "$here/nested.cpp" -o nested.obj
+compile "$here/nested_function.cpp" -o nested-function.obj
+compile "$here/inner_rethrow.cpp" -o inner-rethrow.obj
+compile "$here/abandoned.cpp" -o abandoned.obj
+compile "$here/nested_return_release.cpp" -o nested-return-release.obj
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/msvc-eh3-rethrow.exe" rethrow.obj type-info.obj kernel32.lib vcruntime140.lib
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     "/out:$out/msvc-eh3-noactive.exe" noactive.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-nested.exe" nested.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-nested-function.exe" nested-function.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-inner-rethrow.exe" inner-rethrow.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-abandoned.exe" abandoned.obj type-info.obj kernel32.lib vcruntime140.lib
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/msvc-eh3-nested-return-release.exe" nested-return-release.obj type-info.obj kernel32.lib vcruntime140.lib

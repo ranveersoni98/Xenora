@@ -23,6 +23,8 @@ exact revision and known limitations.
 
 - Microsoft x64 EH3 now supports rethrowing the active scalar exception object with `throw;`. The runtime keeps one canonical heap object, preserves reference identity and mutations across inner and outer catches, retires abandoned catch ownership during unwinding, and releases the object only after the final handler returns. An original compiled witness verifies destruction order and the no-active-catch boundary (#2064).
 
+- Microsoft x64 EH3 now supports distinct synchronous scalar exceptions nested inside active catches. Xenora distinguishes each catch invocation frame from the parent object frame used by compiler funclets, selects the innermost active scalar exception for operandless `throw;`, and releases canonical scalar storage both when a nested handler returns normally and when an escaping exception abandons a catch. Original compiled witnesses cover same-function and cross-function nesting, innermost rethrow selection and heap-object release; nested non-scalar objects and consolidation remain explicit refusals (#2070).
+
 ### Fixed
 
 - Repair the independent shader validation after the corruption merged in #2171: restore the crushed VOP3P match arms and decoder block, the SOPC bit-test/wide-compare decode arms, the VOP3A decode coverage (multiply, carry and conditional-select forms), the missing `vector_integer` multiply opcodes and the dropped enum derives, and read the compiler error by reference in the rejection harnesses. The validation suite compiles again and every CPU test passes.

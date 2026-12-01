@@ -2422,10 +2422,16 @@ by value: the catch parameter copy is destroyed by the compiler catch funclet
 and the original exception object is destroyed after the handler returns.
 A scalar object active in a catch can be rethrown with `throw;`: Xenora keeps
 one canonical heap object, transfers its ownership to the outer catch and
-destroys it only after the final handler returns. Copy-constructor metadata,
-inherited or virtual-base shapes, distinct nested C++ exceptions and
-consolidation cases remain explicit refusals. GNU C++ exception propagation
-is not implemented, so GNU C++ guests are still built with `-fno-exceptions`.
+destroys it only after the final handler returns. Distinct synchronous scalar
+exceptions can also be nested inside an active catch. The runtime selects the
+innermost active scalar object for operandless `throw;`, binds nested catch
+parameters in the parent object frame used by compiler funclets, and releases
+canonical scalar storage when a nested handler returns or an escaping exception
+abandons a catch.
+Copy-constructor metadata, inherited or virtual-base shapes, nested
+non-scalar exceptions and consolidation cases remain explicit refusals. GNU
+C++ exception propagation is not implemented, so GNU C++ guests are still
+built with `-fno-exceptions`.
 
 ## Guest graphics command path
 

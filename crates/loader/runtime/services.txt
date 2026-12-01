@@ -3818,122 +3818,46 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     ref xinput.h XInputGetDSoundAudioDeviceGuids
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
-# The CRT memory operations and the narrow and wide string length and
-# comparison family. The bounded Annex K forms are separate services.
 
-service ucrtbase.dll memset(dest: ptr, value: u64, count: u64) -> u64
-    handler crt_memset
-    status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
-    alias msvcrt.dll
-    fails never of its own: the fill writes the low byte of the value and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h memset
-    test runtime_x15::test_guest_crt_memory_through_iat
+# The CRT heap allocation family. `_expand` stays handwritten: it is a
+# callback task behind the invalid-parameter machine.
 
-service ucrtbase.dll memcpy(dest: ptr, source: ptr, count: u64) -> u64
-    handler crt_memcpy
+service ucrtbase.dll malloc(size: u64) -> u64
+    handler crt_malloc
     status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
+    alias api-ms-win-crt-heap-l1-1-0.dll
     alias msvcrt.dll
-    alias api-ms-win-crt-private-l1-1-0.dll
-    fails never of its own: the copy reads the whole source before writing, so overlap resolves as memmove requires, and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h memcpy
-    test runtime_x15::test_guest_crt_memory_through_iat
+    fails 0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented
+    ref malloc.h malloc
+    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
     test legacy_function_imports_run_the_same_services
 
-service ucrtbase.dll memmove(dest: ptr, source: ptr, count: u64) -> u64
-    handler crt_memmove
+service ucrtbase.dll calloc(count: u64, size: u64) -> u64
+    handler crt_calloc
     status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
+    alias api-ms-win-crt-heap-l1-1-0.dll
     alias msvcrt.dll
-    alias api-ms-win-crt-private-l1-1-0.dll
-    fails never of its own: the copy tolerates overlap in either direction and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h memmove
-    test runtime_x15::test_guest_crt_memory_through_iat
+    fails 0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented
+    ref malloc.h calloc
+    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
 
-service ucrtbase.dll memcmp(left: ptr, right: ptr, count: u64) -> u64
-    handler crt_memcmp
+service ucrtbase.dll realloc(address: ptr, size: u64) -> u64
+    handler crt_realloc
     status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
+    alias api-ms-win-crt-heap-l1-1-0.dll
     alias msvcrt.dll
-    alias api-ms-win-crt-private-l1-1-0.dll
-    fails never of its own: the answer is the zero-extended difference of the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h memcmp
-    test runtime_x15::test_guest_crt_memory_through_iat
+    fails 0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented
+    ref malloc.h realloc
+    test runtime_x15::test_guest_crt_allocation_and_resize_through_iat
 
-service ucrtbase.dll strlen(text: ptr) -> u64
-    handler crt_strlen
+service ucrtbase.dll free(address: ptr) -> u64
+    handler crt_free
     status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
+    alias api-ms-win-crt-heap-l1-1-0.dll
     alias msvcrt.dll
-    fails never of its own: the answer is the length in bytes before the terminator; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h strlen
-    test runtime_x15::test_guest_crt_string_length_through_iat
+    fails never of its own: a null address is a no-op exactly as documented; releasing a non-allocation stops the guest with the memory fault
+    ref malloc.h free
     test legacy_function_imports_run_the_same_services
-
-service ucrtbase.dll strnlen(text: ptr, bound: u64) -> u64
-    handler crt_strnlen
-    status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
-    alias msvcrt.dll
-    fails never of its own: the answer is the length in bytes capped at the bound; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h strnlen
-    test runtime_x15::test_guest_crt_string_length_through_iat
-
-service ucrtbase.dll strcmp(left: ptr, right: ptr) -> u64
-    handler crt_strcmp
-    status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
-    alias msvcrt.dll
-    fails never of its own: the answer orders the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h strcmp
-    test runtime_x15::test_guest_crt_string_comparison_through_iat
-    test legacy_function_imports_run_the_same_services
-
-service ucrtbase.dll strncmp(left: ptr, right: ptr, bound: u64) -> u64
-    handler crt_strncmp
-    status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
-    alias msvcrt.dll
-    fails never of its own: the answer orders the first mismatching byte pair within the bound; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h strncmp
-    test runtime_x15::test_guest_crt_string_comparison_through_iat
-
-service ucrtbase.dll wcslen(text: ptr) -> u64
-    handler crt_wcslen
-    status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
-    alias msvcrt.dll
-    fails never of its own: the answer is the length in 16-bit units before the terminator; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h wcslen
-    test runtime_x15::test_guest_crt_wide_strings_use_16_bit_units
-
-service ucrtbase.dll wcsnlen(text: ptr, bound: u64) -> u64
-    handler crt_wcsnlen
-    status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
-    alias msvcrt.dll
-    fails never of its own: the answer is the length in 16-bit units capped at the bound; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h wcsnlen
-    test runtime_x15::test_guest_crt_wide_strings_use_16_bit_units
-
-service ucrtbase.dll wcscmp(left: ptr, right: ptr) -> u64
-    handler crt_wcscmp
-    status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
-    alias msvcrt.dll
-    fails never of its own: the answer orders the first mismatching 16-bit unit pair; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h wcscmp
-    test runtime_x15::test_guest_crt_wide_strings_use_16_bit_units
-
-service ucrtbase.dll wcsncmp(left: ptr, right: ptr, bound: u64) -> u64
-    handler crt_wcsncmp
-    status partial
-    alias api-ms-win-crt-string-l1-1-0.dll
-    alias msvcrt.dll
-    fails never of its own: the answer orders the first mismatching 16-bit unit pair within the bound; an unmappable guest pointer stops the guest with the memory fault
-    ref string.h wcsncmp
-    test runtime_x15::test_guest_crt_wide_strings_use_16_bit_units
 
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
@@ -4054,6 +3978,120 @@ service ucrtbase.dll _get_wide_winmain_command_line() -> ptr
     fails never; the argument tail of the wide command line
     ref Microsoft CRT startup source, _get_wide_winmain_command_line
     test startup_info::the_command_line_splits_into_the_programs_arguments
+
+service ucrtbase.dll memset(dest: ptr, value: u64, count: u64) -> u64
+    handler crt_memset
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the fill writes the low byte of the value and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h memset
+    test runtime_x15::test_guest_crt_memory_through_iat
+
+service ucrtbase.dll memcpy(dest: ptr, source: ptr, count: u64) -> u64
+    handler crt_memcpy
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    alias api-ms-win-crt-private-l1-1-0.dll
+    fails never of its own: the copy reads the whole source before writing, so overlap resolves as memmove requires, and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h memcpy
+    test runtime_x15::test_guest_crt_memory_through_iat
+    test legacy_function_imports_run_the_same_services
+
+service ucrtbase.dll memmove(dest: ptr, source: ptr, count: u64) -> u64
+    handler crt_memmove
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    alias api-ms-win-crt-private-l1-1-0.dll
+    fails never of its own: the copy tolerates overlap in either direction and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h memmove
+    test runtime_x15::test_guest_crt_memory_through_iat
+
+service ucrtbase.dll memcmp(left: ptr, right: ptr, count: u64) -> u64
+    handler crt_memcmp
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    alias api-ms-win-crt-private-l1-1-0.dll
+    fails never of its own: the answer is the zero-extended difference of the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h memcmp
+    test runtime_x15::test_guest_crt_memory_through_iat
+
+service ucrtbase.dll strlen(text: ptr) -> u64
+    handler crt_strlen
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the length in bytes before the terminator; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strlen
+    test runtime_x15::test_guest_crt_string_length_through_iat
+    test legacy_function_imports_run_the_same_services
+
+service ucrtbase.dll strnlen(text: ptr, bound: u64) -> u64
+    handler crt_strnlen
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the length in bytes capped at the bound; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strnlen
+    test runtime_x15::test_guest_crt_string_length_through_iat
+
+service ucrtbase.dll strcmp(left: ptr, right: ptr) -> u64
+    handler crt_strcmp
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer orders the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strcmp
+    test runtime_x15::test_guest_crt_string_comparison_through_iat
+    test legacy_function_imports_run_the_same_services
+
+service ucrtbase.dll strncmp(left: ptr, right: ptr, bound: u64) -> u64
+    handler crt_strncmp
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer orders the first mismatching byte pair within the bound; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strncmp
+    test runtime_x15::test_guest_crt_string_comparison_through_iat
+
+service ucrtbase.dll wcslen(text: ptr) -> u64
+    handler crt_wcslen
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the length in 16-bit units before the terminator; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h wcslen
+    test runtime_x15::test_guest_crt_wide_strings_use_16_bit_units
+
+service ucrtbase.dll wcsnlen(text: ptr, bound: u64) -> u64
+    handler crt_wcsnlen
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the length in 16-bit units capped at the bound; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h wcsnlen
+    test runtime_x15::test_guest_crt_wide_strings_use_16_bit_units
+
+service ucrtbase.dll wcscmp(left: ptr, right: ptr) -> u64
+    handler crt_wcscmp
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer orders the first mismatching 16-bit unit pair; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h wcscmp
+    test runtime_x15::test_guest_crt_wide_strings_use_16_bit_units
+
+service ucrtbase.dll wcsncmp(left: ptr, right: ptr, bound: u64) -> u64
+    handler crt_wcsncmp
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer orders the first mismatching 16-bit unit pair within the bound; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h wcsncmp
+    test runtime_x15::test_guest_crt_wide_strings_use_16_bit_units
 
 service msvcp140.dll ?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ(object: ptr) -> u64
     handler sb_lock

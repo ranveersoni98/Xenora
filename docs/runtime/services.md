@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 471 |
+| Services with a declared ABI | 463 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 456 |
-| Unique handler implementations | 412 |
+| Generated adapters | 448 |
+| Unique handler implementations | 404 |
 | Implemented | 141 |
-| Partial | 330 |
+| Partial | 322 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 471 |
-| API-set aliases (not services) | 469 |
+| Conformance-tested through guest dispatch | 463 |
+| API-set aliases (not services) | 450 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -468,18 +468,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `ucrtbase.dll!memset` | `(dest: ptr, value: u64, count: u64) -> u64` | partial | never of its own: the fill writes the low byte of the value and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!memcpy` | `(dest: ptr, source: ptr, count: u64) -> u64` | partial | never of its own: the copy reads the whole source before writing, so overlap resolves as memmove requires, and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!memmove` | `(dest: ptr, source: ptr, count: u64) -> u64` | partial | never of its own: the copy tolerates overlap in either direction and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!memcmp` | `(left: ptr, right: ptr, count: u64) -> u64` | partial | never of its own: the answer is the zero-extended difference of the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!strlen` | `(text: ptr) -> u64` | partial | never of its own: the answer is the length in bytes before the terminator; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!strnlen` | `(text: ptr, bound: u64) -> u64` | partial | never of its own: the answer is the length in bytes capped at the bound; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!strcmp` | `(left: ptr, right: ptr) -> u64` | partial | never of its own: the answer orders the first mismatching byte pair; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!strncmp` | `(left: ptr, right: ptr, bound: u64) -> u64` | partial | never of its own: the answer orders the first mismatching byte pair within the bound; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!wcslen` | `(text: ptr) -> u64` | partial | never of its own: the answer is the length in 16-bit units before the terminator; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!wcsnlen` | `(text: ptr, bound: u64) -> u64` | partial | never of its own: the answer is the length in 16-bit units capped at the bound; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!wcscmp` | `(left: ptr, right: ptr) -> u64` | partial | never of its own: the answer orders the first mismatching 16-bit unit pair; an unmappable guest pointer stops the guest with the memory fault |
-| `ucrtbase.dll!wcsncmp` | `(left: ptr, right: ptr, bound: u64) -> u64` | partial | never of its own: the answer orders the first mismatching 16-bit unit pair within the bound; an unmappable guest pointer stops the guest with the memory fault |
+| `ucrtbase.dll!malloc` | `(size: u64) -> u64` | partial | 0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented |
+| `ucrtbase.dll!calloc` | `(count: u64, size: u64) -> u64` | partial | 0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented |
+| `ucrtbase.dll!realloc` | `(address: ptr, size: u64) -> u64` | partial | 0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented |
+| `ucrtbase.dll!free` | `(address: ptr) -> u64` | partial | never of its own: a null address is a no-op exactly as documented; releasing a non-allocation stops the guest with the memory fault |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

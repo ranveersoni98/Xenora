@@ -6595,4 +6595,23 @@ pub(crate) mod handlers {
     pub fn crt_wcsnlen(context: &mut ServiceContext<'_>, text: u64, bound: u64) -> Outcome<u64> {
         super::crt::crt_wcsnlen(context.memory, text, bound)
     }
+
+    pub fn crt_realloc(context: &mut ServiceContext<'_>, address: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_realloc(context.memory, teb, address, size)
+    }
+
+    pub fn crt_calloc(context: &mut ServiceContext<'_>, count: u64, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_calloc(context.memory, teb, count, size)
+    }
+
+    pub fn crt_free(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
+        super::crt::crt_free(context.memory, address)
+    }
+
+    pub fn crt_malloc(context: &mut ServiceContext<'_>, size: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::crt::crt_malloc(context.memory, teb, size)
+    }
 }

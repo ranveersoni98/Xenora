@@ -211,6 +211,9 @@ exact revision and known limitations.
 
 - The kernel32 console input and codepage services `GetNumberOfConsoleInputEvents`, `PeekConsoleInputA/W`, `ReadConsoleInputA/W`, `SetConsoleCP`, `SetConsoleOutputCP`, `SetConsoleCtrlHandler` and `GenerateConsoleCtrlEvent` now generate from the runtime catalog, preserving the honest contracts of a machine with no keyboard: the input buffer stays empty so counting and peeking it are exact, reading it fails with `ERROR_NOT_SUPPORTED` rather than deadlocking the one executor, the code pages accept only UTF-8 coherently with the capture, control handlers validate without ever firing, and generating a control event is honestly unsupported. The always-failing reads classify as stubs in the coverage inventory, the honest label for a service that never succeeds. Verified locally against the synthetic fixtures of `runtime_console_input`.
 
+
+- The XNetworking connectivity-hint and statistics queries of `xgameruntime.dll` now generate from the runtime catalog, preserving the bounded machine's answers exactly: an initialized loopback facility with no connectivity level, unknown cost and the IANA software-loopback interface type — never Internet evidence — honestly zeroed statistics counters, the exact machine-limit configuration zero, and the fixed loopback preferred UDP multiplayer port. The in-module unit coverage moved to the synthetic fixtures of `runtime_xnetworking`, written before the move.
+
 - The x86 MFENCE, LFENCE and SFENCE forms now lower in the ARM64 DBT to one conservative inner-shareable data memory barrier each instead of using interpreter fallbacks. Guest state is unchanged under the current single-host-thread scheduler; this is preparation for future concurrent execution, not multi-thread TSO validation (#2183).
 
 - Moved the UCRT probe string and conversion services — `atoll`, `strtof`,

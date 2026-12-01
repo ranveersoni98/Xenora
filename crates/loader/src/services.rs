@@ -1639,6 +1639,56 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// XNetworkingGetConnectivityHint answers the bounded loopback truth.
+    pub fn xnetworking_get_connectivity_hint(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(super::xnetworking::connectivity_hint_typed(
+            context.memory,
+            output,
+        ))
+    }
+
+    /// XNetworkingQueryStatistics answers the honestly zeroed counters.
+    pub fn xnetworking_query_statistics(
+        context: &mut ServiceContext<'_>,
+        statistics_type: u32,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(super::xnetworking::query_statistics_typed(
+            context.memory,
+            statistics_type,
+            output,
+        ))
+    }
+
+    /// XNetworkingQueryConfigurationSetting answers the exact machine limit.
+    pub fn xnetworking_query_configuration_setting(
+        context: &mut ServiceContext<'_>,
+        setting: u32,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(super::xnetworking::query_configuration_setting_typed(
+            context.memory,
+            setting,
+            output,
+        ))
+    }
+
+    /// XNetworkingQueryPreferredLocalUdpMultiplayerPort answers the fixed loopback default.
+    pub fn xnetworking_query_preferred_local_udp_multiplayer_port(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        Ok(
+            super::xnetworking::query_preferred_local_udp_multiplayer_port_typed(
+                context.memory,
+                output,
+            ),
+        )
+    }
+
     pub(crate) use super::gdk_queue::{
         xtask_queue_close_handle, xtask_queue_create, xtask_queue_create_composite,
         xtask_queue_duplicate_handle, xtask_queue_get_current_process, xtask_queue_get_port,

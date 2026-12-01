@@ -887,6 +887,50 @@ spec = [
 verify = ["reference", "independent", "metal", "llvm_encoding"]
 
 [[encoding_variant]]
+of = "V_CVT_F16_U16"
+family = "VOP3"
+opcode = 464
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 146 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_F16_I16"
+family = "VOP3"
+opcode = 465
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 146 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_U16_F16"
+family = "VOP3"
+opcode = 466
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 146 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
+of = "V_CVT_I16_F16"
+family = "VOP3"
+opcode = 467
+operands = "vop3_unary_vgpr"
+spec = [
+  { document = "guide", section = "12.12", page = 167 },
+  { document = "guide", section = "12.8", page = 146 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[encoding_variant]]
 of = "V_TRUNC_F32"
 family = "VOP3"
 opcode = 417

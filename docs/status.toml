@@ -2439,6 +2439,54 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "v_cvt_f16_u16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR u16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = (half)S0.u16 with round-to-nearest-even (guide 12.8 page 146, 12.12 page 167)"
+representation = "`d1d000020002 02010101`"
+lowering = "per-thread exact conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_cvt_f16_i16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR i16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f16 = (half)S0.i16 with round-to-nearest-even (guide 12.8 page 146, 12.12 page 167)"
+representation = "`d1d100020002 02010101`"
+lowering = "per-thread exact conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_cvt_u16_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR u16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.u16 = (unsigned short)S0.f16 with truncation and saturation (guide 12.8 page 146, 12.12 page 167)"
+representation = "`d1d200020002 02010101`"
+lowering = "per-thread exact conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
+form = "v_cvt_i16_f16_e64"
+encoding = "VOP3, Wave32; VGPR VDST and one VGPR i16 source with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.i16 = (short)S0.f16 with truncation and saturation (guide 12.8 page 146, 12.12 page 167)"
+representation = "`d1d300020002 02010101`"
+lowering = "per-thread exact conversion through the shared kernel"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way blocked by the decoder test harness on main"
+
+[[instruction]]
 form = "v_cvt_f32_f16_e64"
 encoding = "VOP3, Wave32; VGPR VDST and one VGPR binary16 SRC0 with default ABS/NEG/OP_SEL/CLAMP/OMOD fields and inline-zero unused sources; D.f32 = flt16_to_flt32(S0.f16) with denormals created (guide 12.8 page 138, 12.12 page 167)"
 representation = "`d58b0002 02010101`"

@@ -342,10 +342,14 @@ fn all_cases() -> Vec<Case> {
     for (vop1_op, vop3_op, name) in [
         (10u32, 394u32, "v_cvt_f16_f32_vop3"),
         (11, 395, "v_cvt_f32_f16_vop3"),
+        (80, 464, "v_cvt_f16_u16_vop3"),
+        (81, 465, "v_cvt_f16_i16_vop3"),
+        (82, 466, "v_cvt_u16_f16_vop3"),
+        (83, 467, "v_cvt_i16_f16_vop3"),
     ] {
         for block in 0..16u32 {
             let raw_input: Vec<u32> = (0..4096u32).map(|lane| block * 4096 + lane).collect();
-            let input: Vec<u32> = if vop1_op == 11 {
+            let input: Vec<u32> = if matches!(vop1_op, 11 | 82 | 83) {
                 raw_input
                     .iter()
                     .map(|&raw| {
@@ -365,13 +369,14 @@ fn all_cases() -> Vec<Case> {
                     .iter()
                     .map(|&raw| f16_to_f32_bits((raw & 0xffff) as u16).unwrap())
                     .collect(),
-                _ => input
+                10 => input
                     .iter()
                     .map(|&raw| match f32_to_f16_bits(raw) {
                         Some(value) => u32::from(value),
                         None => 0,
                     })
                     .collect(),
+                _ => input.iter().map(|&raw| expected(vop1_op, raw)).collect(),
             };
             cases.push(case(
                 name,
@@ -492,7 +497,7 @@ fn check_cpu_interpreters(cases: &[Case]) {
 #[test]
 fn half_conversions_match_the_exact_model_on_both_cpu_interpreters() {
     let cases = all_cases();
-    assert_eq!(cases.len(), 6 * 16 + 1 + 1 + 8 + 2 + 2 * 16);
+    assert_eq!(cases.len(), 6 * 16 + 1 + 1 + 8 + 2 + 6 * 16);
     check_cpu_interpreters(&cases);
     eprintln!(
         "vop1_f16_conversions: {} CPU cases per interpreter",

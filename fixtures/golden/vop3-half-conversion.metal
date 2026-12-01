@@ -1,6 +1,78 @@
 #include <metal_stdlib>
 using namespace metal;
-static inline uint xenora_f16_to_f32(uint h) {
+static inline bool xenora_f16_nan(uint h) {
+    return ((h >> 10u) & 0x1fu) == 0x1fu && (h & 0x3ffu) != 0u;
+}
+static inline bool xenora_f16_inf(uint h) {
+    return ((h >> 10u) & 0x1fu) == 0x1fu && (h & 0x3ffu) == 0u;
+}
+static inline bool xenora_f16_zero(uint h) {
+    return (h & 0x7fffu) == 0u;
+}
+static inline uint xenora_f16_sign(uint h) {
+    return h & 0x8000u;
+}
+static inline ulong xenora_f16_mag(uint h) {
+    uint e = (h >> 10u) & 0x1fu;
+    uint f = h & 0x3ffu;
+    return e == 0u ? ulong(f) : ulong(1024u + f);
+}
+static inline int xenora_f16_expval(uint h) {
+    uint e = (h >> 10u) & 0x1fu;
+    return e == 0u ? -24 : int(e) - 25;
+}
+static inline uint xenora_f16_msb(ulong v) {
+    ulong hi = v >> 32;
+    if (hi != ulong(0)) { return 32u + 31u - clz(uint(hi)); }
+    return 31u - clz(uint(v));
+}
+static inline uint xenora_f16_round(uint sign, ulong mag, int exp) {
+    uint s = sign != 0u ? 0x8000u : 0u;
+    if (mag == ulong(0)) { return s; }
+    uint h = xenora_f16_msb(mag);
+    int e = exp + int(h);
+    if (e > 15) { return s | 0x7c00u; }
+    if (e >= -14) {
+        int drop = int(h) - 10;
+        ulong mant;
+        if (drop > 0) {
+            uint d = uint(drop);
+            mant = mag >> d;
+            ulong rem = mag & ((ulong(1) << d) - ulong(1));
+            ulong mid = ulong(1) << (d - 1u);
+            if (rem > mid || (rem == mid && (mant & ulong(1)) == ulong(1))) { mant += ulong(1); }
+        } else {
+            mant = mag << uint(-drop);
+        }
+        if (mant == ulong(0x800)) { mant = ulong(0x400); e += 1; }
+        if (e > 15) { return s | 0x7c00u; }
+        return s | (uint(e + 15) << 10u) | uint(mant & ulong(0x3ff));
+    }
+    int shift = exp + 24;
+    ulong value = ulong(0);
+    if (shift >= 0) {
+        value = mag << uint(shift);
+    } else {
+        uint d = uint(-shift);
+        if (d < 64u) {
+            ulong v = mag >> d;
+            ulong rem = mag & ((ulong(1) << d) - ulong(1));
+            ulong mid = ulong(1) << (d - 1u);
+            if (rem > mid || (rem == mid && (v & ulong(1)) == ulong(1))) { v += ulong(1); }
+            value = v;
+        }
+    }
+    if (value > ulong(1023)) { return s | 0x0400u; }
+    return s | uint(value);
+}static inline uint xenora_u16_to_f16(uint v) {
+    return xenora_f16_round(0u, ulong(v & 0xffffu), 0);
+}
+static inline uint xenora_i16_to_f16(uint v) {
+    uint bits = v & 0xffffu;
+    uint sign = bits & 0x8000u;
+    ulong mag = sign != 0u ? ulong((~bits + 1u) & 0xffffu) : ulong(bits);
+    return xenora_f16_round(sign, mag, 0);
+}static inline uint xenora_f16_to_f32(uint h) {
     uint bits = h & 0xffffu;
     uint sign = (bits & 0x8000u) << 16u;
     uint e = (bits >> 10u) & 0x1fu;
@@ -92,5 +164,11 @@ static inline uint xenora_f16_to_i16(uint h) {
     uint t0 = input[index];
     uint t1 = xenora_f32_to_f16(t0);
     uint t2 = xenora_f16_to_f32(t1);
-    output[index] = t2;
+    uint t3 = xenora_u16_to_f16(t0);
+    uint t4 = xenora_f16_to_u16(t3);
+    uint t5 = xenora_i16_to_f16(t0);
+    uint t6 = xenora_f16_to_i16(t5);
+    uint t7 = t2 ^ t4;
+    uint t8 = t6 ^ t7;
+    output[index] = t8;
 }

@@ -30,14 +30,11 @@
 //! copy view does not track later shared writes either; that is the remaining
 //! copy-on-write approximation.
 
-use super::{CURRENT_PROCESS, GuestObject, KERNEL32, ServicesState, handlers};
+use super::{GuestObject, ServicesState};
 use crate::cpu::ExitReason;
-use crate::imports::ImportRegistry;
 use crate::memory::{GuestMemory, PROCESS_HEAP};
-use crate::runtime::{OutPtr, ServiceContext};
 use std::sync::Arc;
 
-const MAPPING_API: &str = "api-ms-win-core-memory-l1-1-0.dll";
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_FILE_INVALID: u32 = 1006;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -59,7 +56,7 @@ type Backing = Arc<std::sync::Mutex<Vec<u8>>>;
 type ViewEntry = (u64, u64, Backing, bool);
 
 fn backing_of(
-    state: &Arc<ServicesState>,
+    state: &ServicesState,
     object: u64,
 ) -> Option<(u64, Arc<std::sync::Mutex<Vec<u8>>>, u32)> {
     let objects = state.objects.lock().expect("guest object state");
@@ -127,178 +124,153 @@ pub(super) fn drop_views_except(state: &ServicesState, keep: &[u64]) {
     objects.mapping_views.retain(|base, _| keep.contains(base));
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    for (symbol, _wide) in [("CreateFileMappingA", false), ("CreateFileMappingW", true)] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let (file, _attrs, protect, size_high, size_low) =
-                (args.rcx, args.rdx, args.r8 as u32, args.r9 as u32, {
-                    args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32
-                });
-            if protect & !PAGE_PROTECTIONS != 0 {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            if file != INVALID_HANDLE_VALUE_FILE {
-                // File-backed content is not served honestly yet.
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            let size = (u64::from(size_high) << 32) | u64::from(size_low);
-            if size == 0 {
-                return state.fail(cpu.gs_base, ERROR_FILE_INVALID, 0);
-            }
-            if size > MAX_BACKING_SIZE {
-                return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            }
-            let mut objects = state.objects.lock().expect("guest object state");
-            let Some(handle) = objects.next_handle() else {
-                return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            };
-            objects.insert_handle(
-                handle,
-                GuestObject::FileMapping {
-                    size,
-                    backing: Arc::new(std::sync::Mutex::new(vec![0u8; size as usize])),
-                    protection: protect,
-                },
-            );
-            Ok(handle)
-        });
-    }
+// ---- typed file-mapping services, one per catalog handler ----
 
-    for (symbol, all_access) in [("MapViewOfFile", false), ("MapViewOfFileEx", true)] {
-        let state = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let (object, access, offset_high, offset_low) =
-                (args.rcx, args.rdx, args.r8 as u32, args.r9 as u32);
-            let requested = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
-            let Some((size, backing, protection)) = backing_of(&state, object) else {
-                return state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
-            };
-            if protection == PAGE_WRITECOPY && access != FILE_MAP_COPY {
-                // PAGE_WRITECOPY permits read or copy views. This model
-                // cannot enforce read-only memory, so only the exact copy
-                // access is accepted rather than guessing a write-through.
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let copy_on_write = access == FILE_MAP_COPY;
-            let offset = (u64::from(offset_high) << 32) | u64::from(offset_low);
-            if offset != 0
-                || (all_access && args.get(5, memory).map_err(ExitReason::MemoryFault)? != 0)
-            {
-                // Offset views and placed views are not modelled.
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
-            // A view must contain every requested byte within the mapping.
-            if requested > size {
-                return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-            }
-            let length = if requested == 0 { size } else { requested };
-            let address = memory.map_heap_allocation(PROCESS_HEAP, length as usize);
-            let Ok(address) = address else {
-                return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-            };
-            // The view opens with the backing store's content, as shared
-            // memory the process is only now joining would.
-            {
-                let backing = backing.lock().expect("file mapping backing");
-                let count = backing.len().min(length as usize);
-                if count > 0 && memory.write_bytes(address, &backing[..count]).is_err() {
-                    memory.release_heap_allocation(PROCESS_HEAP, address);
-                    return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
-                }
-            }
-            state
-                .objects
-                .lock()
-                .expect("guest object state")
-                .mapping_views
-                .insert(address, (length, backing, copy_on_write));
-            Ok(address)
-        });
+/// CreateFileMapping in either width: paging-file-backed mappings only.
+/// File-backed content is not served honestly yet, so a real file fails
+/// with ERROR_NOT_SUPPORTED rather than serving content writes could not
+/// reach.
+pub(super) fn create_file_mapping_typed(
+    state: &ServicesState,
+    teb: u64,
+    file: u64,
+    protect: u64,
+    size_high: u64,
+    size_low: u64,
+) -> Result<u64, ExitReason> {
+    let protect = protect as u32;
+    if protect & !PAGE_PROTECTIONS != 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-
-    // Paging-file-backed views have no file to write back, but the backing
-    // store must observe the flush: copy the containing view out.
-    let flush_state = Arc::clone(state);
-    registry.register(KERNEL32, "FlushViewOfFile", move |args, cpu, memory| {
-        let found = {
-            let objects = flush_state.objects.lock().expect("guest object state");
-            objects
-                .mapping_views
-                .range(..=args.rcx)
-                .next_back()
-                .and_then(|(&base, (length, backing, copy_on_write))| {
-                    let offset = args.rcx - base;
-                    (offset < *length && args.rdx <= length - offset)
-                        .then(|| (base, *length, Arc::clone(backing), *copy_on_write))
-                })
-        };
-        let Some((base, length, backing, copy_on_write)) = found else {
-            return flush_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
-        };
-        if !copy_on_write {
-            copy_view_to_backing(memory, base, length, &backing);
-        }
-        Ok(1)
-    });
-    registry.set_status(
-        KERNEL32,
-        "FlushViewOfFile",
-        crate::imports::ServiceStatus::Partial,
+    if file != INVALID_HANDLE_VALUE_FILE {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let size = (u64::from(size_high as u32) << 32) | u64::from(size_low as u32);
+    if size == 0 {
+        return state.fail(teb, ERROR_FILE_INVALID, 0);
+    }
+    if size > MAX_BACKING_SIZE {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    }
+    let mut objects = state.objects.lock().expect("guest object state");
+    let Some(handle) = objects.next_handle() else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    objects.insert_handle(
+        handle,
+        GuestObject::FileMapping {
+            size,
+            backing: Arc::new(std::sync::Mutex::new(vec![0u8; size as usize])),
+            protection: protect,
+        },
     );
+    Ok(handle)
+}
 
-    let state_unmap = Arc::clone(state);
-    registry.register(KERNEL32, "UnmapViewOfFile", move |args, cpu, memory| {
-        let address = args.rcx;
-        let view = state_unmap
-            .objects
-            .lock()
-            .expect("guest object state")
+/// MapViewOfFile and its Ex form: the view opens with the backing store's
+/// content, as shared memory the process is only now joining would.
+/// Offset views and placed views are not modelled.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn map_view_of_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    object: u64,
+    access: u64,
+    offset_high: u64,
+    offset_low: u64,
+    requested: u64,
+    placed: u64,
+) -> Result<u64, ExitReason> {
+    let Some((size, backing, protection)) = backing_of(state, object) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if protection == PAGE_WRITECOPY && access != FILE_MAP_COPY {
+        // PAGE_WRITECOPY permits read or copy views. This model
+        // cannot enforce read-only memory, so only the exact copy
+        // access is accepted rather than guessing a write-through.
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let copy_on_write = access == FILE_MAP_COPY;
+    let offset = (u64::from(offset_high as u32) << 32) | u64::from(offset_low as u32);
+    if offset != 0 || placed != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    if requested > size {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let length = if requested == 0 { size } else { requested };
+    let address = memory.map_heap_allocation(PROCESS_HEAP, length as usize);
+    let Ok(address) = address else {
+        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    {
+        let backing = backing.lock().expect("file mapping backing");
+        let count = backing.len().min(length as usize);
+        if count > 0 && memory.write_bytes(address, &backing[..count]).is_err() {
+            memory.release_heap_allocation(PROCESS_HEAP, address);
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+        }
+    }
+    state
+        .objects
+        .lock()
+        .expect("guest object state")
+        .mapping_views
+        .insert(address, (length, backing, copy_on_write));
+    Ok(address)
+}
+
+/// FlushViewOfFile copies the containing view out to its backing store.
+pub(super) fn flush_view_of_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    base_address: u64,
+    size: u64,
+) -> Result<u64, ExitReason> {
+    let found = {
+        let objects = state.objects.lock().expect("guest object state");
+        objects
             .mapping_views
-            .remove(&address);
-        match view {
-            Some((length, backing, copy_on_write)) => {
-                if !copy_on_write {
-                    copy_view_to_backing(memory, address, length, &backing);
-                }
-                memory.release_heap_allocation(PROCESS_HEAP, address);
-                Ok(1)
+            .range(..=base_address)
+            .next_back()
+            .and_then(|(&base, (length, backing, copy_on_write))| {
+                let offset = base_address - base;
+                (offset < *length && size <= length - offset)
+                    .then(|| (base, *length, Arc::clone(backing), *copy_on_write))
+            })
+    };
+    let Some((base, length, backing, copy_on_write)) = found else {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    };
+    if !copy_on_write {
+        copy_view_to_backing(memory, base, length, &backing);
+    }
+    Ok(1)
+}
+
+/// UnmapViewOfFile copies the view out and releases its memory.
+pub(super) fn unmap_view_of_file_typed(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Result<u64, ExitReason> {
+    let view = state
+        .objects
+        .lock()
+        .expect("guest object state")
+        .mapping_views
+        .remove(&address);
+    match view {
+        Some((length, backing, copy_on_write)) => {
+            if !copy_on_write {
+                copy_view_to_backing(memory, address, length, &backing);
             }
-            None => state_unmap.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0),
+            memory.release_heap_allocation(PROCESS_HEAP, address);
+            Ok(1)
         }
-    });
-
-    let query_state = Arc::clone(state);
-    registry.register(KERNEL32, "VirtualQueryEx", move |args, cpu, memory| {
-        let teb = cpu.gs_base;
-        if args.rcx != CURRENT_PROCESS {
-            let objects = query_state.objects.lock().expect("guest object state");
-            // OpenProcess does not track granted rights. The runtime also
-            // has no live address space to query for a finished child.
-            let error = match objects.handles.get(&args.rcx) {
-                Some(GuestObject::Process | GuestObject::ChildProcess { .. }) => {
-                    ERROR_NOT_SUPPORTED
-                }
-                _ => ERROR_INVALID_HANDLE,
-            };
-            return query_state.fail(teb, error, 0);
-        }
-        let mut context = ServiceContext {
-            state: &query_state,
-            memory,
-            teb,
-        };
-        handlers::virtual_query(&mut context, args.rdx, OutPtr::<48>(args.r8), args.r9)
-    });
-
-    for symbol in [
-        "CreateFileMappingA",
-        "CreateFileMappingW",
-        "MapViewOfFile",
-        "UnmapViewOfFile",
-        "VirtualQueryEx",
-    ] {
-        registry.alias(MAPPING_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, crate::imports::ServiceStatus::Partial);
+        None => state.fail(teb, ERROR_INVALID_HANDLE, 0),
     }
 }

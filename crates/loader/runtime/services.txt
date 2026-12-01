@@ -6099,3 +6099,265 @@ service xgameruntime.dll XNetworkingQueryPreferredLocalUdpMultiplayerPort(output
     ref xnetworking.h XNetworkingQueryPreferredLocalUdpMultiplayerPort
     test runtime_xnetworking::the_statistics_configuration_and_port_queries_answer_the_machine_truth
 
+
+
+service ucrtbase.dll strrchr(text: ptr, wanted: u64) -> u64
+    handler crt_strrchr
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    alias api-ms-win-crt-private-l1-1-0.dll
+    fails never of its own: the scan includes the terminator, so a zero wanted answers the end exactly as documented; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strrchr
+    test runtime_crt_utils::the_string_utilities_transform_and_find
+
+
+service ucrtbase.dll _strlwr(text: ptr) -> u64
+    handler crt_strlwr
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the ASCII fold writes in place and the answer is the input; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strlwr
+    test runtime_crt_utils::the_string_utilities_transform_and_find
+
+
+service ucrtbase.dll _strupr(text: ptr) -> u64
+    handler crt_strupr
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the ASCII fold writes in place and the answer is the input; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strupr
+    test runtime_crt_utils::the_string_utilities_transform_and_find
+
+
+service ucrtbase.dll _strrev(text: ptr) -> u64
+    handler crt_strrev
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the reversal writes in place and the answer is the input; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strrev
+    test runtime_crt_utils::the_string_utilities_transform_and_find
+
+
+service ucrtbase.dll strcoll(left: ptr, right: ptr) -> u64
+    handler crt_strcoll
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails never of its own: the C locale collates byte-wise, so the answer is the strcmp ordering exactly as documented; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strcoll
+    test runtime_crt_utils::collation_is_byte_wise_in_the_c_locale
+
+
+service ucrtbase.dll wcscoll(left: ptr, right: ptr) -> u64
+    handler crt_wcscoll
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails never of its own: the C locale collates unit-wise, so the answer is the wcscmp ordering exactly as documented; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h wcscoll
+    test runtime_crt_utils::collation_is_byte_wise_in_the_c_locale
+
+
+service ucrtbase.dll strxfrm(dest: ptr, source: ptr, count: u64) -> u64
+    handler crt_strxfrm
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails never of its own: the C locale transformation is the identity copy with the documented length answer; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strxfrm
+    test runtime_crt_utils::collation_is_byte_wise_in_the_c_locale
+
+
+service ucrtbase.dll wcsxfrm(dest: ptr, source: ptr, count: u64) -> u64
+    handler crt_wcsxfrm
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails never of its own: the C locale transformation is the wide identity copy with the documented length answer; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h wcsxfrm
+    test runtime_crt_utils::collation_is_byte_wise_in_the_c_locale
+
+
+service ucrtbase.dll memcpy_s(dest: ptr, dest_size: u64, source: ptr, count: u64) -> u64
+    handler crt_memcpy_s
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails never of its own: a null pointer answers EINVAL, a count over the destination size zeroes the destination and answers ERANGE, and overlap answers EINVAL, exactly as documented; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h memcpy_s
+    test runtime_crt_utils::the_annex_k_copies_enforce_their_constraints
+
+
+service ucrtbase.dll memmove_s(dest: ptr, dest_size: u64, source: ptr, count: u64) -> u64
+    handler crt_memmove_s
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    fails never of its own: a null pointer answers EINVAL and a count over the destination size zeroes the destination and answers ERANGE; overlap copies correctly, exactly as documented; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h memmove_s
+    test runtime_crt_utils::the_annex_k_copies_enforce_their_constraints
+
+
+service ucrtbase.dll _itoa(value: u64, buffer: ptr, radix: u64) -> u64
+    handler crt_itoa
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    fails never of its own: radix 2 through 36, lowercase digits, the minus sign in radix ten only, exactly as documented; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h itoa
+    test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
+
+
+service ucrtbase.dll _ltoa(value: u64, buffer: ptr, radix: u64) -> u64
+    handler crt_ltoa
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    fails never of its own: the long spelling of the 32-bit signed format; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h ltoa
+    test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
+
+
+service ucrtbase.dll _i64toa(value: u64, buffer: ptr, radix: u64) -> u64
+    handler crt_i64toa
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    fails never of its own: the 64-bit signed format; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h i64toa
+    test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
+
+
+service ucrtbase.dll _ultoa(value: u64, buffer: ptr, radix: u64) -> u64
+    handler crt_ultoa
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    fails never of its own: the 32-bit unsigned format never writes a sign; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h ultoa
+    test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
+
+
+service ucrtbase.dll _ui64toa(value: u64, buffer: ptr, radix: u64) -> u64
+    handler crt_ui64toa
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    fails never of its own: the 64-bit unsigned format never writes a sign; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h ui64toa
+    test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
+
+
+service ucrtbase.dll _itoa_s(value: u64, buffer: ptr, size: u64, radix: u64) -> u64
+    handler crt_itoa_s
+    status partial
+    alias api-ms-win-crt-convert-l1-1-0.dll
+    fails never of its own: the Annex K form checks the buffer size and answers EINVAL with the buffer zeroed when the text does not fit; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h itoa_s
+    test runtime_crt_utils::the_integer_formatting_family_covers_radices_and_signs
+
+
+service ucrtbase.dll strcpy(dest: ptr, source: ptr) -> u64
+    handler crt_strcpy
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    alias api-ms-win-crt-private-l1-1-0.dll
+    fails never of its own: the copy includes the terminator and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strcpy
+    test runtime_crt_utils::the_copy_and_concatenation_forms_answer_the_destination
+
+
+service ucrtbase.dll strncpy(dest: ptr, source: ptr, count: u64) -> u64
+    handler crt_strncpy
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    alias api-ms-win-crt-private-l1-1-0.dll
+    fails never of its own: the copy zero-pads to the count and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strncpy
+    test runtime_crt_utils::the_copy_and_concatenation_forms_answer_the_destination
+
+
+service ucrtbase.dll strcat(dest: ptr, source: ptr) -> u64
+    handler crt_strcat
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    alias api-ms-win-crt-private-l1-1-0.dll
+    fails never of its own: the append starts at the destination terminator and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strcat
+    test runtime_crt_utils::the_copy_and_concatenation_forms_answer_the_destination
+
+
+service ucrtbase.dll strncat(dest: ptr, source: ptr, count: u64) -> u64
+    handler crt_strncat
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    alias api-ms-win-crt-private-l1-1-0.dll
+    fails never of its own: the append copies at most the count, always terminates, and the answer is the destination; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strncat
+    test runtime_crt_utils::the_copy_and_concatenation_forms_answer_the_destination
+
+
+service ucrtbase.dll strstr(haystack: ptr, needle: ptr) -> u64
+    handler crt_strstr
+    status partial
+    alias msvcrt.dll
+    fails never of its own: the empty needle answers the haystack itself exactly as documented; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strstr
+    test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
+
+
+service ucrtbase.dll strcspn(text: ptr, reject_set: ptr) -> u64
+    handler crt_strcspn
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the leading run of bytes outside the reject set; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strcspn
+    test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
+
+
+service ucrtbase.dll strspn(text: ptr, accept_set: ptr) -> u64
+    handler crt_strspn
+    status partial
+    alias msvcrt.dll
+    fails never of its own: the answer is the leading run of bytes inside the accept set; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strspn
+    test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
+
+
+service ucrtbase.dll strpbrk(text: ptr, accept_set: ptr) -> u64
+    handler crt_strpbrk
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the answer is the first byte inside the accept set or null; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strpbrk
+    test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
+
+
+service ucrtbase.dll strtok(text: ptr, delimiters: ptr) -> u64
+    handler crt_strtok
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the scan position is the CRT-instance state shared by every thread exactly as documented, and the delimiter is overwritten with the terminator; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strtok
+    test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
+
+
+service ucrtbase.dll _stricmp(left: ptr, right: ptr) -> u64
+    handler crt_stricmp
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the ASCII case fold compares byte-wise; bytes outside ASCII compare as themselves; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h stricmp
+    test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
+
+
+service ucrtbase.dll _strnicmp(left: ptr, right: ptr, count: u64) -> u64
+    handler crt_strnicmp
+    status partial
+    alias api-ms-win-crt-string-l1-1-0.dll
+    alias msvcrt.dll
+    fails never of its own: the ASCII case fold compares byte-wise up to the count; an unmappable guest pointer stops the guest with the memory fault
+    ref string.h strnicmp
+    test runtime_file_types::string_search_and_tokenizing_through_the_legacy_aliases
+

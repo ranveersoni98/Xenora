@@ -26,6 +26,10 @@ const IMPORTS: &[(&str, &str)] = &[
     (UCRT, "_itoa_s"),
     (UCRT, "getenv_s"),
     (UCRT, "_errno"),
+    (UCRT, "strcpy"),
+    (UCRT, "strncpy"),
+    (UCRT, "strcat"),
+    (UCRT, "strncat"),
 ];
 
 const BUFFER: u64 = SCRATCH + 0x200;
@@ -98,6 +102,47 @@ fn collation_is_byte_wise_in_the_c_locale() {
     assert_eq!(narrow_string(&guest, BUFFER), "abc");
     // A zero-size query answers the length and writes nothing.
     assert_eq!(guest.call("strxfrm", &[BUFFER, SCRATCH, 0]), 3);
+}
+
+#[test]
+fn the_copy_and_concatenation_forms_answer_the_destination() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+
+    // strcpy copies with the terminator and answers the destination.
+    narrow(&mut guest, SCRATCH, "copy");
+    assert_eq!(guest.call("strcpy", &[BUFFER, SCRATCH]), BUFFER);
+    assert_eq!(narrow_string(&guest, BUFFER), "copy");
+
+    // strncpy zero-pads to the count and answers the destination.
+    narrow(&mut guest, SCRATCH, "ab");
+    assert_eq!(guest.call("strncpy", &[BUFFER, SCRATCH, 5]), BUFFER);
+    assert_eq!(narrow_string(&guest, BUFFER), "ab");
+    assert_eq!(guest.memory.read_u8(BUFFER + 3).unwrap(), 0);
+    assert_eq!(guest.memory.read_u8(BUFFER + 4).unwrap(), 0);
+    // A shorter count copies without the terminator.
+    narrow(&mut guest, SCRATCH, "abcdef");
+    assert_eq!(guest.call("strncpy", &[BUFFER, SCRATCH, 3]), BUFFER);
+    assert_eq!(
+        guest.memory.read_u8(BUFFER + 3).unwrap(),
+        0,
+        "the previous zero padding survives because no terminator is written"
+    );
+
+    // strcat appends at the end and answers the destination.
+    narrow(&mut guest, BUFFER, "one");
+    narrow(&mut guest, SCRATCH, "two");
+    assert_eq!(guest.call("strcat", &[BUFFER, SCRATCH]), BUFFER);
+    assert_eq!(narrow_string(&guest, BUFFER), "onetwo");
+
+    // strncat appends at most the count and always terminates.
+    narrow(&mut guest, BUFFER, "x");
+    narrow(&mut guest, SCRATCH, "yzw");
+    assert_eq!(guest.call("strncat", &[BUFFER, SCRATCH, 2]), BUFFER);
+    assert_eq!(narrow_string(&guest, BUFFER), "xyz");
+    // A count beyond the source length copies the whole source.
+    narrow(&mut guest, BUFFER, "x");
+    assert_eq!(guest.call("strncat", &[BUFFER, SCRATCH, 99]), BUFFER);
+    assert_eq!(narrow_string(&guest, BUFFER), "xyzw");
 }
 
 #[test]

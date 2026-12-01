@@ -1394,10 +1394,10 @@ fn capture_stack_backtrace(
     }
 
     let call_rsp = cpu.get(Register::Rsp);
-    let mut rip = memory.read_u64(call_rsp).map_err(fault)?;
-    let mut rsp = call_rsp
-        .checked_add(8)
-        .ok_or_else(|| fault(MemoryError::Overflow))?;
+    let mut frame = cpu.clone();
+    frame.rip = read_u64(memory, call_rsp)?;
+    frame.set(Register::Rsp, at(call_rsp, 8)?);
+    let mut rip = frame.rip;
     let mut addresses = Vec::with_capacity(wanted as usize);
     let mut seen = 0u32;
     while seen < MAX_BACKTRACE_FRAMES && (addresses.len() as u32) < wanted {
@@ -1408,18 +1408,26 @@ fn capture_stack_backtrace(
             addresses.push(rip);
         }
         seen += 1;
-        let next = match memory.read_u64(rsp) {
-            Ok(next) => next,
-            Err(_) => break,
-        };
-        if backtrace_end(next) || !memory.can_read(next, 1) {
+        if (addresses.len() as u32) >= wanted || seen >= MAX_BACKTRACE_FRAMES {
             break;
         }
-        rip = next;
-        rsp = match rsp.checked_add(8) {
-            Some(next) => next,
-            None => break,
-        };
+        // A frame covered by .pdata has a layout described by its unwind
+        // codes; the next raw qword is often part of its locals rather than a
+        // return address. Frames without an entry keep the leaf fallback.
+        if let Some((base, entry)) = lookup(memory, frame.rip)? {
+            virtual_unwind(memory, base, entry, &mut frame, 0)?;
+        } else {
+            let rsp = frame.get(Register::Rsp);
+            let Ok(next) = memory.read_u64(rsp) else {
+                break;
+            };
+            frame.rip = next;
+            let Some(next_rsp) = rsp.checked_add(8) else {
+                break;
+            };
+            frame.set(Register::Rsp, next_rsp);
+        }
+        rip = frame.rip;
     }
 
     let hash = if addresses.is_empty() {
@@ -2000,6 +2008,33 @@ mod tests {
                 establisher: rsp
             }
         );
+    }
+
+    #[test]
+    fn backtrace_uses_unwind_metadata_for_a_prolog_body_frame() {
+        let mut memory = image(1, None);
+        let service_rsp = STACK + 0xC00;
+        let frame_rsp = service_rsp + 8;
+        let first = BASE + BEGIN + 0x40;
+        let second = BASE + BEGIN + 0x84;
+        let output = STACK + 0xE00;
+        memory.write_u64(service_rsp, first).unwrap();
+        memory.write_u64(frame_rsp + 0x28, 0xB0B0).unwrap();
+        memory.write_u64(frame_rsp + 0x30, 0xBEBE).unwrap();
+        memory.write_u64(frame_rsp + 0x38, second).unwrap();
+        // The raw qword at the leaf fallback position is zero. The capture
+        // reaches the caller only because the frame IP has unwind metadata.
+        assert_eq!(memory.read_u64(frame_rsp).unwrap(), 0);
+        let mut cpu = CpuState::new(0, service_rsp);
+        cpu.set(Register::Rcx, 0);
+        cpu.set(Register::Rdx, 2);
+        cpu.set(Register::R8, output);
+        cpu.set(Register::R9, 0);
+        let args = Win64Args::new(&cpu);
+        let count = capture_stack_backtrace(&args, &mut cpu, &mut memory).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(memory.read_u64(output).unwrap(), first);
+        assert_eq!(memory.read_u64(output + 8).unwrap(), second);
     }
 
     #[test]

@@ -80,6 +80,7 @@ mod task_fixture;
 mod threadpool;
 pub(crate) mod threads;
 mod user32;
+pub mod wasapi;
 mod winhttp;
 mod winsock;
 mod xasync;
@@ -459,6 +460,9 @@ pub struct ServicesState {
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
+    /// Process-local winpthreads key values and default mutex ownership.
+    pub(crate) pthreads: Mutex<static_cxx::Pthreads>,
+    guest_registry: Mutex<registry::GuestRegistry>,
     /// Lazy guest cells for the four codecvt locale identifiers.
     codecvt_ids: Mutex<[Option<u64>; 4]>,
     /// Lazy guest lock slots shared by the MSVC lock services.
@@ -580,12 +584,13 @@ pub struct ServicesState {
     platform_fixture: Mutex<platform_fixture::PlatformFixture>,
     gdk_queues: Mutex<gdk_queue::QueueHandles>,
     xasync_ops: Mutex<xasync::AsyncOperations>,
-    xasync_changed: Condvar,
     gdk_queue_changed: Condvar,
     winsock_changed: Condvar,
     threadpool: Mutex<threadpool::ThreadpoolState>,
     pub next_alloc_addr: AtomicU64,
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
+    /// The WASAPI endpoint objects of the guest process.
+    wasapi: Mutex<wasapi::Wasapi>,
     /// The XAudio2 objects of the guest process.
     xaudio2: Mutex<xaudio2::XAudio2>,
     /// Static TLS templates of the initial package images, captured once the
@@ -726,6 +731,8 @@ impl ServicesState {
             startup: Mutex::default(),
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
+            pthreads: Mutex::default(),
+            guest_registry: Mutex::default(),
             codecvt_ids: Mutex::new([None; 4]),
             msvc_lockit_slots: Mutex::new(None),
             msvc_locale_shared: msvc_locale::shared_state(),
@@ -760,15 +767,32 @@ impl ServicesState {
             platform_fixture: Mutex::default(),
             gdk_queues: Mutex::default(),
             xasync_ops: Mutex::default(),
-            xasync_changed: Condvar::new(),
             gdk_queue_changed: Condvar::new(),
             winsock_changed: Condvar::new(),
             threadpool: Mutex::default(),
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
+            wasapi: Mutex::default(),
             xaudio2: Mutex::default(),
             static_tls_templates: std::sync::Arc::new(Mutex::default()),
         }
+    }
+
+    /// Consume the next 48 kHz stereo frames from started WASAPI render streams.
+    pub fn drain_wasapi_pcm(&self, frames: usize) -> Vec<f32> {
+        self.drain_wasapi_pcm_wide(frames)
+            .into_iter()
+            .map(|sample| sample.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)
+            .collect()
+    }
+
+    pub(crate) fn drain_wasapi_pcm_wide(&self, frames: usize) -> Vec<f64> {
+        self.wasapi.lock().expect("WASAPI state").drain(frames)
+    }
+
+    /// Whether a WASAPI render stream is currently started.
+    pub fn has_started_wasapi(&self) -> bool {
+        self.wasapi.lock().expect("WASAPI state").has_started()
     }
 
     /// The XAudio2 objects of the guest process.
@@ -947,6 +971,7 @@ impl ServicesState {
             // does on Windows: the pipes the parent created are the child's
             // own descriptors, which the shell redirection needs.
             crt_streams: Mutex::new(self.crt_streams().inherit_for_spawn()),
+            guest_registry: Mutex::default(),
             // The image travels too: a spawn child is itself able to spawn,
             // as any Windows process is. Without it a shell re-executed as a
             // child could not run another command of its own multi-call
@@ -1089,7 +1114,6 @@ impl ServicesState {
             .lock()
             .expect("XAsync operation table")
             .clear();
-        self.xasync_changed.notify_all();
         status
     }
 
@@ -1108,6 +1132,11 @@ impl ServicesState {
 
     fn crt_streams(&self) -> std::sync::MutexGuard<'_, crt_streams::StandardStreams> {
         self.crt_streams.lock().expect("standard streams")
+    }
+
+    /// The process-local synthetic registry. Fresh sessions and spawned children start empty.
+    pub(crate) fn guest_registry(&self) -> &Mutex<registry::GuestRegistry> {
+        &self.guest_registry
     }
 
     fn console(&self) -> std::sync::MutexGuard<'_, ConsoleState> {
@@ -1249,6 +1278,7 @@ fn cell_memory(result: Result<u64, ExitReason>) -> Result<u64, MemoryError> {
 pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
     crate::runtime_table::register(registry, &state);
     xaudio2::register(registry, &state);
+    wasapi::register(registry, &state);
     registry.hooks = Some(Arc::clone(&state.hooks));
     threads::register(registry, &state);
     static_cxx::register(registry);
@@ -1263,6 +1293,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
+    msvc_ostream_insert::register_wide(registry);
     msvc_streambuf::register(registry, locale_state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
@@ -1393,7 +1424,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.set_status(KERNEL32, "DuplicateHandle", ServiceStatus::Partial);
 
     synch::register(registry, &state);
-    console::register(registry, &state);
     graphics::register(registry, &state);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
@@ -1405,12 +1435,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
     errors::register(registry, &state);
-    registry::register(registry, &state);
     user32::register(registry, &state);
     xinput::register(registry, &state);
     iocp::register(registry, &state);
-    advapi::register_tokens(registry, &state);
-    advapi::register_safer(registry, &state);
     // The legacy CRT's printf family, which the variadic calling convention
     // keeps out of the typed table (#459).
     crt_streams::register_legacy(registry, &state);
@@ -2105,7 +2132,9 @@ pub(crate) mod handlers {
     }
 
     pub(crate) use super::static_cxx::{
-        getenv_impl, getenv_s_impl, memchr_impl, putenv_impl, rand_s_impl, strchr_impl,
+        getenv_impl, getenv_s_impl, memchr_impl, pthread_getspecific, pthread_key_create,
+        pthread_mutex_destroy, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock,
+        pthread_setspecific, putenv_impl, rand_s_impl, strchr_impl,
     };
 
     /// strrchr finds the last occurrence.
@@ -3128,6 +3157,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn format_message_w(
         context: &mut ServiceContext<'_>,
         flags: u64,
@@ -3154,6 +3184,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn format_message_a(
         context: &mut ServiceContext<'_>,
         flags: u64,
@@ -3180,6 +3211,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn create_remote_thread(
         context: &mut ServiceContext<'_>,
         process: u64,
@@ -3195,6 +3227,7 @@ pub(crate) mod handlers {
         super::process::cross_process_unsupported_typed(context.state, teb)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn read_directory_changes_w(
         context: &mut ServiceContext<'_>,
         directory: u64,
@@ -3213,6 +3246,7 @@ pub(crate) mod handlers {
         super::process::cross_process_unsupported_typed(context.state, teb)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn create_named_pipe_a(
         context: &mut ServiceContext<'_>,
         name: u64,
@@ -3744,7 +3778,6 @@ pub(crate) mod handlers {
         _flags: u32,
     ) -> Outcome<i32> {
         Ok(0)
-
     }
 
     /// InitializeConditionVariable: zero the caller's cell.
@@ -4234,6 +4267,547 @@ pub(crate) mod handlers {
         memory: &mut GuestMemory,
     ) -> Result<u64, MemoryError> {
         codecvt_id_data(state, memory, 3)
+    }
+
+    /// CreateFileW opens or creates the wide path through the shared core.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
+    pub fn create_file_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            path,
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+            false,
+        )
+    }
+
+    /// CreateFileA opens or creates the narrow path through the shared core.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
+    pub fn create_file_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            path,
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+            true,
+        )
+    }
+
+    /// RegOpenKeyW answers the legacy wide open of the current-user hive.
+    pub fn reg_open_key_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_open_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            0,
+            0,
+            output,
+            true,
+            true,
+        )
+    }
+
+    /// RegOpenKeyExW answers the wide open of the current-user hive.
+    pub fn reg_open_key_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        reserved: u64,
+        sam: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_open_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            reserved,
+            sam,
+            output,
+            false,
+            true,
+        )
+    }
+
+    /// RegOpenKeyExA answers the narrow open of the current-user hive.
+    pub fn reg_open_key_ex_a(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        reserved: u64,
+        sam: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_open_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            reserved,
+            sam,
+            output,
+            false,
+            false,
+        )
+    }
+
+    /// RegCreateKeyExW creates the missing keys of the path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reg_create_key_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        reserved: u64,
+        class: u64,
+        options: u64,
+        access: u64,
+        security: u64,
+        output: u64,
+        disposition: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = class;
+        super::registry::reg_create_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            reserved,
+            options,
+            access,
+            security,
+            output,
+            disposition,
+        )
+    }
+
+    /// RegSetValueExW stores the dword value under the canonicalized name.
+    pub fn reg_set_value_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        name: u64,
+        reserved: u64,
+        value_type: u64,
+        data: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_set_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            name,
+            reserved,
+            value_type,
+            data,
+            size,
+        )
+    }
+
+    /// RegQueryValueExW answers the type, size and data of the wide value.
+    pub fn reg_query_value_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        name: u64,
+        reserved: u64,
+        type_out: u64,
+        data: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_query_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            name,
+            reserved,
+            type_out,
+            data,
+            size,
+            true,
+        )
+    }
+
+    /// RegQueryValueExA answers the type, size and data of the narrow value.
+    pub fn reg_query_value_ex_a(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        name: u64,
+        reserved: u64,
+        type_out: u64,
+        data: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_query_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            name,
+            reserved,
+            type_out,
+            data,
+            size,
+            false,
+        )
+    }
+
+    /// RegCloseKey releases the handle and answers the error directly.
+    pub fn reg_close_key(context: &mut ServiceContext<'_>, key: u64) -> Outcome<u64> {
+        Ok(super::registry::reg_close_typed(context.state, key))
+    }
+
+    /// ReadFile transfers bytes from the file or pipe at its position.
+    pub fn read_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            false,
+        )
+    }
+
+    /// WriteFile transfers bytes into the file or pipe at its position.
+    pub fn write_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            true,
+        )
+    }
+
+    /// _fullpath resolves the narrow CRT form with the errno contract.
+    pub fn crt_fullpath(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        input: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_fullpath_typed(context.state, teb, context.memory, buffer, input, size)
+    }
+
+    /// _findfirst64i32 opens the CRT search snapshot in the mingw layout.
+    pub fn crt_findfirst(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findfirst_typed(context.state, teb, context.memory, input, output)
+    }
+
+    /// _findnext64i32 answers the next entry of the CRT search snapshot.
+    pub fn crt_findnext(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findnext_typed(context.state, teb, context.memory, handle, output)
+    }
+
+    /// _findclose releases the CRT search snapshot.
+    pub fn crt_findclose(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findclose_typed(context.state, teb, context.memory, handle)
+    }
+
+    /// FindFirstVolumeW opens the volume enumeration in the wide width.
+    pub fn find_first_volume_w(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_volume_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            capacity,
+            true,
+        )
+    }
+
+    /// FindFirstVolumeA opens the volume enumeration in the narrow width.
+    pub fn find_first_volume_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_volume_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            capacity,
+            false,
+        )
+    }
+
+    /// FindNextVolume ends the one-volume enumeration.
+    pub fn find_next_volume(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_volume_typed(context.state, teb, handle)
+    }
+
+    /// GetVolumeInformationW returns fixed volume facts in the wide width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_volume_information_w(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        label: u64,
+        label_capacity: u64,
+        serial_out: u64,
+        component_out: u64,
+        flags_out: u64,
+        fs: u64,
+        fs_capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            label,
+            label_capacity,
+            serial_out,
+            component_out,
+            flags_out,
+            fs,
+            fs_capacity,
+            true,
+        )
+    }
+
+    /// GetVolumeInformationA returns fixed volume facts in the narrow width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_volume_information_a(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        label: u64,
+        label_capacity: u64,
+        serial_out: u64,
+        component_out: u64,
+        flags_out: u64,
+        fs: u64,
+        fs_capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            label,
+            label_capacity,
+            serial_out,
+            component_out,
+            flags_out,
+            fs,
+            fs_capacity,
+            false,
+        )
+    }
+
+    /// GetVolumeNameForVolumeMountPointW translates the mount point in the wide width.
+    pub fn get_volume_name_for_mount_point_w(
+        context: &mut ServiceContext<'_>,
+        point: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_name_for_mount_point_typed(
+            context.state,
+            context.memory,
+            teb,
+            point,
+            out,
+            capacity,
+            true,
+        )
+    }
+
+    /// GetVolumeNameForVolumeMountPointA translates the mount point in the narrow width.
+    pub fn get_volume_name_for_mount_point_a(
+        context: &mut ServiceContext<'_>,
+        point: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_name_for_mount_point_typed(
+            context.state,
+            context.memory,
+            teb,
+            point,
+            out,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetVolumePathNamesForVolumeNameW answers the one mounting in the wide width.
+    pub fn get_volume_path_names_w(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_path_names_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            out,
+            capacity,
+            true,
+        )
+    }
+
+    /// GetVolumePathNamesForVolumeNameA answers the one mounting in the narrow width.
+    pub fn get_volume_path_names_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_path_names_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            out,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetDiskFreeSpaceA answers the volume budget in the narrow width.
+    pub fn get_disk_free_space_a(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        sectors_out: u64,
+        bytes_out: u64,
+        free_out: u64,
+        total_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            sectors_out,
+            bytes_out,
+            free_out,
+            total_out,
+            true,
+        )
+    }
+
+    /// GetDiskFreeSpaceW answers the volume budget in the wide width.
+    pub fn get_disk_free_space_w(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        sectors_out: u64,
+        bytes_out: u64,
+        free_out: u64,
+        total_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            sectors_out,
+            bytes_out,
+            free_out,
+            total_out,
+            false,
+        )
     }
 
     /// FindFirstFileW opens a search snapshot of the directory, wide form.
@@ -8406,6 +8980,7 @@ pub(crate) mod handlers {
         super::msvc_streambuf::sb_wide_uflow_typed(context.state, context.memory, object)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn sb_init_fields(
         context: &mut ServiceContext<'_>,
         object: u64,
@@ -8969,6 +9544,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn get_security_info(
         context: &mut ServiceContext<'_>,
         handle: u64,
@@ -9516,6 +10092,102 @@ pub(crate) mod handlers {
         super::files::set_end_of_file_typed(context.state, teb, handle)
     }
 
+    /// WriteConsoleOutputW transfers wide caller cells into the clipped screen rectangle.
+    pub fn write_console_output_w(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            true,
+            false,
+        )
+    }
+
+    /// WriteConsoleOutputA transfers narrow caller cells into the clipped screen rectangle.
+    pub fn write_console_output_a(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            true,
+            true,
+        )
+    }
+
+    /// ReadConsoleOutputW transfers the clipped screen rectangle into wide caller cells.
+    pub fn read_console_output_w(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            false,
+            false,
+        )
+    }
+
+    /// ReadConsoleOutputA transfers the clipped screen rectangle into narrow caller cells.
+    pub fn read_console_output_a(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            false,
+            false,
+        )
+    }
+
     pub fn set_console_cursor_position(
         context: &mut ServiceContext<'_>,
         handle: u64,
@@ -9866,6 +10538,7 @@ pub(crate) mod handlers {
         super::advapi::set_token_information_typed(context.state, teb, token)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn access_check(
         context: &mut ServiceContext<'_>,
         descriptor: u64,
@@ -9918,6 +10591,7 @@ pub(crate) mod handlers {
         super::advapi::equal_sid_typed(context.memory, left, right)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn device_io_control(
         context: &mut ServiceContext<'_>,
         handle: u64,
@@ -9953,6 +10627,7 @@ pub(crate) mod handlers {
         super::synch::fls_free(state, teb, index)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn qsort(
         _state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -9966,6 +10641,7 @@ pub(crate) mod handlers {
         super::crt_callbacks::qsort_typed(memory, base, count, width, compare)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn qsort_s(
         state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -9982,6 +10658,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn bsearch(
         _state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -9996,6 +10673,7 @@ pub(crate) mod handlers {
         super::crt_callbacks::bsearch_typed(memory, key, base, count, width, compare)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn bsearch_s(
         state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -10097,6 +10775,7 @@ pub(crate) mod handlers {
 
     /// InitOnceExecuteOnce: the callback form - run the initializer through
     /// the task machinery when the cell is fresh.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn init_once_execute_once(
         state: &Arc<ServicesState>,
         memory: &mut crate::memory::GuestMemory,

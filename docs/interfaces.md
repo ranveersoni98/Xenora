@@ -6,7 +6,7 @@ The first input is little-endian gfx1030 machine code for a compute fixture with
 
 The production decoder takes borrowed code bytes. Its output records typed instructions, operand classes, original offsets and byte lengths. Unknown encodings and unsupported forms fail with a byte offset. The reference interpreter takes the original bytes and input words and performs its own decoding. It shares no production instruction definitions.
 
-The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The buffer subset uses two disjoint equal-length word buffers. The input is read-only. Lane-local single-word accesses keep the original rule that an invocation writes its own output word. Multi-word, non-lane-local indexed dword and atomic forms use the bounded shared output image of [ADR 0005](adr/0005-mubuf-shared-output-memory.md): output memory starts at zero, out-of-range components read as zero or are dropped, and every normal or atomic write footprint must be statically disjoint across the dispatch. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time known forward scalar branches. Dynamic branches and cross-lane operations outside the bounded Local Data Share subset remain unsupported. That subset gives each Wave32 wave a zero-initialized 1024-byte synthetic LDS allocation, requires provably aligned in-range accesses and full EXEC, permits at most one outstanding returning DS operation, completes it with `s_waitcnt lgkmcnt(0)`, and maps `s_barrier` to a threadgroup memory barrier. All generated DS accesses use atomic threadgroup words. Deterministic DS fixture inputs must keep ordinary writes disjoint across lanes and synchronize cross-lane dependencies; contending returning atomics do not promise a fixed lane assignment. The DS kernel declares a Metal pipeline limit of 512 threads per threadgroup, enforced by the native backend before dispatch. Callers must select a nonzero multiple of 32 within the available limit; the validated fixtures use the default width of 64.
+The compiler lifts decoded instructions to typed operations and verifies register initialization, supported resource offsets and termination before generating MSL. The buffer subset uses two disjoint equal-length word buffers. The input is read-only. Lane-local single-word accesses keep the original rule that an invocation writes its own output word. Multi-word, non-lane-local indexed dword and atomic forms use the bounded shared output image of [ADR 0005](adr/0005-mubuf-shared-output-memory.md): output memory starts at zero, out-of-range components read as zero or are dropped, and every normal or atomic write footprint must be statically disjoint across the dispatch. The compiler and reference check instruction boundaries, termination placement and buffer bindings throughout the stream. Register initialization and transfer state are checked on the path selected by compile-time scalar branches, including bounded statically unrolled loops. [Run-time EXEC divergence](shaders/exec-divergence.md) permits predicated integer writes and forward wave-uniform EXEC-testing regions. Memory and waits under a run-time EXEC mask, and recomputation of mutable memory operations, are refused. Cross-lane operations outside the bounded Local Data Share subset remain unsupported. That subset gives each Wave32 wave a zero-initialized 1024-byte synthetic LDS allocation, requires provably aligned in-range accesses and full EXEC, permits at most one outstanding returning DS operation, completes it with `s_waitcnt lgkmcnt(0)`, and maps `s_barrier` to a threadgroup memory barrier. All generated DS accesses use atomic threadgroup words. Deterministic DS fixture inputs must keep ordinary writes disjoint across lanes and synchronize cross-lane dependencies; contending returning atomics do not promise a fixed lane assignment. The DS kernel declares a Metal pipeline limit of 512 threads per threadgroup, enforced by the native backend before dispatch. Callers must select a nonzero multiple of 32 within the available limit; the validated fixtures use the default width of 64.
 
 The Wave32 execution mask (EXEC) starts full. A supported scalar move can
 assign a known 32-bit value to its low half. Each bit selects the corresponding
@@ -17,7 +17,11 @@ Empty EXEC suppresses vector arithmetic and moves. Reachable vector memory
 operations require full EXEC. Forward branches on EXEC or the vector condition
 code (VCC) test only their low halves. VCC must be initialized before use.
 
-The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. The output is poison-filled in that legacy path as a write-coverage diagnostic. Compute translation exposes `CompiledShader::compute_output`: `LaneLocal` uses `run_words`, while `SharedIndexed` requires `run_words_zeroed` to initialize the shared MUBUF output. Graphics translation has no compute output contract. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
+The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. The output is poison-filled in that legacy path as a write-coverage diagnostic. Compute translation exposes `CompiledShader::compute_output`: `LaneLocal` uses `run_words`, `SharedIndexed` requires `run_words_zeroed` to initialize the shared MUBUF output, and `FlatAperture` requires `run_words_flat` for a four-word-per-invocation output. Graphics translation has no compute output contract. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
+
+## Flat memory contract
+
+Compute fixtures using FLAT or GLOBAL memory forms address a synthetic flat space through the 64-bit per-lane VGPR pair. The high word selects an aperture: zero is the dispatch input, one is the output. The output aperture holds `4 * grid` words, zero-initialized before dispatch; input reads past the input words return zero. The low word must be a compile-time lane-affine byte offset proven aligned to the access width, in range for every dispatch size, and lane-disjoint for stores; anything else is rejected at compile time. Both CPU references fault explicitly on aperture, alignment, range and overlap violations, the Metal lowering carries the same bounds, v0 is the immutable dispatch lane index in these programs, and FLAT forms cannot be mixed with MUBUF or sampled-texture contracts in one program.
 
 ## Synthetic guest experiment
 
@@ -1388,9 +1392,10 @@ malformed-pointer cases, so they are Xenora's memory-safety boundary rather
 than Windows comparison evidence. A connected virtual controller succeeds with
 zero counts and empty strings where capacity exists because Xenora exposes no
 headset endpoint. A disconnected slot returns `ERROR_DEVICE_NOT_CONNECTED`.
-Omitted optional count pointers leave the corresponding buffers untouched. No
-WASAPI endpoint identifier is invented and no audio render/capture path is
-implemented.
+Omitted optional count pointers leave the corresponding buffers untouched.
+These XInput calls expose no controller-specific WASAPI endpoint identifiers or
+headset audio paths. The default guest render endpoint is documented in the
+[guest audio runtime](runtime/xaudio2.md).
 
 `XInputGetDSoundAudioDeviceGuids` is available only on the legacy
 `xinput1_3.dll` and `xinput9_1_0.dll` surfaces, matching public documentation;
@@ -2199,6 +2204,20 @@ accepts them was not checked. `memcpy` also resolves through
 `api-ms-win-crt-private-l1-1-0.dll`, the API set the mingw-w64 runtime imports
 it from. None of this has been compared with Windows.
 
+## Guest audio path
+
+`xaudio2_9.dll` exposes bounded XAudio2 engine and voice objects, deferred
+operation sets, source/submix routing, validated linear PCM and Microsoft
+RIFF ADPCM. The scheduled loader reads guest audio through its memory
+controller, renders 48 kHz stereo, and dispatches guest voice callbacks
+at playback boundaries. The limited WASAPI default render endpoint uses
+local COM activation and joins the same mix. The native `xenora-audio` crate
+uses an opt-in CoreAudio AudioUnit and a bounded atomic pull ring.
+The headless PCM capture and guest audio diagnostics remain available
+through `ServicesState`. See the [guest audio contract](runtime/xaudio2.md)
+for supported formats, guest ABI, reproducible tests and limits. Commercial
+Xbox execution is unsupported.
+
 ## Synthetic tiled textures
 
 The texture crate reads original fixtures in an array-layer-major layout. Each
@@ -2447,9 +2466,10 @@ parent and catch funclet must share nonzero handler and EH3 metadata. Ambiguous
 recursive invocations of the same funclet are refused rather than selecting
 the wrong object frame.
 Copy-constructor metadata, inherited or virtual-base shapes, nested
-non-scalar exceptions and consolidation cases remain explicit refusals. GNU
-C++ exception propagation is not implemented, so GNU C++ guests are still
-built with `-fno-exceptions`.
+non-scalar exceptions and consolidation cases remain explicit refusals.
+Scalar metadata must describe one scalar with no destructor. Statically
+linked mingw C++ fixtures exercise the guest's own GNU unwinder; loading
+GNU runtime DLLs remains outside this implementation.
 
 ## Guest graphics command path
 
@@ -2531,13 +2551,14 @@ run.
 Descriptor handles follow D3D12 pointer arithmetic: the heap start plus
 `index × GetDescriptorHandleIncrementSize` (32 here; guests must query the
 value). `offset` returns `None` rather than carry into the next heap. CPU and
-GPU handles are separate spaces. A textured draw is a `DrawInstanced` of
-one instance of three vertices with start instance 0, starting at any vertex. Zero vertices or
-instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
+GPU handles are separate spaces. A textured non-indexed `DrawInstanced`
+draws one instance of a triangle list with start instance 0, starting at any
+vertex. Fewer than three vertices or zero instances draw nothing. The sampled texture must be in `COMMON` or a read-only state that includes
 `PIXEL_SHADER_RESOURCE`. The software reference draws at most 4096 pixels. Each vertex record holds a float4 position
 at byte 0 and a float4 texture coordinate at byte 16, with a stride of at
 least 32. A textured indexed draw uses the resolved index and base vertex
-for both position and texture coordinate and renders every complete triangle.
+for both position and texture coordinate. Both paths render every complete
+triangle and discard a trailing partial triangle.
 
 The native backend receives a `TexturedDraw` with the bound level and must
 bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` arguments of
@@ -2639,8 +2660,9 @@ that every backend performs every check in the same place.
   `DrawInstanced` is a triangle list that starts at `startVertex`, reads every
   vertex at the bound vertex buffer view's stride (at least 16 bytes) and
   draws each complete triangle in order, discarding a trailing partial
-  triangle. A textured `DrawInstanced` accepts three vertices.
-  `DrawIndexedInstanced` draws complete triangles from the start index,
+  triangle. A textured `DrawInstanced` draws complete triangles using the
+  texture coordinates in each vertex record. `DrawIndexedInstanced` draws
+  complete triangles from the start index,
   applying the signed base vertex, and discards a trailing partial triangle.
   A flat non-indexed draw accepts any
   instance count. Each positive count draws the image of one instance, since
@@ -2648,13 +2670,15 @@ that every backend performs every check in the same place.
   behavior. The host command API accepts any `startInstance` for a flat draw;
   the guest `XenoraDraw` service provides zero. A textured or indexed draw
   accepts one instance with zero `startInstance`; a textured draw allows any
-  `startVertex`. Flat draws with fewer than three vertices and non-indexed
-  draws with zero instances draw nothing. Before the first flat triangle,
+  `startVertex`. Non-indexed draws with fewer than three vertices or zero
+  instances draw nothing. Before the first flat triangle,
   the complete vertices must fit in a buffer on the command list and queue
   device and contain readable, finite `float4` positions. A flat draw
-  refuses a vertex buffer also bound as its render target. Indexed draws
-  preflight the complete index and vertex ranges and finite position and
-  texture-coordinate inputs, and refuse a target aliased with an input.
+  refuses a vertex buffer also bound as its render target. Textured and
+  indexed draws preflight the complete vertex ranges and finite attributes,
+  refuse an input aliased with the target, and require the input resources
+  to belong to the command list and queue device. Indexed draws also
+  preflight the complete index range.
   Indexed draws with fewer than three indices or zero instances draw
   nothing after rejecting an instance count above one or nonzero start
   instance. Each
@@ -2878,7 +2902,7 @@ the guest-run lifetime. Custom security descriptors and additional value types
 are unsupported. An original AMD64 PE verifies creation, reopening, queries,
 handle lifetime and fresh-session isolation locally on Apple Silicon.
 
-### Memory mappings and process creation
+### Memory mappings
 
 `CreateFileMappingA/W` support paging-file-backed shared memory only:
 `INVALID_HANDLE_VALUE` creates an object tracked in the central handle
@@ -2886,6 +2910,26 @@ table, a real file fails honestly with ERROR_NOT_SUPPORTED rather than
 serving content writes could not reach. `MapViewOfFile` allocates the
 zero-filled view fresh pages document; views from offsets or at chosen
 addresses are not modelled. `UnmapViewOfFile` releases the view.
+
+### Chunked streaming acceptance guest
+
+`tests/compat_fixtures/stream_archive.c` is an original freestanding witness
+for the bounded overlapped-I/O and paging-backed mapping services. It creates
+a synthetic archive in the guest file system, associates the overlapped file
+with a completion port, writes four compressed chunks and then the header at
+explicit offsets, rereads and validates the header to obtain chunk lengths,
+reads the chunks back and drains the completion packets FIFO. It decompresses
+1,600,500 compressed payload bytes into a shared 2 MiB paging-backed view
+on four guest threads and verifies independently derived 64-bit FNV-1a
+checksums ([RFC 9923](https://www.rfc-editor.org/rfc/rfc9923.html)).
+`crates/loader/tests/guest_stream_archive.rs` builds the witness from source
+and runs it under scheduler quanta 1 and 64. The current service slice
+completes these overlapped transfers immediately before queueing their
+packets; the witness exercises the asynchronous completion contract and
+cooperative multi-thread interleaving, not deferred device I/O, host-parallel
+execution or host file-system access.
+
+### Process creation
 
 `CreateProcessA/W` support one bounded re-execution shape. The child image
 must name the retained root executable; another image fails honestly rather
@@ -3156,3 +3200,54 @@ or a performance claim.
 - Validation isolation: archives record whether `MTL_SHADER_VALIDATION=1` was active when opened or created, and `NativeCompute::attach_binary_archive` / `prepare_compute_pipeline` fail explicitly if the attached archive does not match the active validation state.
 - Scope: accelerates compute pipeline builds on `NativeCompute` (`create_binary_archive`, `open_binary_archive`, `attach_binary_archive`, `save_binary_archive`, `detach_binary_archive`, `binary_archive_stats`). Render pipelines, dynamic libraries, and unkeyed cross-validation archive sharing are outside this interface.
 
+
+### Native bounded presentation surfaces (#2181)
+
+`xenora-metal` exposes `MetalPresenter`, an original bounded presentation
+contract for native ARM64 macOS. A surface is either a configured
+`CAMetalLayer`/`CAMetalDrawable` target using BGRA8Unorm, or a headless
+ring of shared RGBA8Unorm textures. Apple's layer-supported formats are
+listed in [CAMetalLayer.pixelFormat](https://developer.apple.com/documentation/quartzcore/cametallayer/pixelformat). Constructors accept dimensions from 1 through 4096 pixels per
+axis. Frame numbers start at one, and one `MTLSharedEvent` tracks the ordered
+GPU work. Each encoded command waits for the preceding signal. Before frame
+`n` is acquired, the presenter checks that frame `n - 3` reached a successful
+terminal command status; at most three frames are in flight. The
+`completed_sequence` value advances through the contiguous prefix of
+successfully completed commands, even if later event signals arrive earlier.
+A timeout preserves the submitted command records for retry. A texture may
+be reused after completion. The command wait budget is one second per call, and
+failed or unavailable layer acquisition returns an explicit error.
+Layer surfaces may be resized to zero while a native view is minimized;
+acquisition then returns an explicit drawable-loss error. Resize first waits for already
+submitted frames so the three-frame bound survives the target exchange, then
+recreates the headless ring or updates the layer drawable size. `flush` waits
+for all submitted frame numbers and checks terminal command status.
+`finish_and_wait` also uses the bounded completion check. The unsafe RGBA8
+readback helper requires synchronized, non-mutating access and rejects
+mismatched format, storage, texture type, mip count, array length, depth,
+sample count and extent before calling Metal. Event completion
+records GPU work and provides no display-compositor evidence.
+
+The CLI example `xenora present --mode headless` renders authored RGBA8 clear
+frames into the headless ring and checks exact CPU readback. On native macOS,
+`xenora present --mode window` attaches the layer to a small AppKit window,
+pumps window events, applies bounded positive or zero resize dimensions,
+submits authored color frames and flushes before shutdown. These examples are
+synthetic host-authored frames only: they do not execute a game, do not use a
+compatibility layer, and make no display-compositor, Xbox hardware or
+independent-acceptance claim.
+
+The native adapter adds `objc2-app-kit` and `objc2-quartz-core` 0.3.2. The
+locked registry manifests declare Zlib OR Apache-2.0 OR MIT and identify
+[objc2 revision `7b1abfd750a2cacaea71d6a56ecfb83cb7de560b`](https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b).
+MIT is the selected option. Preserve the existing [upstream licensing notice](../licenses/objc2-LICENSE.md)
+and [MIT text](../licenses/objc2-LICENSE-MIT.txt) for both packages. The
+[redistribution review](licenses.md#runtime-redistribution-review) records the
+remaining SDK and earlier-attribution questions. No Apple SDK files ship here.
+
+Class A local synthetic evidence: ten focused native Metal tests, including
+three asynchronous submissions and incompatible metadata refusal, passed
+with API and GPU validation enabled. The headless command checked 350 exact
+RGBA8 pixels over ten 7-by-5 frames. The native AppKit command submitted three
+CAMetalLayer frames at an 80-by-60 initial content rectangle. A forced GPU
+command fault and physical display output were not exercised.

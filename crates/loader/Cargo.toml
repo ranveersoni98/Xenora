@@ -18,6 +18,7 @@ libc = "0.2"
 sha2 = "0.10"
 xenora-texture = { path = "../texture" }
 xenora-xaudio2 = { path = "../xaudio2" }
+xenora-audio = { path = "../audio" }
 
 [dev-dependencies]
 xenora-metal = { path = "../metal" }

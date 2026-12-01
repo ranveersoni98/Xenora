@@ -22,6 +22,14 @@ fn has_three_byte_vex_opcode(bytes: &[u8], opcode: u8) -> bool {
         .any(|window| window[0] == 0xC4 && window[3] == opcode)
 }
 
+fn has_bzhi_encoding(bytes: &[u8]) -> bool {
+    // BZHI uses the same 0xF5 opcode byte as PDEP/PEXT but the no-prefix
+    // scalar VEX form: VEX.L is zero and VEX.pp is zero. VEX.W and vvvv vary.
+    bytes
+        .windows(4)
+        .any(|window| window[0] == 0xC4 && window[3] == 0xF5 && window[2] & 0x07 == 0)
+}
+
 fn assert_bmi_encoding_evidence(bytes: &[u8]) {
     // VEX opcode bytes used by the fixture: ANDN; BEXTR/SHLX/SHRX/SARX;
     // BLSI/BLSMSK/BLSR; MULX; PDEP/PEXT; RORX. Register and operand details
@@ -40,6 +48,10 @@ fn assert_bmi_encoding_evidence(bytes: &[u8]) {
             "fixture contains no VEX {name} encoding"
         );
     }
+    assert!(
+        has_bzhi_encoding(bytes),
+        "fixture contains no scalar no-prefix VEX BZHI encoding"
+    );
     assert!(
         contains(bytes, &[0xF3, 0x0F, 0xBC]),
         "fixture contains no TZCNT encoding"

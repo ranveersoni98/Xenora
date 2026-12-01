@@ -481,6 +481,22 @@ exact revision and known limitations.
 
 - `msvcp140.dll` now binds the thirteen public Microsoft x64 `basic_ostream<wchar_t>` formatted insertion exports as partial-status services. Narrow and wide insertion share flags, precision, width and put-area handling; the wide path reads the two-byte fill and writes UTF-16 units. Sentry, virtual overflow, tied streams, unit buffering and C++ unwinding remain explicitly unsupported. Unit tests and an original compiled guest check the decorated imports, two-byte fill, digits, width reset, short writes and exact UTF-16 output. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made (#2036).
 
+- Live guest presentation: a **Guest Presentation** window presents the frames an
+  authored PE guest renders while it runs, instead of a saved transcript. A new
+  bounded `XPF1` binary transport (`xenora-pe-session --present`, documented in
+  [`docs/runtime/live-guest-presentation.md`](docs/runtime/live-guest-presentation.md))
+  streams each genuine RGBA8 frame with its sequence, dimensions, monotonic
+  presentation time and SHA-256. The Swift host verifies the stream, draws it
+  through a reusable shared Metal texture, waits for the first genuine frame
+  rather than substituting one, and forwards keyboard, mouse-button and
+  controller input one frame at a time so at most one frame is ever in flight.
+  The window reports guest cadence and frame intervals, pause/resume/stop and
+  clean shutdown, and the launcher's own diagnostics on failure. Because the
+  session ABI is request/response, at most 64 inputs and 256×256 pixels, this is
+  live display of genuine guest frames, not a free-running renderer, and no
+  commercial game or Xbox compatibility is claimed. Verified locally on Apple
+  Silicon with the original authored-session fixtures; independent acceptance is
+  not claimed.
 - Circular-import fixture evidence: `fixtures/pe/cycle` links two modules
   into a true import cycle and locks the designed honest refusal — the
   consumer's `LoadLibrary` returns null (`cycle_runtime_fixture` CLI test);

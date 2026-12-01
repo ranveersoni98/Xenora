@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 905 |
+| Services with a declared ABI | 908 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 890 |
-| Unique handler implementations | 817 |
+| Generated adapters | 893 |
+| Unique handler implementations | 820 |
 | Implemented | 208 |
-| Partial | 693 |
+| Partial | 696 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 905 |
+| Conformance-tested through guest dispatch | 908 |
 | API-set aliases (not services) | 767 |
 | Independently accepted | 0 |
 
@@ -924,3 +924,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!Sleep` | `(millis: u32) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |
 | `kernel32.dll!SleepEx` | `(millis: u32, alertable: u64) -> u64` | partial | never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported |
 | `kernel32.dll!FlushProcessWriteBuffers` | `() -> u64` | partial | never of its own |
+| `bcrypt.dll!BCryptOpenAlgorithmProvider` | `(output: ptr, algorithm: ptr, implementation: ptr, flags: u64) -> u64` | partial | with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented |
+| `bcrypt.dll!BCryptGenRandom` | `(provider: ptr, buffer: ptr, length: u64, flags: u64) -> u64` | partial | with STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable buffer or a system-preferred misuse, STATUS_INVALID_HANDLE for a foreign provider and STATUS_UNSUCCESSFUL when the host entropy source fails, exactly as documented |
+| `bcrypt.dll!BCryptCloseAlgorithmProvider` | `(provider: ptr, flags: u64) -> u64` | partial | with STATUS_INVALID_PARAMETER for nonzero flags and STATUS_INVALID_HANDLE for a foreign or already-closed provider, exactly as documented |

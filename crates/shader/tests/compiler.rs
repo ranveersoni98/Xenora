@@ -885,6 +885,23 @@ fn vop3_unary_rounding_forms_lower_to_bit_exact_templates() {
 }
 
 #[test]
+fn vop1_floor_rpi_conversions_lower_to_bit_exact_templates() {
+    let code = include_bytes!("../../../fixtures/rdna2/vop1-floor-rpi.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.ir,
+        include_str!("../../../fixtures/golden/vop1-floor-rpi.ir")
+    );
+    assert_eq!(
+        compiled.msl,
+        include_str!("../../../fixtures/golden/vop1-floor-rpi.metal")
+    );
+    for snippet in ["cvt.flr.i32.f32", "cvt.rpi.i32.f32"] {
+        assert!(compiled.ir.contains(snippet), "missing IR mnemonic {snippet}");
+    }
+}
+
+#[test]
 fn vop3_half_conversions_lower_to_bit_exact_templates() {
     let code = include_bytes!("../../../fixtures/rdna2/vop3-half-conversion.bin");
     let compiled = compile(Architecture::Gfx1030, code).unwrap();

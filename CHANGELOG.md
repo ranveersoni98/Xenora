@@ -8,6 +8,14 @@ exact revision and known limitations.
 
 ### Added
 
+- `V_CVT_FLR_I32_F32` (VOP1 13) and `V_CVT_RPI_I32_F32` (VOP1 12) plus their
+  VOP3 encodings (397/396) now work end to end: floor or round-toward-positive-
+  infinity followed by the exact saturating i32 conversion (NaN to zero). The
+  float/integer conversion suite grows to 151 CPU cases per interpreter and 151
+  native Metal cases in 119 programs; a new fixture and tracked goldens cover
+  both encodings. The graphics VOP3 unary lift accepts them as well.
+  Independent acceptance remains pending (#2344).
+
 - `RtlVirtualUnwind` now fills the optional x64 `KNONVOLATILE_CONTEXT_POINTERS` slots for nonvolatile integer and XMM registers actually restored during virtual unwinding, including prolog, chained metadata and recognized epilog pops. Slots for registers not restored remain caller-owned; machine-frame unwinding does not invent nonvolatile pointers (#2312).
 
 

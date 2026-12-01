@@ -1874,6 +1874,10 @@ fn lane_step(
                 f32_to_int_independent(a, false)
             } else if opcode == 8 {
                 f32_to_int_independent(a, true)
+            } else if opcode == 12 {
+                round_f32_to_i32_independent(a, true)
+            } else if opcode == 13 {
+                round_f32_to_i32_independent(a, false)
             } else if opcode == 14 {
                 i4_to_f32_independent(a)
             } else if opcode == 82 {
@@ -2812,6 +2816,8 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             opcode @ (5..=8
             | 10
             | 11
+            | 12
+            | 13
             | 14
             | 17..=20
             | 33..=36
@@ -2823,7 +2829,10 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             | 63
             | 64) => {
                 let float_source = (33..=36).contains(&opcode)
-                    || matches!(opcode, 7 | 8 | 10 | 11 | 82 | 83 | 89..=95 | 32 | 63 | 64);
+                    || matches!(
+                        opcode,
+                        7 | 8 | 10 | 11 | 12 | 13 | 82 | 83 | 89..=95 | 32 | 63 | 64
+                    );
                 if float_source && (128..=208).contains(&(first & 0x1ff)) {
                     return Err(fail("integer inline constant as a floating-point source"));
                 }
@@ -3423,8 +3432,8 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         }
         if matches!(
             opcode,
-            389 | 390 | 394 | 395 | 401..=404 | 417..=420 | 439..=443 | 464..=467
-                | 473..=479
+            389 | 390 | 394 | 395 | 396 | 397 | 401..=404 | 417..=420 | 439..=443
+                | 464..=467 | 473..=479
         ) {
             if first & 0xff00 != 0
                 || second >> 27 != 0
@@ -4419,6 +4428,18 @@ fn f16_ldexp_independent(bits: u16, exponent_bits: u16) -> Option<u16> {
         }
     }
     Some(sign | if q >= 1024 { 0x0400 } else { q as u16 })
+}
+
+/// Independent binary32 floor/ceil to i32 with saturation and NaN to zero,
+/// using binary64 for the integral step and explicit i32 clamping.
+fn round_f32_to_i32_independent(bits: u32, ceiling: bool) -> u32 {
+    let value = f64::from(f32::from_bits(bits));
+    if value.is_nan() {
+        return 0;
+    }
+    let rounded = if ceiling { value.ceil() } else { value.floor() };
+    let clamped = rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
+    (clamped as i32) as u32
 }
 
 /// Independent binary32 to binary16 round-toward-zero conversion, using

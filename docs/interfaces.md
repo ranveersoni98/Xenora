@@ -2638,7 +2638,8 @@ that every backend performs every check in the same place.
   `startVertex`. Flat draws with fewer than three vertices and non-indexed
   draws with zero instances draw nothing. Before the first flat triangle,
   the complete vertices must fit in a buffer on the command list and queue
-  device and contain readable, finite `float4` positions. The indexed path
+  device and contain readable, finite `float4` positions. A flat draw
+  refuses a vertex buffer also bound as its render target. The indexed path
   skips zero index or instance counts only after rejecting an instance count
   above one or a nonzero start instance. Each
   vertex holds a `float4` position plus, for a textured draw, a `float4`

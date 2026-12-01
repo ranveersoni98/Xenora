@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use xenora_acceptance::record::{Environment, Record, Status};
 use xenora_acceptance::scene::{self, Config};
 use xenora_acceptance::{
-    backend, bench, concurrency, cpu, interactive, lifecycle, modules, reliability,
+    backend, bench, concurrency, cpu, interactive, lifecycle, modules, reliability, seam,
 };
 use xenora_xtre::GraphicsBackend;
 
@@ -76,6 +76,8 @@ fn main() -> ExitCode {
         .into_iter()
         .flat_map(scene::run_config)
         .chain(backend::run_backend())
+        .chain(seam::run(false))
+        .chain(seam::run(true))
         .collect(),
         _ => {
             eprintln!("{USAGE}");

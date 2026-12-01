@@ -430,6 +430,17 @@ pub(super) fn process32_typed(
     Ok(1)
 }
 
+/// Cross-process machinery does not exist on a machine with one process: a
+/// remote thread in another process has no target, directory watching has
+/// no watcher machinery, and a named pipe's cross-process meaning is empty.
+/// Each is honestly unsupported rather than a silent no-op.
+pub(super) fn cross_process_unsupported_typed(
+    state: &ServicesState,
+    teb: u64,
+) -> Result<u64, ExitReason> {
+    state.fail(teb, ERROR_NOT_SUPPORTED, INVALID_HANDLE)
+}
+
 /// FlushProcessWriteBuffers records one synthetic barrier of hardware memory
 /// ordering exactly as documented.
 pub(super) fn flush_process_write_buffers_typed(state: &ServicesState) -> Result<u64, ExitReason> {
@@ -566,31 +577,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         // The status is a UINT, the low half of the first argument.
         Err(ExitReason::ProcessExit(s.exit_process(args.rcx as u32)))
     });
-
-    // Cross-process machinery does not exist on a machine with one process:
-    // a remote thread in another process has no target, directory watching
-    // has no watcher machinery, and a named pipe's cross-process meaning is
-    // empty. Each is honestly unsupported rather than a silent no-op.
-    for symbol in [
-        "CreateRemoteThread",
-        "ReadDirectoryChangesW",
-        "CreateNamedPipeA",
-    ] {
-        let unsupported = Arc::clone(state);
-        registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            let _ = (args, memory);
-            unsupported.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, INVALID_HANDLE)
-        });
-    }
-
-    for symbol in [
-        "CreateRemoteThread",
-        "ReadDirectoryChangesW",
-        "CreateNamedPipeA",
-    ] {
-        registry.alias(PROCESS_THREADS_API, KERNEL32, symbol);
-        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
-    }
 
     registry.alias(PROCESS_THREADS_API, KERNEL32, "ExitProcess");
     registry.set_status(KERNEL32, "ExitProcess", ServiceStatus::Partial);

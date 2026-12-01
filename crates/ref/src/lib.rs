@@ -1756,6 +1756,10 @@ pub enum VectorUnary {
     ConvertF32ToU32,
     /// 8: D.i = (int)S0.f, truncation with saturation, NaN to zero.
     ConvertF32ToI32,
+    /// 12: D.i = floor(S0.f + 0.5), ties toward positive infinity.
+    ConvertRpiF32ToI32,
+    /// 13: D.i = (int)floor(S0.f), saturation, NaN to zero.
+    ConvertFlrF32ToI32,
     /// 14: D.f = the exact 4-bit signed offset of S0[3:0].
     ConvertI4ToF32,
     /// 93: D.f16 = trunc(S0.f16), toward zero.
@@ -1806,6 +1810,8 @@ impl VectorUnary {
             83 => Self::ConvertF16ToI16,
             7 => Self::ConvertF32ToU32,
             8 => Self::ConvertF32ToI32,
+            12 => Self::ConvertRpiF32ToI32,
+            13 => Self::ConvertFlrF32ToI32,
             14 => Self::ConvertI4ToF32,
             93 => Self::TruncateF16,
             91 => Self::FloorF16,
@@ -1837,6 +1843,8 @@ impl VectorUnary {
                 | Self::ConvertF16ToI16
                 | Self::ConvertF32ToU32
                 | Self::ConvertF32ToI32
+                | Self::ConvertRpiF32ToI32
+                | Self::ConvertFlrF32ToI32
                 | Self::TruncateF16
                 | Self::FloorF16
                 | Self::CeilingF16
@@ -1870,6 +1878,23 @@ impl VectorUnary {
             // exactly that contract on IEEE hardware.
             Self::ConvertF32ToU32 => Some(f32::from_bits(s0) as u32),
             Self::ConvertF32ToI32 => Some(f32::from_bits(s0) as i32 as u32),
+            Self::ConvertRpiF32ToI32 => {
+                // Guide 12.8: nearest integer, with ties toward +infinity.
+                // Compare the exact fractional part instead of adding 0.5
+                // in binary32, which could round at large integral inputs.
+                let value = f32::from_bits(s0);
+                let integral = value.trunc() as i32;
+                let fraction = value.fract();
+                let rounded = if fraction >= 0.5 {
+                    integral.saturating_add(1)
+                } else if fraction < -0.5 {
+                    integral.saturating_sub(1)
+                } else {
+                    integral
+                };
+                Some(rounded as u32)
+            }
+            Self::ConvertFlrF32ToI32 => Some(f32::from_bits(s0).floor() as i32 as u32),
             Self::ConvertI4ToF32 => Some(i4_to_f32_bits(s0)),
             Self::TruncateF16 => f16_integral((s0 & 0xffff) as u16, 0).map(u32::from),
             Self::FloorF16 => f16_integral((s0 & 0xffff) as u16, 1).map(u32::from),
@@ -3469,7 +3494,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     0xd5 if modifiers_valid
                         && abs == 0
                         && neg == 0
-                        && matches!(op, 133 | 134 | 145..=148 | 161..=164 | 183..=187)
+                        && matches!(
+                            op,
+                            133 | 134 | 138..=141 | 145..=148 | 161..=164 | 183..=187
+                                | 208..=211 | 217..=223
+                        )
                         && middle >> 1 == 0
                         && hi & 3 == 1 =>
                     {

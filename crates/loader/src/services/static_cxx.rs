@@ -15,6 +15,7 @@
 //! mingw-w64 `errno.h` values. The scheduler runs one guest thread at a time,
 //! so the host keeps the lock and key state and never reads the mutex word.
 
+#[cfg(test)]
 use super::ServicesState;
 use super::advapi::fill_random;
 use super::crt::set_errno;
@@ -22,10 +23,11 @@ use crate::cpu::ExitReason;
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-const PTHREAD: &str = "libwinpthread-1.dll";
+#[cfg(test)]
 const UCRT: &str = "ucrtbase.dll";
+const PTHREAD: &str = "libwinpthread-1.dll";
 const EPERM: u64 = 1;
 const EAGAIN: u64 = 11;
 const EBUSY: u64 = 16;
@@ -63,7 +65,7 @@ fn rand_s_result(
 }
 
 #[derive(Default)]
-pub(crate) struct Pthreads {
+struct Pthreads {
     next_key: u32,
     keys: BTreeSet<u32>,
     values: HashMap<(u64, u32), u64>,
@@ -80,40 +82,10 @@ impl CallbackTask for Once {
     }
 }
 
-/// The CRT environment lookup shared by `getenv` and `getenv_s`: read the
-/// narrow name at the guest address and find it case-insensitively in the
-/// CRT's own copy, answering the original casing and the guest pointer of
-/// the CRT-owned `NAME=VALUE` string.
-fn crt_environment_lookup(
-    state: &Arc<ServicesState>,
-    memory: &mut GuestMemory,
-    name_addr: u64,
-) -> Result<Option<(String, u64)>, ExitReason> {
-    let mut name_bytes = Vec::new();
-    let mut at = name_addr;
-    loop {
-        let byte = memory.read_u8(at).map_err(fault)?;
-        if byte == 0 {
-            break;
-        }
-        name_bytes.push(byte);
-        at = at.checked_add(1).ok_or(fault(MemoryError::Overflow))?;
-        if name_bytes.len() >= 1024 {
-            break;
-        }
-    }
-    let name = String::from_utf8_lossy(&name_bytes).into_owned();
-    let found = state
-        .crt_environment
-        .lock()
-        .expect("crt environment")
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-        .map(|(key, ptr)| (key.clone(), *ptr));
-    Ok(found)
-}
+pub(super) fn register(registry: &mut ImportRegistry) {
+    let state = Arc::new(Mutex::new(Pthreads::default()));
+    let lock = move || Arc::clone(&state);
 
-pub(super) fn register(registry: &mut ImportRegistry, crt_state: &Arc<ServicesState>) {
     // ponytail: the flag is set before the routine runs, so a thread that
     // gets a turn during the routine returns before it has finished.
     registry.register_callback_task(
@@ -133,228 +105,350 @@ pub(super) fn register(registry: &mut ImportRegistry, crt_state: &Arc<ServicesSt
         },
     );
 
+    // Destructors are accepted and never called.
+    let s = lock();
     registry.register_with_status(
-        UCRT,
-        "memchr",
-        ServiceStatus::Implemented,
-        |args, _, memory| {
-            for index in 0..args.r8 {
-                let address = args
-                    .rcx
-                    .checked_add(index)
-                    .ok_or(fault(MemoryError::Overflow))?;
-                if memory.read_u8(address).map_err(fault)? == args.rdx as u8 {
-                    return Ok(address);
-                }
-            }
-            Ok(0)
-        },
-    );
-    registry.register_with_status(
-        UCRT,
-        "strchr",
-        ServiceStatus::Implemented,
-        |args, _, memory| {
-            let wanted = args.rdx as u8;
-            let mut address = args.rcx;
-            loop {
-                let byte = memory.read_u8(address).map_err(fault)?;
-                if byte == wanted {
-                    return Ok(address);
-                }
-                if byte == 0 {
-                    return Ok(0);
-                }
-                address = address.checked_add(1).ok_or(fault(MemoryError::Overflow))?;
-            }
-        },
-    );
-    // The C runtime's own environment, the copy `_putenv` maintains and
-    // `getenv` reads - separate from the kernel32 block exactly as on
-    // Windows, where the CRT keeps its own. Strings are copied into
-    // CRT-owned guest memory because the CRT owns them once inserted;
-    // removals leak the old copy, which no correct program can observe.
-    // Insertions and removals rebuild the `_environ` table over the
-    // CRT-owned strings, as the CRT rewrites its own table on a change.
-    let get_state = Arc::clone(crt_state);
-    registry.register_with_status(
-        UCRT,
-        "getenv",
+        PTHREAD,
+        "pthread_key_create",
         ServiceStatus::Partial,
         move |args, _, memory| {
-            // An empty or null name never resolves.
-            if args.rcx == 0 || memory.read_u8(args.rcx).map_err(fault)? == 0 {
-                return Ok(0);
+            let mut s = s.lock().expect("pthread state");
+            if s.next_key == MAX_KEYS {
+                return Ok(EAGAIN);
             }
-            match crt_environment_lookup(&get_state, memory, args.rcx)? {
-                Some((key, pointer)) => Ok(pointer + key.len() as u64 + 1),
-                None => Ok(0),
-            }
-        },
-    );
-
-    // `_putenv` inserts or removes one variable of the CRT's own
-    // environment. `NAME=` removes; a missing equals sign or empty name is
-    // the documented EINVAL.
-    let put_state = Arc::clone(crt_state);
-    registry.register_with_status(
-        UCRT,
-        "_putenv",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let mut bytes = Vec::new();
-            let mut at = args.rcx;
-            loop {
-                let byte = memory.read_u8(at).map_err(fault)?;
-                if byte == 0 {
-                    break;
-                }
-                bytes.push(byte);
-                at = at.checked_add(1).ok_or(fault(MemoryError::Overflow))?;
-                if bytes.len() >= 32768 {
-                    break;
-                }
-            }
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let invalid = |memory: &mut GuestMemory| -> Result<u64, ExitReason> {
-                set_errno(memory, cpu.gs_base, EINVAL as u32)?;
-                Ok(u64::from(u32::MAX))
-            };
-            let Some(equals) = text.find('=') else {
-                return invalid(memory);
-            };
-            let name = &text[..equals];
-            if name.is_empty() {
-                return invalid(memory);
-            }
-            // The arguments guard orders before the CRT environment's, as at
-            // every site that needs both.
-            let mut arguments = put_state.crt_arguments();
-            let mut environment = put_state.crt_environment.lock().expect("crt environment");
-            if equals == text.len() - 1 {
-                // `NAME=` removes the variable.
-                environment.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
-                arguments.rebuild_environment_table(memory, &environment)?;
-                return Ok(0);
-            }
-            // The CRT owns the string once inserted: copy it into CRT-owned
-            // guest memory so the answer survives the caller reusing its buffer.
-            let allocation = memory
-                .map_heap_allocation(PROCESS_HEAP, bytes.len() + 1)
-                .map_err(fault)?;
-            memory.write_bytes(allocation, &bytes).map_err(fault)?;
-            memory
-                .write_u8(allocation + bytes.len() as u64, 0)
-                .map_err(fault)?;
-            if let Some(entry) = environment
-                .iter_mut()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            {
-                entry.0 = name.to_owned();
-                entry.1 = allocation;
-            } else {
-                environment.push((name.to_owned(), allocation));
-            }
-            // The CRT's environment is the one the `_environ` table shows:
-            // every insertion rebuilds the table over the CRT-owned strings,
-            // the way the CRT rewrites its own on a change.
-            arguments.rebuild_environment_table(memory, &environment)?;
+            memory.write_u32(args.rcx, s.next_key).map_err(fault)?;
+            let key = s.next_key;
+            s.keys.insert(key);
+            s.next_key += 1;
             Ok(0)
         },
     );
-
-    // `getenv_s` is the bounded form over the same CRT copy: undefined is
-    // the documented empty answer, a defined variable reports its size and
-    // copies while the buffer holds it, ERANGE honestly when it cannot.
-    let gets_state = Arc::clone(crt_state);
+    let s = lock();
     registry.register_with_status(
-        UCRT,
-        "getenv_s",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let (size_at, buffer, buffer_size, name) = (args.rcx, args.rdx, args.r8, args.r9);
-            if size_at == 0 || name == 0 {
-                set_errno(memory, cpu.gs_base, EINVAL as u32)?;
+        PTHREAD,
+        "pthread_getspecific",
+        ServiceStatus::Implemented,
+        move |args, cpu, _| {
+            let s = s.lock().expect("pthread state");
+            Ok(s.values
+                .get(&(cpu.gs_base, args.rcx as u32))
+                .copied()
+                .unwrap_or(0))
+        },
+    );
+    let s = lock();
+    registry.register_with_status(
+        PTHREAD,
+        "pthread_setspecific",
+        ServiceStatus::Implemented,
+        move |args, cpu, _| {
+            let mut s = s.lock().expect("pthread state");
+            let key = args.rcx as u32;
+            if !s.keys.contains(&key) {
                 return Ok(EINVAL);
             }
-            let found = if memory.read_u8(name).map_err(fault)? == 0 {
-                None
-            } else {
-                crt_environment_lookup(&gets_state, memory, name)?
-            };
-            let Some((key, pointer)) = found else {
-                memory
-                    .write_u64(size_at, 0)
-                    .map_err(ExitReason::MemoryFault)?;
-                if buffer != 0 && buffer_size != 0 {
-                    memory
-                        .write_u8(buffer, 0)
-                        .map_err(ExitReason::MemoryFault)?;
-                }
-                return Ok(0);
-            };
-            // Read the value out of the CRT-owned NAME=VALUE string.
-            let value_at = pointer + key.len() as u64 + 1;
-            let mut value = Vec::new();
-            let mut at = value_at;
-            loop {
-                let byte = memory.read_u8(at).map_err(fault)?;
-                if byte == 0 {
-                    break;
-                }
-                value.push(byte);
-                at = at.checked_add(1).ok_or(fault(MemoryError::Overflow))?;
-            }
-            let needed = value.len() as u64 + 1;
-            memory
-                .write_u64(size_at, needed)
-                .map_err(ExitReason::MemoryFault)?;
-            if buffer == 0 || buffer_size < needed {
-                set_errno(memory, cpu.gs_base, 34)?; // ERANGE
-                return Ok(34);
-            }
-            memory.write_bytes(buffer, &value).map_err(fault)?;
-            memory
-                .write_u8(buffer + value.len() as u64, 0)
-                .map_err(fault)?;
+            s.values.insert((cpu.gs_base, key), args.rdx);
             Ok(0)
         },
     );
-    // `LocalFree` is no longer a null-only stub here: the heap services
-    // implement the legacy memory family since package 9 of #459.
-    // `__stdio_common_vsprintf` is no longer a stub here: the typed registry
-    // serves it since #466.
-    // `FormatMessageA` is no longer a stub here: the error services
-    // implement it since package 9 of #459. `_read` is served since #493.
-    // Microsoft documents `rand_s` as operating-system cryptographic
-    // randomness independent of `srand`. A null pointer continues here as
-    // EINVAL, as the CRT documents when the invalid-parameter handler returns;
-    // Xenora does not yet dispatch that handler. Another host-entropy failure
-    // zeroes the output before reporting EIO, Xenora's errno for an entropy
-    // read failure.
+
+    let s = lock();
     registry.register_with_status(
-        UCRT,
-        "rand_s",
+        PTHREAD,
+        "pthread_mutex_init",
         ServiceStatus::Partial,
-        |args, cpu, memory| rand_s_result(memory, cpu.gs_base, args.rcx, fill_random),
+        move |args, _, memory| {
+            if args.rdx != 0 {
+                // Mutex attributes (recursive and error-checking types) are not modelled.
+                return Err(UNSUPPORTED);
+            }
+            memory.check_write(args.rcx, 8).map_err(fault)?;
+            s.lock().expect("pthread state").owners.remove(&args.rcx);
+            Ok(0)
+        },
     );
-    for (api_set, symbol) in [
-        ("api-ms-win-crt-private-l1-1-0.dll", "memchr"),
-        ("api-ms-win-crt-private-l1-1-0.dll", "strchr"),
-        ("api-ms-win-crt-string-l1-1-0.dll", "memchr"),
-        ("api-ms-win-crt-string-l1-1-0.dll", "strchr"),
-        ("api-ms-win-crt-environment-l1-1-0.dll", "getenv"),
-        ("api-ms-win-crt-environment-l1-1-0.dll", "_putenv"),
-        ("api-ms-win-crt-environment-l1-1-0.dll", "getenv_s"),
-        ("api-ms-win-crt-utility-l1-1-0.dll", "rand_s"),
-    ] {
-        registry.alias(api_set, UCRT, symbol);
+    let s = lock();
+    registry.register_with_status(
+        PTHREAD,
+        "pthread_mutex_lock",
+        ServiceStatus::Partial,
+        move |args, cpu, memory| {
+            memory.check_write(args.rcx, 8).map_err(fault)?;
+            let mut s = s.lock().expect("pthread state");
+            match s.owners.get(&args.rcx) {
+                None => {
+                    s.owners.insert(args.rcx, cpu.gs_base);
+                    Ok(0)
+                }
+                // A default mutex locked twice by its owner deadlocks; report it.
+                Some(&owner) if owner == cpu.gs_base => Ok(EDEADLK),
+                Some(_) => Err(ExitReason::GuestBlocked),
+            }
+        },
+    );
+    let s = lock();
+    registry.register_with_status(
+        PTHREAD,
+        "pthread_mutex_unlock",
+        ServiceStatus::Implemented,
+        move |args, cpu, _| {
+            let mut s = s.lock().expect("pthread state");
+            if s.owners.get(&args.rcx) != Some(&cpu.gs_base) {
+                return Ok(EPERM);
+            }
+            s.owners.remove(&args.rcx);
+            Ok(0)
+        },
+    );
+    let s = lock();
+    registry.register_with_status(
+        PTHREAD,
+        "pthread_mutex_destroy",
+        ServiceStatus::Implemented,
+        move |args, _, _| {
+            let s = s.lock().expect("pthread state");
+            Ok(if s.owners.contains_key(&args.rcx) {
+                EBUSY
+            } else {
+                0
+            })
+        },
+    );
+}
+
+use crate::runtime::ServiceContext;
+
+// Catalog handlers for the memory-scan, CRT-environment and entropy forms.
+// `pthread_once` and the pthread registrations above stay handwritten.
+
+/// memchr: the address of the first matching byte within count, zero when
+/// the byte is absent.
+pub fn memchr_impl(
+    context: &mut ServiceContext<'_>,
+    start: u64,
+    byte: u32,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    for index in 0..count {
+        let address = start
+            .checked_add(index)
+            .ok_or(fault(MemoryError::Overflow))?;
+        if context.memory.read_u8(address).map_err(fault)? == byte as u8 {
+            return Ok(address);
+        }
     }
-    // The legacy CRT exports the same memory, string and environment forms
-    // under the same names, as it does for the forms crt.rs serves.
-    for symbol in ["memchr", "strchr", "getenv", "_putenv", "getenv_s"] {
-        registry.alias("msvcrt.dll", UCRT, symbol);
+    Ok(0)
+}
+
+/// strchr: the address of the first matching character, including the
+/// terminator itself; zero when absent.
+pub fn strchr_impl(
+    context: &mut ServiceContext<'_>,
+    start: u64,
+    character: u32,
+) -> Result<u64, ExitReason> {
+    let wanted = character as u8;
+    let mut address = start;
+    loop {
+        let byte = context.memory.read_u8(address).map_err(fault)?;
+        if byte == wanted {
+            return Ok(address);
+        }
+        if byte == 0 {
+            return Ok(0);
+        }
+        address = address.checked_add(1).ok_or(fault(MemoryError::Overflow))?;
     }
+}
+
+/// getenv: the CRT-owned value of the calling CRT's own environment copy,
+/// zero when undefined. Empty and null names never resolve.
+pub fn getenv_impl(context: &mut ServiceContext<'_>, name: u64) -> Result<u64, ExitReason> {
+    if name == 0 || context.memory.read_u8(name).map_err(fault)? == 0 {
+        return Ok(0);
+    }
+    // The lookup borrows the state immutably; re-create the Arc view the
+    // helper expects by searching inline over the same locked copy.
+    let mut name_bytes = Vec::new();
+    let mut at = name;
+    loop {
+        let byte = context.memory.read_u8(at).map_err(fault)?;
+        if byte == 0 {
+            break;
+        }
+        name_bytes.push(byte);
+        at = at.checked_add(1).ok_or(fault(MemoryError::Overflow))?;
+        if name_bytes.len() >= 1024 {
+            break;
+        }
+    }
+    let wanted = String::from_utf8_lossy(&name_bytes).into_owned();
+    let found = context
+        .state
+        .crt_environment
+        .lock()
+        .expect("crt environment")
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(&wanted))
+        .map(|(key, ptr)| (key.len() as u64, *ptr));
+    Ok(match found {
+        Some((key_len, pointer)) => pointer + key_len + 1,
+        None => 0,
+    })
+}
+
+/// _putenv: insert or remove one variable of the CRT's own environment.
+/// `NAME=` removes; a missing equals sign or empty name is EINVAL with
+/// errno set. Insertions copy the string into CRT-owned memory and rebuild
+/// the `_environ` table, as the CRT rewrites its own on a change.
+pub fn putenv_impl(context: &mut ServiceContext<'_>, text_at: u64) -> Result<u32, ExitReason> {
+    let memory = &mut *context.memory;
+    let mut bytes = Vec::new();
+    let mut at = text_at;
+    loop {
+        let byte = memory.read_u8(at).map_err(fault)?;
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+        at = at.checked_add(1).ok_or(fault(MemoryError::Overflow))?;
+        if bytes.len() >= 32768 {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let teb = context.teb;
+    let invalid = |memory: &mut GuestMemory| -> Result<u32, ExitReason> {
+        set_errno(memory, teb, EINVAL as u32)?;
+        Ok(u32::MAX)
+    };
+    let Some(equals) = text.find('=') else {
+        return invalid(memory);
+    };
+    let name = &text[..equals];
+    if name.is_empty() {
+        return invalid(memory);
+    }
+    // The arguments guard orders before the CRT environment's, as at every
+    // site that needs both.
+    let mut arguments = context.state.crt_arguments();
+    let mut environment = context
+        .state
+        .crt_environment
+        .lock()
+        .expect("crt environment");
+    if equals == text.len() - 1 {
+        // `NAME=` removes the variable.
+        environment.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+        arguments.rebuild_environment_table(memory, &environment)?;
+        return Ok(0);
+    }
+    // The CRT owns the string once inserted: copy it into CRT-owned guest
+    // memory so the answer survives the caller reusing its buffer.
+    let allocation = memory
+        .map_heap_allocation(PROCESS_HEAP, bytes.len() + 1)
+        .map_err(fault)?;
+    memory.write_bytes(allocation, &bytes).map_err(fault)?;
+    memory
+        .write_u8(allocation + bytes.len() as u64, 0)
+        .map_err(fault)?;
+    if let Some(entry) = environment
+        .iter_mut()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+    {
+        entry.0 = name.to_owned();
+        entry.1 = allocation;
+    } else {
+        environment.push((name.to_owned(), allocation));
+    }
+    arguments.rebuild_environment_table(memory, &environment)?;
+    Ok(0)
+}
+
+/// getenv_s: the bounded form over the CRT copy. Undefined is the documented
+/// empty answer; a defined variable reports its size and copies while the
+/// buffer holds it, ERANGE honestly when it cannot.
+pub fn getenv_s_impl(
+    context: &mut ServiceContext<'_>,
+    size_at: u64,
+    buffer: u64,
+    buffer_size: u64,
+    name: u64,
+) -> Result<u32, ExitReason> {
+    let memory = &mut *context.memory;
+    let teb = context.teb;
+    if size_at == 0 || name == 0 {
+        set_errno(memory, teb, EINVAL as u32)?;
+        return Ok(EINVAL as u32);
+    }
+    let found = if memory.read_u8(name).map_err(fault)? == 0 {
+        None
+    } else {
+        // The same case-insensitive scan of the CRT-owned copy as getenv.
+        let mut name_bytes = Vec::new();
+        let mut at = name;
+        loop {
+            let byte = memory.read_u8(at).map_err(fault)?;
+            if byte == 0 {
+                break;
+            }
+            name_bytes.push(byte);
+            at = at.checked_add(1).ok_or(fault(MemoryError::Overflow))?;
+            if name_bytes.len() >= 1024 {
+                break;
+            }
+        }
+        let wanted = String::from_utf8_lossy(&name_bytes).into_owned();
+        context
+            .state
+            .crt_environment
+            .lock()
+            .expect("crt environment")
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&wanted))
+            .map(|(key, ptr)| (key.clone(), *ptr))
+    };
+    let Some((key, pointer)) = found else {
+        memory
+            .write_u64(size_at, 0)
+            .map_err(ExitReason::MemoryFault)?;
+        if buffer != 0 && buffer_size != 0 {
+            memory
+                .write_u8(buffer, 0)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        return Ok(0);
+    };
+    // Read the value out of the CRT-owned NAME=VALUE string.
+    let value_at = pointer + key.len() as u64 + 1;
+    let mut value = Vec::new();
+    let mut at = value_at;
+    loop {
+        let byte = memory.read_u8(at).map_err(fault)?;
+        if byte == 0 {
+            break;
+        }
+        value.push(byte);
+        at = at.checked_add(1).ok_or(fault(MemoryError::Overflow))?;
+    }
+    let needed = value.len() as u64 + 1;
+    memory
+        .write_u64(size_at, needed)
+        .map_err(ExitReason::MemoryFault)?;
+    if buffer == 0 || buffer_size < needed {
+        set_errno(memory, teb, 34)?; // ERANGE
+        return Ok(34);
+    }
+    memory.write_bytes(buffer, &value).map_err(fault)?;
+    memory.write_u8(buffer + needed - 1, 0).map_err(fault)?;
+    Ok(0)
+}
+
+/// rand_s: operating-system cryptographic randomness independent of `srand`.
+/// A null pointer is EINVAL with errno set; an entropy failure zeroes the
+/// output before reporting EIO.
+pub fn rand_s_impl(context: &mut ServiceContext<'_>, output: u64) -> Result<u32, ExitReason> {
+    Ok(rand_s_result(context.memory, context.teb, output, fill_random)? as u32)
 }
 
 #[cfg(test)]
@@ -384,7 +478,7 @@ mod tests {
         let state = Arc::new(ServicesState::new(Arc::new(
             crate::services::MockClock::new(0),
         )));
-        register(&mut registry, &state);
+        crate::services::register_standard_services(&mut registry, Arc::clone(&state));
         let mut memory = memory();
         let call = |memory: &mut GuestMemory, output: u64| {
             let mut cpu = CpuState::default();
@@ -467,7 +561,7 @@ fn putenv_maintains_the_crt_copy_getenv_reads() {
 
     let mut registry = ImportRegistry::new();
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
-    register(&mut registry, &state);
+    crate::services::register_standard_services(&mut registry, Arc::clone(&state));
     let mut memory = GuestMemory::new();
     memory
         .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
@@ -526,117 +620,4 @@ fn putenv_maintains_the_crt_copy_getenv_reads() {
     assert_eq!(call(&mut memory, "_putenv", &[0x6100]) as u32, u32::MAX);
     write(&mut memory, 0x6100, b"=empty");
     assert_eq!(call(&mut memory, "_putenv", &[0x6100]) as u32, u32::MAX);
-}
-
-// Catalog handlers. `pthread_once` stays handwritten: running the routine is
-// a callback task.
-
-use crate::runtime::ServiceContext;
-
-/// pthread_key_create: mint the next key within the bounded table, answering
-/// EAGAIN at the bound. Destructors are accepted and never called.
-pub fn pthread_key_create(
-    context: &mut ServiceContext<'_>,
-    output: u64,
-    _destructor: u64,
-) -> Result<u32, ExitReason> {
-    let mut s = context.state.pthreads.lock().expect("pthread state");
-    if s.next_key == MAX_KEYS {
-        return Ok(EAGAIN as u32);
-    }
-    context
-        .memory
-        .write_u32(output, s.next_key)
-        .map_err(fault)?;
-    let key = s.next_key;
-    s.keys.insert(key);
-    s.next_key += 1;
-    Ok(0)
-}
-
-/// pthread_getspecific: the calling thread's value for the key, zero when
-/// never set.
-pub fn pthread_getspecific(context: &mut ServiceContext<'_>, key: u32) -> Result<u64, ExitReason> {
-    let s = context.state.pthreads.lock().expect("pthread state");
-    Ok(s.values.get(&(context.teb, key)).copied().unwrap_or(0))
-}
-
-/// pthread_setspecific: set the calling thread's value, EINVAL for a key the
-/// table does not know.
-pub fn pthread_setspecific(
-    context: &mut ServiceContext<'_>,
-    key: u32,
-    value: u64,
-) -> Result<u32, ExitReason> {
-    let mut s = context.state.pthreads.lock().expect("pthread state");
-    if !s.keys.contains(&key) {
-        return Ok(EINVAL as u32);
-    }
-    s.values.insert((context.teb, key), value);
-    Ok(0)
-}
-
-/// pthread_mutex_init: clear any owner the word carried. Mutex attributes
-/// (recursive and error-checking types) are not modelled; a non-null
-/// attribute pointer stops the guest.
-pub fn pthread_mutex_init(
-    context: &mut ServiceContext<'_>,
-    mutex: u64,
-    attributes: u64,
-) -> Result<u32, ExitReason> {
-    if attributes != 0 {
-        return Err(UNSUPPORTED);
-    }
-    context.memory.check_write(mutex, 8).map_err(fault)?;
-    context
-        .state
-        .pthreads
-        .lock()
-        .expect("pthread state")
-        .owners
-        .remove(&mutex);
-    Ok(0)
-}
-
-/// pthread_mutex_lock: take the mutex for the calling thread. A default
-/// mutex locked twice by its owner answers EDEADLK rather than deadlocking;
-/// a mutex another thread owns blocks the guest.
-pub fn pthread_mutex_lock(context: &mut ServiceContext<'_>, mutex: u64) -> Result<u32, ExitReason> {
-    context.memory.check_write(mutex, 8).map_err(fault)?;
-    let mut s = context.state.pthreads.lock().expect("pthread state");
-    match s.owners.get(&mutex) {
-        None => {
-            s.owners.insert(mutex, context.teb);
-            Ok(0)
-        }
-        Some(&owner) if owner == context.teb => Ok(EDEADLK as u32),
-        Some(_) => Err(ExitReason::GuestBlocked),
-    }
-}
-
-/// pthread_mutex_unlock: release the caller's mutex, EPERM when the caller
-/// does not own it.
-pub fn pthread_mutex_unlock(
-    context: &mut ServiceContext<'_>,
-    mutex: u64,
-) -> Result<u32, ExitReason> {
-    let mut s = context.state.pthreads.lock().expect("pthread state");
-    if s.owners.get(&mutex) != Some(&context.teb) {
-        return Ok(EPERM as u32);
-    }
-    s.owners.remove(&mutex);
-    Ok(0)
-}
-
-/// pthread_mutex_destroy: EBUSY while the mutex is locked.
-pub fn pthread_mutex_destroy(
-    context: &mut ServiceContext<'_>,
-    mutex: u64,
-) -> Result<u32, ExitReason> {
-    let s = context.state.pthreads.lock().expect("pthread state");
-    Ok(if s.owners.contains_key(&mutex) {
-        EBUSY as u32
-    } else {
-        0
-    })
 }

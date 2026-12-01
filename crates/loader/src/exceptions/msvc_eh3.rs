@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Microsoft x64 C++ EH3 for the scalar subset Xenora supports.
+//! Microsoft x64 C++ EH3 for the bounded scalar and simple-class subset Xenora supports.
 //!
 //! Clang emits `ThrowInfo` for `_CxxThrowException` and image-relative EH3
 //! tables for `__CxxFrameHandler3`. This implementation is original: it
 //! follows the public Microsoft catch-selection rules and LLVM's public
 //! emitter layout, while reusing Xenora's own two-phase x64 dispatcher.
-//! Rethrow, non-scalar objects, copy constructors, nontrivial destructors,
-//! dynamic exception specifications and nested C++ exceptions remain explicit
-//! boundaries rather than silent no-ops.
+//! Rethrow, catch-by-value class objects, copy constructors, inherited or
+//! virtual-base object shapes, dynamic exception specifications and nested C++
+//! exceptions remain explicit boundaries rather than silent no-ops.
 
 use super::msvc_eh3_metadata as metadata;
 use super::{
@@ -48,6 +48,9 @@ pub(crate) struct Eh3Catch {
     target_state: i32,
     unwind_help: i32,
     owned_object: Option<u64>,
+    catch_rsp: u64,
+    exception_object: u64,
+    exception_destructor: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +65,7 @@ struct CleanupWalk {
 enum Eh3Kind {
     Cleanup(CleanupWalk),
     Catch { frame: u64, target_rsp: u64 },
+    Destroy { target_rsp: u64, continuation: u64 },
 }
 
 /// One EH3 funclet call waiting to return.
@@ -154,15 +158,18 @@ fn cxx_throw_exception(
 ) -> Result<(), ExitReason> {
     if args.rcx == 0 || args.rdx == 0 {
         // A rethrow is encoded as two null parameters. It needs the runtime's
-        // active-exception chain, which is outside the scalar slice.
+        // active-exception chain, which is outside this bounded slice.
         return Err(ExitReason::InvalidUnwind);
     }
     let Some(base) = throw_base_for(memory, args.rdx) else {
         return Err(ExitReason::InvalidUnwind);
     };
-    // Validate the complete scalar metadata before raising. Unsupported class
-    // or nontrivially copied objects must not become partial catches later.
-    metadata::throw_info(memory, args.rdx, base)?;
+    // Validate the complete supported metadata before raising. Unsupported or
+    // nontrivially copied object shapes must not become partial catches later.
+    let throw = metadata::throw_info(memory, args.rdx, base)?;
+    // The record carries the exception object by reference. EH3 catch
+    // funclets are entered below the throwing frame so that object storage is
+    // not reused before its lifetime ends.
     let parameters = [metadata::CXX_MAGIC, args.rcx, args.rdx, base];
     raise_record(
         metadata::CXX_EXCEPTION,
@@ -293,6 +300,12 @@ fn search_phase(
                     target_state: try_block.low,
                     unwind_help: info.unwind_help,
                     owned_object,
+                    catch_rsp: entry.get(Register::Rsp),
+                    exception_object: thrown.as_ref().map(|(object, _)| *object).unwrap_or(0),
+                    exception_destructor: thrown
+                        .as_ref()
+                        .map(|(_, throw)| throw.destructor)
+                        .unwrap_or(0),
                 },
             );
             let origin = caller_of(&entry, memory)?;
@@ -308,10 +321,12 @@ fn search_phase(
     finish(&entry, DISPOSITION_CONTINUE_SEARCH, cpu, memory)
 }
 
-/// Bind a matched scalar catch before any frame is collapsed. By-value catches
-/// receive the scalar bytes in their frame slot. Reference catches receive a
-/// pointer to heap-owned storage so the object outlives the throwing frame;
-/// an unused scalar parameter has offset zero and needs no slot at all.
+/// Bind a matched catch before any frame is collapsed. Scalar by-value catches
+/// receive the scalar bytes in their frame slot. Scalar reference catches receive
+/// a pointer to heap-owned storage so the object outlives the throwing frame.
+/// A simple class reference receives the exception object address directly; EH3
+/// funclets run below the throwing frame until the object is destroyed. An
+/// unused parameter has offset zero and needs no slot at all.
 fn prepare_catch(
     memory: &mut GuestMemory,
     establisher: u64,
@@ -320,6 +335,14 @@ fn prepare_catch(
     object: u64,
 ) -> Result<Option<u64>, ExitReason> {
     if handler.object_offset == 0 {
+        return Ok(None);
+    }
+    if catchable.class_object {
+        if handler.adjectives & metadata::HANDLER_REFERENCE == 0 {
+            return Err(ExitReason::InvalidUnwind);
+        }
+        let destination = frame_offset(establisher, handler.object_offset)?;
+        memory.write_u64(destination, object).map_err(fault)?;
         return Ok(None);
     }
     let size = catchable.size as usize;
@@ -450,6 +473,46 @@ fn call_funclet(
     Ok(())
 }
 
+/// Call the destructor of the exception object after its catch funclet returns.
+/// The object is the exception object passed to `_CxxThrowException`. Catch
+/// and destructor funclets run below the throwing frame, so its storage remains
+/// intact until this bounded lifetime end.
+#[allow(clippy::too_many_arguments)]
+fn call_exception_destructor(
+    mut frame: Eh3Frame,
+    destructor: u64,
+    object: u64,
+    target_rsp: u64,
+    continuation: u64,
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+) -> Result<(), ExitReason> {
+    memory.fetch_instruction_byte(destructor).map_err(fault)?;
+    if object == 0 {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let rsp = frame.entry.get(Register::Rsp);
+    let area = rsp.checked_sub(0x40).ok_or(ExitReason::InvalidUnwind)? & !15;
+    let slot = area.checked_sub(8).ok_or(ExitReason::InvalidUnwind)?;
+    memory.check_write(slot, 0x38).map_err(fault)?;
+    memory.write_u64(slot, EH3_RETURN).map_err(fault)?;
+    let key = (cpu.gs_base, slot + 8);
+    if memory.eh3_frames.contains_key(&key) {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let mut callee = frame.entry.clone();
+    callee.set(Register::Rcx, object);
+    callee.set(Register::Rsp, slot);
+    callee.rip = destructor;
+    frame.kind = Eh3Kind::Destroy {
+        target_rsp,
+        continuation,
+    };
+    memory.eh3_frames.insert(key, frame);
+    *cpu = callee;
+    Ok(())
+}
+
 /// The unwind reached the synthetic catch target. Enter the selected catch
 /// funclet with the parent establisher frame in RDX.
 pub(crate) fn eh3_catch(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result<(), ExitReason> {
@@ -458,8 +521,12 @@ pub(crate) fn eh3_catch(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result<
     let Some(catch) = memory.eh3_catches.get(&key).cloned() else {
         return Err(ExitReason::InvalidUnwind);
     };
-    let entry = cpu.clone();
+    let mut entry = cpu.clone();
     let target_rsp = entry.get(Register::Rsp);
+    if catch.catch_rsp >= target_rsp {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    entry.set(Register::Rsp, catch.catch_rsp);
     call_funclet(
         Eh3Frame {
             entry,
@@ -482,6 +549,14 @@ pub(crate) fn eh3_resume(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result
         .ok_or(ExitReason::InvalidUnwind)?;
     match frame.kind.clone() {
         Eh3Kind::Cleanup(_) => step_cleanup(frame, cpu, memory),
+        Eh3Kind::Destroy {
+            target_rsp,
+            continuation,
+        } => {
+            cpu.set(Register::Rsp, target_rsp);
+            cpu.rip = continuation;
+            Ok(())
+        }
         Eh3Kind::Catch {
             frame: catch_frame,
             target_rsp,
@@ -498,6 +573,17 @@ pub(crate) fn eh3_resume(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result
             write_unwind_help(memory, catch.frame, catch.unwind_help, -2, -1)?;
             let continuation = cpu.get(Register::Rax);
             memory.fetch_instruction_byte(continuation).map_err(fault)?;
+            if catch.exception_destructor != 0 {
+                return call_exception_destructor(
+                    frame,
+                    catch.exception_destructor,
+                    catch.exception_object,
+                    target_rsp,
+                    continuation,
+                    cpu,
+                    memory,
+                );
+            }
             cpu.set(Register::Rsp, target_rsp);
             cpu.rip = continuation;
             Ok(())
@@ -518,4 +604,70 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         ServiceStatus::Partial,
         cxx_frame_handler,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::startup::{StartupLayout, run_synthetic_startup};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    fn witness(name: &str) -> Vec<u8> {
+        static OUTPUT: OnceLock<PathBuf> = OnceLock::new();
+        let directory = OUTPUT.get_or_init(|| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let output =
+                std::env::temp_dir().join(format!("xenora-eh3-class-{}", std::process::id()));
+            let build = Command::new("sh")
+                .arg(root.join("fixtures/pe/msvc-exception-witness/build.sh"))
+                .arg(&output)
+                .output()
+                .expect("build the Microsoft class exception witness");
+            assert!(
+                build.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&build.stdout),
+                String::from_utf8_lossy(&build.stderr)
+            );
+            output
+        });
+        std::fs::read(directory.join(name)).expect("read class witness")
+    }
+
+    fn registry() -> ImportRegistry {
+        let mut registry = ImportRegistry::new();
+        super::register(&mut registry);
+        registry.register("kernel32.dll", "ExitProcess", |args, _, _| {
+            Err::<u64, ExitReason>(ExitReason::ProcessExit(args.rcx as u32))
+        });
+        registry
+    }
+
+    fn run(name: &str) -> Result<crate::startup::StartupResult, Box<dyn std::error::Error>> {
+        run_synthetic_startup(
+            &witness(name),
+            StartupLayout {
+                image_base: 0x1_4000_0000,
+                stack_top: 0x2_0001_0000,
+                tls_base: 0x3_0000_0000,
+            },
+            registry(),
+            500_000,
+        )
+    }
+
+    #[test]
+    fn ordinary_class_reference_exception_is_caught_and_destroyed() {
+        let result = run("class.exe").expect("class witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+        assert_eq!(result.bound_imports, 3);
+    }
+
+    #[test]
+    fn class_catch_by_value_is_an_explicit_boundary() {
+        let result = run("class-value.exe").expect("class-by-value witness startup");
+        assert_eq!(result.execution.exit_reason, ExitReason::InvalidUnwind);
+    }
 }

@@ -1595,9 +1595,12 @@ pub fn is_translatable(insn: &Insn) -> bool {
 /// [`DbtMetrics::interpreter_fallbacks`].
 pub fn is_native(insn: &Insn) -> bool {
     // Locked read-modify-writes stay on the shared semantics, the one place
-    // atomicity has to be provided once guest threads run concurrently.
-    // So do VEX-encoded forms, whose operation may be one that is lowered.
-    if insn.lock || insn.vex.is_some() {
+    // atomicity has to be provided once guest threads run concurrently. So do
+    // VEX-encoded forms other than the scalar BMI2 shifts and rotates lowered
+    // below; their operation may be one that is otherwise lowered.
+    if insn.lock
+        || (insn.vex.is_some() && !matches!(insn.op, Op::Shlx | Op::Shrx | Op::Sarx | Op::Rorx))
+    {
         return false;
     }
     let wide = matches!(insn.size, 4 | 8);
@@ -1616,6 +1619,10 @@ pub fn is_native(insn: &Insn) -> bool {
         // group form takes an immediate index and may write memory, so it
         // stays on the shared semantics.
         Op::Bt => scanned && insn.encoding == Encoding::RmReg,
+        Op::Shlx | Op::Shrx | Op::Sarx => {
+            wide && insn.vex.is_some() && insn.encoding == Encoding::RegVvvvRm
+        }
+        Op::Rorx => wide && insn.vex.is_some() && insn.encoding == Encoding::RegRmImm,
         Op::Pop => insn.encoding == Encoding::OpReg,
         Op::Mov
         | Op::Movbe
@@ -2387,6 +2394,48 @@ impl Emitter<'_> {
         }
     }
 
+    /// Lower one BMI2 variable shift. Both inputs are read before the
+    /// destination is written, so aliasing the destination with the value or
+    /// the count cannot change the result.
+    fn bmi_variable_shift(&mut self, insn: &Insn, completed: usize) {
+        let count = insn
+            .vex
+            .and_then(|vex| vex.source)
+            .expect("native BMI variable shift has a VEX count register");
+        self.load_rm(X9, insn, completed);
+        self.load_reg(
+            X10,
+            RegOperand {
+                index: count,
+                high: false,
+            },
+        );
+        let wide = insn.size == 8;
+        match insn.op {
+            Op::Shlx => self.asm.lslv(X11, X9, X10, wide),
+            Op::Shrx => self.asm.lsrv(X11, X9, X10, wide),
+            _ => self.asm.asrv(X11, X9, X10, wide),
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
+    /// Lower RORX. AArch64 uses the same operand-width count mask as x86.
+    fn rorx(&mut self, insn: &Insn, completed: usize) {
+        self.load_rm(X9, insn, completed);
+        let bits = 8 * insn.size;
+        let count = (insn.imm as u8) & (bits - 1);
+        if count == 0 {
+            if insn.size == 4 {
+                self.asm.mov_reg_32(X11, X9);
+            } else {
+                self.asm.mov_reg_64(X11, X9);
+            }
+        } else {
+            self.asm.ror_imm(X11, X9, count, insn.size == 8);
+        }
+        self.store_reg(insn.reg, insn.size, X11);
+    }
+
     /// Lower an instruction accepted by [`is_native`].
     fn lower(&mut self, insn: &Insn, completed: usize, live: u8) {
         let flags = live & insn.op.flags_written() != 0;
@@ -2478,6 +2527,8 @@ impl Emitter<'_> {
                 self.load_condition(insn.condition);
                 self.store_rm(insn, X12, completed);
             }
+            Op::Shlx | Op::Shrx | Op::Sarx => self.bmi_variable_shift(insn, completed),
+            Op::Rorx => self.rorx(insn, completed),
             Op::Bsf | Op::Bsr => {
                 // BSF and BSR write the index of the lowest or the highest set
                 // bit of the source into the destination and set the zero flag
@@ -3966,6 +4017,140 @@ mod tests {
         assert_eq!(result.exit_reason, ExitReason::Halt);
         assert_eq!(result.final_state, translated.final_state);
         translated.final_state
+    }
+
+    /// Run one BMI2 lowering natively and through the interpreter. Unlike the
+    /// generic agreement helper, this requires that the instruction did not
+    /// fall back to the shared semantics.
+    fn assert_native_bmi(code: &[u8], setup: impl Fn(&mut CpuState, &mut GuestMemory)) -> CpuState {
+        let (mut engine, mut native, mut native_memory) = fixture(code);
+        setup(&mut native, &mut native_memory);
+        let translated = engine.run(&mut native, &mut native_memory, 16);
+        assert_eq!(translated.exit_reason, ExitReason::Halt);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+
+        let (_, mut interpreted, mut memory) = fixture(code);
+        setup(&mut interpreted, &mut memory);
+        let result = crate::cpu::Interpreter::new(interpreted, &mut memory, 16).run();
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state, translated.final_state);
+        translated.final_state
+    }
+
+    #[test]
+    fn bmi2_variable_shifts_and_rotates_are_native_and_match_the_interpreter() {
+        // shlx ebx, r9d, ecx: the 32-bit count masks to 33 & 31 = 1.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x71, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678);
+            cpu.set(Register::Rcx, 33);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x2468_ACF0);
+
+        // shrx ebx, r9d, ecx.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x73, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678);
+            cpu.set(Register::Rcx, 33);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x091A_2B3C);
+
+        // sarx ebx, r9d, ecx: arithmetic sign extension occurs inside the
+        // 32-bit result, which then zero-extends into RBX.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0x72, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x0000_0000_EDCB_A988);
+            cpu.set(Register::Rcx, 33);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF6E5_D4C4);
+
+        // rorx ebx, r9d, 37: the immediate count is reduced modulo 32.
+        let state = assert_native_bmi(&[0xC4, 0xC3, 0x7B, 0xF0, 0xD9, 0x25, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678)
+        });
+        assert_eq!(state.get(Register::Rbx), 0xC091_A2B3);
+
+        // shlx rbx, r9, rcx: the 64-bit count masks to 65 & 63 = 1.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xF1, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0);
+            cpu.set(Register::Rcx, 65);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x2468_ACF1_3579_BDE0);
+
+        // shrx rbx, r9, rcx.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xF3, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0);
+            cpu.set(Register::Rcx, 65);
+        });
+        assert_eq!(state.get(Register::Rbx), 0x091A_2B3C_4D5E_6F78);
+
+        // sarx rbx, r9, rcx: a negative 64-bit source keeps its sign through
+        // the arithmetic shift.
+        let state = assert_native_bmi(&[0xC4, 0xC2, 0xF2, 0xF7, 0xD9, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0xEDCB_A987_6543_2110);
+            cpu.set(Register::Rcx, 65);
+        });
+        assert_eq!(state.get(Register::Rbx), 0xF6E5_D4C3_B2A1_9088);
+
+        // rorx rbx, r9, 69 rotates by 69 & 63 = 5.
+        let state = assert_native_bmi(&[0xC4, 0xC3, 0xFB, 0xF0, 0xD9, 0x45, 0xF4], |cpu, _| {
+            cpu.set(Register::R9, 0x1234_5678_9ABC_DEF0)
+        });
+        assert_eq!(state.get(Register::Rbx), 0x8091_A2B3_C4D5_E6F7);
+    }
+
+    #[test]
+    fn bmi2_variable_shift_aliases_destination_source_and_count() {
+        // shlx edx, edx, edx. Starting at one, the count and source are both
+        // one, so the result is two even though all three operands alias.
+        let state = assert_native_bmi(&[0xC4, 0xE2, 0x69, 0xF7, 0xD2, 0xF4], |cpu, _| {
+            cpu.set(Register::Rdx, 1);
+        });
+        assert_eq!(state.get(Register::Rdx), 2);
+    }
+
+    #[test]
+    fn bmi2_memory_sources_use_checked_accesses_and_match_the_interpreter() {
+        // shlx r10d, dword [rsi + rdi*4 + 16], r12d.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x19, 0xF7, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 5);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u32(0x2000, 0x1234_5678).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0x468A_CF00);
+
+        // sarx r10, qword [rsi + rdi*4 + 16], r12.
+        let state = assert_native_bmi(
+            &[0xC4, 0x62, 0x9A, 0xF7, 0x54, 0xBE, 0x10, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                cpu.set(Register::R12, 13);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u64(0x2000, 0xEDCB_A987_6543_2110).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0xFFFF_6E5D_4C3B_2A19);
+
+        // rorx r10d, dword [rsi + rdi*4 + 16], 37.
+        let state = assert_native_bmi(
+            &[0xC4, 0x63, 0x7B, 0xF0, 0x54, 0xBE, 0x10, 0x25, 0xF4],
+            |cpu, memory| {
+                cpu.set(Register::Rsi, 0x1FF0);
+                cpu.set(Register::Rdi, 0);
+                memory
+                    .map_region(0x2000, 0x100, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                memory.write_u32(0x2000, 0x1234_5678).unwrap();
+            },
+        );
+        assert_eq!(state.get(Register::R10), 0xC091_A2B3);
     }
 
     #[test]

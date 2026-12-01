@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 770 |
+| Services with a declared ABI | 828 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 755 |
-| Unique handler implementations | 685 |
-| Implemented | 175 |
-| Partial | 591 |
+| Generated adapters | 813 |
+| Unique handler implementations | 743 |
+| Implemented | 200 |
+| Partial | 624 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 769 |
-| API-set aliases (not services) | 632 |
+| Conformance-tested through guest dispatch | 827 |
+| API-set aliases (not services) | 673 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -789,3 +789,61 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `libwinpthread-1.dll!pthread_mutex_lock` | `(mutex: ptr) -> u32` | partial | 35 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest |
 | `libwinpthread-1.dll!pthread_mutex_unlock` | `(mutex: ptr) -> u32` | implemented | 1 (EPERM) when the calling thread does not own the mutex |
 | `libwinpthread-1.dll!pthread_mutex_destroy` | `(mutex: ptr) -> u32` | implemented | 16 (EBUSY) while the mutex is locked |
+| `advapi32.dll!GetSecurityInfo` | `(handle: ptr, object_type: u64, requested: u64, owner_out: ptr, group_out: ptr, dacl_out: ptr, sacl_out: ptr, descriptor_out: ptr) -> u64` | partial | with the error code itself rather than zero: ERROR_INVALID_PARAMETER for a null handle, unknown information bits or a missing output, ERROR_NOT_SUPPORTED for the ACL and full-descriptor shapes, and ERROR_NOT_ENOUGH_MEMORY when the process heap cannot hold the SID copy, exactly as documented |
+| `kernel32.dll!CreateSemaphoreA` | `(attributes: ptr, count: i32, maximum: i32, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set, and with ERROR_INVALID_PARAMETER for a negative count, a non-positive maximum or a count above the maximum, exactly as documented |
+| `kernel32.dll!CreateSemaphoreW` | `(attributes: ptr, count: i32, maximum: i32, name: ptr) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set, and with ERROR_INVALID_PARAMETER for a negative count, a non-positive maximum or a count above the maximum, exactly as documented |
+| `kernel32.dll!CreateSemaphoreExA` | `(attributes: ptr, count: i32, maximum: i32, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for nonzero flags and ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set exactly as documented |
+| `kernel32.dll!CreateSemaphoreExW` | `(attributes: ptr, count: i32, maximum: i32, name: ptr, flags: u64, access: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for nonzero flags and ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set exactly as documented |
+| `kernel32.dll!OpenSemaphoreA` | `(access: u64, inherit: u64, name: ptr) -> u64` | partial | 0 with ERROR_FILE_NOT_FOUND for an unknown name, ERROR_INVALID_NAME for a null name and ERROR_NOT_SUPPORTED for inheritance or access bits beyond the semaphore set, exactly as documented |
+| `kernel32.dll!OpenSemaphoreW` | `(access: u64, inherit: u64, name: ptr) -> u64` | partial | 0 with ERROR_FILE_NOT_FOUND for an unknown name, ERROR_INVALID_NAME for a null name and ERROR_NOT_SUPPORTED for inheritance or access bits beyond the semaphore set, exactly as documented |
+| `kernel32.dll!ReleaseSemaphore` | `(handle: ptr, amount: i32, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a non-positive amount, ERROR_INVALID_HANDLE for a foreign or non-semaphore handle, ERROR_ACCESS_DENIED without the modify-state right, ERROR_TOO_MANY_POSTS beyond the maximum and ERROR_NOACCESS for an unwritable count output, exactly as documented |
+| `ucrtbase.dll!memchr` | `(start: ptr, byte: u32, count: u64) -> ptr` | implemented | never; the byte absent within count answers zero |
+| `ucrtbase.dll!strchr` | `(start: ptr, character: u32) -> ptr` | implemented | never; the terminator itself matches, as the documentation requires |
+| `ucrtbase.dll!getenv` | `(name: ptr) -> ptr` | partial | never; undefined, empty and null names answer zero |
+| `ucrtbase.dll!_putenv` | `(text: ptr) -> u32` | partial | -1 with errno EINVAL for a missing equals sign or an empty name; insertion copies the string into CRT-owned memory and rebuilds the _environ table |
+| `ucrtbase.dll!getenv_s` | `(size_at: ptr, buffer: ptr, buffer_size: u64, name: ptr) -> u32` | partial | EINVAL for a null size or name pointer; ERANGE honestly when the buffer cannot hold the value; undefined is the documented empty answer |
+| `ucrtbase.dll!rand_s` | `(output: ptr) -> u32` | partial | EINVAL for a null pointer with errno set, as when the invalid-parameter handler returns; an entropy failure zeroes the output before reporting EIO |
+| `vcruntime140.dll!wcsrchr` | `(input: ptr, wanted: u32) -> ptr` | partial | null when the character does not occur; stops the guest when the scan budget ends without a terminator, as the string is invalid |
+| `msvcrt.dll!__iob_func` | `() -> ptr` | implemented | stops the guest when the streams cannot be allocated |
+| `msvcrt.dll!_time64` | `(destination: ptr) -> u64` | implemented | never: the hosted clock is UTC and always readable |
+| `ucrtbase.dll!_time64` | `(destination: ptr) -> u64` | implemented | never: a time past the documented maximum clamps to -1 rather than failing |
+| `ucrtbase.dll!_mkgmtime64` | `(time: ptr) -> u64` | partial | -1 with errno EINVAL for a null pointer or an out-of-range field; the hosted clock is UTC so no zone conversion applies |
+| `msvcrt.dll!_tzset` | `() -> u64` | implemented | never: the hosted environment is UTC, so there is nothing to compute |
+| `msvcrt.dll!_getpid` | `() -> u64` | implemented | never: the process identity always exists |
+| `kernel32.dll!SetErrorMode` | `(mode: u64) -> u64` | partial | never: every mode value exchanges and answers the previous one, the stored value faithfully propagating to programs that pass it on, exactly as documented |
+| `kernel32.dll!IsDebuggerPresent` | `() -> u64` | implemented | never: the answer is false because no debugger is attached to a Xenora guest, exactly as documented |
+| `kernel32.dll!OutputDebugStringA` | `(text: ptr) -> u64` | implemented | never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached |
+| `kernel32.dll!OutputDebugStringW` | `(text: ptr) -> u64` | implemented | never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached |
+| `advapi32.dll!CryptAcquireContextA` | `(output: ptr, container: ptr, provider: ptr, provider_type: u64, flags: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a provider type other than RSA full, flags beyond the documented machine-default forms or a null output, and with ERROR_NOT_SUPPORTED beyond the process table exactly as documented |
+| `advapi32.dll!CryptReleaseContext` | `(provider: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a token this process never acquired exactly as documented |
+| `advapi32.dll!CryptGenRandom` | `(provider: ptr, length: u64, buffer: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign provider token, ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented |
+| `advapi32.dll!SystemFunction036` | `(buffer: ptr, length: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented |
+| `advapi32.dll!GetUserNameA` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null size pointer and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size with its terminator written first exactly as documented |
+| `xenora_fixture.dll!OpenFixturePlatform` | `() -> u64` | implemented | ERROR_INVALID_STATE when the platform is already open |
+| `xenora_fixture.dll!CloseFixturePlatform` | `() -> u64` | implemented | ERROR_INVALID_STATE when the platform is not open |
+| `xenora_fixture.dll!GetFixtureApplicationId` | `() -> u64` | implemented | ERROR_INVALID_STATE while the platform is closed |
+| `xenora_fixture.dll!SetFixtureSetting` | `(key: u64, value: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_ENOUGH_MEMORY when the table is full |
+| `xenora_fixture.dll!GetFixtureSetting` | `(key: u64, output: ptr) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_FOUND for an unknown key, ERROR_NOACCESS for an unwritable pointer |
+| `xenora_fixture.dll!GetFixturePlatformCapabilities` | `() -> u64` | implemented | ERROR_INVALID_STATE while closed |
+| `xenora_fixture.dll!GetFixtureSaveQuota` | `(output: ptr) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record |
+| `xenora_fixture.dll!WriteFixtureSave` | `(slot: u64, source: ptr, size: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero slot or an out-of-range size, ERROR_DISK_FULL over the slot or byte quota, ERROR_NOACCESS for an unreadable source |
+| `xenora_fixture.dll!GetFixtureSaveSize` | `(slot: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot |
+| `xenora_fixture.dll!ReadFixtureSave` | `(slot: u64, output: ptr, capacity: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot, ERROR_INSUFFICIENT_BUFFER for a short buffer, ERROR_NOACCESS for an unwritable one |
+| `xenora_fixture.dll!DeleteFixtureSave` | `(slot: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot |
+| `xenora_fixture.dll!CreateFixtureProfile` | `() -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_ENOUGH_MEMORY at the profile bound |
+| `xenora_fixture.dll!SelectFixtureProfile` | `(next: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for a profile that does not exist, ERROR_NOT_ENOUGH_MEMORY when the change queue is full |
+| `xenora_fixture.dll!GetSelectedFixtureProfile` | `() -> u64` | implemented | ERROR_INVALID_STATE while closed |
+| `xenora_fixture.dll!PollFixtureProfileChange` | `(output: ptr) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record; zero when no change is queued |
+| `kernel32.dll!EncodePointer` | `(value: u64) -> u64` | partial | never |
+| `kernel32.dll!DecodePointer` | `(value: u64) -> u64` | partial | never |
+| `kernel32.dll!GetProcessHeap` | `() -> u64` | partial | never of its own: the answer is the one process heap exactly as documented |
+| `kernel32.dll!HeapAlloc` | `(handle: ptr, flags: u64, size: u64) -> u64` | partial | 0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented |
+| `kernel32.dll!HeapReAlloc` | `(handle: ptr, flags: u64, address: ptr, size: u64) -> u64` | partial | 0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented |
+| `kernel32.dll!HeapCompact` | `(handle: ptr, flags: u64) -> u64` | partial | never of its own: the answer is zero, no free-block list exists to compact |
+| `kernel32.dll!HeapValidate` | `(handle: ptr, flags: u64, address: ptr) -> u64` | partial | never of its own: the answer is zero for the hidden backing heap, unknown heaps and foreign blocks exactly as documented |
+| `kernel32.dll!HeapSize` | `(handle: ptr, flags: u64, address: ptr) -> u64` | partial | u64::MAX for the hidden backing heap, an unknown heap, unsupported flags or a foreign block exactly as documented |
+| `kernel32.dll!HeapCreate` | `(flags: u64, initial: u64, maximum: u64) -> u64` | partial | 0 with ERROR_NOT_SUPPORTED for flags beyond no-serialize or a maximum size, and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented |
+| `kernel32.dll!HeapDestroy` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for the hidden backing heap, the process heap or an unknown heap exactly as documented |
+| `kernel32.dll!HeapFree` | `(handle: ptr, flags: u64, address: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign heap, ERROR_NOT_SUPPORTED for unsupported flags and ERROR_INVALID_ADDRESS for a foreign block, exactly as documented |
+| `kernel32.dll!GlobalAlloc` | `(flags: u64, size: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for flags beyond the accepted legacy set and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented |
+| `kernel32.dll!GlobalFree` | `(handle: ptr) -> u64` | partial | the handle with ERROR_INVALID_HANDLE for a foreign block, answering zero for the null handle exactly as documented |

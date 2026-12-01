@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 770] = [
+pub static SERVICES: [ServiceMetadata; 828] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -8485,6 +8485,644 @@ pub static SERVICES: [ServiceMetadata; 770] = [
         reference: "winpthreads pthread_mutex_destroy",
         tests: &["pthread_services::default_mutex_follows_the_ownership_contract"],
     },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "GetSecurityInfo",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "object_type", kind: "u64" }, Parameter { name: "requested", kind: "u64" }, Parameter { name: "owner_out", kind: "ptr" }, Parameter { name: "group_out", kind: "ptr" }, Parameter { name: "dacl_out", kind: "ptr" }, Parameter { name: "sacl_out", kind: "ptr" }, Parameter { name: "descriptor_out", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the error code itself rather than zero: ERROR_INVALID_PARAMETER for a null handle, unknown information bits or a missing output, ERROR_NOT_SUPPORTED for the ACL and full-descriptor shapes, and ERROR_NOT_ENOUGH_MEMORY when the process heap cannot hold the SID copy, exactly as documented",
+        reference: "securitybaseapi.h GetSecurityInfo",
+        tests: &["advapi_security_info::the_query_answers_the_one_identity_and_refuses_acls"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateSemaphoreA",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "count", kind: "i32" }, Parameter { name: "maximum", kind: "i32" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set, and with ERROR_INVALID_PARAMETER for a negative count, a non-positive maximum or a count above the maximum, exactly as documented",
+        reference: "synchapi.h CreateSemaphoreA",
+        tests: &["kernel32_open_semaphore::the_narrow_creation_shares_with_both_open_forms"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateSemaphoreW",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "count", kind: "i32" }, Parameter { name: "maximum", kind: "i32" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll", "api-ms-win-core-synch-l1-2-1.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set, and with ERROR_INVALID_PARAMETER for a negative count, a non-positive maximum or a count above the maximum, exactly as documented",
+        reference: "synchapi.h CreateSemaphoreW",
+        tests: &["runtime_named_semaphores::original_guest_shares_named_semaphore_counts_and_lifetime"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateSemaphoreExA",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "count", kind: "i32" }, Parameter { name: "maximum", kind: "i32" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "access", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-ansi-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for nonzero flags and ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set exactly as documented",
+        reference: "synchapi.h CreateSemaphoreExA",
+        tests: &["semaphore_ex::original_guest_checks_extended_semaphore_counts_and_rights", "semaphore_ex::documented_api_sets_share_the_canonical_partial_services"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "CreateSemaphoreExW",
+        parameters: &[Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "count", kind: "i32" }, Parameter { name: "maximum", kind: "i32" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "access", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll", "api-ms-win-core-synch-l1-2-0.dll", "api-ms-win-core-synch-l1-2-1.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for nonzero flags and ERROR_NOT_SUPPORTED for security attributes or access bits beyond the semaphore set exactly as documented",
+        reference: "synchapi.h CreateSemaphoreExW",
+        tests: &["semaphore_ex::original_guest_checks_extended_semaphore_counts_and_rights", "semaphore_ex::documented_api_sets_share_the_canonical_partial_services"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "OpenSemaphoreA",
+        parameters: &[Parameter { name: "access", kind: "u64" }, Parameter { name: "inherit", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_FILE_NOT_FOUND for an unknown name, ERROR_INVALID_NAME for a null name and ERROR_NOT_SUPPORTED for inheritance or access bits beyond the semaphore set, exactly as documented",
+        reference: "synchapi.h OpenSemaphoreA",
+        tests: &["kernel32_open_semaphore::the_narrow_creation_shares_with_both_open_forms", "kernel32_open_semaphore::the_open_failures_are_the_documented_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "OpenSemaphoreW",
+        parameters: &[Parameter { name: "access", kind: "u64" }, Parameter { name: "inherit", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_FILE_NOT_FOUND for an unknown name, ERROR_INVALID_NAME for a null name and ERROR_NOT_SUPPORTED for inheritance or access bits beyond the semaphore set, exactly as documented",
+        reference: "synchapi.h OpenSemaphoreW",
+        tests: &["kernel32_open_semaphore::the_narrow_creation_shares_with_both_open_forms", "kernel32_open_semaphore::the_open_failures_are_the_documented_ones"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "ReleaseSemaphore",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "amount", kind: "i32" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for a non-positive amount, ERROR_INVALID_HANDLE for a foreign or non-semaphore handle, ERROR_ACCESS_DENIED without the modify-state right, ERROR_TOO_MANY_POSTS beyond the maximum and ERROR_NOACCESS for an unwritable count output, exactly as documented",
+        reference: "synchapi.h ReleaseSemaphore",
+        tests: &["runtime_x15::test_guest_event_signaling_through_iat"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "memchr",
+        parameters: &[Parameter { name: "start", kind: "ptr" }, Parameter { name: "byte", kind: "u32" }, Parameter { name: "count", kind: "u64" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-private-l1-1-0.dll", "api-ms-win-crt-string-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never; the byte absent within count answers zero",
+        reference: "Microsoft Learn, memchr — the address of the first matching byte",
+        tests: &["legacy_function_imports_run_the_same_services"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "strchr",
+        parameters: &[Parameter { name: "start", kind: "ptr" }, Parameter { name: "character", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-private-l1-1-0.dll", "api-ms-win-crt-string-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never; the terminator itself matches, as the documentation requires",
+        reference: "Microsoft Learn, strchr — the address of the first matching character including the terminator",
+        tests: &["legacy_function_imports_run_the_same_services"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "getenv",
+        parameters: &[Parameter { name: "name", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-environment-l1-1-0.dll", "msvcrt.dll"],
+        failure: "never; undefined, empty and null names answer zero",
+        reference: "Microsoft Learn, getenv — the CRT keeps its own environment copy separate from the kernel32 block",
+        tests: &["guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_putenv",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-environment-l1-1-0.dll", "msvcrt.dll"],
+        failure: "-1 with errno EINVAL for a missing equals sign or an empty name; insertion copies the string into CRT-owned memory and rebuilds the _environ table",
+        reference: "Microsoft Learn, _putenv — NAME= removes; the CRT owns inserted strings",
+        tests: &["guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "getenv_s",
+        parameters: &[Parameter { name: "size_at", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "buffer_size", kind: "u64" }, Parameter { name: "name", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-environment-l1-1-0.dll", "msvcrt.dll"],
+        failure: "EINVAL for a null size or name pointer; ERANGE honestly when the buffer cannot hold the value; undefined is the documented empty answer",
+        reference: "Microsoft Learn, getenv_s — reports the needed size and copies while the buffer holds it",
+        tests: &["runtime_crt_utils::getenv_s_answers_the_documented_empty"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "rand_s",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll"],
+        failure: "EINVAL for a null pointer with errno set, as when the invalid-parameter handler returns; an entropy failure zeroes the output before reporting EIO",
+        reference: "Microsoft Learn, rand_s — operating-system cryptographic randomness independent of srand",
+        tests: &["runtime_crt_utils::rand_s_draws_os_entropy_and_refuses_null"],
+    },
+    ServiceMetadata {
+        library: "vcruntime140.dll",
+        symbol: "wcsrchr",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "wanted", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "null when the character does not occur; stops the guest when the scan budget ends without a terminator, as the string is invalid",
+        reference: "cwchar wcsrchr",
+        tests: &["guest_vcruntime_search::guest_resolves_and_calls_the_exact_vcruntime_wide_search_export", "guest_vcruntime_search::wide_search_accepts_the_last_unit_within_its_scan_budget"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "__iob_func",
+        parameters: &[],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "stops the guest when the streams cannot be allocated",
+        reference: "stdio.h __iob_func; mingw-w64 _iobuf layout",
+        tests: &["legacy_iob_array_carries_the_standard_descriptors"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_time64",
+        parameters: &[Parameter { name: "destination", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: the hosted clock is UTC and always readable",
+        reference: "time.h _time64",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_time64",
+        parameters: &[Parameter { name: "destination", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-time-l1-1-0.dll"],
+        failure: "never: a time past the documented maximum clamps to -1 rather than failing",
+        reference: "time.h _time64",
+        tests: &["runtime_ucrt_utility_time::original_guest_checks_ucrt_time64_width_optional_output_and_limits"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_mkgmtime64",
+        parameters: &[Parameter { name: "time", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-time-l1-1-0.dll"],
+        failure: "-1 with errno EINVAL for a null pointer or an out-of-range field; the hosted clock is UTC so no zone conversion applies",
+        reference: "time.h _mkgmtime64",
+        tests: &["guest_crt_mkgmtime64::original_guest_composes_and_normalizes_utc_calendar_values"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_tzset",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: the hosted environment is UTC, so there is nothing to compute",
+        reference: "time.h _tzset",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_getpid",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: the process identity always exists",
+        reference: "process.h _getpid",
+        tests: &["crt_getpid_matches_the_process_identity", "legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetErrorMode",
+        parameters: &[Parameter { name: "mode", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll"],
+        failure: "never: every mode value exchanges and answers the previous one, the stored value faithfully propagating to programs that pass it on, exactly as documented",
+        reference: "errhandlingapi.h SetErrorMode",
+        tests: &["runtime_errors::the_error_mode_exchanges_and_remembers"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "IsDebuggerPresent",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll", "api-ms-win-core-debug-l1-1-0.dll"],
+        failure: "never: the answer is false because no debugger is attached to a Xenora guest, exactly as documented",
+        reference: "debugapi.h IsDebuggerPresent",
+        tests: &["runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "OutputDebugStringA",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll", "api-ms-win-core-debug-l1-1-0.dll"],
+        failure: "never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached",
+        reference: "debugapi.h OutputDebugStringA",
+        tests: &["runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "OutputDebugStringW",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll", "api-ms-win-core-debug-l1-1-0.dll"],
+        failure: "never with a last error: the output goes nowhere without a debugger exactly as documented, and a bad pointer stops the probe in a memory fault the way it would with one attached",
+        reference: "debugapi.h OutputDebugStringW",
+        tests: &["runtime_errors::canonical_debug_imports_are_quiet_and_honor_character_width"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "CryptAcquireContextA",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "container", kind: "ptr" }, Parameter { name: "provider", kind: "ptr" }, Parameter { name: "provider_type", kind: "u64" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a provider type other than RSA full, flags beyond the documented machine-default forms or a null output, and with ERROR_NOT_SUPPORTED beyond the process table exactly as documented",
+        reference: "wincrypt.h CryptAcquireContextA",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "CryptReleaseContext",
+        parameters: &[Parameter { name: "provider", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a token this process never acquired exactly as documented",
+        reference: "wincrypt.h CryptReleaseContext",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "CryptGenRandom",
+        parameters: &[Parameter { name: "provider", kind: "ptr" }, Parameter { name: "length", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign provider token, ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented",
+        reference: "wincrypt.h CryptGenRandom",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "SystemFunction036",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented",
+        reference: "ntsecapi.h SystemFunction036",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "GetUserNameA",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "0 with ERROR_INVALID_PARAMETER for a null size pointer and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size with its terminator written first exactly as documented",
+        reference: "advapi32.h GetUserNameA",
+        tests: &["runtime_bcrypt::cng_fills_buffers_larger_than_the_legacy_advapi_limit"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "OpenFixturePlatform",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE when the platform is already open",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "CloseFixturePlatform",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE when the platform is not open",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "GetFixtureApplicationId",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while the platform is closed",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "SetFixtureSetting",
+        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_ENOUGH_MEMORY when the table is full",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "GetFixtureSetting",
+        parameters: &[Parameter { name: "key", kind: "u64" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_FOUND for an unknown key, ERROR_NOACCESS for an unwritable pointer",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "GetFixturePlatformCapabilities",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_settings_follow_lifecycle_and_process_boundaries"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "GetFixtureSaveQuota",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "WriteFixtureSave",
+        parameters: &[Parameter { name: "slot", kind: "u64" }, Parameter { name: "source", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero slot or an out-of-range size, ERROR_DISK_FULL over the slot or byte quota, ERROR_NOACCESS for an unreadable source",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data", "runtime_platform_saves::save_sizes_follow_replacement_and_survive_reopening_the_platform"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "GetFixtureSaveSize",
+        parameters: &[Parameter { name: "slot", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data", "runtime_platform_saves::save_sizes_follow_replacement_and_survive_reopening_the_platform"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "ReadFixtureSave",
+        parameters: &[Parameter { name: "slot", kind: "u64" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "capacity", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot, ERROR_INSUFFICIENT_BUFFER for a short buffer, ERROR_NOACCESS for an unwritable one",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "DeleteFixtureSave",
+        parameters: &[Parameter { name: "slot", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_saves_enforce_quota_and_preserve_existing_data"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "CreateFixtureProfile",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_ENOUGH_MEMORY at the profile bound",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_profile_changes_are_delivered_in_order"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "SelectFixtureProfile",
+        parameters: &[Parameter { name: "next", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for a profile that does not exist, ERROR_NOT_ENOUGH_MEMORY when the change queue is full",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_profile_changes_are_delivered_in_order"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "GetSelectedFixtureProfile",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_profile_changes_are_delivered_in_order"],
+    },
+    ServiceMetadata {
+        library: "xenora_fixture.dll",
+        symbol: "PollFixtureProfileChange",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record; zero when no change is queued",
+        reference: "xenora fixture — the process-local platform contract",
+        tests: &["runtime_x15::guest_platform_profile_changes_are_delivered_in_order"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "EncodePointer",
+        parameters: &[Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never",
+        reference: "winbase.h EncodePointer",
+        tests: &["runtime_services::pointer_encoding_services_round_trip_through_bound_imports"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "DecodePointer",
+        parameters: &[Parameter { name: "value", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never",
+        reference: "winbase.h DecodePointer",
+        tests: &["runtime_services::pointer_encoding_services_round_trip_through_bound_imports"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GetProcessHeap",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-l1-1-0.dll"],
+        failure: "never of its own: the answer is the one process heap exactly as documented",
+        reference: "heapapi.h GetProcessHeap",
+        tests: &["runtime_heap::the_legacy_allocations_share_the_process_heap"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "HeapAlloc",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-l1-1-0.dll"],
+        failure: "0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented",
+        reference: "heapapi.h HeapAlloc",
+        tests: &["runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "HeapReAlloc",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-l1-1-0.dll"],
+        failure: "0 for the hidden backing heap, an unknown heap or unsupported flags exactly as documented",
+        reference: "heapapi.h HeapReAlloc",
+        tests: &["runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "HeapCompact",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-l1-1-0.dll"],
+        failure: "never of its own: the answer is zero, no free-block list exists to compact",
+        reference: "heapapi.h HeapCompact",
+        tests: &["kernel32_heap_compact::heap_compact_always_reports_no_compaction"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "HeapValidate",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "address", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-l1-1-0.dll"],
+        failure: "never of its own: the answer is zero for the hidden backing heap, unknown heaps and foreign blocks exactly as documented",
+        reference: "heapapi.h HeapValidate",
+        tests: &["runtime_heap::heap_validation_checks_the_exact_live_block_and_its_owner"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "HeapSize",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "address", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-l1-1-0.dll"],
+        failure: "u64::MAX for the hidden backing heap, an unknown heap, unsupported flags or a foreign block exactly as documented",
+        reference: "heapapi.h HeapSize",
+        tests: &["runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "HeapCreate",
+        parameters: &[Parameter { name: "flags", kind: "u64" }, Parameter { name: "initial", kind: "u64" }, Parameter { name: "maximum", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-l1-1-0.dll"],
+        failure: "0 with ERROR_NOT_SUPPORTED for flags beyond no-serialize or a maximum size, and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented",
+        reference: "heapapi.h HeapCreate",
+        tests: &["runtime_heap::private_heaps_accept_no_serialize_at_creation_or_per_call"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "HeapDestroy",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for the hidden backing heap, the process heap or an unknown heap exactly as documented",
+        reference: "heapapi.h HeapDestroy",
+        tests: &["runtime_heap::private_heaps_accept_no_serialize_at_creation_or_per_call"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "HeapFree",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }, Parameter { name: "address", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a foreign heap, ERROR_NOT_SUPPORTED for unsupported flags and ERROR_INVALID_ADDRESS for a foreign block, exactly as documented",
+        reference: "heapapi.h HeapFree",
+        tests: &["runtime_heap::the_process_heap_and_other_flag_restrictions_are_preserved"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GlobalAlloc",
+        parameters: &[Parameter { name: "flags", kind: "u64" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-obsolete-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER for flags beyond the accepted legacy set and with ERROR_NOT_ENOUGH_MEMORY when the budget is spent, exactly as documented",
+        reference: "winbase.h GlobalAlloc",
+        tests: &["runtime_heap::the_legacy_allocations_are_fixed_zeroed_and_freeable", "runtime_heap::the_legacy_failures_are_documented"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "GlobalFree",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-heap-obsolete-l1-1-0.dll"],
+        failure: "the handle with ERROR_INVALID_HANDLE for a foreign block, answering zero for the null handle exactly as documented",
+        reference: "winbase.h GlobalFree",
+        tests: &["runtime_heap::the_legacy_allocations_are_fixed_zeroed_and_freeable", "runtime_heap::the_obsolete_api_set_aliases_resolve"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -15246,6 +15884,524 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::pthread_mutex_destroy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "GetSecurityInfo", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let a7 = call.u64(7)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_security_info(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateSemaphoreA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.i32(1)?;
+        let a2 = call.i32(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_semaphore_a(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateSemaphoreW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.i32(1)?;
+        let a2 = call.i32(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_semaphore_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateSemaphoreExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.i32(1)?;
+        let a2 = call.i32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_semaphore_ex_a(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "CreateSemaphoreExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.i32(1)?;
+        let a2 = call.i32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_semaphore_ex_w(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "OpenSemaphoreA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::open_semaphore_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "OpenSemaphoreW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::open_semaphore_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "ReleaseSemaphore", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.i32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::release_semaphore(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "memchr", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::memchr_impl(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "strchr", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::strchr_impl(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "getenv", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::getenv_impl(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_putenv", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::putenv_impl(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "getenv_s", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::getenv_s_impl(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "rand_s", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rand_s_impl(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("vcruntime140.dll", "wcsrchr", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::wcsrchr(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "__iob_func", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::iob_func(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_time64", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::time64_legacy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_time64", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::time64_ucrt(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_mkgmtime64", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::mkgmtime64(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_tzset", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::tzset(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_getpid", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::getpid(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetErrorMode", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_error_mode(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "IsDebuggerPresent", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::is_debugger_present(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "OutputDebugStringA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::output_debug_string_a(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "OutputDebugStringW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::output_debug_string_w(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "CryptAcquireContextA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crypt_acquire_context_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "CryptReleaseContext", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crypt_release_context(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "CryptGenRandom", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crypt_gen_random(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "SystemFunction036", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::system_function_036(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "GetUserNameA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_user_name_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "OpenFixturePlatform", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::open_fixture_platform(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "CloseFixturePlatform", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::close_fixture_platform(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "GetFixtureApplicationId", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_fixture_application_id(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "SetFixtureSetting", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::set_fixture_setting(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "GetFixtureSetting", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_fixture_setting(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "GetFixturePlatformCapabilities", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_fixture_platform_capabilities(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "GetFixtureSaveQuota", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_fixture_save_quota(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "WriteFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::write_fixture_save(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "GetFixtureSaveSize", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_fixture_save_size(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "ReadFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::read_fixture_save(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "DeleteFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::delete_fixture_save(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "CreateFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::create_fixture_profile(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "SelectFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::select_fixture_profile(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "GetSelectedFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_selected_fixture_profile(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("xenora_fixture.dll", "PollFixtureProfileChange", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::poll_fixture_profile_change(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "EncodePointer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::encode_pointer(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "DecodePointer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::decode_pointer(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GetProcessHeap", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::get_process_heap(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "HeapAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::heap_alloc(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "HeapReAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::heap_realloc(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "HeapCompact", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::heap_compact(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "HeapValidate", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::heap_validate(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "HeapSize", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::heap_size(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "HeapCreate", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::heap_create(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "HeapDestroy", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::heap_destroy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "HeapFree", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::heap_free(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GlobalAlloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::global_alloc(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "GlobalFree", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::global_free(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

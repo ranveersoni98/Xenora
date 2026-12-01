@@ -18,8 +18,7 @@ pub struct Parameter {
     pub kind: String,
 }
 
-#[derive(Clone, Debug)]
-
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Service {
     pub library: String,
     pub symbol: String,
@@ -321,6 +320,9 @@ fn validate(
                         .into(),
                 );
             }
+            if service.result == "void" {
+                return fail("a callback task answers a value even when it is zero".into());
+            }
             for parameter in &service.parameters {
                 if matches!(parameter.kind.as_str(), "f32" | "f64")
                     || parameter.kind.starts_with("out<")
@@ -330,9 +332,6 @@ fn validate(
                         parameter.kind
                     ));
                 }
-            }
-            if service.result == "void" {
-                return fail("a callback task answers a value even when it is zero".into());
             }
         }
         if service.parameters.len() > MAX_PARAMETERS {
@@ -916,11 +915,11 @@ mod tests {
         };
         rejects(&entry("", "f64", "u32"), "no XMM state");
         rejects(&entry("", "out<8>", "u32"), "no XMM state");
-        rejects(&entry("", "u32", "void"), "answers a value");
         rejects(
             &entry("before run_pending_writer_for_fd(x)\n", "i32", "u32"),
             "no before hook",
         );
+        rejects(&entry("", "u32", "void"), "answers a value");
     }
 
     #[test]

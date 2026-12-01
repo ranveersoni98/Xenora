@@ -13,8 +13,8 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1377 |
-| Typed registry services | 935 |
-| Manual code registrations | 442 |
+| Typed registry services | 936 |
+| Manual code registrations | 441 |
 | Canonical libraries | 31 |
 | Implemented | 300 |
 | Partial | 1069 |
@@ -36,7 +36,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 3 | 0 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 272 | 100 | 0 | 28 | 336 | 8 | 12 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 273 | 99 | 0 | 28 | 336 | 8 | 12 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |

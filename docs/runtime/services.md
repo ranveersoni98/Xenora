@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 935 |
+| Services with a declared ABI | 936 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 920 |
-| Unique handler implementations | 846 |
+| Generated adapters | 921 |
+| Unique handler implementations | 847 |
 | Implemented | 208 |
-| Partial | 719 |
+| Partial | 720 |
 | Stub | 8 |
-| Conformance-tested through guest dispatch | 935 |
-| API-set aliases (not services) | 788 |
+| Conformance-tested through guest dispatch | 936 |
+| API-set aliases (not services) | 789 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -954,3 +954,4 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!FlushViewOfFile` | `(base_address: ptr, size: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a range no live view contains, exactly as documented; paging-file-backed views have no file to write back, but the backing store observes the flush |
 | `kernel32.dll!UnmapViewOfFile` | `(base_address: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for an address no live view starts at, exactly as documented; the view copies out to its backing store before its memory releases |
 | `kernel32.dll!VirtualQueryEx` | `(process: ptr, address: ptr, information: out<48>, length: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is no process, and ERROR_NOT_SUPPORTED for another process whose address space is not live on a machine where one process executes at a time, exactly as documented |
+| `kernel32.dll!SwitchToThread` | `() -> u64` | partial | never: the answer is whether another thread is ready and not suspended, with the turn yielded exactly when one exists, as documented |

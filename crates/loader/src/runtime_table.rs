@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 935] = [
+pub static SERVICES: [ServiceMetadata; 936] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10301,6 +10301,17 @@ pub static SERVICES: [ServiceMetadata; 935] = [
         reference: "memoryapi.h VirtualQueryEx",
         tests: &["runtime_virtual_query_ex::original_guest_queries_regions_through_the_exact_memory_api_set"],
     },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SwitchToThread",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
+        failure: "never: the answer is whether another thread is ready and not suspended, with the turn yielded exactly when one exists, as documented",
+        reference: "processthreadsapi.h SwitchToThread",
+        tests: &["runtime_thread_queries::switch_to_thread_on_a_one_thread_machine_finds_no_other"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -18539,6 +18550,13 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::virtual_query_ex(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SwitchToThread", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::switch_to_thread(&mut context)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

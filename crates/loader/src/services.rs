@@ -3383,6 +3383,12 @@ pub(crate) mod handlers {
         virtual_query(context, address, information, length)
     }
 
+    /// SwitchToThread yields the turn when another thread is ready.
+    pub fn switch_to_thread(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        let teb = context.teb;
+        super::threads::switch_to_thread_typed(context.state, teb)
+    }
+
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
     pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::synch::tls_alloc(context.state, context.teb)

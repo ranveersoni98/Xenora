@@ -406,12 +406,13 @@ exact revision and known limitations.
   view's stride, and draws every complete triangle in order, discarding a
   trailing partial triangle. A flat draw with fewer than three vertices still
   draws nothing and is not counted, and a flat draw with other than one
-  instance is still refused. Flat draws check the complete vertex range and
-  readable guest backing before drawing and require a vertex buffer on the
-  command list and queue device with a stride of at least 16 bytes. Synthetic
-  pixel tests passed locally on the software reference and native Apple
-  Silicon Metal with validation enabled; rejection tests passed locally on
-  the software path (#2101).
+  instance is still refused. Flat draws require a vertex buffer on the
+  command list and queue device with a stride of at least 16 bytes. They
+  check that every complete vertex fits in the resource, is readable and
+  contains a finite position before drawing any triangle. Synthetic
+  pixel tests and late non-finite rejection passed locally on the software
+  reference and native Apple Silicon Metal with validation enabled; other
+  rejection tests passed locally on the software path (#2101).
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 

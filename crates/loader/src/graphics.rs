@@ -2756,10 +2756,17 @@ impl GraphicsContext {
                     if end > v_res.data.len() {
                         return Err(GraphicsError::IndexOutOfRange);
                     }
-                    if v_res.guest_backing_addr.is_some() {
-                        let mut raw = [0u8; 16];
-                        for index in first..=last {
-                            Self::read_resource(v_res, memory, vertex_address(index)?, &mut raw)?;
+                    // Reject unreadable or non-finite positions before any triangle renders.
+                    let mut raw = [0u8; 16];
+                    for index in first..=last {
+                        Self::read_resource(v_res, memory, vertex_address(index)?, &mut raw)?;
+                        if raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|bytes| !f32::from_le_bytes(*bytes).is_finite())
+                        {
+                            return Err(GraphicsError::InvalidDescriptor);
                         }
                     }
 

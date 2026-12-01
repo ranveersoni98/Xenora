@@ -4781,9 +4781,11 @@ fn execute_wave(
             let source_dynamic = scalar_sources(op).any(|slot| scalar_dynamic[slot]);
             let old_exec_dynamic = scalar_dynamic[EXEC_LO];
             if let Some(destination) = scalar_destination(op) {
-                runtime_masks[destination] = matches!(op, Op::CompareVop3 { .. }) || restore;
-                scalar_dynamic[destination] =
-                    source_dynamic || (matches!(op, Op::CompareVop3 { .. }) && proof_exec != 0);
+                runtime_masks[destination] = match op {
+                    Op::CompareVop3 { dst, .. } => usize::from(dst) != VCC_LO || proof_exec != 0,
+                    _ => restore,
+                };
+                scalar_dynamic[destination] = source_dynamic || runtime_masks[destination];
             }
             match op {
                 Op::ScalarLoad { data, dwords, .. } => {
@@ -5439,7 +5441,7 @@ fn execute_wave(
                 if kind.writes_vcc() {
                     scalars[VCC_LO] = Some(outgoing);
                     scalars[VCC_HI] = None;
-                    lane_derived_vcc = exec != 0;
+                    lane_derived_vcc = exec != 0 || runtime_exec;
                 }
             }
             Op::VectorFloat(kind, dst, src0, src1) => {
@@ -6217,7 +6219,7 @@ fn execute_wave(
                 scalars[dst] = Some(mask);
                 if dst == VCC_LO {
                     scalars[VCC_HI] = None;
-                    lane_derived_vcc = exec != 0;
+                    lane_derived_vcc = exec != 0 || runtime_exec;
                 }
             }
             Op::Branch {
@@ -6500,6 +6502,9 @@ fn check_runtime_region(
             && !has_else
             && offset + instruction.byte_len == end
         {
+            if target < end {
+                return Err(error(offset, "runtime else requires a forward target"));
+            }
             (end, has_else) = (target, true);
             continue;
         }

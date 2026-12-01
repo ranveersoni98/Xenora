@@ -2882,6 +2882,12 @@ pub(crate) mod handlers {
         super::sysinfo::sleep_typed(context.state, teb, millis)
     }
 
+    /// FlushProcessWriteBuffers records one synthetic barrier of hardware
+    /// memory ordering.
+    pub fn flush_process_write_buffers(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::process::flush_process_write_buffers_typed(context.state)
+    }
+
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.
     pub fn tls_alloc(context: &mut ServiceContext<'_>) -> Outcome<u64> {
         super::synch::tls_alloc(context.state, context.teb)

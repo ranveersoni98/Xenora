@@ -7496,3 +7496,21 @@ service kernel32.dll SleepEx(millis: u32, alertable: u64) -> u64
     ref synchapi.h SleepEx
     alias api-ms-win-core-synch-l1-1-0.dll
     test runtime_sysinfo::sleeping_advances_the_injected_clock
+
+service kernel32.dll FlushProcessWriteBuffers() -> u64
+    handler flush_process_write_buffers
+    status partial
+    fails never of its own
+    ref processthreadsapi.h FlushProcessWriteBuffers
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    alias api-ms-win-core-processthreads-l1-1-1.dll
+    alias api-ms-win-core-processthreads-l1-1-2.dll
+    alias api-ms-win-core-processthreads-l1-1-3.dll
+    alias api-ms-win-core-processthreads-l1-1-4.dll
+    alias api-ms-win-core-processthreads-l1-1-5.dll
+    alias api-ms-win-core-processthreads-l1-1-6.dll
+    alias api-ms-win-core-processthreads-l1-1-7.dll
+    alias api-ms-win-core-processthreads-l1-1-8.dll
+    alias kernelbase.dll
+    test runtime_process_diagnostics::canonical_services_find_the_main_image_and_record_a_barrier
+    test runtime_process_diagnostics::documented_api_sets_resolve_to_the_synthetic_services

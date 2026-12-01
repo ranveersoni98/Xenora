@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- `kernel32.dll` now generates `FlushProcessWriteBuffers` from the typed runtime-service catalog with all nine documented processthreads API-set forwarders and the `kernelbase.dll` implementation-module forwarder, adding `kernelbase.dll` to `kernel32.dll` compatibility modules (#2107).
+
 - `kernel32.dll` now generates `Sleep` and `SleepEx` from the typed runtime-service catalog with their documented synchronization API-set forwarders (`#2104`).
 
 - Moved the remaining single-precision CRT math primitives — `_fdsign`, `_fdtest`, `_dtest`, `atanf`, `cbrtf`, `erff`, `exp2f`, `log10f`, `log2f`, `sinhf`, `acosf` and `asinf` — from handwritten registrations into the typed runtime-service catalog (`#2189`).

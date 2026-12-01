@@ -3,13 +3,19 @@
 use std::fmt;
 
 pub mod meta;
+
 pub mod primitive;
+
 mod rdna2;
+
 pub mod semantics;
+
 #[rustfmt::skip]
+
 mod rdna2_meta;
-#[rustfmt::skip]
+
 mod semantics_gen;
+
 pub use rdna2::{
     BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, IMAGE_SAMPLE_LZ, S_BRANCH, S_CBRANCH_EXECZ,
     S_CBRANCH_SCC0, S_CBRANCH_VCCZ, S_ENDPGM, S_MOV_B32, S_WAITCNT, S_WAITCNT_VSCNT, V_ADD_F32,
@@ -18,12 +24,14 @@ pub use rdna2::{
     V_CMP_NE_I32, V_CMP_NE_U32, V_INTERP_P1_F32, V_INTERP_P2_F32, V_LSHLREV_B32, V_LSHRREV_B32,
     V_MOV_B32, V_MUL_F32, V_OR_B32, V_XOR_B32,
 };
+
 pub use semantics_gen::{
-    ImageSampleOp, ScalarAluOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
-    ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp,
-    VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
-    VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp, VectorSwapOp, VectorTernaryVop3Op,
-    VectorUnaryOp,
+    ImageSampleOp, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp,
+    ScalarImmediateOp, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op,
+    VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
+    VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op,
+    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op,
+    VectorPackedOp, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
 };
 
 impl VectorAluOp {
@@ -39,9 +47,11 @@ impl VectorAluOp {
 }
 
 /// SGPR index of `vcc_lo`, the Wave32 vector condition code.
+
 pub const VCC_LO: u8 = 106;
 
 /// Selects the instruction encoding independently of the container and execution ABI.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Architecture {
     /// LLVM's gfx1030 target for AMD RDNA 2.
@@ -49,6 +59,7 @@ pub enum Architecture {
 }
 
 /// A generated first-word opcode pattern and its base length, before literal extensions.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Opcode {
     mask: u32,
@@ -69,6 +80,7 @@ impl Opcode {
 }
 
 /// A 32-bit source for an unmodified vector move.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorSource {
     /// VGPR index.
@@ -91,6 +103,7 @@ impl fmt::Display for VectorSource {
 }
 
 /// A scalar 32-bit source.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScalarSource {
     /// A normal SGPR index.
@@ -112,7 +125,9 @@ impl fmt::Display for ScalarSource {
 }
 
 /// Relation tested by a SOPC or VOPC compare; S0 (SSRC0 or SRC0) is on
+
 /// the left.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompareRelation {
     /// S0 < S1 (opcode offset 1).
@@ -153,6 +168,7 @@ pub enum CompareRelation {
 }
 
 /// Output targeted by a supported uncompressed four-component export.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportTarget {
     /// Vertex clip position.
@@ -164,6 +180,7 @@ pub enum ExportTarget {
 }
 
 /// Phase of a pixel parameter interpolation.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InterpolationPhase {
     /// Initialize the destination with the base and I-coordinate terms.
@@ -173,11 +190,17 @@ pub enum InterpolationPhase {
 }
 
 /// VOP3P per-half source selection and clamp fields (guide 13.3.6 Table 86).
+
 ///
+
 /// The low-result-half selectors live in bits 11-13 and select the low or high
+
 /// 16-bit operand bits of SRC0, SRC1 and SRC2 respectively. The high-result-half
+
 /// selectors live in bit 14 (SRC0), bit 60 (SRC1) and bit 59 (SRC2). A set bit
+
 /// selects the high 16 bits. `clamp` is bit 15.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PackedSelect {
     /// Low-half source selectors: bit 0 = SRC0, bit 1 = SRC1, bit 2 = SRC2.
@@ -210,16 +233,28 @@ impl PackedSelect {
 }
 
 /// Instruction forms accepted by the gfx1030 decoder.
-///
+
 /// Vector operations use VGPR indices and scalar operations use SGPR indices.
+
 /// The buffer `resource` is the first SGPR of its four-word descriptor.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(missing_docs)]
 pub enum Instruction {
-    /// Indexed 32-bit buffer read into a VGPR.
-    BufferLoadDword { data: u8, index: u8, resource: u8 },
-    /// Indexed 32-bit buffer write from a VGPR.
-    BufferStoreDword { data: u8, index: u8, resource: u8 },
+    /// Indexed buffer read into a VGPR, zero- or sign-extended for sub-dword widths.
+    BufferLoad {
+        data: u8,
+        index: u8,
+        resource: u8,
+        width: BufferLoadWidth,
+    },
+    /// Indexed buffer write from a VGPR, preserving unwritten bytes of the lane word.
+    BufferStore {
+        data: u8,
+        index: u8,
+        resource: u8,
+        width: BufferStoreWidth,
+    },
     /// `s_waitcnt vmcnt(0)`.
     WaitLoad,
     /// SMEM `s_buffer_load_dword`, `_x2` and `_x4`: `dwords` consecutive words
@@ -247,11 +282,53 @@ pub enum Instruction {
     },
     /// VOP1 register swap. Both operands are inputs and outputs.
     VectorSwap { op: VectorSwapOp, dst: u8, src: u8 },
+    /// VOP3 encoding of a registry VOP1 unary operation (operand rule
+    /// `vop3_unary_vgpr`): one VGPR source, unused SRC1/SRC2 inline zero and
+    /// no input or output modifiers.
+    VectorUnaryVop3 {
+        op: VectorUnaryVop3Op,
+        dst: u8,
+        src: u8,
+    },
+    /// Native VOP3 three-input integer operation: three VGPR sources and no
+    /// input or output modifiers.
+    VectorIntegerTernaryVop3 {
+        op: VectorIntegerTernaryVop3Op,
+        dst: u8,
+        src0: u8,
+        src1: u8,
+        src2: u8,
+    },
     /// VOP3 encoding of a registry VOP2 integer operation (operand rule
     /// `vop3_vgpr2`): two VGPR sources and no input or output modifiers.
     VectorAluVop3 {
         op: VectorAluVop3Op,
         dst: u8,
+        src0: u8,
+        src1: u8,
+    },
+    /// VOP3 standalone two-VGPR integer binary operation (operand rule
+    /// `vop3_int2_vgpr`): two VGPR sources, unused SRC2 zero and no modifiers.
+    VectorBinaryVop3 {
+        op: VectorBinaryVop3Op,
+        dst: u8,
+        src0: u8,
+        src1: u8,
+    },
+    /// VOP3A conditional select with an explicit vcc_lo lane mask in SRC2.
+    /// Numeric sources are VGPRs and all modifiers are clear.
+    VectorCndmaskVop3 {
+        op: VectorCndmaskVop3Op,
+        dst: u8,
+        src0: u8,
+        src1: u8,
+    },
+    /// VOP3_SDST carry arithmetic with vcc_lo as both the explicit carry-out
+    /// destination and the SRC2 carry-in mask. Numeric sources are VGPRs.
+    VectorCarryVop3 {
+        op: VectorCarryVop3Op,
+        dst: u8,
+        sdst: u8,
         src0: u8,
         src1: u8,
     },
@@ -379,11 +456,17 @@ pub enum Instruction {
         src0: ScalarSource,
         src1: ScalarSource,
     },
-    /// SOPC 32-bit integer compare writing only SCC.
+    /// SOPC integer compare writing only SCC (32-bit general scalar sources, or 64-bit SGPR pairs).
     ScalarCompare {
         op: ScalarCompareOp,
         src0: ScalarSource,
         src1: ScalarSource,
+    },
+    /// SOPC bit test writing only SCC (s0-s105 or even SGPR pair for 64-bit `src0`, s0-s105 `src1`).
+    ScalarBitTest {
+        op: ScalarBitTestOp,
+        src0: u8,
+        src1: u8,
     },
     /// SOPK 32-bit integer operation on SDST (s0-s105, never s0-s7) and the
     /// 16-bit immediate `simm16`; `s_addk_i32` also writes SCC and
@@ -419,6 +502,14 @@ pub enum Instruction {
         src1: u8,
         abs: u8,
         neg: u8,
+    },
+    /// VOP3A 64-bit integer compare writing a Wave32 mask to s0-s105 or
+    /// `vcc_lo`. Both sources are VGPR pair bases; neither may be v255.
+    VectorCompareVop3Pair {
+        op: VectorCompareVop3PairOp,
+        sdst: u8,
+        src0: u8,
+        src1: u8,
     },
     /// VOP2 32-bit per-lane integer operation from the semantic registry.
     /// `src0` is a VGPR, `s0-s105`, `vcc_lo`, an inline integer or a literal;
@@ -485,6 +576,7 @@ pub enum Instruction {
 }
 
 /// Formats an SGPR destination with LLVM's names for the EXEC and VCC halves.
+
 struct ScalarDestination(u8);
 
 impl fmt::Display for ScalarDestination {
@@ -500,7 +592,9 @@ impl fmt::Display for ScalarDestination {
 }
 
 /// Appends the LLVM-style VOP3P modifiers in their canonical order:
+
 /// `op_sel:[...] op_sel_hi:[...] neg_lo:[...] neg_hi:[...] clamp`.
+
 fn write_packed_modifiers(
     formatter: &mut fmt::Formatter<'_>,
     select: PackedSelect,
@@ -541,8 +635,18 @@ impl Instruction {
     /// Returns the mnemonic for the exact encoding family represented.
     pub fn mnemonic(self) -> &'static str {
         match self {
-            Self::BufferLoadDword { .. } => "buffer_load_dword",
-            Self::BufferStoreDword { .. } => "buffer_store_dword",
+            Self::BufferLoad { width, .. } => match width {
+                BufferLoadWidth::U8 => "buffer_load_ubyte",
+                BufferLoadWidth::S8 => "buffer_load_sbyte",
+                BufferLoadWidth::U16 => "buffer_load_ushort",
+                BufferLoadWidth::S16 => "buffer_load_sshort",
+                BufferLoadWidth::Dword => "buffer_load_dword",
+            },
+            Self::BufferStore { width, .. } => match width {
+                BufferStoreWidth::Byte => "buffer_store_byte",
+                BufferStoreWidth::Short => "buffer_store_short",
+                BufferStoreWidth::Dword => "buffer_store_dword",
+            },
             Self::WaitLoad | Self::WaitScalarLoad => "s_waitcnt",
             Self::ScalarBufferLoad { dwords: 1, .. } => "s_buffer_load_dword",
             Self::ScalarBufferLoad { dwords: 2, .. } => "s_buffer_load_dwordx2",
@@ -551,7 +655,12 @@ impl Instruction {
             Self::MoveB32 { .. } => "v_mov_b32_e32",
             Self::VectorUnary { op, .. } => op.assembly_name(),
             Self::VectorSwap { op, .. } => op.assembly_name(),
+            Self::VectorUnaryVop3 { op, .. } => op.assembly_name(),
+            Self::VectorIntegerTernaryVop3 { op, .. } => op.assembly_name(),
             Self::VectorAluVop3 { op, .. } => op.assembly_name(),
+            Self::VectorBinaryVop3 { op, .. } => op.assembly_name(),
+            Self::VectorCndmaskVop3 { op, .. } => op.assembly_name(),
+            Self::VectorCarryVop3 { op, .. } => op.assembly_name(),
             Self::VectorFloatAluVop3 { op, .. } => op.assembly_name(),
             Self::VectorF16AluVop3 { op, .. } => op.assembly_name(),
             Self::VectorF16TernaryVop3 { op, .. } => op.assembly_name(),
@@ -566,10 +675,12 @@ impl Instruction {
             Self::ScalarUnary { op, .. } => op.mnemonic(),
             Self::ScalarAlu { op, .. } => op.mnemonic(),
             Self::ScalarCompare { op, .. } => op.mnemonic(),
+            Self::ScalarBitTest { op, .. } => op.mnemonic(),
             Self::ScalarImmediate { op, .. } => op.mnemonic(),
             Self::ScalarImmediateCompare { op, .. } => op.mnemonic(),
             Self::VectorCompare { op, .. } => op.assembly_name(),
             Self::VectorCompareVop3 { op, .. } => op.assembly_name(),
+            Self::VectorCompareVop3Pair { op, .. } => op.assembly_name(),
             Self::VectorAlu { op, .. } => op.assembly_name(),
             Self::BranchSccZero { .. } => "s_cbranch_scc0",
             Self::BranchExecZero { .. } => "s_cbranch_execz",
@@ -595,15 +706,17 @@ impl fmt::Display for Instruction {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.mnemonic())?;
         match *self {
-            Self::BufferLoadDword {
+            Self::BufferLoad {
                 data,
                 index,
                 resource,
+                ..
             }
-            | Self::BufferStoreDword {
+            | Self::BufferStore {
                 data,
                 index,
                 resource,
+                ..
             } => {
                 let last = u16::from(resource) + 3;
                 write!(
@@ -639,10 +752,43 @@ impl fmt::Display for Instruction {
                 write!(formatter, " v{dst}, {src}")
             }
             Self::VectorSwap { dst, src, .. } => write!(formatter, " v{dst}, v{src}"),
+            Self::VectorUnaryVop3 { dst, src, .. } => {
+                write!(formatter, " v{dst}, v{src}")
+            }
+            Self::VectorIntegerTernaryVop3 {
+                dst,
+                src0,
+                src1,
+                src2,
+                ..
+            } => {
+                write!(formatter, " v{dst}, v{src0}, v{src1}, v{src2}")
+            }
             Self::VectorAluVop3 {
+                dst, src0, src1, ..
+            }
+            | Self::VectorBinaryVop3 {
                 dst, src0, src1, ..
             } => {
                 write!(formatter, " v{dst}, v{src0}, v{src1}")
+            }
+            Self::VectorCndmaskVop3 {
+                dst, src0, src1, ..
+            } => {
+                write!(formatter, " v{dst}, v{src0}, v{src1}, vcc_lo")
+            }
+            Self::VectorCarryVop3 {
+                dst,
+                sdst,
+                src0,
+                src1,
+                ..
+            } => {
+                write!(
+                    formatter,
+                    " v{dst}, {}, v{src0}, v{src1}, vcc_lo",
+                    ScalarDestination(sdst)
+                )
             }
             Self::ScalarUnary { dst, src, .. } => {
                 write!(formatter, " {}, {src}", ScalarDestination(dst))
@@ -650,7 +796,23 @@ impl fmt::Display for Instruction {
             Self::ScalarAlu {
                 dst, src0, src1, ..
             } => write!(formatter, " {}, {src0}, {src1}", ScalarDestination(dst)),
+            Self::ScalarCompare {
+                op,
+                src0: ScalarSource::Register(b0),
+                src1: ScalarSource::Register(b1),
+            } if op.width() == 64 => {
+                write!(
+                    formatter,
+                    " s[{b0}:{}], s[{b1}:{}]",
+                    u16::from(b0) + 1,
+                    u16::from(b1) + 1
+                )
+            }
             Self::ScalarCompare { src0, src1, .. } => write!(formatter, " {src0}, {src1}"),
+            Self::ScalarBitTest { op, src0, src1 } if op.width() == 64 => {
+                write!(formatter, " s[{src0}:{}], s{src1}", u16::from(src0) + 1)
+            }
+            Self::ScalarBitTest { src0, src1, .. } => write!(formatter, " s{src0}, s{src1}"),
             Self::ScalarImmediate { dst, simm16, .. } => {
                 write!(formatter, " s{dst}, {simm16:#x}")
             }
@@ -697,6 +859,19 @@ impl fmt::Display for Instruction {
                     ScalarDestination(sdst),
                     source(src0, 0),
                     source(src1, 1)
+                )
+            }
+            Self::VectorCompareVop3Pair {
+                sdst, src0, src1, ..
+            } => {
+                write!(
+                    formatter,
+                    " {}, v[{}:{}], v[{}:{}]",
+                    ScalarDestination(sdst),
+                    src0,
+                    u16::from(src0) + 1,
+                    src1,
+                    u16::from(src1) + 1
                 )
             }
             Self::VectorF16AluVop3 {
@@ -900,7 +1075,7 @@ impl fmt::Display for Instruction {
                 let destination = if components == 1 {
                     format!("v{dst}")
                 } else {
-                    format!("v[{dst}:{}]", dst + components as u8 - 1)
+                    format!("v[{dst}:{}]", usize::from(dst) + components - 1)
                 };
                 let last_coord = coord
                     + if matches!(self, Self::ImageSampleL { .. }) {
@@ -918,4 +1093,32 @@ impl fmt::Display for Instruction {
             Self::EndProgram => Ok(()),
         }
     }
+}
+
+/// Width and extension behavior of a MUBUF load in the narrowed synthetic ABI.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferLoadWidth {
+    /// Low byte, zero-extended into the destination dword.
+    U8,
+    /// Low byte, sign-extended into the destination dword.
+    S8,
+    /// Low halfword, zero-extended into the destination dword.
+    U16,
+    /// Low halfword, sign-extended into the destination dword.
+    S16,
+    /// Whole dword.
+    Dword,
+}
+
+/// Width of a MUBUF store in the narrowed synthetic ABI.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferStoreWidth {
+    /// Replace only the low byte of the lane output word.
+    Byte,
+    /// Replace only the low halfword of the lane output word.
+    Short,
+    /// Replace the whole lane output word.
+    Dword,
 }

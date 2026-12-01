@@ -9,22 +9,49 @@ mod compute;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod sampler;
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod texture_detile;
+
 pub mod texture_pipeline;
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub use compute::{
-    BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
-    DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, GuestBuffer, GuestBufferView,
-    IndexBuffer, IndexedDraw, IndexedPass, MetalError, NativeCompute, RunProfile, Submission,
-    SubmissionGate,
+    BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask,
+    ConstantBufferBinding, DepthCompare, DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState,
+    GraphicsColorFormat, GraphicsColorTarget, GraphicsPass, GraphicsPassDraw, GraphicsPassOutput,
+    GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalError, NativeCompute,
+    RunProfile, Submission, SubmissionGate,
 };
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub use sampler::MetalSampler;
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub use texture_detile::{
+    MAX_DETILE_BLOCKS, MAX_DETILE_BYTES, MAX_DETILE_DIMENSION, MAX_DETILE_SUBRESOURCES,
+    MetalBcDetileReport, MetalBcTexture,
+};
+
 pub use texture_pipeline::{
     BindingSlot, BoundSampledTexture, MetalRgba8Texture, Rgba8MipLevel,
     Rgba8TextureDesc as MetalRgba8TextureDesc,
+};
+
+pub mod timeline;
+
+pub use timeline::{
+    MAX_TIMELINE_DEPENDENCIES, MAX_TIMELINE_IN_FLIGHT, MetalTimeline, MetalTimelineCompletion,
+    MetalTimelineDependency, MetalTimelineQueue, MetalTimelineSubmission,
+};
+
+pub mod uma;
+
+pub use uma::{APPLE_VM_PAGE_SIZE, MAX_UMA_BUFFER_BYTES, UmaRunTiming, UmaSharedBuffer};
+
+pub mod archive;
+
+pub mod resources;
+
+pub use archive::{BinaryArchiveStats, MAX_ARCHIVE_BYTES, PipelineBinaryArchive};
+
+pub use resources::{
+    GuestGpuAddress, HeapAllocationKind, HeapArena, HeapArenaStats, HeapBuffer, HeapConfig,
+    HeapKind, HeapResourceId, HeapStorageKind, HeapTexture, MAX_HEAP_ALLOCATIONS, MAX_HEAP_BYTES,
+    MemoryContract,
 };

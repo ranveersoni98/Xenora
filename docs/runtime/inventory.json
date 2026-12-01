@@ -904,6 +904,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetCompressedFileSizeA",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetCompressedFileSizeA"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetDiskFreeSpaceA",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
@@ -11342,13 +11352,6 @@
         "library": "kernel32.dll",
         "source": "manual",
         "status": "implemented",
-        "symbol": "GetCompressedFileSizeA"
-      },
-      {
-        "kind": "name",
-        "library": "kernel32.dll",
-        "source": "manual",
-        "status": "implemented",
         "symbol": "GetTickCount"
       },
       {
@@ -12895,9 +12898,9 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
-      "status": "implemented",
-      "status_explicit": false,
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetCompressedFileSizeA"
     },
     {
@@ -13235,7 +13238,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetFileInformationByHandle"
@@ -25292,21 +25295,21 @@
     }
   ],
   "summary": {
-    "aliases": 1125,
-    "api_set_aliases": 908,
+    "aliases": 1126,
+    "api_set_aliases": 909,
     "canonical_services": 1377,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 300,
-    "implicit_status_services": 32,
+    "implemented": 299,
+    "implicit_status_services": 31,
     "libraries": 31,
-    "manual_services": 436,
+    "manual_services": 434,
     "ordinal_aliases": 35,
-    "partial": 1070,
+    "partial": 1071,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 941,
-    "typed_services": 941,
+    "typed_registry_entries": 943,
+    "typed_services": 943,
     "wanted_imports": null,
     "wanted_missing": null
   },

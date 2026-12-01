@@ -4124,6 +4124,27 @@ service kernel32.dll GetFullPathNameA(input: ptr, size: u64, buffer: ptr, file_p
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths
 
+# The file information queries of kernel32. The attributes, size, link
+# count and times of an open file answer in the fixed layout the pages
+# document, and nothing on the drive is compressed, so the compressed size
+# is the size.
+
+service kernel32.dll GetFileInformationByHandle(handle: ptr, out: ptr) -> u64
+    handler get_file_information_by_handle
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not an open file, FILE_NOT_FOUND for a file no longer on the synthetic drive, and ERROR_NOACCESS for an unwritable output; file identity indexes remain zero in the bounded model
+    ref fileapi.h GetFileInformationByHandle
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::handle_information_and_the_size_form
+
+service kernel32.dll GetCompressedFileSizeA(name: ptr, high_out: ptr) -> u64
+    handler get_compressed_file_size_a
+    status partial
+    fails 0 with INVALID_NAME for an invalid name and 0xFFFFFFFF with FILE_NOT_FOUND or ERROR_NOACCESS for a missing file or unwritable high word; unreadable guest memory can fault; the compressed size equals the size in this model
+    ref fileapi.h GetCompressedFileSizeA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::the_compressed_size_is_the_size
+
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
     status partial

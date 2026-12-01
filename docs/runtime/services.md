@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 941 |
+| Services with a declared ABI | 943 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 926 |
-| Unique handler implementations | 852 |
+| Generated adapters | 928 |
+| Unique handler implementations | 854 |
 | Implemented | 208 |
-| Partial | 726 |
+| Partial | 728 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 941 |
-| API-set aliases (not services) | 793 |
+| Conformance-tested through guest dispatch | 943 |
+| API-set aliases (not services) | 795 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -502,6 +502,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `advapi32.dll!GetSecurityInfo` | `(handle: ptr, object_type: u64, requested: u64, owner_out: ptr, group_out: ptr, dacl_out: ptr, sacl_out: ptr, descriptor_out: ptr) -> u64` | partial | with the error code itself rather than zero: ERROR_INVALID_PARAMETER for a null handle, unknown information bits or a missing output, ERROR_NOT_SUPPORTED for the ACL and full-descriptor shapes, and ERROR_NOT_ENOUGH_MEMORY when the process heap cannot hold the SID copy, exactly as documented |
 | `kernel32.dll!GetFullPathNameW` | `(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64` | partial | 0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service |
 | `kernel32.dll!GetFullPathNameA` | `(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64` | partial | 0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service |
+| `kernel32.dll!GetFileInformationByHandle` | `(handle: ptr, out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not an open file, FILE_NOT_FOUND for a file no longer on the synthetic drive, and ERROR_NOACCESS for an unwritable output; file identity indexes remain zero in the bounded model |
+| `kernel32.dll!GetCompressedFileSizeA` | `(name: ptr, high_out: ptr) -> u64` | partial | 0 with INVALID_NAME for an invalid name and 0xFFFFFFFF with FILE_NOT_FOUND or ERROR_NOACCESS for a missing file or unwritable high word; unreadable guest memory can fault; the compressed size equals the size in this model |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

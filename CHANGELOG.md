@@ -341,6 +341,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Move eight registry services into the typed runtime catalog, retaining the process-local synthetic registry, DWORD-only value storage and existing registry API-set aliases.
+
 - Move twelve kernel32 volume enumeration, volume information, mount-name and legacy disk-space services into the typed runtime catalog, preserving the bounded synthetic drive and existing API-set aliases.
 - Moved the startup-information and command-line services (`GetStartupInfoA/W`, `GetCommandLineA/W`, `_get_narrow_winmain_command_line`, `_get_wide_winmain_command_line`) into the runtime catalog, extending the validated kernel32 API-set list with the documented processthreads l1-1-3 through l1-1-7, kernel32-legacy and downlevel versions the handwritten registry already aliased.
 - Moved the XTaskQueue handle-lifecycle services (`XTaskQueueCreate`, `XTaskQueueDuplicateHandle`, `XTaskQueueCloseHandle`, `XTaskQueueGetPort`, `XTaskQueueCreateComposite` and the current-process queue pair) into the runtime catalog, with a new witness pinning the process-queue slot; the submission, termination and dispatch services stay handwritten because they reach the thread machinery and task-wait contracts.

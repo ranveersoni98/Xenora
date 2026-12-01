@@ -1240,7 +1240,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_xnotify::register(registry, &state);
     let locale_state = Arc::clone(&state.msvc_locale_shared);
     let ios_storage = Arc::clone(&state.msvc_ios_storage);
-    msvc_ios_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
@@ -2526,6 +2525,130 @@ pub(crate) mod handlers {
         deadline: u64,
     ) -> Outcome<u64> {
         super::msvc_stl::atomic_wait_get_remaining_timeout_typed(context.state, deadline)
+    }
+
+    /// ios_base constructor.
+    pub fn ios_base_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::ios_base_ctor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_ios constructor, narrow and wide spellings.
+    pub fn basic_ios_ctor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_ios_ctor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_ios::init, binding the stream buffer.
+    pub fn basic_ios_init(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        noinit: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_ios_init_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+            noinit,
+        )
+    }
+
+    /// ios_base destructor, releasing the sparse storage nodes.
+    pub fn ios_base_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::ios_base_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_ios destructor, narrow and wide spellings.
+    pub fn basic_ios_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_ios_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_istream constructor.
+    pub fn basic_istream_ctor(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+        noinit: u64,
+        vbase: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_istream_ctor_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+            noinit,
+            vbase,
+        )
+    }
+
+    /// basic_istream destructor.
+    pub fn basic_istream_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_istream_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// basic_istream virtual-base destructor.
+    pub fn basic_istream_vbase_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_istream_vbase_dtor_typed(
+            context.state,
+            context.memory,
+            object,
+        )
+    }
+
+    /// basic_iostream constructor, narrow spelling.
+    pub fn basic_iostream_ctor(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_iostream_ctor_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+        )
+    }
+
+    /// basic_iostream constructor, wide spelling.
+    pub fn wide_basic_iostream_ctor(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::wide_basic_iostream_ctor_typed(
+            context.state,
+            context.memory,
+            object,
+            buffer,
+        )
+    }
+
+    /// basic_iostream destructor, narrow and wide spellings.
+    pub fn basic_iostream_dtor(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::basic_iostream_dtor_typed(context.state, context.memory, object)
+    }
+
+    /// rdbuf query.
+    pub fn ios_rdbuf_get(context: &mut ServiceContext<'_>, object: u64) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::rdbuf_get_typed(context.state, context.memory, object)
+    }
+
+    /// rdbuf replacement.
+    pub fn ios_rdbuf_set(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::rdbuf_set_typed(context.state, context.memory, object, buffer)
+    }
+
+    /// set_rdbuf overwrite.
+    pub fn ios_set_rdbuf(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        buffer: u64,
+    ) -> Outcome<u64> {
+        super::msvc_ios_lifecycle::set_rdbuf_typed(context.state, context.memory, object, buffer)
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.

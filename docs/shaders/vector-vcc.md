@@ -31,12 +31,14 @@ The general SRC0 subset includes vector general-purpose registers (VGPRs),
 scalar registers s0–s105, `vcc_lo`, inline integers and one literal word.
 VSRC1 and VDST are VGPRs. Translated scalar sources must be known or supplied
 by a translated VCC result. The pinned XML lists the VCC input on all four
-forms and an additional VCC output on the three arithmetic forms. VOP3
-encodings with explicit scalar conditions and VOP3B carry-out-only forms
-are outside this subset.
+forms and an additional VCC output on the three arithmetic forms. The narrowed VOP3/VOP3SDST encodings are now implemented with
+VGPR numeric sources, `vcc_lo` as the explicit mask input, and — for carry
+forms — `vcc_lo` as the scalar carry output. Scalar, inline and literal
+numeric sources, other mask registers and modifiers remain outside this subset.
 
 The Metal lowering reuses the compare mask's replay of the current wave's
-input lanes to form carry and borrow masks. The original `vector-vcc.s`
-fixture chains all four operations. LLVM checks encoding, and the guide-derived
-oracle checks both CPU interpreters. `vop2_vcc_matches_guide_on_native_metal` passes on a local
-Apple M5 under API and shader validation; independent acceptance is pending. The expectations are derived from the public AMD specification (class B).
+input lanes to form carry and borrow masks. The original `vector-vcc.s` fixture chains all four VOP2 operations, and
+`vop3-carry.s` chains the four explicit-mask encodings. LLVM checks encoding, and the guide-derived
+oracle checks both CPU interpreters. `vop2_vcc_matches_guide_on_native_metal` and
+`vop3_carry_matches_the_guide_on_native_metal` pass on a local Apple M5
+under API and shader validation; independent acceptance is pending. The expectations are derived from the public AMD specification (class B).

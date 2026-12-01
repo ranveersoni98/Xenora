@@ -1,0 +1,11 @@
+0000: t0 = load.u32 input[index]
+000c: t1 = not.b32 t0
+0014: t2 = brev.b32 t1
+001c: t3 = ffbh.u32 t2
+0024: t4 = ffbl.b32 t3
+002c: t5 = ffbh.i32 t4
+0034: t6 = xor.b32 t1, t2
+0038: t7 = xor.b32 t3, t6
+003c: t8 = xor.b32 t4, t7
+0040: t9 = xor.b32 t5, t8
+0044: store.u32 output[index], t9

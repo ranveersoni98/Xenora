@@ -100,51 +100,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     for symbol in ["strchr", "strrchr", "strstr"] {
         registry.alias(VCRUNTIME, UCRT, symbol);
     }
-    registry.register_with_status(
-        VCRUNTIME,
-        "wcsrchr",
-        ServiceStatus::Partial,
-        |args, _, memory| wide_reverse_search(memory, args.rcx, args.rdx as u16),
-    );
-
-    // `__iob_func` answers the legacy CRT's array of three `FILE` objects,
-    // materialized in the shared streams so the legacy stream services
-    // recognize the pointers: the direction flag sits at offset 24 and the
-    // file descriptor at 28, as the mingw-w64 `_iobuf` header fixes them,
-    // and the zero buffer fields make every stream unbuffered, exactly as
-    // on Windows.
-    let iob_state = Arc::clone(state);
-    registry.register(MSVCRT, "__iob_func", move |_, _, memory| {
-        iob_state.crt_streams().materialize_legacy_files(memory)
-    });
-
-    // `_time64` answers the seconds since the Unix epoch and stores them
-    // through the argument when it is not null. The hosted clock is UTC, so
-    // no timezone conversion applies.
-    let s = Arc::clone(state);
-    registry.register(MSVCRT, "_time64", move |args, _, memory| {
-        let filetime = s.clock.now_filetime();
-        let seconds = filetime.saturating_sub(FILETIME_TO_UNIX) / TICKS_PER_SECOND;
-        store_time64(memory, args.rcx, seconds)
-    });
-
-    let clock_state = Arc::clone(state);
-    registry.register_with_status(
-        UCRT,
-        "_time64",
-        ServiceStatus::Implemented,
-        move |args, _, memory| {
-            let filetime = i128::from(clock_state.clock.now_filetime());
-            let seconds = (filetime - i128::from(FILETIME_TO_UNIX)) / i128::from(TICKS_PER_SECOND);
-            let timestamp = if seconds <= i128::from(MAX_UCRT_TIME64) {
-                seconds as i64
-            } else {
-                -1
-            };
-            store_time64(memory, args.rcx, timestamp as u64)
-        },
-    );
-    registry.alias(UCRT_TIME_API, UCRT, "_time64");
 
     // The secure conversions write a caller-owned `tm` rather than the
     // non-secure functions' thread-local buffer. Null arguments need a guest
@@ -168,19 +123,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         );
         registry.alias(UCRT_TIME_API, UCRT, symbol);
     }
-
-    let clock_state = Arc::clone(state);
-    registry.register_with_status(
-        UCRT,
-        "_mkgmtime64",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            clock_state
-                .crt_clock()
-                .compose_time(memory, cpu.gs_base, args.rcx)
-        },
-    );
-    registry.alias(UCRT_TIME_API, UCRT, "_mkgmtime64");
 
     let clock_state = Arc::clone(state);
     registry.register_callback_task(
@@ -225,13 +167,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     );
     registry.alias(UCRT_TIME_API, UCRT, "wcsftime");
 
-    // `_tzset` computes the timezone variables from the host's rules. The
-    // hosted environment is UTC — documented at the `_timezone` data import —
-    // so the variables already hold their only values and there is nothing
-    // to compute. The function is void: on Windows it returns nothing, so a
-    // caller may use whatever RAX it happens to leave; zero is honest here.
-    registry.register(MSVCRT, "_tzset", |_, _, _| Ok(0));
-
     // `_umask` sets the file creation mask and answers the previous one. The
     // hosted runtime's files carry no permission bits yet, so the mask is
     // state without effect today, which is what makes this partial.
@@ -242,16 +177,89 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         Ok(std::mem::replace(&mut *current, args.rcx & 0o777))
     });
 
-    // `_getpid` answers the same identifier as GetCurrentProcessId.
-    let pid = state.process_id;
-    registry.register(MSVCRT, "_getpid", move |_, _, _| Ok(u64::from(pid)));
-
     register_random(registry, state, MSVCRT);
     register_random(registry, state, UCRT);
     for symbol in ["rand", "srand"] {
         registry.set_status(UCRT, symbol, ServiceStatus::Implemented);
         registry.alias(UCRT_UTILITY_API, UCRT, symbol);
     }
+}
+
+// Typed implementations behind the generated catalog adapters. The secure
+// time conversions, `rand`/`srand` and `_umask` stay handwritten: the first
+// group are callback tasks and the remainder carries captured state.
+
+pub(super) fn wcsrchr_typed(
+    memory: &GuestMemory,
+    input: u64,
+    wanted: u32,
+) -> Result<u64, crate::cpu::ExitReason> {
+    wide_reverse_search(memory, input, wanted as u16)
+}
+
+/// `__iob_func` answers the legacy CRT's array of three `FILE` objects,
+/// materialized in the shared streams so the legacy stream services
+/// recognize the pointers: the direction flag sits at offset 24 and the
+/// file descriptor at 28, as the mingw-w64 `_iobuf` header fixes them,
+/// and the zero buffer fields make every stream unbuffered, exactly as
+/// on Windows.
+pub(super) fn iob_func_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+) -> Result<u64, crate::cpu::ExitReason> {
+    state.crt_streams().materialize_legacy_files(memory)
+}
+
+/// The legacy form answers the seconds since the Unix epoch and stores them
+/// through the argument when it is not null. The hosted clock is UTC, so no
+/// timezone conversion applies.
+pub(super) fn time64_legacy_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    destination: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    let filetime = state.clock.now_filetime();
+    let seconds = filetime.saturating_sub(FILETIME_TO_UNIX) / TICKS_PER_SECOND;
+    store_time64(memory, destination, seconds)
+}
+
+/// The UCRT form clamps at its documented maximum instead of wrapping.
+pub(super) fn time64_ucrt_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    destination: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    let filetime = i128::from(state.clock.now_filetime());
+    let seconds = (filetime - i128::from(FILETIME_TO_UNIX)) / i128::from(TICKS_PER_SECOND);
+    let timestamp = if seconds <= i128::from(MAX_UCRT_TIME64) {
+        seconds as i64
+    } else {
+        -1
+    };
+    store_time64(memory, destination, timestamp as u64)
+}
+
+pub(super) fn mkgmtime64_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    time: u64,
+) -> Result<u64, crate::cpu::ExitReason> {
+    state.crt_clock().compose_time(memory, teb, time)
+}
+
+/// `_tzset` computes the timezone variables from the host's rules. The
+/// hosted environment is UTC — documented at the `_timezone` data import —
+/// so the variables already hold their only values and there is nothing
+/// to compute. The function is void: on Windows it returns nothing, so a
+/// caller may use whatever RAX it happens to leave; zero is honest here.
+pub(super) fn tzset_typed() -> Result<u64, crate::cpu::ExitReason> {
+    Ok(0)
+}
+
+/// `_getpid` answers the same identifier as GetCurrentProcessId.
+pub(super) fn getpid_typed(state: &ServicesState) -> Result<u64, crate::cpu::ExitReason> {
+    Ok(u64::from(state.process_id))
 }
 
 fn register_random(registry: &mut ImportRegistry, state: &Arc<ServicesState>, library: &str) {

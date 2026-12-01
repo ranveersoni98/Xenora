@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 971 |
+| Services with a declared ABI | 973 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 956 |
-| Unique handler implementations | 881 |
+| Generated adapters | 958 |
+| Unique handler implementations | 883 |
 | Implemented | 208 |
-| Partial | 756 |
+| Partial | 758 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 971 |
-| API-set aliases (not services) | 823 |
+| Conformance-tested through guest dispatch | 973 |
+| API-set aliases (not services) | 824 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -990,3 +990,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!GetDiskFreeSpaceW` | `(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64` | partial | 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter |
 | `kernel32.dll!ReadFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero for unsupported transfer sizes, unsupported overlapped/pipe shapes or a blocking pipe read, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unwritable output or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled |
 | `kernel32.dll!WriteFile` | `(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64` | partial | zero for unsupported transfer sizes or overlapped/pipe shapes, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unreadable input or unwritable count, disk or pipe budget exhaustion, a closed pipe reader or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled |
+| `kernel32.dll!CreateFileW` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model |
+| `kernel32.dll!CreateFileA` | `(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64` | partial | the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model |

@@ -454,6 +454,9 @@ VECTOR_PRIMITIVES = {
     ("min", "unsigned"): "MinUnsigned",
     ("max", "signed"): "MaxSigned",
     ("max", "unsigned"): "MaxUnsigned",
+    ("mul", "unsigned"): "MulUnsigned",
+    ("mul_hi", "signed"): "MulHiSigned",
+    ("mul_hi", "unsigned"): "MulHiUnsigned",
     ("mul24", "signed"): "Mul24Signed",
     ("mul24", "unsigned"): "Mul24Unsigned",
     ("mul_hi24", "signed"): "MulHi24Signed",
@@ -975,6 +978,21 @@ OPERAND_RULES = {
         "variant_of": "vector",
         # The generated enum of this rule's variants; base() maps to "enum".
         "variant_enum": "VectorAluVop3Op",
+    },
+    "vop3_int2_vgpr": {
+        "rust": "Vop3Int2Vgpr",
+        "enum": "VectorBinaryVop3Op",
+        "shape": {
+            "family": "VOP3",
+            "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255},
+            "src": [
+                {"field": "SRC0", "class": "vgpr"},
+                {"field": "SRC1", "class": "vgpr"},
+            ],
+            "max_literals": 0,
+        },
+        "unsupported": VOP3_VGPR2_UNSUPPORTED,
+        "kind": "vector",
     },
     "vop3_unary_vgpr": {
         "rust": "Vop3UnaryVgpr",
@@ -2915,13 +2933,15 @@ def _render_enum(rule_name, forms, snapshot, positions):
         out += ["        }", "    }", "}"]
         return out
     if kind == "vector":
+        suffix = "" if family == "VOP3" else "_e32"
+        label = "VOP3" if family == "VOP3" else "32-bit (VOP2)"
         out += [
             "",
-            "    /// Assembler name of the 32-bit (VOP2) encoding, as LLVM prints it.",
+            f"    /// Assembler name of the {label} encoding, as LLVM prints it.",
             "    pub const fn assembly_name(self) -> &'static str {",
             "        match self {",
         ]
-        out += [f"            Self::{form['variant']} => \"{form['name'].lower()}_e32\"," for form in forms]
+        out += [f"            Self::{form['variant']} => \"{form['name'].lower()}{suffix}\"," for form in forms]
         out += [
             "        }",
             "    }",

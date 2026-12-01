@@ -8,8 +8,15 @@ exact revision and known limitations.
 
 ### Added
 
+- Added regression coverage of every pair of bit positions in the two Wave32 full-width VOP3 multiplication operands, including destination aliases, partial execution masks and a partial final wave. Both CPU interpreters and local Metal readback passed all 12,348 new lane checks (#2100).
+
+- Added 7,884 Wave32 multiplication lane checks with two runtime operands, destination aliases and partial execution masks. Both CPU interpreters and local Metal readback passed (#2100).
+
+- Added Wave32 VOP3A full-width 32-bit multiplication (`v_mul_lo_u32`, `v_mul_hi_u32`, `v_mul_hi_i32`) across `xenora-isa`, `xenora-decoder`, `xenora-shader`, `xenora-ref`, the independent CPU interpreter, LLVM three-way checks, and native Metal validation (#2100).
+
 - Bounded `MTLBinaryArchive` persistent compute pipeline cache in `xenora-metal::archive` (#2158): `PipelineBinaryArchive` and `NativeCompute` archive methods (`create_binary_archive`, `open_binary_archive`, `attach_binary_archive`, `save_binary_archive`, `detach_binary_archive`, `binary_archive_stats`) with leaf symlink/regular-file/64 MiB checks, atomic temp-file + rename persistence, and `MTL_SHADER_VALIDATION` mode matching.
 - Bounded RDNA 2 2D texture swizzle addressing and linear detiling in `xenora-texture::tiling` (#2154): `SwizzleMode` (`Linear`, `Micro256BS`, `Block4KBS`, `Block64KBS`, `Block64KBZ`), `ElementLayout` (`1`/`2`/`4`/`8`/`16` bytes, including BC formats), `TiledSurfaceLayout`, `detile_to_linear`, and `tile_from_linear`, with explicit refusal of non-zero `pipe_bank_xor`, zero/overflowing layouts, out-of-bounds element access, and mismatched byte lengths.
+
 - Added 840 lane checks for Wave32 bitfield insertion with all one-bit and one-clear-bit selectors, aliased destinations and partial execution masks. Both CPU interpreters and local Metal readback passed (#1897).
 
 - Added 568 lane checks for the two Wave32 shift-add forms. They cover all 32 shift amounts, ignored high bits and a partial final wave. Both CPU interpreters and local Metal readback passed (#1897).
@@ -480,6 +487,10 @@ exact revision and known limitations.
 - The four SSE prefetch hints (`PREFETCHNTA`, `PREFETCHT0`, `PREFETCHT1` and `PREFETCHT2`) now execute in the interpreter and ARM64 dynamic binary translator as explicit no-fault no-ops. Their ModRM address is decoded but never read. Register operands and LOCK are #UD as documented; Xenora's decoder also continues to refuse operand-size and repeat prefixes on forms that do not declare them. LLVM-assembled fixtures cover every digit, and deterministic dual-engine controls check an unmapped address, complete state preservation and the refused encodings. The SSE CPUID witness is now an unsupported MMX-state conversion rather than a prefetch hint, and the feature bit remains clear. Local Apple Silicon verification only; no hardware, Windows, Xbox, game-execution or independent-acceptance claim is made.
 
 ### Fixed
+
+- The VOP3 registry dispatch test now checks binary16 arithmetic, ternary,
+  exponent scaling and packing alongside the forms it already covers.
+  Each declared form is checked for a unique selector (#2100).
 
 - The `lstrcmpW` catalog entry again carries its documented `api-ms-win-core-string-obsolete-l1-1-0.dll` alias beside the supported string set, repairing the resolution the migration to the catalog dropped — the witness `candidate_string_api_set_imports_resolve_to_existing_handlers` of `runtime_services` passes again, and the suite is fully green at 172 tests. The obsolete string API set joins the validated list as the documented carrier of the legacy lstr family.
 

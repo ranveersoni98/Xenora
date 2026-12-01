@@ -5,10 +5,10 @@ use std::process::{Command, Stdio};
 use xenora_decoder::{
     Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DecodeError, DecodeErrorKind,
     DecodedInstruction, Instruction, PackedSelect, ScalarAluOp, ScalarImmediateOp, ScalarSource,
-    ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorCompareOp, VectorCompareVop3Op,
-    VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op,
-    VectorPackedOp, VectorSource, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op, decode,
-    decode_at,
+    ScalarUnaryOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op, VectorCompareOp,
+    VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
+    VectorIntegerTernaryVop3Op, VectorPackedOp, VectorSource, VectorTernaryVop3Op, VectorUnaryOp,
+    VectorUnaryVop3Op, decode, decode_at,
 };
 use xenora_isa::semantics::Signedness;
 use xenora_ref::{
@@ -921,6 +921,21 @@ fn reference_op(instruction: Instruction) -> Op {
             CompareSource::Vector(src0),
             src1,
         ),
+        Instruction::VectorBinaryVop3 {
+            op,
+            dst,
+            src0,
+            src1,
+        } => Op::VectorInteger(
+            match op {
+                VectorBinaryVop3Op::MulLoU32 => VectorInteger::Multiply,
+                VectorBinaryVop3Op::MulHiU32 => VectorInteger::MultiplyHigh { signed: false },
+                VectorBinaryVop3Op::MulHiI32 => VectorInteger::MultiplyHigh { signed: true },
+            },
+            dst,
+            CompareSource::Vector(src0),
+            src1,
+        ),
         Instruction::ScalarUnary { op, dst, src } => {
             let src = reference_scalar(src);
             let unary = match op {
@@ -1624,6 +1639,7 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/vop3-carry.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-integer.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-compare.bin"),
+        include_bytes!("../../../fixtures/rdna2/vop3-mul32.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-compare64.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-compare-const.bin"),
         include_bytes!("../../../fixtures/rdna2/mubuf-subdword-load.bin"),
@@ -1658,7 +1674,7 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    assert_eq!(forms.len(), 380, "forms compared: {forms:?}");
+    assert_eq!(forms.len(), 383, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()

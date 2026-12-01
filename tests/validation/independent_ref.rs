@@ -2682,6 +2682,9 @@ fn vector_integer(opcode: u32, a: u32, b: u32) -> u32 {
         10 => product_word(multiply_field(a, b, 24, true), true),
         11 => product_word(multiply_field(a, b, 24, false), false),
         12 => product_word(multiply_field(a, b, 24, false), true),
+        105 => product_word(multiply_field(a, b, 32, false), false),
+        106 => product_word(multiply_field(a, b, 32, false), true),
+        108 => product_word(multiply_field(a, b, 32, true), true),
         17 | 19 => {
             if below(opcode == 17) {
                 a
@@ -3983,7 +3986,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             284 => Insn::VOr(dst, src0, src1),
             285 => Insn::VXor(dst, src0, src1),
             293 => Insn::VAddNc(dst, src0, src1),
-            265..=268 | 273..=276 | 286 | 294..=295 => {
+            265..=268 | 273..=276 | 286 | 294..=295 | 361..=362 | 364 => {
                 Insn::VInt(opcode - 256, dst, CmpSrc::Vgpr(src0), src1)
             }
             _ => return Err(fail("unsupported VOP3A opcode or destination")),

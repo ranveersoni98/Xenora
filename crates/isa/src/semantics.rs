@@ -351,6 +351,12 @@ pub enum VectorBinary {
     MulHi24Signed,
     /// Bits 63:32 of `a[23:0] * b[23:0]`.
     MulHi24Unsigned,
+    /// Low 32 bits of `a * b`.
+    MulUnsigned,
+    /// Bits 63:32 of unsigned `u64(a) * u64(b)`.
+    MulHiUnsigned,
+    /// Bits 63:32 of signed `i64(a as i32) * i64(b as i32)`.
+    MulHiSigned,
     /// `a & b`.
     And,
     /// `a | b`.
@@ -763,6 +769,9 @@ pub enum OperandRule {
     /// VGPRs and every modifier field is clear.
     Vop3Int3Vgpr,
     Vop3Vgpr2,
+    /// VOP3 standalone integer binary: VGPR VDST, two VGPRs, unused SRC2
+    /// inline zero, all modifiers clear.
+    Vop3Int2Vgpr,
     /// VOP3A compare: VDST encodes s0-s105 or `vcc_lo`; SRC0 and SRC1 are
     /// VGPRs, SRC2 is unused and all modifiers are clear.
     Vop3CmpVgpr2,

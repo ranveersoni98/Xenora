@@ -11745,7 +11745,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "AccessCheck"
@@ -11755,7 +11755,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CheckTokenMembership"
@@ -11795,7 +11795,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DuplicateToken"
@@ -11805,7 +11805,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "EqualSid"
@@ -11825,7 +11825,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetTokenInformation"
@@ -11845,7 +11845,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenProcessToken"
@@ -11965,7 +11965,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "SetTokenInformation"
@@ -12715,7 +12715,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DeviceIoControl"
@@ -25165,8 +25165,8 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
-      "status": "partial",
+      "source": "typed",
+      "status": "implemented",
       "status_explicit": true,
       "symbol": "XTaskQueueCloseHandle"
     },
@@ -25175,7 +25175,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XTaskQueueCreate"
@@ -25185,7 +25185,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XTaskQueueCreateComposite"
@@ -25205,7 +25205,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XTaskQueueDuplicateHandle"
@@ -25215,7 +25215,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XTaskQueueGetCurrentProcessTaskQueue"
@@ -25225,7 +25225,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "XTaskQueueGetPort"
@@ -25235,7 +25235,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XTaskQueueSetCurrentProcessTaskQueue"
@@ -25667,12 +25667,12 @@
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 322,
+    "implemented": 323,
     "implicit_status_services": 78,
     "libraries": 33,
     "manual_services": 932,
     "ordinal_aliases": 35,
-    "partial": 1070,
+    "partial": 1069,
     "structural_consistency_findings": 8,
     "stub": 0,
     "typed_registry_entries": 460,

@@ -6017,3 +6017,52 @@ service advapi32.dll SaferCloseLevel(level: ptr) -> u64
     fails 0 with ERROR_INVALID_HANDLE for a handle this process never opened or already closed, exactly as documented
     ref winsafer.h SaferCloseLevel
     test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
+
+
+service xgameruntime.dll XTaskQueueDuplicateHandle(handle: ptr, output: ptr) -> u32
+    handler xtask_queue_duplicate_handle
+    status partial
+    fails HRESULT 0x80070006 for a handle no live queue owns; the duplicate shares the object and its modes
+    ref Microsoft GameCore XTaskQueueDuplicateHandle
+    test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
+
+
+service xgameruntime.dll XTaskQueueCloseHandle(handle: ptr) -> void
+    handler xtask_queue_close_handle
+    status implemented
+    fails never; closing is unconditional and waiters observe the change
+    ref Microsoft GameCore XTaskQueueCloseHandle
+    test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
+
+
+service xgameruntime.dll XTaskQueueGetPort(handle: ptr, port_index: u32, output: ptr) -> u32
+    handler xtask_queue_get_port
+    status partial
+    fails HRESULT 0x80070006 for a dead handle, 0x80070057 for a port index outside the pair or a null output
+    ref Microsoft GameCore XTaskQueueGetPort
+    test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
+
+
+service xgameruntime.dll XTaskQueueCreateComposite(work_port: ptr, completion_port: ptr, output: ptr) -> u32
+    handler xtask_queue_create_composite
+    status partial
+    fails HRESULT 0x80070006 when either port belongs to no live queue
+    ref Microsoft GameCore XTaskQueueCreateComposite — one queue forwarding onto two existing ports
+    test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
+
+
+service xgameruntime.dll XTaskQueueGetCurrentProcessTaskQueue() -> ptr
+    handler xtask_queue_get_current_process
+    status implemented
+    fails never; zero when nothing was set, as a null pointer answers there
+    ref Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — the machine-wide slot blockless XAsync operations fall back to
+    test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
+
+
+service xgameruntime.dll XTaskQueueSetCurrentProcessTaskQueue(handle: ptr) -> void
+    handler xtask_queue_set_current_process
+    status implemented
+    fails never; the handle is stored as given and a dead one simply fails the operations that later resolve through it
+    ref Microsoft GameCore XTaskQueueSetCurrentProcessTaskQueue — void on Windows and validated by nothing
+    test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
+

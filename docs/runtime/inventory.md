@@ -13,17 +13,17 @@ independent acceptance or compatibility claims.
 | Measure | Count |
 | --- | --- |
 | Canonical services | 1377 |
-| Typed registry services | 904 |
-| Manual code registrations | 473 |
+| Typed registry services | 913 |
+| Manual code registrations | 464 |
 | Canonical libraries | 31 |
-| Implemented | 306 |
-| Partial | 1067 |
+| Implemented | 301 |
+| Partial | 1072 |
 | Stub | 4 |
 | Data-import services | 20 |
 | Aliases of every kind | 1124 |
 | API-set aliases | 907 |
 | Ordinal aliases | 35 |
-| Statuses never explicitly set | 38 |
+| Statuses never explicitly set | 33 |
 | Duplicate canonical registrations | 0 |
 | Structural consistency findings | 4 |
 
@@ -34,9 +34,9 @@ independent acceptance or compatibility claims.
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 16 | 8 | 0 | 1 | 23 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
-| <code>bcrypt.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| <code>bcrypt.dll</code> | <code>other</code> | 3 | 3 | 0 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 244 | 128 | 0 | 34 | 334 | 4 | 18 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 250 | 122 | 0 | 29 | 339 | 4 | 13 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
@@ -91,17 +91,12 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>kernel32.dll!CreateHardLinkW (name)</code> | implemented | manual |
 | <code>kernel32.dll!CreateSymbolicLinkA (name)</code> | implemented | manual |
 | <code>kernel32.dll!CreateSymbolicLinkW (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateToolhelp32Snapshot (name)</code> | implemented | manual |
 | <code>kernel32.dll!FindFirstFileExA (name)</code> | implemented | manual |
 | <code>kernel32.dll!FindFirstFileExW (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetCompressedFileSizeA (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
 | <code>kernel32.dll!MapViewOfFileEx (name)</code> | implemented | manual |
-| <code>kernel32.dll!Process32First (name)</code> | implemented | manual |
-| <code>kernel32.dll!Process32FirstW (name)</code> | implemented | manual |
-| <code>kernel32.dll!Process32Next (name)</code> | implemented | manual |
-| <code>kernel32.dll!Process32NextW (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceFrequency (name)</code> | implemented | manual |
 | <code>msvcrt.dll!_onexit (name)</code> | implemented | manual |

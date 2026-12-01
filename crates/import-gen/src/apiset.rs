@@ -158,6 +158,10 @@ pub fn get_compat_modules_for_canonical(canonical: &str) -> &'static [&'static s
     match canonical {
         "ucrtbase.dll" => &["msvcrt.dll"],
         "combase.dll" => &["ole32.dll"],
+        // kernelbase.dll is the modern implementation module: on real Windows
+        // it genuinely exports the entry points kernel32 forwards, so serving
+        // it with the same implementation is exact, not an approximation.
+        "kernel32.dll" => &["kernelbase.dll"],
         _ => &[],
     }
 }
@@ -193,7 +197,10 @@ mod tests {
             get_compat_modules_for_canonical("ucrtbase.dll"),
             &["msvcrt.dll"]
         );
-        assert!(get_compat_modules_for_canonical("kernel32.dll").is_empty());
+        assert_eq!(
+            get_compat_modules_for_canonical("kernel32.dll"),
+            &["kernelbase.dll"]
+        );
     }
 
     #[test]

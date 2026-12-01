@@ -239,15 +239,15 @@ fn unsupported_draw_parameters_fail_and_the_next_frame_recovers() {
     write_triangle(&mut rig.memory, 1, FULL);
     let clear = [0, 0, 0, 255];
     frame(&mut rig, &Draw::one(clear)).unwrap();
-    // A start vertex and a longer triangle list are drawn since #2101; only
-    // instancing is still refused.
+    // Start vertices, longer lists (#2101) and instances (#2106) are drawn,
+    // so the failing draws here read past the vertex buffer.
     let rejected = [
         Draw {
-            instance_count: 2,
+            start_vertex: 1000,
             ..Draw::one(clear)
         },
         Draw {
-            start_instance: 1,
+            vertex_count: 3000,
             ..Draw::one(clear)
         },
     ];
@@ -257,7 +257,7 @@ fn unsupported_draw_parameters_fail_and_the_next_frame_recovers() {
         let before = frame_index(&rig);
         let result = frame(&mut rig, draw);
         assert!(
-            matches!(result, Err(GraphicsError::Unsupported(_))),
+            matches!(result, Err(GraphicsError::IndexOutOfRange)),
             "{result:?}"
         );
         assert_eq!(frame_index(&rig), before, "a failed frame is not presented");

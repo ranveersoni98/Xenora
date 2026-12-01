@@ -608,6 +608,8 @@ fn run_wave(
             .any(|(_, insn)| matches!(insn, Insn::FlatLoad { .. } | Insn::FlatStore { .. }));
     let mut write_proof = indexed.then(WriteProof::new);
     let mut scalar_dynamic = [false; 128];
+    let mut runtime_masks = [false; 128];
+    let mut mask_scc = false;
     let mut scc_dynamic = false;
     let mut proof_region_end = 0;
     let mut runtime_branches = Vec::new();
@@ -661,6 +663,49 @@ fn run_wave(
         };
 
         let runtime_exec = scalar_dynamic[EXEC_LO];
+        let source_mask =
+            |src: Src| matches!(src, Src::Reg(reg) if runtime_masks[usize::from(reg)]);
+        let mask_source = match insn {
+            Insn::SMov(_, src) | Insn::SUnary(_, _, src) | Insn::SSaveExec(_, _, src) => {
+                source_mask(src)
+            }
+            Insn::SAlu(_, _, a, b) | Insn::SCmp(_, a, b) => source_mask(a) || source_mask(b),
+            Insn::SImm(opcode, dst, _) if opcode != 0 => runtime_masks[usize::from(dst)],
+            Insn::SCmp64(_, a, b) => [a, a + 1, b, b + 1]
+                .into_iter()
+                .any(|reg| runtime_masks[usize::from(reg)]),
+            Insn::SBitCmp(opcode, a, b) => {
+                runtime_masks[usize::from(a)]
+                    || runtime_masks[usize::from(b)]
+                    || (opcode >= 14 && runtime_masks[usize::from(a) + 1])
+            }
+            _ => false,
+        };
+        let reads_mask_scc = matches!(insn, Insn::SAlu(4 | 5 | 10, ..) | Insn::SImm(2, ..));
+        let saveexec = matches!(insn, Insn::SSaveExec(60..=62, ..));
+        let restore = matches!(insn, Insn::SMov(dst, Src::Reg(src)) if usize::from(dst) == EXEC_LO && src != 106 && runtime_masks[usize::from(src)]);
+        if (mask_source && !saveexec && !restore) || (reads_mask_scc && mask_scc) {
+            return Err(format!(
+                "{offset:#x}: scalar arithmetic on a run-time mask is unsupported"
+            ));
+        }
+        if let Insn::SMov(dst, Src::Reg(src)) = insn
+            && usize::from(dst) == EXEC_LO
+            && scalar_dynamic[usize::from(src)]
+            && !restore
+        {
+            return Err(format!(
+                "{offset:#x}: EXEC restore requires a saved run-time mask"
+            ));
+        }
+        if let Insn::SSaveExec(60..=62, _, Src::Reg(src)) = insn
+            && scalar_dynamic[usize::from(src)]
+            && !runtime_masks[usize::from(src)]
+        {
+            return Err(format!(
+                "{offset:#x}: EXEC-writing form requires a known or run-time mask source"
+            ));
+        }
         if runtime_exec
             && matches!(
                 insn,
@@ -774,12 +819,17 @@ fn run_wave(
                 Src::Imm(_) => false,
             };
             match insn {
-                Insn::SMov(dst, src) => scalar_dynamic[usize::from(dst)] = source_dynamic(src),
+                Insn::SMov(dst, src) => {
+                    scalar_dynamic[usize::from(dst)] = source_dynamic(src);
+                    runtime_masks[usize::from(dst)] = restore;
+                }
                 Insn::SUnary(opcode, dst, src) => {
                     let dynamic = source_dynamic(src);
                     scalar_dynamic[usize::from(dst)] = dynamic;
+                    runtime_masks[usize::from(dst)] = false;
                     if matches!(opcode, 7 | 13 | 15 | 52) {
                         scc_dynamic = dynamic;
+                        mask_scc = false;
                     }
                 }
                 Insn::SAlu(opcode, dst, a, b) => {
@@ -787,8 +837,10 @@ fn run_wave(
                         || source_dynamic(b)
                         || (matches!(opcode, 4 | 5 | 10) && scc_dynamic);
                     scalar_dynamic[usize::from(dst)] = dynamic;
+                    runtime_masks[usize::from(dst)] = false;
                     if !matches!(opcode, 10 | 36 | 38 | 53 | 54) {
                         scc_dynamic = dynamic;
+                        mask_scc = false;
                     }
                 }
                 Insn::SSaveExec(opcode, dst, src) => {
@@ -796,34 +848,52 @@ fn run_wave(
                     scalar_dynamic[usize::from(dst)] =
                         if opcode <= 69 { runtime_exec } else { dynamic };
                     scalar_dynamic[EXEC_LO] = dynamic;
+                    runtime_masks[usize::from(dst)] = runtime_exec;
+                    runtime_masks[EXEC_LO] = dynamic;
+                    mask_scc = dynamic;
                     scc_dynamic = dynamic;
                 }
                 Insn::SImm(opcode, dst, _) => match opcode {
-                    0 => scalar_dynamic[usize::from(dst)] = false,
+                    0 => {
+                        scalar_dynamic[usize::from(dst)] = false;
+                        runtime_masks[usize::from(dst)] = false;
+                    }
                     2 => scalar_dynamic[usize::from(dst)] |= scc_dynamic,
-                    3..=15 => scc_dynamic = scalar_dynamic[usize::from(dst)],
+                    3..=15 => {
+                        scc_dynamic = scalar_dynamic[usize::from(dst)];
+                        mask_scc = false;
+                    }
                     _ => {}
                 },
-                Insn::SCmp(_, a, b) => scc_dynamic = source_dynamic(a) || source_dynamic(b),
+                Insn::SCmp(_, a, b) => {
+                    scc_dynamic = source_dynamic(a) || source_dynamic(b);
+                    mask_scc = false;
+                }
                 Insn::SCmp64(_, a, b) => {
                     scc_dynamic = [a, a + 1, b, b + 1]
                         .into_iter()
                         .any(|reg| scalar_dynamic[usize::from(reg)]);
+                    mask_scc = false;
                 }
                 Insn::SBitCmp(opcode, a, b) => {
                     scc_dynamic = scalar_dynamic[usize::from(a)]
                         || scalar_dynamic[usize::from(b)]
                         || (opcode >= 14 && scalar_dynamic[usize::from(a) + 1]);
+                    mask_scc = false;
                 }
                 Insn::SLoad { dst, dwords, .. } => {
                     let start = usize::from(dst);
                     scalar_dynamic[start..start + usize::from(dwords)].fill(true);
+                    runtime_masks[start..start + usize::from(dwords)].fill(false);
                 }
                 Insn::VCmp { dst, .. } => {
-                    scalar_dynamic[usize::from(dst)] = runtime_exec || execution_mask != 0
+                    scalar_dynamic[usize::from(dst)] = runtime_exec || execution_mask != 0;
+                    runtime_masks[usize::from(dst)] =
+                        dst != 106 || runtime_exec || execution_mask != 0;
                 }
                 Insn::VIntVcc(opcode, ..) if opcode != 1 => {
-                    scalar_dynamic[106] = runtime_exec || execution_mask != 0
+                    scalar_dynamic[106] = runtime_exec || execution_mask != 0;
+                    runtime_masks[106] = runtime_exec || execution_mask != 0;
                 }
                 _ => {}
             }

@@ -34,7 +34,9 @@ with a compile-time source resolves EXEC statically as before.
 ## Consuming a run-time EXEC
 
 - The integer vector instructions of the run-time-branch region contract
-  (vector-compare.md section 6) execute under a run-time EXEC. Each write is
+  (vector-compare.md section 6), the e32 unsigned add and bounded
+  carry/select forms execute under a run-time EXEC. The narrower original
+  structured branch-region allowlist still applies inside a region. Each write is
   predicated per lane: a lane whose EXEC bit is clear keeps its previous
   value, so the destination must be initialized before the mask first becomes
   run-time.
@@ -86,3 +88,16 @@ Expectations are derived lane by lane from the guide, including interleaved
 active sets (alternating bits, boundary lanes, empty and full masks) and the
 exact SCC value after each EXEC-writing form. Both CPU interpreters and
 native Metal with shader validation run the same programs.
+
+Local Apple M1 Max readback matched 29 guide-derived programs with Metal API
+and shader validation enabled, including whole-wave masks reconstructed from
+predicated constants, carry masks, restoration of a saved run-time mask,
+loops carrying run-time masks, and the assembled static `s_cbranch_execnz`
+fixture. The same known-answer cases passed both CPU interpreters. Controlled
+refusals include run-time-mask memory, uninitialized destinations, arbitrary
+scalar mask operations, backward run-time branches and mutable output-atomic
+recomputation. Independent acceptance remains pending.
+
+LLVM three-way validation covered the assembled ten-instruction EXECNZ
+fixture and a signed backward-branch encoding. The broader decoder fixture
+comparison passed 2,397 instructions across 396 forms.

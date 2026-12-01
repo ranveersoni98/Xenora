@@ -4533,6 +4533,8 @@ fn execute_wave(
         });
     let mut output_proof = expose_index.then(OutputProof::new);
     let mut scalar_dynamic = [false; 128];
+    let mut runtime_masks = [false; 128];
+    let mut mask_scc = false;
     let mut proof_scc_dynamic = false;
     let mut proof_region_end = 0;
     let mut runtime_branches = Vec::new();
@@ -4587,6 +4589,42 @@ fn execute_wave(
             Source::Immediate(value) => Ok(value),
         };
         let runtime_exec = scalar_dynamic[EXEC_LO];
+        let mask_source = scalar_sources(op).any(|slot| runtime_masks[slot]);
+        let reads_mask_scc = matches!(
+            op,
+            Op::Scalar(
+                ScalarAlu::Select | ScalarAlu::AddWithCarry | ScalarAlu::SubtractWithBorrow,
+                ..
+            ) | Op::ScalarImmediate(ScalarImmediate::ConditionalMove, ..)
+        );
+        let saveexec = matches!(
+            op,
+            Op::ScalarUnary(
+                ScalarUnary::AndSaveExec | ScalarUnary::OrSaveExec | ScalarUnary::XorSaveExec,
+                ..
+            )
+        );
+        let restore = matches!(op, Op::ScalarMove(dst, Source::Register(src))
+            if usize::from(dst) == EXEC_LO && usize::from(src) != VCC_LO && runtime_masks[usize::from(src)]);
+        if (mask_source && !saveexec && !restore) || (reads_mask_scc && mask_scc) {
+            return Err(error(
+                offset,
+                "scalar arithmetic on a run-time mask is unsupported",
+            ));
+        }
+        if let Op::ScalarMove(dst, Source::Register(src)) = op
+            && usize::from(dst) == EXEC_LO
+            && scalar_dynamic[usize::from(src)]
+            && !restore
+        {
+            return Err(error(offset, "EXEC restore requires a saved run-time mask"));
+        }
+        if saveexec && scalar_sources(op).any(|slot| scalar_dynamic[slot] && !runtime_masks[slot]) {
+            return Err(error(
+                offset,
+                "EXEC-writing form requires a known or run-time mask source",
+            ));
+        }
         if runtime_exec
             && matches!(
                 op,
@@ -4743,6 +4781,7 @@ fn execute_wave(
             let source_dynamic = scalar_sources(op).any(|slot| scalar_dynamic[slot]);
             let old_exec_dynamic = scalar_dynamic[EXEC_LO];
             if let Some(destination) = scalar_destination(op) {
+                runtime_masks[destination] = matches!(op, Op::CompareVop3 { .. }) || restore;
                 scalar_dynamic[destination] =
                     source_dynamic || (matches!(op, Op::CompareVop3 { .. }) && proof_exec != 0);
             }
@@ -4750,6 +4789,7 @@ fn execute_wave(
                 Op::ScalarLoad { data, dwords, .. } => {
                     let start = usize::from(data);
                     scalar_dynamic[start..start + usize::from(dwords)].fill(true);
+                    runtime_masks[start..start + usize::from(dwords)].fill(false);
                 }
                 Op::ScalarUnary(kind, dst, _) => {
                     use ScalarUnary::*;
@@ -4765,10 +4805,14 @@ fn execute_wave(
                                     old_exec_dynamic
                                 };
                             scalar_dynamic[EXEC_LO] = dynamic;
+                            runtime_masks[usize::from(dst)] = old_exec_dynamic;
+                            runtime_masks[EXEC_LO] = dynamic;
+                            mask_scc = dynamic;
                             proof_scc_dynamic = dynamic;
                         }
                         Not | CountZeros | CountOnes | Absolute => {
-                            proof_scc_dynamic = source_dynamic
+                            proof_scc_dynamic = source_dynamic;
+                            mask_scc = false;
                         }
                         _ => {}
                     }
@@ -4780,6 +4824,7 @@ fn execute_wave(
                     scalar_dynamic[usize::from(dst)] = dynamic;
                     if !matches!(kind, Select | Multiply | MultiplyHigh { .. } | BitfieldMask) {
                         proof_scc_dynamic = dynamic;
+                        mask_scc = false;
                     }
                 }
                 Op::ScalarImmediate(kind, dst, ..) => match kind {
@@ -4787,20 +4832,27 @@ fn execute_wave(
                         scalar_dynamic[usize::from(dst)] |= proof_scc_dynamic
                     }
                     ScalarImmediate::Compare(_) | ScalarImmediate::Add => {
-                        proof_scc_dynamic = source_dynamic
+                        proof_scc_dynamic = source_dynamic;
+                        mask_scc = false;
                     }
                     _ => {}
                 },
                 Op::CompareEqual(..)
                 | Op::ScalarCompare(..)
                 | Op::ScalarCompare64 { .. }
-                | Op::ScalarBitTest { .. } => proof_scc_dynamic = source_dynamic,
+                | Op::ScalarBitTest { .. } => {
+                    proof_scc_dynamic = source_dynamic;
+                    mask_scc = false;
+                }
                 Op::Compare(..)
                 | Op::WideCompare(..)
                 | Op::VectorInteger(
                     VectorInteger::AddCarry | VectorInteger::SubtractBorrow { .. },
                     ..,
-                ) => scalar_dynamic[VCC_LO] = proof_exec != 0,
+                ) => {
+                    scalar_dynamic[VCC_LO] = proof_exec != 0;
+                    runtime_masks[VCC_LO] = proof_exec != 0;
+                }
                 _ => {}
             }
         }

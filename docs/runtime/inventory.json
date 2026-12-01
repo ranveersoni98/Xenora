@@ -4004,6 +4004,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "lstrcmpW",
+      "kind": "name",
+      "library": "api-ms-win-core-string-obsolete-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "lstrcmpW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "CreateSemaphoreExA",
       "kind": "name",
       "library": "api-ms-win-core-synch-ansi-l1-1-0.dll",
@@ -25662,8 +25672,8 @@
     }
   ],
   "summary": {
-    "aliases": 1112,
-    "api_set_aliases": 897,
+    "aliases": 1113,
+    "api_set_aliases": 898,
     "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,

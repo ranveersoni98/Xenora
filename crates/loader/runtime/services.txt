@@ -145,7 +145,6 @@ service ucrtbase.dll __stdio_common_vfprintf(options: u64, stream: ptr, format: 
     ref corecrt_stdio_config.h __stdio_common_vfprintf; Microsoft Learn, vfprintf and format specification syntax
     test formatted_output_reaches_the_captured_standard_streams
 
-
 # The buffer forms of printf (#466). The standard and legacy rules are from
 # Microsoft's snprintf and _snprintf pages; the secure ones from sprintf_s.
 # The formatted input of the scan family (#605). The floating conversions
@@ -179,7 +178,6 @@ service ucrtbase.dll __stdio_common_vsprintf(options: u64, buffer: ptr, count: u
     test snprintf_writes_inside_the_buffer_and_returns_the_would_be_length
     test legacy_snprintf_truncates_without_a_terminator_and_returns_minus_one
     test sprintf_faults_inside_the_buffer_stop_the_guest_and_nothing_leaves_it
-
 
 # The wide buffer forms (#459): same rules counted in wide characters.
 
@@ -346,7 +344,6 @@ service ucrtbase.dll fgets(buffer: ptr, count: i32, stream: ptr) -> ptr
     test fgets_reads_lines_within_its_count
     test stdin_lines_follow_iso_c_at_the_edges
 
-
 # Wide stream io in the C locale: every byte is its wide character. Streams
 # carry the C orientation; the wrong kind of io on an oriented stream fails.
 
@@ -390,7 +387,6 @@ service ucrtbase.dll getwchar() -> u32
     ref wchar.h getwchar
     test wide_stream_io_writes_and_reads_in_the_c_locale
 
-
 # The standard input stream (#467): bytes supplied by the host before the
 # run, read with text-mode translation.
 
@@ -422,7 +418,6 @@ service ucrtbase.dll feof(stream: ptr) -> i32
     test secure_fopen_and_stream_indicators_follow_iso_c
 
 
-
 # The secure open and the stream indicators (#493, second part of package 4 of #459).
 
 service ucrtbase.dll fopen_s(file: ptr, name: ptr, mode: ptr) -> i32
@@ -441,7 +436,6 @@ service ucrtbase.dll clearerr(stream: ptr) -> void
     fails never; errno EINVAL for a null stream; stops the guest for a pointer that is no stream
     ref stdio.h clearerr
     test secure_fopen_and_stream_indicators_follow_iso_c
-
 
 # File positioning and file operations (#493, package 4 of #459).
 
@@ -494,7 +488,6 @@ service ucrtbase.dll rename(from: ptr, to: ptr) -> i32
     ref stdio.h rename
     test file_positions_round_trip_and_files_are_removed_and_renamed
 
-
 # Temporary files (#493, last part of package 4 of #459).
 
 service ucrtbase.dll tmpfile() -> ptr
@@ -512,7 +505,6 @@ service ucrtbase.dll tmpnam(buffer: ptr) -> ptr
     fails never; a null buffer uses the static one; stops the guest for a buffer it cannot write
     ref stdio.h tmpnam
     test temporary_files_are_uniquely_named_and_deleted_on_close
-
 
 # The descriptor layer (#493, third part of package 4 of #459).
 
@@ -755,7 +747,6 @@ service ucrtbase.dll _pipe(fds: ptr, size: u32, mode: i32) -> i32
     fails a read of an empty pipe whose write end is open stops the guest — blocking is not modelled; the size and mode arguments do not act
     ref io.h _pipe
     test legacy_pipes_carry_bytes_between_ends
-
 
 
 # The C time services of package 5 of #459. The clock is UTC throughout:
@@ -1385,7 +1376,6 @@ service ucrtbase.dll perror(message: ptr) -> void
     fails never
     ref stdio.h perror
     test perror_writes_the_message_and_the_error_text_to_stderr
-
 
 # The Universal C runtime services that a C++ guest's runtime imports. Only
 # the C locale is modelled: its characters are the basic character set, its
@@ -2213,14 +2203,6 @@ service ucrtbase.dll nearbyint(x: f64) -> f64
     test crt_math_exact_functions_match_hand_derived_values
     test crt_math_special_values_follow_annex_f
 
-service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
-    handler nexttowardf
-    status partial
-    alias api-ms-win-crt-math-l1-1-0.dll
-    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
-    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
-    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
-
 service ucrtbase.dll nextafterf(x: f32, y: f32) -> f32
     handler nextafterf
     status partial
@@ -2689,7 +2671,6 @@ service combase.dll PropVariantClear(variant: ptr) -> i32
     fails stops the guest for a null pointer, array, vector and by-reference forms, VT_BSTR, VT_UNKNOWN and VT_DISPATCH; their results or release paths are not modelled
     ref propidl.h PROPVARIANT and PropVariantClear
     test prop_variant_clear_clears_values_and_frees_task_strings
-
 
 # Itanium C++ ABI thread-safe static initialization (#934). The guard is an
 # eight-byte guest object whose first byte is set after initialization.
@@ -3391,56 +3372,15 @@ service msvcp140.dll _Mtx_getconcrtcs(mtx: ptr) -> u64
     ref mutex.cpp _Mtx_getconcrtcs
     test guest_msvc_mutex::mutex_lifetime_layout_and_contention_follow_the_microsoft_contract
 
-# Address waits documented in synchapi.h: the comparison width is a full
-# SIZE_T register, the millisecond timeout a DWORD. The wait parks the thread
-# in the scheduler when the values still compare equal.
+# Windows error reporting documented in werapi.h: bounded fail-safe success
+# with no host WER integration, exactly as the handwritten service contracted.
 
-service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
-    handler wait_on_address
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
-    ref synchapi.h WaitOnAddress
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressSingle(address: ptr) -> void
-    handler wake_by_address_single
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressSingle
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressAll(address: ptr) -> void
-    handler wake_by_address_all
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressAll
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-# The spawn family. A spawn creates another process, and the machine is one
-# process: there is no loader for a child and no kernel to schedule it, so
-# the child runs synchronously inside the call. Only the program's own image
-# can run; anything else is honestly ENOENT.
-
-service ucrtbase.dll _spawnve(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr
-    handler spawnve
-    status partial
-    alias msvcrt.dll
-    alias api-ms-win-crt-process-l1-1-0.dll
-    fails -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup
-    ref process.h _spawnve
-    test guest_spawn::a_spawned_child_runs_shares_the_drive_and_returns_its_status
-    test guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment
-
-service ucrtbase.dll _wspawnve(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr
-    handler wspawnve
-    status partial
-    alias api-ms-win-crt-process-l1-1-0.dll
-    fails -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup
-    ref process.h _wspawnve
-    test guest_spawn::a_spawned_child_runs_shares_the_drive_and_returns_its_status
-    test guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment
+service kernel32.dll WerRegisterFile(file: ptr, kind: u32, flags: u32) -> i32
+    handler wer_register_file
+    status stub
+    alias api-ms-win-core-windowserrorreporting-l1-1-0.dll
+    fails never: registration is accepted and forgotten, since no host WER integration exists
+    ref werapi.h WerRegisterFile
 
 
 # Locale and geo probes documented in winnls.h: only the en-US locale and the
@@ -3723,6 +3663,42 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
     test crt_stream_buffer_pointers::stream_buffer_pointers_writes_the_documented_fields
     test crt_stream_buffer_pointers::stream_buffer_pointers_rejects_a_null_file_with_einval
 
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+# The spawn family. A spawn creates another process, and the machine is one
+# process: there is no loader for a child and no kernel to schedule it, so
+# the child runs synchronously inside the call. Only the program's own image
+# can run; anything else is honestly ENOENT.
+
 service xinput1_3.dll XInputGetState(user_index: u32, state: out<16>) -> u32
     handler xinput_get_state
     status partial
@@ -3897,6 +3873,29 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     fails 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result
     ref xinput.h XInputGetDSoundAudioDeviceGuids
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
+
+service ucrtbase.dll _spawnve(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr
+    handler spawnve
+    status partial
+    alias msvcrt.dll
+    alias api-ms-win-crt-process-l1-1-0.dll
+    fails -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup
+    ref process.h _spawnve
+    test guest_spawn::a_spawned_child_runs_shares_the_drive_and_returns_its_status
+    test guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment
+
+service ucrtbase.dll _wspawnve(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr
+    handler wspawnve
+    status partial
+    alias api-ms-win-crt-process-l1-1-0.dll
+    fails -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup
+    ref process.h _wspawnve
+    test guest_spawn::a_spawned_child_runs_shares_the_drive_and_returns_its_status
+    test guest_spawn_environment::compiled_spawn_copies_or_replaces_the_child_environment
+
+
+# Locale and geo probes documented in winnls.h: only the en-US locale and the
+# US region are modeled, as the module documentation bounds the contract.
 
 service kernel32.dll GetStartupInfoA(output: ptr) -> void
     handler get_startup_info_a

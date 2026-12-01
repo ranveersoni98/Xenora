@@ -1162,8 +1162,8 @@ fn flags_around_a_register_ptest_are_exact() {
             }
         }
     }
-    // Only the register form lets the flags before it go: the memory form can
-    // fault and leave the block with them.
+    // Both forms are native; the memory form is larger because it calls the
+    // checked 128-bit load helper before committing any flags.
     let size = |modrm: u8| {
         // add eax, ecx; ptest xmm1, xmm2 or [rdx]; hlt
         let code = [0x01, 0xC8, 0x66, 0x0F, 0x38, 0x17, modrm, 0xF4];
@@ -1173,7 +1173,7 @@ fn flags_around_a_register_ptest_are_exact() {
         let mut engine = DbtEngine::new(64 * 1024).unwrap();
         let result = engine.run(&mut cpu, &mut memory, 16);
         assert_eq!(result.exit_reason, ExitReason::Halt);
-        assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
         engine.metrics.native_bytes_emitted
     };
     assert!(size(0xCA) < size(0x0A), "{} {}", size(0xCA), size(0x0A));

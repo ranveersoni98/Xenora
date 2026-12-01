@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 459 |
+| Services with a declared ABI | 457 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 444 |
+| Generated adapters | 442 |
 | Unique handler implementations | 398 |
 | Implemented | 141 |
-| Partial | 318 |
+| Partial | 316 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 459 |
+| Conformance-tested through guest dispatch | 457 |
 | API-set aliases (not services) | 400 |
 | Independently accepted | 0 |
 
@@ -468,12 +468,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinputuap.dll!XInputGetAudioDeviceIds` | `(user_index: u32, render_buffer: ptr, render_count: ptr, capture_buffer: ptr, capture_count: ptr) -> u32` | partial | 1167 when the slot has no controller, 160 for bad buffer plans; no headset endpoint exists |
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
-| `kernel32.dll!GetLogicalDrives` | `() -> u64` | partial | never of its own: the bitmask of the one fixed disk is a constant |
-| `kernel32.dll!GetDriveTypeA` | `(root: ptr) -> u64` | partial | never of its own: whatever the path, the machine's drives are the one fixed disk |
-| `kernel32.dll!GetDriveTypeW` | `(root: ptr) -> u64` | partial | never of its own: whatever the path, the machine's drives are the one fixed disk |
-| `kernel32.dll!GetDiskFreeSpaceExA` | `(root: ptr, free_to_user: ptr, total: ptr, total_free: ptr) -> u64` | partial | 0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented |
-| `kernel32.dll!GetDiskFreeSpaceExW` | `(root: ptr, free_to_user: ptr, total: ptr, total_free: ptr) -> u64` | partial | 0 with ERROR_NOACCESS for an unwritable output and ERROR_INVALID_PARAMETER when every output is null, exactly as documented |
-| `kernel32.dll!SetHandleInformation` | `(handle: ptr, mask: u64, flags: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle the machine does not know, exactly as documented; the flags are accepted and not stored because there is no child process to inherit into |
+| `kernel32.dll!GetFileSize` | `(handle: ptr, high_out: ptr) -> u64` | partial | with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable high word, answering the documented 0xFFFFFFFF failure value exactly as documented |
+| `kernel32.dll!GetFileSizeEx` | `(handle: ptr, output: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for a null or unwritable output, exactly as documented |
+| `kernel32.dll!GetFileTime` | `(handle: ptr, creation_out: ptr, access_out: ptr, write_out: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_NOACCESS for an unwritable output, exactly as documented; the times are the tracked ones, defaulting to the Unix epoch rather than an invented time |
+| `kernel32.dll!FlushFileBuffers` | `(handle: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file and ERROR_ACCESS_DENIED for a file without write access, exactly as documented |
 | `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
 | `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
 | `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

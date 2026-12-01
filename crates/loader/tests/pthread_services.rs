@@ -50,8 +50,10 @@ fn call(
     symbol: &str,
     args: &[u64],
 ) -> Result<u64, ExitReason> {
-    let mut cpu = CpuState::default();
-    cpu.gs_base = teb;
+    let mut cpu = CpuState {
+        gs_base: teb,
+        ..CpuState::default()
+    };
     for (register, &value) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]
         .into_iter()
         .zip(args)

@@ -7726,4 +7726,104 @@ pub(crate) mod handlers {
         let _ = handle;
         super::process::is_wow64_process_typed(context.state, context.memory, teb, output)
     }
+
+    pub fn duplicate_token(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        _access: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::duplicate_token_typed(context.state, context.memory, teb, token, output)
+    }
+
+    pub fn open_process_token(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        _access: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::open_process_token_typed(context.state, context.memory, teb, process, output)
+    }
+
+    pub fn check_token_membership(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        sid: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::check_token_membership_typed(
+            context.state,
+            context.memory,
+            teb,
+            token,
+            sid,
+            output,
+        )
+    }
+
+    pub fn set_token_information(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        _class: u64,
+        _info: u64,
+        _length: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::set_token_information_typed(context.state, teb, token)
+    }
+
+    pub fn access_check(
+        context: &mut ServiceContext<'_>,
+        descriptor: u64,
+        token: u64,
+        desired: u64,
+        mapping: u64,
+        privilege_set: u64,
+        privilege_length: u64,
+        granted_out: u64,
+        status_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::access_check_typed(
+            context.state,
+            context.memory,
+            teb,
+            descriptor,
+            token,
+            desired,
+            mapping,
+            privilege_set,
+            privilege_length,
+            granted_out,
+            status_out,
+        )
+    }
+
+    pub fn get_token_information(
+        context: &mut ServiceContext<'_>,
+        token: u64,
+        class: u64,
+        output: u64,
+        length: u64,
+        return_length: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::get_token_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            token,
+            class,
+            output,
+            length,
+            return_length,
+        )
+    }
+
+    pub fn equal_sid(context: &mut ServiceContext<'_>, left: u64, right: u64) -> Outcome<u64> {
+        super::advapi::equal_sid_typed(context.memory, left, right)
+    }
 }

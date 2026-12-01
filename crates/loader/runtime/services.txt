@@ -145,6 +145,7 @@ service ucrtbase.dll __stdio_common_vfprintf(options: u64, stream: ptr, format: 
     ref corecrt_stdio_config.h __stdio_common_vfprintf; Microsoft Learn, vfprintf and format specification syntax
     test formatted_output_reaches_the_captured_standard_streams
 
+
 # The buffer forms of printf (#466). The standard and legacy rules are from
 # Microsoft's snprintf and _snprintf pages; the secure ones from sprintf_s.
 # The formatted input of the scan family (#605). The floating conversions
@@ -178,6 +179,7 @@ service ucrtbase.dll __stdio_common_vsprintf(options: u64, buffer: ptr, count: u
     test snprintf_writes_inside_the_buffer_and_returns_the_would_be_length
     test legacy_snprintf_truncates_without_a_terminator_and_returns_minus_one
     test sprintf_faults_inside_the_buffer_stop_the_guest_and_nothing_leaves_it
+
 
 # The wide buffer forms (#459): same rules counted in wide characters.
 
@@ -344,6 +346,7 @@ service ucrtbase.dll fgets(buffer: ptr, count: i32, stream: ptr) -> ptr
     test fgets_reads_lines_within_its_count
     test stdin_lines_follow_iso_c_at_the_edges
 
+
 # Wide stream io in the C locale: every byte is its wide character. Streams
 # carry the C orientation; the wrong kind of io on an oriented stream fails.
 
@@ -387,6 +390,7 @@ service ucrtbase.dll getwchar() -> u32
     ref wchar.h getwchar
     test wide_stream_io_writes_and_reads_in_the_c_locale
 
+
 # The standard input stream (#467): bytes supplied by the host before the
 # run, read with text-mode translation.
 
@@ -418,6 +422,7 @@ service ucrtbase.dll feof(stream: ptr) -> i32
     test secure_fopen_and_stream_indicators_follow_iso_c
 
 
+
 # The secure open and the stream indicators (#493, second part of package 4 of #459).
 
 service ucrtbase.dll fopen_s(file: ptr, name: ptr, mode: ptr) -> i32
@@ -436,6 +441,7 @@ service ucrtbase.dll clearerr(stream: ptr) -> void
     fails never; errno EINVAL for a null stream; stops the guest for a pointer that is no stream
     ref stdio.h clearerr
     test secure_fopen_and_stream_indicators_follow_iso_c
+
 
 # File positioning and file operations (#493, package 4 of #459).
 
@@ -488,6 +494,7 @@ service ucrtbase.dll rename(from: ptr, to: ptr) -> i32
     ref stdio.h rename
     test file_positions_round_trip_and_files_are_removed_and_renamed
 
+
 # Temporary files (#493, last part of package 4 of #459).
 
 service ucrtbase.dll tmpfile() -> ptr
@@ -505,6 +512,7 @@ service ucrtbase.dll tmpnam(buffer: ptr) -> ptr
     fails never; a null buffer uses the static one; stops the guest for a buffer it cannot write
     ref stdio.h tmpnam
     test temporary_files_are_uniquely_named_and_deleted_on_close
+
 
 # The descriptor layer (#493, third part of package 4 of #459).
 
@@ -747,6 +755,7 @@ service ucrtbase.dll _pipe(fds: ptr, size: u32, mode: i32) -> i32
     fails a read of an empty pipe whose write end is open stops the guest — blocking is not modelled; the size and mode arguments do not act
     ref io.h _pipe
     test legacy_pipes_carry_bytes_between_ends
+
 
 
 # The C time services of package 5 of #459. The clock is UTC throughout:
@@ -1376,6 +1385,7 @@ service ucrtbase.dll perror(message: ptr) -> void
     fails never
     ref stdio.h perror
     test perror_writes_the_message_and_the_error_text_to_stderr
+
 
 # The Universal C runtime services that a C++ guest's runtime imports. Only
 # the C locale is modelled: its characters are the basic character set, its
@@ -2673,6 +2683,7 @@ service combase.dll PropVariantClear(variant: ptr) -> i32
     ref propidl.h PROPVARIANT and PropVariantClear
     test prop_variant_clear_clears_values_and_frees_task_strings
 
+
 # Itanium C++ ABI thread-safe static initialization (#934). The guard is an
 # eight-byte guest object whose first byte is set after initialization.
 # Xenora keeps the in-progress owner in service state and refuses contention
@@ -3648,72 +3659,6 @@ service ucrtbase.dll _get_stream_buffer_pointers(file: ptr, out_a: ptr, out_b: p
 # handle, reading its memory is the guest memory itself, nothing runs under
 # WOW64, and its times are the clock's now with no exit time while it lives.
 
-service kernel32.dll OpenProcess(access: u64, inherit: u64, pid: u64) -> u64
-    handler open_process
-    status partial
-    fails 0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented
-    ref processthreadsapi.h OpenProcess
-    alias api-ms-win-core-processthreads-l1-1-0.dll
-    test runtime_snapshot::open_process_and_read_process_memory_see_the_one_process
-
-service kernel32.dll ReadProcessMemory(handle: ptr, source: ptr, dest: ptr, count: u64, read_out: ptr) -> u64
-    handler read_process_memory
-    status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented
-    ref memoryapi.h ReadProcessMemory
-    alias api-ms-win-core-processthreads-l1-1-0.dll
-    test runtime_snapshot::open_process_and_read_process_memory_see_the_one_process
-
-service kernel32.dll IsWow64Process(handle: ptr, output: ptr) -> u64
-    handler is_wow64_process
-    status partial
-    fails 0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout
-    ref processthreadsapi.h IsWow64Process
-    test runtime_snapshot::nothing_runs_under_wow64
-
-service kernel32.dll GetProcessTimes(handle: ptr, creation_out: ptr, exit_out: ptr, kernel_out: ptr, user_out: ptr) -> u64
-    handler get_process_times
-    status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented
-    ref processthreadsapi.h GetProcessTimes
-    test runtime_snapshot::the_process_times_of_the_one_process
-
-service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
-    handler nexttowardf
-    status partial
-    alias api-ms-win-crt-math-l1-1-0.dll
-    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
-    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
-    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
-
-service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
-    handler wait_on_address
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
-    ref synchapi.h WaitOnAddress
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressSingle(address: ptr) -> void
-    handler wake_by_address_single
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressSingle
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-
-service kernel32.dll WakeByAddressAll(address: ptr) -> void
-    handler wake_by_address_all
-    status partial
-    alias api-ms-win-core-synch-l1-2-0.dll
-    fails never; waking an address nobody waits on is a documented no-op
-    ref synchapi.h WakeByAddressAll
-    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
-# The spawn family. A spawn creates another process, and the machine is one
-# process: there is no loader for a child and no kernel to schedule it, so
-# the child runs synchronously inside the call. Only the program's own image
-# can run; anything else is honestly ENOENT.
-
 service xinput1_3.dll XInputGetState(user_index: u32, state: out<16>) -> u32
     handler xinput_get_state
     status partial
@@ -3890,11 +3835,129 @@ service xinput9_1_0.dll XInputGetDSoundAudioDeviceGuids(user_index: u32, render_
     test xinput_services::dsound_audio_device_guids_are_null_without_a_headset
 
 
-# The console input and codepage services of kernel32. The machine has no
-# keyboard: the input buffer stays empty, counting and peeking it are exact,
-# reading it is honestly unsupported rather than a silent hang, the code
-# pages are UTF-8, and control events never fire because nothing generates
-# them.
+# The security-token surface of advapi32 on a machine with exactly one
+# identity. There is one user, one logon session, one token: every process
+# token is that token, duplication yields the same identity, and the
+# information classes answer its fixed contents. AccessCheck follows the
+# same machine truth: nothing on the machine is restricted, so the one fully
+# trusted identity is never denied. That is not security theater - it is
+# what unrestricted execution on a machine without privilege separation
+# truthfully answers.
+
+service advapi32.dll OpenProcessToken(process: ptr, access: u64, output: ptr) -> u64
+    handler open_process_token
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for anything but the current-process pseudo-handle, because there is exactly one process
+    ref processthreadsapi.h OpenProcessToken
+    test guest_token_user_layout::token_user_reports_a_complete_amd64_header_and_sid
+
+service advapi32.dll DuplicateToken(token: ptr, access: u64, output: ptr) -> u64
+    handler duplicate_token
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a token other than the machine's one exactly as documented
+    ref securitybaseapi.h DuplicateToken
+    test advapi_token_family::duplicate_and_membership_answer_the_one_identity
+
+service advapi32.dll GetTokenInformation(token: ptr, class: u64, output: ptr, length: u64, return_length: ptr) -> u64
+    handler get_token_information
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a foreign token, ERROR_INVALID_PARAMETER for a class other than TokenUser and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size written first exactly as documented
+    ref securitybaseapi.h GetTokenInformation
+    test guest_token_user_layout::token_user_reports_a_complete_amd64_header_and_sid
+
+service advapi32.dll EqualSid(left: ptr, right: ptr) -> u64
+    handler equal_sid
+    status partial
+    fails never of its own: a malformed SID on either side answers 0 rather than failing
+    ref securitybaseapi.h EqualSid
+    test advapi_token_family::equal_sid_compares_byte_for_byte
+
+service advapi32.dll AccessCheck(descriptor: ptr, token: ptr, desired: u64, mapping: ptr, privilege_set: ptr, privilege_length: ptr, granted_out: ptr, status_out: ptr) -> u64
+    handler access_check
+    status partial
+    fails 0 with ERROR_INVALID_PARAMETER for a null structural pointer, ERROR_INVALID_HANDLE for a token other than the machine's one and ERROR_INSUFFICIENT_BUFFER for a short privilege set with the required size written first, exactly as documented
+    ref securitybaseapi.h AccessCheck
+    test advapi_token_family::access_check_grants_through_the_generic_mapping
+
+service advapi32.dll CheckTokenMembership(token: ptr, sid: ptr, output: ptr) -> u64
+    handler check_token_membership
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a token other than null or the machine's one and ERROR_INVALID_PARAMETER for a null SID or output, exactly as documented
+    ref securitybaseapi.h CheckTokenMembership
+    test advapi_token_family::duplicate_and_membership_answer_the_one_identity
+
+service advapi32.dll SetTokenInformation(token: ptr, class: u64, info: ptr, length: u64) -> u64
+    handler set_token_information
+    status implemented
+    fails 0 with ERROR_INVALID_HANDLE for a foreign token and ERROR_NOT_SUPPORTED always: reprogramming the machine's one fixed identity is honestly refused rather than silently accepted
+    ref securitybaseapi.h SetTokenInformation
+    test advapi_token_family::set_token_information_is_honestly_unsupported
+
+service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
+    handler nexttowardf
+    status partial
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported
+    ref https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nextafter-functions
+    test guest_crt_nexttowardf::original_guest_steps_toward_an_exact_binary64_direction
+
+service kernel32.dll WaitOnAddress(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32
+    handler wait_on_address
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached
+    ref synchapi.h WaitOnAddress
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressSingle(address: ptr) -> void
+    handler wake_by_address_single
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressSingle
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+
+service kernel32.dll WakeByAddressAll(address: ptr) -> void
+    handler wake_by_address_all
+    status partial
+    alias api-ms-win-core-synch-l1-2-0.dll
+    fails never; waking an address nobody waits on is a documented no-op
+    ref synchapi.h WakeByAddressAll
+    test guest_address_wait::compiled_guest_waits_and_wakes_under_the_scheduler
+# The spawn family. A spawn creates another process, and the machine is one
+# process: there is no loader for a child and no kernel to schedule it, so
+# the child runs synchronously inside the call. Only the program's own image
+# can run; anything else is honestly ENOENT.
+
+service kernel32.dll OpenProcess(access: u64, inherit: u64, pid: u64) -> u64
+    handler open_process
+    status partial
+    fails 0 with ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_INVALID_PARAMETER for a process id that is neither the one process nor a spawned child, exactly as documented
+    ref processthreadsapi.h OpenProcess
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::open_process_and_read_process_memory_see_the_one_process
+
+service kernel32.dll ReadProcessMemory(handle: ptr, source: ptr, dest: ptr, count: u64, read_out: ptr) -> u64
+    handler read_process_memory
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the one process and ERROR_NOACCESS for a null destination, with unreadable source bytes stopping the copy in a memory fault, exactly as documented
+    ref memoryapi.h ReadProcessMemory
+    alias api-ms-win-core-processthreads-l1-1-0.dll
+    test runtime_snapshot::open_process_and_read_process_memory_see_the_one_process
+
+service kernel32.dll IsWow64Process(handle: ptr, output: ptr) -> u64
+    handler is_wow64_process
+    status partial
+    fails 0 with ERROR_NOACCESS for a null or unwritable output, exactly as documented; the answer is zero because the machine is x64 throughout
+    ref processthreadsapi.h IsWow64Process
+    test runtime_snapshot::nothing_runs_under_wow64
+
+service kernel32.dll GetProcessTimes(handle: ptr, creation_out: ptr, exit_out: ptr, kernel_out: ptr, user_out: ptr) -> u64
+    handler get_process_times
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not the current process pseudo-handle and ERROR_NOACCESS for any null output, exactly as documented
+    ref processthreadsapi.h GetProcessTimes
+    test runtime_snapshot::the_process_times_of_the_one_process
 
 service kernel32.dll GetStartupInfoA(output: ptr) -> void
     handler get_startup_info_a
@@ -5935,14 +5998,12 @@ service kernel32.dll GetFileType(handle: ptr) -> u64
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::the_file_type_distinguishes_disks_consoles_and_other_objects
 
-
 service advapi32.dll SaferCreateLevel(scope: u64, level: u64, flags: u64, output: ptr, reserved: u64) -> u64
     handler safer_create_level
     status partial
     fails 0 with ERROR_INVALID_PARAMETER for a scope outside user and machine, a level outside the five documented trust steps, unknown flags, a nonzero reserved parameter or a null output, and with ERROR_NOT_SUPPORTED beyond the process table, exactly as documented
     ref winsafer.h SaferCreateLevel
     test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
-
 
 service advapi32.dll SaferComputeTokenFromLevel(level: ptr, token: ptr, output: ptr, flags: u64, reserved: u64) -> u64
     handler safer_compute_token_from_level
@@ -5951,11 +6012,9 @@ service advapi32.dll SaferComputeTokenFromLevel(level: ptr, token: ptr, output: 
     ref winsafer.h SaferComputeTokenFromLevel
     test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
 
-
 service advapi32.dll SaferCloseLevel(level: ptr) -> u64
     handler safer_close_level
     status partial
     fails 0 with ERROR_INVALID_HANDLE for a handle this process never opened or already closed, exactly as documented
     ref winsafer.h SaferCloseLevel
     test advapi_safer_levels::the_level_lifecycle_validates_and_computes_the_one_token
-

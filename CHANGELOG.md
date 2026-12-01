@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- V5 acceptance checks that two triangles sharing an edge cover their union in either draw order. Both orders now pass on the reference and native Metal backends after the existing shared-edge fix (#1777).
+
 - The kernel32 toolhelp snapshot services `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, `Process32First` and `Process32Next` now generate from the typed runtime-service catalog (`#2133`).
 
 - `bcrypt.dll` now generates the CNG random-generation surface from the typed runtime-service catalog: `BCryptOpenAlgorithmProvider`, `BCryptGenRandom` and `BCryptCloseAlgorithmProvider` (`#2110`).

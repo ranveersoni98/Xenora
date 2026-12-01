@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Moved the remaining single-precision CRT math primitives — `_fdsign`, `_fdtest`, `_dtest`, `atanf`, `cbrtf`, `erff`, `exp2f`, `log10f`, `log2f`, `sinhf`, `acosf` and `asinf` — from handwritten registrations into the typed runtime-service catalog (`#2189`).
+
 - Moved the CRT pseudo-random pair `rand`/`srand` of both CRT libraries and the legacy `_umask` creation mask into the typed runtime-service catalog (`#2186`). Each library's generator state now lives in `ServicesState`, keeping seeds independent per CRT instance and per thread.
 
 - `ucrtbase.dll` now generates the working-directory forms `_getcwd` and `_chdir` from the typed runtime-service catalog with their legacy `msvcrt.dll` aliases, and `msvcrt.dll` gains the console key inputs `_getch` and `_getche` as catalog services, with a new integration witness in `crates/loader/tests/crt_conio.rs` (#2083).

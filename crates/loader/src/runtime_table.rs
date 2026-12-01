@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 881] = [
+pub static SERVICES: [ServiceMetadata; 904] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -6610,7 +6610,7 @@ pub static SERVICES: [ServiceMetadata; 881] = [
         parameters: &[Parameter { name: "filetime", kind: "ptr" }, Parameter { name: "system_time", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-timezone-l1-1-0.dll"],
         failure: "0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented",
         reference: "timezoneapi.h FileTimeToSystemTime",
         tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
@@ -6621,7 +6621,7 @@ pub static SERVICES: [ServiceMetadata; 881] = [
         parameters: &[Parameter { name: "system_time", kind: "ptr" }, Parameter { name: "filetime", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-timezone-l1-1-0.dll"],
         failure: "0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented",
         reference: "timezoneapi.h SystemTimeToFileTime",
         tests: &["runtime_sysinfo::filetime_and_system_time_convert_in_both_directions"],
@@ -6632,7 +6632,7 @@ pub static SERVICES: [ServiceMetadata; 881] = [
         parameters: &[Parameter { name: "out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-realtime-l1-1-0.dll"],
         failure: "never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented",
         reference: "realtimeapiset.h QueryUnbiasedInterruptTime",
         tests: &["runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit", "runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock"],
@@ -9706,6 +9706,259 @@ pub static SERVICES: [ServiceMetadata; 881] = [
         failure: "EINVAL for a null out pointer and stores EINVAL in the thread errno, exactly as documented",
         reference: "errno.h _get_errno",
         tests: &["runtime_x15::test_guest_crt_errno_through_iat"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_getcwd",
+        parameters: &[Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "size", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["msvcrt.dll"],
+        failure: "0 with errno ERANGE when the caller buffer is too small, or ENOMEM when the fresh allocation cannot be satisfied, exactly as documented",
+        reference: "direct.h _getcwd",
+        tests: &["runtime_file_types::crt_working_directory_resolution_and_validation"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_chdir",
+        parameters: &[Parameter { name: "path", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["msvcrt.dll"],
+        failure: "-1 with errno ENOENT for a directory the synthetic drive does not contain, exactly as documented",
+        reference: "direct.h _chdir",
+        tests: &["runtime_file_types::crt_working_directory_resolution_and_validation"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_getch",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever",
+        reference: "conio.h _getch",
+        tests: &["crt_conio::console_keys_bind_and_stop_the_guest_when_called"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_getche",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never: importing binds undisturbed; calling stops the guest honestly because the empty console input would block the one executor forever",
+        reference: "conio.h _getche",
+        tests: &["crt_conio::console_keys_bind_and_stop_the_guest_when_called"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "rand",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: the legacy CRT's recurrence always advances",
+        reference: "stdlib.h rand; Microsoft Learn, rand — the documented recurrence",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "srand",
+        parameters: &[Parameter { name: "seed", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never: seeding cannot fail",
+        reference: "stdlib.h srand",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "rand",
+        parameters: &[],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll"],
+        failure: "never: the recurrence always advances; each thread starts at seed 1",
+        reference: "stdlib.h rand; Microsoft Learn, rand — the documented recurrence",
+        tests: &["runtime_ucrt_utility_time::original_guest_checks_ucrt_rng_state_per_thread_and_crt"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "srand",
+        parameters: &[Parameter { name: "seed", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-utility-l1-1-0.dll"],
+        failure: "never: seeding cannot fail",
+        reference: "stdlib.h srand",
+        tests: &["runtime_ucrt_utility_time::original_guest_checks_ucrt_rng_state_per_thread_and_crt"],
+    },
+    ServiceMetadata {
+        library: "msvcrt.dll",
+        symbol: "_umask",
+        parameters: &[Parameter { name: "mask", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "never: the mask is state without effect today, which is what makes this partial",
+        reference: "io.h _umask",
+        tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_fdsign",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never: extracting a sign bit cannot fail",
+        reference: "math.h _fdsign",
+        tests: &["guest_crt_float_classify::original_guest_classifies_raw_bits_through_exact_math_api_set_imports"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_fdtest",
+        parameters: &[Parameter { name: "input", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "stops the guest for memory it cannot read",
+        reference: "math.h _fdtest",
+        tests: &["guest_crt_float_classify::original_guest_classifies_raw_bits_through_exact_math_api_set_imports", "guest_crt_float_classify::classifier_checks_the_full_width_of_its_guest_operand"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_dtest",
+        parameters: &[Parameter { name: "input", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "stops the guest for memory it cannot read",
+        reference: "math.h _dtest",
+        tests: &["guest_crt_float_classify::original_guest_classifies_raw_bits_through_exact_math_api_set_imports", "guest_crt_float_classify::classifier_checks_the_full_width_of_its_guest_operand"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "atanf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h atanf",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "cbrtf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h cbrtf",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "erff",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h erff",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "exp2f",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h exp2f",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "log10f",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h log10f",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "log2f",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h log2f",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "sinhf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never of its own: the host result can differ from the Universal CRT's by one unit in the last place",
+        reference: "math.h sinhf",
+        tests: &["crt_math_host_functions_are_within_one_ulp_of_reference"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "acosf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input",
+        reference: "math.h acosf",
+        tests: &["crt_math_special_values_follow_annex_f"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "asinf",
+        parameters: &[Parameter { name: "x", kind: "f32" }],
+        result: "f32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "the default NaN with errno EDOM outside the domain; a quieted NaN for a NaN input",
+        reference: "math.h asinf",
+        tests: &["crt_math_special_values_follow_annex_f"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "Sleep",
+        parameters: &[Parameter { name: "millis", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-2-0.dll"],
+        failure: "never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported",
+        reference: "synchapi.h Sleep",
+        tests: &["runtime_sysinfo::sleeping_advances_the_injected_clock"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SleepEx",
+        parameters: &[Parameter { name: "millis", kind: "u32" }, Parameter { name: "alertable", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-synch-l1-1-0.dll"],
+        failure: "never of its own: an infinite or overlong sleep on a detached thread stops the guest as honestly unsupported",
+        reference: "synchapi.h SleepEx",
+        tests: &["runtime_sysinfo::sleeping_advances_the_injected_clock"],
     },
 ];
 
@@ -17446,6 +17699,188 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::crt_get_errno(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_getcwd", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_getcwd(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_chdir", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_chdir(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_getch", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_getch(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_getche", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_getche(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "rand", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rand_legacy(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "srand", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::srand_legacy(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "rand", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rand_ucrt(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "srand", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::srand_ucrt(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcrt.dll", "_umask", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::umask(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_fdsign", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fdsign(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_fdtest", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fdtest(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_dtest", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::dtest(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "atanf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::atanf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "cbrtf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::cbrtf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "erff", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::erff(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "exp2f", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::exp2f(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "log10f", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::log10f(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "log2f", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::log2f(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "sinhf", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::sinhf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "acosf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::acosf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "asinf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: crate::runtime::Float32 = handlers::asinf(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "Sleep", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sleep(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SleepEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sleep_ex(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

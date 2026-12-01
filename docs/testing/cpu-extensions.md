@@ -124,6 +124,43 @@ identified the XINUSE case. The implementation was corrected to the permitted
 conservative policy, and the regression test covers all masks under the three
 allowed XCR0 values.
 
+## Isolated x87 stack and exact conversions
+
+The `cpu::x87_stack` model extends the same `ExtendedState`. It handles
+FLD of binary32 and binary64 bit patterns, exact signed FILD input, raw
+80-bit FSTP and FNCLEX using integer operations. Widening preserves signed
+zero, finite payload precision, infinities and quiet NaN payloads. A
+narrower denormal is normalized into an exact 80-bit value and raises the
+sticky denormal flag. An input signaling NaN raises invalid, and when masked
+is quieted with its sign and payload retained. FILD is exact through the
+signed 64-bit endpoints independently of x87 precision-control settings.
+
+Stack push and pop update TOP and the physical tag word. A push examines
+the next physical slot, including noncontiguous occupied tags. A stack fault
+takes priority over input FP exceptions, raises invalid and the sticky
+stack-fault flag, and sets C1 for overflow or clears it for underflow.
+Masked stack faults transfer the documented indefinite payload. Unmasked
+stack faults and signaling-NaN loads preserve the register file and TOP.
+Intel's FLD instruction description explicitly completes the push for
+an unmasked denormal source. The model returns `UnmaskedException` for
+both situations but the caller must distinguish the completed push and
+defer guest exception delivery to the next waiting instruction. Existing
+pending exception flags and control masks stop waiting operations. FNCLEX
+clears exception flags, stack fault, summary and busy while preserving TOP,
+control and payloads. Undefined condition-code bits are retained as a
+synthetic policy.
+
+FSTP of an 80-bit destination copies the stored payload under the Intel
+instruction-specific contract, which excludes the invalid exception for a
+signaling NaN or unsupported encoding when storing extended precision.
+Equivalent AMD hardware behavior for raw noncanonical restored operands
+is unresolved. Narrowing stores, arithmetic, FWAIT, instruction and data
+pointer updates, memory access ordering and actual guest exception delivery
+remain separate work. The 14 model tests cover literal expected 80-bit
+encodings, stack and tag wraparound, exception priority, masked and unmasked
+behavior, pending flags, FNCLEX and an Intel-policy raw restored signaling
+NaN. Two independent source reviews checked the candidate before execution.
+
 Public architectural sources (class B specification evidence):
 
 - [Intel Software Developer's Manual](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html), Volumes 1 and 2 (CPUID, XGETBV, FXSAVE/FXRSTOR, XSAVE/XRSTOR and the individual SIMD/x87/MMX instruction entries).
@@ -137,7 +174,8 @@ Run on native Apple Silicon:
 ```sh
 fixtures/pe/cpu-extensions/build.sh --check
 CARGO_BUILD_JOBS=2 cargo test --locked --target aarch64-apple-darwin -p xenora-loader \
-  --test cpu_extensions --test cpu_simd_state --test cpu_xstate_model --test cpu_features \
+  --test cpu_extensions --test cpu_simd_state --test cpu_xstate_model --test cpu_x87_stack \
+  --test cpu_features \
   --test x86_avx --test x86_avx2 --test x86_avx_forms --test runtime_sysinfo
 ```
 
@@ -146,13 +184,14 @@ On 2026-12-01, Apple M1 Max, macOS 27.2.1, Rust 1.100.0 and native Clang
 onto `7dcd9317`, the fixture rebuild compared all three guest images byte for
 byte and the focused test suite was repeated. `file`, `lipo -archs` and `otool -L`
 identified the compiler, linker and Rust tools as ARM64 host executables.
-The focused suite passed 70 tests, zero failures and zero ignored, including
-17 new tests, eight of which exercise the isolated state model. This is class A local execution evidence for these synthetic
+The focused suite passed 84 tests, zero failures and zero ignored, including
+31 new tests. Eight exercise the isolated state-image model, and 14 exercise
+the x87 stack and conversion model. This is class A local execution evidence for these synthetic
 cases and this host. Independent feature acceptance and comparison with x86
 hardware remain pending. Xbox hardware and commercial game execution are
 unsupported.
 
 Workspace formatting reported pre-existing changes in `advapi.rs`,
 `events.rs` and `services.rs`, and strict workspace Clippy was blocked by
-pre-existing empty-line-after-doc-comment warnings in the ISA and texture
-crates. The new tests are formatted separately. GPU tests were not run.
+pre-existing documentation and attribute spacing warnings in the ISA and
+texture crates. The new tests are formatted separately. GPU tests were not run.

@@ -10,6 +10,7 @@ use crate::x86_decode::{DecodeError, decode};
 use crate::x86_exec;
 use std::fmt;
 
+pub mod x87_stack;
 pub mod xstate;
 
 /// 64-bit General Purpose Register identifiers in x86-64.

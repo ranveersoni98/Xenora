@@ -3421,7 +3421,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 8,
             ));
         }
-        if matches!(opcode, 389 | 390 | 401..=404 | 417..=420 | 439..=443) {
+        if matches!(opcode, 389 | 390 | 394 | 395 | 401..=404 | 417..=420 | 439..=443) {
             if first & 0xff00 != 0
                 || second >> 27 != 0
                 || src0 < 256

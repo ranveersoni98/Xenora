@@ -54,8 +54,8 @@ impl ImageSampleOp {
     /// The validated registry row.
     pub fn semantics(self) -> &'static FormSemantics {
         &FORMS[match self {
-            Self::ImageSampleLz => 368,
-            Self::ImageSampleL => 369,
+            Self::ImageSampleLz => 370,
+            Self::ImageSampleL => 371,
         }]
     }
 }
@@ -10460,31 +10460,31 @@ impl VectorPackedOp {
     /// The validated registry row.
     pub fn semantics(self) -> &'static FormSemantics {
         &FORMS[match self {
-            Self::MultiplyAddI16 => 370,
-            Self::MultiplyLowU16 => 371,
-            Self::AddI16 => 372,
-            Self::SubI16 => 373,
-            Self::ShiftLeftB16 => 374,
-            Self::ShiftRightB16 => 375,
-            Self::ArithmeticShiftRightI16 => 376,
-            Self::MaxI16 => 377,
-            Self::MinI16 => 378,
-            Self::MultiplyAddU16 => 379,
-            Self::AddU16 => 380,
-            Self::SubU16 => 381,
-            Self::MaxU16 => 382,
-            Self::MinU16 => 383,
-            Self::Dot2I16 => 384,
-            Self::Dot2U16 => 385,
-            Self::Dot4I8 => 386,
-            Self::Dot4U8 => 387,
-            Self::Dot8I4 => 388,
-            Self::Dot8U4 => 389,
-            Self::FmaF16 => 390,
-            Self::AddF16 => 391,
-            Self::MulF16 => 392,
-            Self::MinF16 => 393,
-            Self::MaxF16 => 394,
+            Self::MultiplyAddI16 => 372,
+            Self::MultiplyLowU16 => 373,
+            Self::AddI16 => 374,
+            Self::SubI16 => 375,
+            Self::ShiftLeftB16 => 376,
+            Self::ShiftRightB16 => 377,
+            Self::ArithmeticShiftRightI16 => 378,
+            Self::MaxI16 => 379,
+            Self::MinI16 => 380,
+            Self::MultiplyAddU16 => 381,
+            Self::AddU16 => 382,
+            Self::SubU16 => 383,
+            Self::MaxU16 => 384,
+            Self::MinU16 => 385,
+            Self::Dot2I16 => 386,
+            Self::Dot2U16 => 387,
+            Self::Dot4I8 => 388,
+            Self::Dot4U8 => 389,
+            Self::Dot8I4 => 390,
+            Self::Dot8U4 => 391,
+            Self::FmaF16 => 392,
+            Self::AddF16 => 393,
+            Self::MulF16 => 394,
+            Self::MinF16 => 395,
+            Self::MaxF16 => 396,
         }]
     }
 
@@ -11643,22 +11643,22 @@ impl VectorCompareVop3PairOp {
     /// The validated registry row of this encoding.
     pub fn semantics(self) -> &'static FormSemantics {
         &FORMS[match self {
-            Self::CmpLtI64 => 340,
-            Self::CmpEqI64 => 341,
-            Self::CmpLeI64 => 342,
-            Self::CmpGtI64 => 343,
-            Self::CmpNeI64 => 344,
-            Self::CmpGeI64 => 345,
-            Self::CmpLtU64 => 346,
-            Self::CmpEqU64 => 347,
-            Self::CmpLeU64 => 348,
-            Self::CmpGtU64 => 349,
-            Self::CmpNeU64 => 350,
-            Self::CmpGeU64 => 351,
-            Self::CmpFI64 => 354,
-            Self::CmpTI64 => 355,
-            Self::CmpFU64 => 356,
-            Self::CmpTU64 => 357,
+            Self::CmpLtI64 => 342,
+            Self::CmpEqI64 => 343,
+            Self::CmpLeI64 => 344,
+            Self::CmpGtI64 => 345,
+            Self::CmpNeI64 => 346,
+            Self::CmpGeI64 => 347,
+            Self::CmpLtU64 => 348,
+            Self::CmpEqU64 => 349,
+            Self::CmpLeU64 => 350,
+            Self::CmpGtU64 => 351,
+            Self::CmpNeU64 => 352,
+            Self::CmpGeU64 => 353,
+            Self::CmpFI64 => 356,
+            Self::CmpTI64 => 357,
+            Self::CmpFU64 => 358,
+            Self::CmpTU64 => 359,
         }]
     }
 }
@@ -12000,14 +12000,14 @@ impl VectorCompareVop3Op {
             Self::CmpGtU16 => 315,
             Self::CmpNeU16 => 316,
             Self::CmpGeU16 => 317,
-            Self::CmpLtI16 => 333,
-            Self::CmpEqI16 => 334,
-            Self::CmpLeI16 => 335,
-            Self::CmpGtI16 => 336,
-            Self::CmpNeI16 => 337,
-            Self::CmpGeI16 => 338,
-            Self::CmpFF32 => 352,
-            Self::CmpTruF32 => 353,
+            Self::CmpLtI16 => 335,
+            Self::CmpEqI16 => 336,
+            Self::CmpLeI16 => 337,
+            Self::CmpGtI16 => 338,
+            Self::CmpNeI16 => 339,
+            Self::CmpGeI16 => 340,
+            Self::CmpFF32 => 354,
+            Self::CmpTruF32 => 355,
         }]
     }
 }
@@ -12137,13 +12137,13 @@ impl VectorF16Vop3Op {
     /// The validated registry row of this encoding.
     pub fn semantics(self) -> &'static FormSemantics {
         &FORMS[match self {
-            Self::AddF16 => 358,
-            Self::SubF16 => 359,
-            Self::SubrevF16 => 360,
-            Self::FmacF16 => 361,
-            Self::MaxF16 => 362,
-            Self::MinF16 => 363,
-            Self::MulF16 => 364,
+            Self::AddF16 => 360,
+            Self::SubF16 => 361,
+            Self::SubrevF16 => 362,
+            Self::FmacF16 => 363,
+            Self::MaxF16 => 364,
+            Self::MinF16 => 365,
+            Self::MulF16 => 366,
         }]
     }
 }
@@ -12189,7 +12189,7 @@ impl VectorFloatAluVop3Op {
     /// The validated registry row of this encoding.
     pub fn semantics(self) -> &'static FormSemantics {
         &FORMS[match self {
-            Self::MulLegacyF32 => 339,
+            Self::MulLegacyF32 => 341,
         }]
     }
 }
@@ -12209,6 +12209,10 @@ pub enum VectorUnaryVop3Op {
     CvtF32Ubyte2,
     /// `v_cvt_f32_ubyte3_e64` (VOP3 opcode 404).
     CvtF32Ubyte3,
+    /// `v_cvt_f32_f16_e64` (VOP3 opcode 395).
+    ConvertF16ToF32,
+    /// `v_cvt_f16_f32_e64` (VOP3 opcode 394).
+    ConvertF32ToF16,
     /// `v_trunc_f32_e64` (VOP3 opcode 417).
     TruncF32,
     /// `v_ceil_f32_e64` (VOP3 opcode 418).
@@ -12231,13 +12235,15 @@ pub enum VectorUnaryVop3Op {
 
 impl VectorUnaryVop3Op {
     /// Every variant, in registry order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::CvtF32I32,
         Self::CvtF32U32,
         Self::CvtF32Ubyte0,
         Self::CvtF32Ubyte1,
         Self::CvtF32Ubyte2,
         Self::CvtF32Ubyte3,
+        Self::ConvertF16ToF32,
+        Self::ConvertF32ToF16,
         Self::TruncF32,
         Self::CeilF32,
         Self::RndneF32,
@@ -12259,6 +12265,8 @@ impl VectorUnaryVop3Op {
         match (word >> 16) & 0x3ff {
             389 => Some(Self::CvtF32I32),
             390 => Some(Self::CvtF32U32),
+            394 => Some(Self::ConvertF32ToF16),
+            395 => Some(Self::ConvertF16ToF32),
             401 => Some(Self::CvtF32Ubyte0),
             402 => Some(Self::CvtF32Ubyte1),
             403 => Some(Self::CvtF32Ubyte2),
@@ -12285,6 +12293,8 @@ impl VectorUnaryVop3Op {
             Self::CvtF32Ubyte1 => VectorUnaryOp::CvtF32Ubyte1,
             Self::CvtF32Ubyte2 => VectorUnaryOp::CvtF32Ubyte2,
             Self::CvtF32Ubyte3 => VectorUnaryOp::CvtF32Ubyte3,
+            Self::ConvertF16ToF32 => VectorUnaryOp::ConvertF16ToF32,
+            Self::ConvertF32ToF16 => VectorUnaryOp::ConvertF32ToF16,
             Self::TruncF32 => VectorUnaryOp::TruncF32,
             Self::CeilF32 => VectorUnaryOp::CeilF32,
             Self::RndneF32 => VectorUnaryOp::RndneF32,
@@ -12306,6 +12316,8 @@ impl VectorUnaryVop3Op {
             Self::CvtF32Ubyte1 => "v_cvt_f32_ubyte1_e64",
             Self::CvtF32Ubyte2 => "v_cvt_f32_ubyte2_e64",
             Self::CvtF32Ubyte3 => "v_cvt_f32_ubyte3_e64",
+            Self::ConvertF16ToF32 => "v_cvt_f32_f16_e64",
+            Self::ConvertF32ToF16 => "v_cvt_f16_f32_e64",
             Self::TruncF32 => "v_trunc_f32_e64",
             Self::CeilF32 => "v_ceil_f32_e64",
             Self::RndneF32 => "v_rndne_f32_e64",
@@ -12327,15 +12339,17 @@ impl VectorUnaryVop3Op {
             Self::CvtF32Ubyte1 => 321,
             Self::CvtF32Ubyte2 => 322,
             Self::CvtF32Ubyte3 => 323,
-            Self::TruncF32 => 324,
-            Self::CeilF32 => 325,
-            Self::RndneF32 => 326,
-            Self::FloorF32 => 327,
-            Self::NotB32 => 328,
-            Self::BfrevB32 => 329,
-            Self::FfbhU32 => 330,
-            Self::FfblB32 => 331,
-            Self::FfbhI32 => 332,
+            Self::ConvertF16ToF32 => 324,
+            Self::ConvertF32ToF16 => 325,
+            Self::TruncF32 => 326,
+            Self::CeilF32 => 327,
+            Self::RndneF32 => 328,
+            Self::FloorF32 => 329,
+            Self::NotB32 => 330,
+            Self::BfrevB32 => 331,
+            Self::FfbhU32 => 332,
+            Self::FfblB32 => 333,
+            Self::FfbhI32 => 334,
         }]
     }
 }
@@ -12600,9 +12614,9 @@ impl VectorCarryVop3Op {
     /// The validated registry row of this encoding.
     pub fn semantics(self) -> &'static FormSemantics {
         &FORMS[match self {
-            Self::AddCoCiU32 => 365,
-            Self::SubCoCiU32 => 366,
-            Self::SubrevCoCiU32 => 367,
+            Self::AddCoCiU32 => 367,
+            Self::SubCoCiU32 => 368,
+            Self::SubrevCoCiU32 => 369,
         }]
     }
 }
@@ -12610,7 +12624,7 @@ impl VectorCarryVop3Op {
 /// Identity of every registry form and encoding variant; a family named in
 /// append_after_variants follows the encoding variants to keep existing
 /// positions stable, and the rest keep registry order.
-pub const FORM_IDS: [(&str, EncodingFamily); 395] = [
+pub const FORM_IDS: [(&str, EncodingFamily); 397] = [
     ("S_ADD_U32", EncodingFamily::Sop2),
     ("S_SUB_U32", EncodingFamily::Sop2),
     ("S_ADD_I32", EncodingFamily::Sop2),
@@ -12935,6 +12949,8 @@ pub const FORM_IDS: [(&str, EncodingFamily); 395] = [
     ("V_CVT_F32_UBYTE1", EncodingFamily::Vop3),
     ("V_CVT_F32_UBYTE2", EncodingFamily::Vop3),
     ("V_CVT_F32_UBYTE3", EncodingFamily::Vop3),
+    ("V_CVT_F32_F16", EncodingFamily::Vop3),
+    ("V_CVT_F16_F32", EncodingFamily::Vop3),
     ("V_TRUNC_F32", EncodingFamily::Vop3),
     ("V_CEIL_F32", EncodingFamily::Vop3),
     ("V_RNDNE_F32", EncodingFamily::Vop3),
@@ -13009,7 +13025,7 @@ pub const FORM_IDS: [(&str, EncodingFamily); 395] = [
 ];
 
 /// One validated row per registry form, in registry order.
-pub static FORMS: [FormSemantics; 395] = [
+pub static FORMS: [FormSemantics; 397] = [
     FormSemantics {
         name: "S_ADD_U32",
         family: EncodingFamily::Sop2,
@@ -24470,6 +24486,80 @@ pub static FORMS: [FormSemantics; 395] = [
             SpecRef {
                 document: Document::Guide,
                 section: "12.7",
+                page: 138,
+            },
+        ],
+        verify: &[
+            Evidence::Reference,
+            Evidence::Independent,
+            Evidence::Metal,
+            Evidence::LlvmEncoding,
+        ],
+    },
+    FormSemantics {
+        name: "V_CVT_F32_F16",
+        family: EncodingFamily::Vop3,
+        opcode: 395,
+        operation: Operation::ConvertF16ToF32,
+        signedness: Signedness::Float,
+        carry_in: CarryIn::None,
+        width: 32,
+        shift_count_bits: 0,
+        shift_amount: 0,
+        swap_sources: false,
+        source_bits: 16,
+        relation: None,
+        scc: SccEffect::Unchanged,
+        vcc: MaskEffect::Unchanged,
+        exec: MaskEffect::Unchanged,
+        wave: Wave::Wave32,
+        operands: OperandRule::Vop3UnaryVgpr,
+        spec: &[
+            SpecRef {
+                document: Document::Guide,
+                section: "12.12",
+                page: 167,
+            },
+            SpecRef {
+                document: Document::Guide,
+                section: "12.8",
+                page: 138,
+            },
+        ],
+        verify: &[
+            Evidence::Reference,
+            Evidence::Independent,
+            Evidence::Metal,
+            Evidence::LlvmEncoding,
+        ],
+    },
+    FormSemantics {
+        name: "V_CVT_F16_F32",
+        family: EncodingFamily::Vop3,
+        opcode: 394,
+        operation: Operation::ConvertF32ToF16,
+        signedness: Signedness::Float,
+        carry_in: CarryIn::None,
+        width: 16,
+        shift_count_bits: 0,
+        shift_amount: 0,
+        swap_sources: false,
+        source_bits: 32,
+        relation: None,
+        scc: SccEffect::Unchanged,
+        vcc: MaskEffect::Unchanged,
+        exec: MaskEffect::Unchanged,
+        wave: Wave::Wave32,
+        operands: OperandRule::Vop3UnaryVgpr,
+        spec: &[
+            SpecRef {
+                document: Document::Guide,
+                section: "12.12",
+                page: 167,
+            },
+            SpecRef {
+                document: Document::Guide,
+                section: "12.8",
                 page: 138,
             },
         ],

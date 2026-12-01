@@ -47,6 +47,15 @@ exact revision and known limitations.
   graphics tests pass on the local Apple M1 Max with API and shader validation
   (#2334).
 
+- The VOP3 `_e64` encodings of `V_CVT_F32_F16` (395) and `V_CVT_F16_F32`
+  (394) now decode through the VGPR-only VOP3 unary rule and reuse the exact
+  VOP1 conversion kernels in both interpreters and the compiler. The conversion
+  suite grows to 140 CPU cases per interpreter (sixteen VOP3 sweeps per
+  direction) and 140 native Metal cases in 108 programs; a new fixture and
+  tracked goldens cover the round trip. The LLVM three-way check is blocked by
+  the decoder test harness corruption on main (#2246/#2281), not by these
+  forms. Independent acceptance remains pending (#2336).
+
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 
 ### Added

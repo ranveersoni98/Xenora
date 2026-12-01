@@ -1497,13 +1497,16 @@ pub fn compile_with(
     if saturating {
         helpers.push_str(PACKED_SAT_HELPERS);
     }
-    let thread_index = if uses_ds {
-        ",\n    uint thread_index [[thread_index_in_threadgroup]]"
+    let (thread_index, threadgroup_limit) = if uses_ds {
+        (
+            ",\n    uint thread_index [[thread_index_in_threadgroup]]",
+            "[[max_total_threads_per_threadgroup(512)]]\n",
+        )
     } else {
-        ""
+        ("", "")
     };
     let mut msl = format!(
-        "#include <metal_stdlib>\nusing namespace metal;\n{helpers}kernel void {ENTRY_POINT}(\n    device const uint* input [[buffer(0)]],\n    device uint* output [[buffer(1)]],\n{sampled}    uint index [[thread_position_in_grid]]{grid}{thread_index}) {{\n"
+        "#include <metal_stdlib>\nusing namespace metal;\n{helpers}{threadgroup_limit}kernel void {ENTRY_POINT}(\n    device const uint* input [[buffer(0)]],\n    device uint* output [[buffer(1)]],\n{sampled}    uint index [[thread_position_in_grid]]{grid}{thread_index}) {{\n"
     );
     if uses_ds {
         // One synthetic workgroup is one RDNA wave. A Metal threadgroup may

@@ -565,6 +565,42 @@ fn overlapping_ordinary_writes_are_outside_the_deterministic_oracle_domain() {
 
 #[test]
 #[ignore = "requires a native Metal device with API and shader validation"]
+fn data_share_pipeline_enforces_the_backing_partition_limit() {
+    assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+    let code = words(&atomic_contended());
+    let compiled = xenora_shader::compile(xenora_shader::Architecture::Gfx1030, &code).unwrap();
+    let metal = xenora_metal::NativeCompute::new().unwrap();
+    let limit = metal
+        .max_group_width(&compiled.msl, xenora_shader::ENTRY_POINT)
+        .unwrap();
+    assert!(
+        (32..=512).contains(&limit),
+        "pipeline reports width {limit}"
+    );
+    let error = metal
+        .run_words_with_group_width(&compiled.msl, xenora_shader::ENTRY_POINT, &[0; 64], 513)
+        .unwrap_err();
+    assert_eq!(error.operation, "threadgroup width");
+    let default = metal
+        .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &[0; 64])
+        .unwrap();
+    assert_eq!(default, vec![32; 64]);
+    let width = limit / 32 * 32;
+    let edge = metal
+        .run_words_with_group_width(
+            &compiled.msl,
+            xenora_shader::ENTRY_POINT,
+            &vec![0; width],
+            width,
+        )
+        .unwrap();
+    assert_eq!(edge.output, vec![32; width]);
+    eprintln!("data_share: pipeline width limit {limit}, tested {width} active threads");
+}
+
+#[test]
+#[ignore = "requires a native Metal device with API and shader validation"]
 fn data_share_forms_match_the_guide_on_native_metal() {
     assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
     assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));

@@ -193,6 +193,8 @@ exact revision and known limitations.
 
 ### Added
 - An original freestanding message-passing litmus guest now stress-tests ordinary payload accesses ordered by locked publication and acknowledgement flags across four threads and 64 rounds at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2278).
+
+- Add an original native-built C++ PE32+ workload distributing 65,536 items across 1, 2, 4 and 8 guest workers. It checks each worker and aggregate sum, thread identities, finite event handoffs, joins and handle cleanup; a correctness-gated optional timing test measures the existing cooperative scheduler. Native parallel performance is unmeasured (#2380).
 - An original freestanding single-producer/single-consumer ring-buffer litmus guest now stress-tests ordinary payload accesses ordered by locked head and tail publications across 1,024 messages at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2289).
 - An original freestanding bounded multi-producer/multi-consumer ring-buffer litmus guest now stress-tests ordinary payload accesses ordered by per-cell sequence publication and locked position claims across 1,024 messages at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2291).
 

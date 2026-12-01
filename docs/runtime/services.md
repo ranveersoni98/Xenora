@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 450 |
+| Services with a declared ABI | 454 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 435 |
-| Unique handler implementations | 391 |
+| Generated adapters | 439 |
+| Unique handler implementations | 395 |
 | Implemented | 141 |
-| Partial | 309 |
+| Partial | 313 |
 | Stub | 0 |
-| Conformance-tested through guest dispatch | 450 |
-| API-set aliases (not services) | 397 |
+| Conformance-tested through guest dispatch | 454 |
+| API-set aliases (not services) | 401 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -469,3 +469,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xinput1_3.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `xinput9_1_0.dll!XInputGetDSoundAudioDeviceGuids` | `(user_index: u32, render_guid: out<16>, capture_guid: out<16>) -> u32` | partial | 1167 when the slot has no controller, 160 for bad outputs; GUID_NULL is the no-headset result |
 | `ucrtbase.dll!_fullpath` | `(buffer: ptr, input: ptr, size: u64) -> u64` | partial | null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated, exactly as documented |
+| `ucrtbase.dll!nexttowardf` | `(from: f32, toward: f64) -> f32` | partial | finite overflow returns signed infinity and sets errno to ERANGE; the direction is binary64 because Microsoft x64 represents long double as double. Floating-point exception flags remain unsupported |
+| `kernel32.dll!WaitOnAddress` | `(address: ptr, compare: ptr, size: u64, timeout: u32) -> bool32` | partial | FALSE with ERROR_INVALID_PARAMETER for a width outside 1, 2, 4 or 8; FALSE with ERROR_TIMEOUT when the deadline expires; FALSE with ERROR_NOT_SUPPORTED when no scheduler is attached |
+| `kernel32.dll!WakeByAddressSingle` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |
+| `kernel32.dll!WakeByAddressAll` | `(address: ptr) -> void` | partial | never; waking an address nobody waits on is a documented no-op |

@@ -3198,3 +3198,10 @@ MIT is the selected option. Preserve the existing [upstream licensing notice](..
 and [MIT text](../licenses/objc2-LICENSE-MIT.txt) for both packages. The
 [redistribution review](licenses.md#runtime-redistribution-review) records the
 remaining SDK and earlier-attribution questions. No Apple SDK files ship here.
+
+Class A local synthetic evidence: ten focused native Metal tests, including
+three asynchronous submissions and incompatible metadata refusal, passed
+with API and GPU validation enabled. The headless command checked 350 exact
+RGBA8 pixels over ten 7-by-5 frames. The native AppKit command submitted three
+CAMetalLayer frames at an 80-by-60 initial content rectangle. A forced GPU
+command fault and physical display output were not exercised.

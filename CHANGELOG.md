@@ -462,9 +462,10 @@ exact revision and known limitations.
   shared-event signals and bounded terminal-command waits enforce three
   frames in flight, handle resize and surface drawable loss or command
   errors. `xenora present` exercises authored synthetic clear frames using
-  exact headless readback or a native AppKit window. Eight local native Metal
-  tests, a ten-frame exact headless readback and a three-frame window
-  submission passed with API and GPU validation enabled. Display-compositor
+  exact headless readback or a native AppKit window. Ten focused local native
+  Metal tests, including metadata refusal and asynchronous ring readback, a
+  ten-frame exact headless readback and a three-frame window submission
+  passed with API and GPU validation enabled. Display-compositor
   and independent-acceptance evidence remain absent (#2181).
 
 

@@ -1125,7 +1125,6 @@ up to 1 MiB. Each nonempty span must be fully mapped with the required permissio
 A span may cross adjacent guest regions. Writes validate the full destination before changing
 bytes, and moves preserve the original source bytes when ranges overlap.
 
-
 The registry also provides the small CRT utilities of the survey under UCRT,
 the CRT string, convert and environment API sets and - for the copying forms
 and `strrchr` - the private API set mingw imports them through: `strcpy`,
@@ -2965,6 +2964,22 @@ the runtime owner's lane. The XTRE fixture uses valid guest pointers and does
 not mask that defect. No Xbox startup, hardware execution, authenticated SDK
 material, commercial title, independent acceptance or game compatibility is
 claimed.
+## Apple Silicon UMA zero-copy buffers (`xenora_metal::uma`)
+
+`UmaSharedBuffer` wraps 16 KiB VM-page-aligned host memory directly as a
+`StorageModeShared` `MTLBuffer` via
+`newBufferWithBytesNoCopy:length:options:deallocator:` (`deallocator = nil`):
+
+- Requires `MTLDevice::hasUnifiedMemory()`, non-zero size within
+  `MAX_UMA_BUFFER_BYTES` (`64 MiB`), and exact multiples of
+  `APPLE_VM_PAGE_SIZE` (`16 KiB`) for `allocate_exact_pages`.
+- Owns both the `Retained<MTLBuffer>` (dropped first) and the host
+  `PageAlignedBacking` allocation (freed second) so Metal never outlives the
+  mapped host pages.
+- `NativeCompute::dispatch_uma_words` enforces bounds and executes synchronously
+  with `waitUntilCompleted` so host and GPU accesses are cleanly ordered without
+  staging copies or readback blits. Asynchronous guest-timeline pipelining and
+  arbitrary caller-owned raw pointer borrowing remain outside this interface.
 
 ## Persistent compute pipeline binary archives (`xenora_metal::archive`)
 
@@ -2973,3 +2988,4 @@ claimed.
 - File hygiene: rejects empty paths, symlinks at the target path, non-regular files, and archives exceeding `MAX_ARCHIVE_BYTES` (`64 MiB`), and writes via an atomic sibling temporary file rename (`serializeToURL_error` + `fs::rename`).
 - Validation isolation: archives record whether `MTL_SHADER_VALIDATION=1` was active when opened or created, and `NativeCompute::attach_binary_archive` / `prepare_compute_pipeline` fail explicitly if the attached archive does not match the active validation state.
 - Scope: accelerates compute pipeline builds on `NativeCompute` (`create_binary_archive`, `open_binary_archive`, `attach_binary_archive`, `save_binary_archive`, `detach_binary_archive`, `binary_archive_stats`). Render pipelines, dynamic libraries, and unkeyed cross-validation archive sharing are outside this interface.
+

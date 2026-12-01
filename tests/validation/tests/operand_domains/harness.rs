@@ -36,7 +36,7 @@ pub fn words(code: &[u32]) -> Vec<u8> {
 pub struct Failures(BTreeMap<&'static str, (usize, String)>);
 
 impl Failures {
-    fn record(&mut self, family: &'static str, message: String) {
+    pub fn record(&mut self, family: &'static str, message: String) {
         let entry = self.0.entry(family).or_insert((0, message));
         entry.0 += 1;
     }

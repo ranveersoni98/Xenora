@@ -1406,7 +1406,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt_callbacks::register(registry, &state);
     errors::register(registry, &state);
     registry::register(registry, &state);
-    file_mapping::register(registry, &state);
     user32::register(registry, &state);
     xinput::register(registry, &state);
     iocp::register(registry, &state);
@@ -3239,6 +3238,149 @@ pub(crate) mod handlers {
     ) -> Outcome<u64> {
         let _ = (context, exception_pointers);
         super::errors::unhandled_exception_filter_typed()
+    }
+
+    /// CreateFileMappingW creates a paging-file-backed mapping object.
+    pub fn create_file_mapping_w(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        attrs: u64,
+        protect: u64,
+        size_high: u64,
+        size_low: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (attrs, name);
+        super::file_mapping::create_file_mapping_typed(
+            context.state,
+            teb,
+            file,
+            protect,
+            size_high,
+            size_low,
+        )
+    }
+
+    /// CreateFileMappingA creates a paging-file-backed mapping object.
+    pub fn create_file_mapping_a(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        attrs: u64,
+        protect: u64,
+        size_high: u64,
+        size_low: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (attrs, name);
+        super::file_mapping::create_file_mapping_typed(
+            context.state,
+            teb,
+            file,
+            protect,
+            size_high,
+            size_low,
+        )
+    }
+
+    /// MapViewOfFile maps a whole-object view sharing the backing store.
+    pub fn map_view_of_file(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        access: u64,
+        offset_high: u64,
+        offset_low: u64,
+        requested: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::file_mapping::map_view_of_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            object,
+            access,
+            offset_high,
+            offset_low,
+            requested,
+            0,
+        )
+    }
+
+    /// MapViewOfFileEx maps a whole-object view; placed views are not modelled.
+    pub fn map_view_of_file_ex(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        access: u64,
+        offset_high: u64,
+        offset_low: u64,
+        requested: u64,
+        base_address: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::file_mapping::map_view_of_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            object,
+            access,
+            offset_high,
+            offset_low,
+            requested,
+            base_address,
+        )
+    }
+
+    /// FlushViewOfFile copies the containing view out to its backing store.
+    pub fn flush_view_of_file(
+        context: &mut ServiceContext<'_>,
+        base_address: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::file_mapping::flush_view_of_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            base_address,
+            size,
+        )
+    }
+
+    /// UnmapViewOfFile copies the view out and releases its memory.
+    pub fn unmap_view_of_file(context: &mut ServiceContext<'_>, base_address: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::file_mapping::unmap_view_of_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            base_address,
+        )
+    }
+
+    /// VirtualQueryEx answers for the current process; other processes have
+    /// no live address space to query here.
+    pub fn virtual_query_ex(
+        context: &mut ServiceContext<'_>,
+        process: u64,
+        address: u64,
+        information: OutPtr<48>,
+        length: u64,
+    ) -> Outcome<u64> {
+        if process != CURRENT_PROCESS {
+            let teb = context.teb;
+            let error = {
+                let objects = context.state.objects.lock().expect("guest object state");
+                match objects.handles.get(&process) {
+                    Some(GuestObject::Process | GuestObject::ChildProcess { .. }) => {
+                        ERROR_NOT_SUPPORTED
+                    }
+                    _ => ERROR_INVALID_HANDLE,
+                }
+            };
+            return context.state.fail(teb, error, 0);
+        }
+        virtual_query(context, address, information, length)
     }
 
     /// TlsAlloc: allocate a slot index, clearing leftovers of a recycled one.

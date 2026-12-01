@@ -11,8 +11,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | Generated adapters | 924 |
 | Unique handler implementations | 850 |
 | Implemented | 208 |
-| Partial | 723 |
-| Stub | 8 |
+| Partial | 724 |
+| Stub | 7 |
 | Conformance-tested through guest dispatch | 939 |
 | API-set aliases (not services) | 791 |
 | Independently accepted | 0 |
@@ -763,7 +763,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `msvcp140.dll!_Thrd_sleep` | `(duration: ptr) -> u64` | implemented | with the memory fault unmapped timespec storage answers |
 | `msvcp140.dll!_Thrd_abort` | `() -> u64` | partial | never of its own: the service never returns, ending the process exactly as the contract requires |
 | `msvcp140.dll!_Thrd_hardware_concurrency` | `() -> u64` | partial | never: the clamped processor count is always available |
-| `kernel32.dll!WerRegisterFile` | `(file: ptr, kind: u32, flags: u32) -> i32` | stub | never: registration is accepted and forgotten, since no host WER integration exists |
+| `kernel32.dll!WerRegisterFile` | `(file: ptr, kind: u32, flags: u32) -> i32` | partial | never: registration is accepted and forgotten, since no host WER integration exists |
 | `ucrtbase.dll!_spawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
 | `ucrtbase.dll!_wspawnve` | `(mode: i32, path: ptr, argv: ptr, envp: ptr) -> ptr` | partial | -1 with errno ENOSYS for modes other than _P_WAIT and _P_NOWAIT, ENOENT when the path is not the program's own image or no image is kept, EINVAL for non-UTF-8 vector entries or a failed child startup |
 | `ucrtbase.dll!atoll` | `(input: ptr) -> u64` | implemented | never of its own: a non-numeric input answers zero; stops the guest for memory it cannot read |

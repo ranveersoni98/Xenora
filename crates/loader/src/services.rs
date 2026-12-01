@@ -1654,6 +1654,43 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
 
+    /// SubmitFixtureTask: queue the squaring fixture task.
+    pub fn submit_fixture_task(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        deadline_ms: u64,
+    ) -> Outcome<u64> {
+        super::task_fixture::submit_fixture_task(context.state, context.teb, input, deadline_ms)
+    }
+
+    /// CancelFixtureTask: cancel the fixture task.
+    pub fn cancel_fixture_task(context: &mut ServiceContext<'_>, id: u64) -> Outcome<u64> {
+        super::task_fixture::cancel_fixture_task(context.state, id)
+    }
+
+    /// DispatchFixtureWork: run the due fixture work items.
+    pub fn dispatch_fixture_work(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_work(context.state)
+    }
+
+    /// DispatchFixtureBackground: start the due fixture background items.
+    pub fn dispatch_fixture_background(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_background(context.state, context.teb)
+    }
+
+    /// DispatchFixtureCompletion: deliver one fixture completion record.
+    pub fn dispatch_fixture_completion(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_completion(
+            context.state,
+            context.memory,
+            context.teb,
+            output,
+        )
+    }
+
     /// EncodePointer answers the reversibly encoded form of the process cookie.
     pub fn encode_pointer(context: &mut ServiceContext<'_>, value: u64) -> Outcome<u64> {
         Ok(super::pointer::encode_pointer_typed(context.state, value))

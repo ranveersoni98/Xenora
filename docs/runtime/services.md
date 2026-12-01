@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 790 |
+| Services with a declared ABI | 807 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 775 |
-| Unique handler implementations | 705 |
-| Implemented | 186 |
-| Partial | 600 |
+| Generated adapters | 792 |
+| Unique handler implementations | 722 |
+| Implemented | 201 |
+| Partial | 602 |
 | Stub | 4 |
-| Conformance-tested through guest dispatch | 789 |
+| Conformance-tested through guest dispatch | 806 |
 | API-set aliases (not services) | 654 |
 | Independently accepted | 0 |
 
@@ -804,6 +804,23 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `advapi32.dll!CryptGenRandom` | `(provider: ptr, length: u64, buffer: ptr) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a foreign provider token, ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented |
 | `advapi32.dll!SystemFunction036` | `(buffer: ptr, length: u64) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER beyond the legacy length limit and ERROR_NOT_SUPPORTED when the host entropy source fails, exactly as documented |
 | `advapi32.dll!GetUserNameA` | `(buffer: ptr, size: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a null size pointer and ERROR_INSUFFICIENT_BUFFER when the capacity is too small, the required size with its terminator written first exactly as documented |
+| `xenora_fixture.dll!OpenFixturePlatform` | `() -> u64` | implemented | ERROR_INVALID_STATE when the platform is already open |
+| `xenora_fixture.dll!CloseFixturePlatform` | `() -> u64` | implemented | ERROR_INVALID_STATE when the platform is not open |
+| `xenora_fixture.dll!GetFixtureApplicationId` | `() -> u64` | implemented | ERROR_INVALID_STATE while the platform is closed |
+| `xenora_fixture.dll!SetFixtureSetting` | `(key: u64, value: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_ENOUGH_MEMORY when the table is full |
+| `xenora_fixture.dll!GetFixtureSetting` | `(key: u64, output: ptr) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero key, ERROR_NOT_FOUND for an unknown key, ERROR_NOACCESS for an unwritable pointer |
+| `xenora_fixture.dll!GetFixturePlatformCapabilities` | `() -> u64` | implemented | ERROR_INVALID_STATE while closed |
+| `xenora_fixture.dll!GetFixtureSaveQuota` | `(output: ptr) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record |
+| `xenora_fixture.dll!WriteFixtureSave` | `(slot: u64, source: ptr, size: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_INVALID_PARAMETER for the zero slot or an out-of-range size, ERROR_DISK_FULL over the slot or byte quota, ERROR_NOACCESS for an unreadable source |
+| `xenora_fixture.dll!GetFixtureSaveSize` | `(slot: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot |
+| `xenora_fixture.dll!ReadFixtureSave` | `(slot: u64, output: ptr, capacity: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot, ERROR_INSUFFICIENT_BUFFER for a short buffer, ERROR_NOACCESS for an unwritable one |
+| `xenora_fixture.dll!DeleteFixtureSave` | `(slot: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for an empty slot |
+| `xenora_fixture.dll!CreateFixtureProfile` | `() -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_ENOUGH_MEMORY at the profile bound |
+| `xenora_fixture.dll!SelectFixtureProfile` | `(next: u64) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOT_FOUND for a profile that does not exist, ERROR_NOT_ENOUGH_MEMORY when the change queue is full |
+| `xenora_fixture.dll!GetSelectedFixtureProfile` | `() -> u64` | implemented | ERROR_INVALID_STATE while closed |
+| `xenora_fixture.dll!PollFixtureProfileChange` | `(output: ptr) -> u64` | implemented | ERROR_INVALID_STATE while closed, ERROR_NOACCESS for an unwritable record; zero when no change is queued |
+| `kernel32.dll!EncodePointer` | `(value: u64) -> u64` | partial | never |
+| `kernel32.dll!DecodePointer` | `(value: u64) -> u64` | partial | never |
 | `xenora_fixture.dll!SubmitFixtureTask` | `(input: u64, deadline_ms: u64) -> u64` | implemented | ERROR_NOT_ENOUGH_MEMORY when the queue is full |
 | `xenora_fixture.dll!CancelFixtureTask` | `(id: u64) -> u64` | implemented | never: cancelling an unknown task answers false |
 | `xenora_fixture.dll!DispatchFixtureWork` | `() -> u64` | implemented | never: dispatching answers how many ran, zero when none are due |

@@ -168,7 +168,8 @@ def cases():
             *[f"{name} {mem(8)}" for name in ("prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2")],
             f"movnti {mem(32)}, ebx", f"movnti {mem(64)}, rbx",
             f"movnti {mem(32)}, r9d", f"movnti {mem(64)}, r14", "push r9", "push rbx", "push -5", "push 0x12345678",
-            f"push {mem(64)}", "pop rbx", "pop r12", f"pop {mem(64)}", "leave"]
+            f"push {mem(64)}", "pop rbx", "pop r12", f"pop {mem(64)}", "leave",
+            "pushfq", "popfq"]
     # The accumulator short form of XCHG: 91..97, and 90 with REX.B.
     for index in range(1, 16):
         bits = (16, 32, 64)[index % 3]

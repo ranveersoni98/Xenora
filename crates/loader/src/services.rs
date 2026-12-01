@@ -2868,6 +2868,68 @@ pub(crate) mod handlers {
         _flags: u32,
     ) -> Outcome<i32> {
         Ok(0)
+
+    }
+
+    /// InitializeConditionVariable: zero the caller's cell.
+    pub fn initialize_condition_variable(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+    ) -> Outcome<()> {
+        super::synch::initialize_condition_variable(context.memory, variable)
+    }
+
+    /// WakeConditionVariable: wake one sleeper parked on the variable.
+    pub fn wake_condition_variable(context: &mut ServiceContext<'_>, variable: u64) -> Outcome<()> {
+        super::synch::wake_condition_variable(context.state, context.memory, variable, false)
+    }
+
+    /// WakeAllConditionVariable: wake every sleeper parked on the variable.
+    pub fn wake_all_condition_variable(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+    ) -> Outcome<()> {
+        super::synch::wake_condition_variable(context.state, context.memory, variable, true)
+    }
+
+    /// SleepConditionVariableCS: sleep on the variable, releasing one entry
+    /// of the caller's critical section.
+    pub fn sleep_condition_variable_cs(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+        section: u64,
+        timeout: u32,
+    ) -> Outcome<u32> {
+        super::synch::sleep_condition_variable_cs(
+            context.state,
+            context.memory,
+            context.teb,
+            variable,
+            section,
+            timeout,
+        )
+        .map(|result| result as u32)
+    }
+
+    /// SleepConditionVariableSRW: sleep on the variable, releasing the
+    /// caller's SRW entry in the mode the flags carry.
+    pub fn sleep_condition_variable_srw(
+        context: &mut ServiceContext<'_>,
+        variable: u64,
+        lock: u64,
+        timeout: u32,
+        flags: u32,
+    ) -> Outcome<u32> {
+        super::synch::sleep_condition_variable_srw(
+            context.state,
+            context.memory,
+            context.teb,
+            variable,
+            lock,
+            timeout,
+            flags,
+        )
+        .map(|result| result as u32)
     }
 
     /// istream extraction operator, Ptr output form.
@@ -8861,5 +8923,70 @@ pub(crate) mod handlers {
         last: u64,
     ) -> Result<crate::imports::CallbackStart, ExitReason> {
         super::crt_callbacks::initterm_typed(memory, first, last, true)
+    }
+
+    /// InitOnceInitialize: zero the caller's cell.
+    pub fn init_once_initialize(context: &mut ServiceContext<'_>, once: u64) -> Outcome<()> {
+        super::synch::init_once_initialize(context.state, context.memory, once)
+    }
+
+    /// InitOnceBeginInitialize: begin or observe the initialization.
+    pub fn init_once_begin_initialize(
+        context: &mut ServiceContext<'_>,
+        once: u64,
+        flags: u32,
+        pending: u64,
+        context_out: u64,
+    ) -> Outcome<u32> {
+        super::synch::init_once_begin_initialize(
+            context.state,
+            context.memory,
+            context.teb,
+            once,
+            flags,
+            pending,
+            context_out,
+        )
+    }
+
+    /// InitOnceComplete: finish the pending initialization the caller owns.
+    pub fn init_once_complete(
+        context: &mut ServiceContext<'_>,
+        once: u64,
+        flags: u32,
+        context_value: u64,
+    ) -> Outcome<u32> {
+        super::synch::init_once_complete(
+            context.state,
+            context.memory,
+            context.teb,
+            once,
+            flags,
+            context_value,
+        )
+    }
+
+    /// InitOnceExecuteOnce: the callback form - run the initializer through
+    /// the task machinery when the cell is fresh.
+    pub fn init_once_execute_once(
+        state: &Arc<ServicesState>,
+        memory: &mut crate::memory::GuestMemory,
+        teb: u64,
+        scratch: u64,
+        once: u64,
+        initializer: u64,
+        parameter: u64,
+        context_out: u64,
+    ) -> Result<crate::imports::CallbackStart, crate::cpu::ExitReason> {
+        super::synch::init_once_execute_once(
+            state,
+            memory,
+            teb,
+            scratch,
+            once,
+            initializer,
+            parameter,
+            context_out,
+        )
     }
 }

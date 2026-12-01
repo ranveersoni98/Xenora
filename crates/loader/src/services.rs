@@ -1341,11 +1341,11 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
+    files::register(registry, &state);
     crt::register_directories(registry, &state);
     iocp::register(registry, &state);
     advapi::register_tokens(registry, &state);
     advapi::register_safer(registry, &state);
-    advapi::register_security_query(registry, &state);
     // The legacy CRT's printf family, which the variadic calling convention
     // keeps out of the typed table (#459).
     crt_streams::register_legacy(registry, &state);
@@ -7549,6 +7549,173 @@ pub(crate) mod handlers {
     pub fn get_version_ex_w(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
         let teb = context.teb;
         super::sysinfo::get_version_ex_w_typed(context.state, context.memory, teb, address)
+    }
+
+    pub fn create_semaphore_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        count: i32,
+        maximum: i32,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            attributes,
+            count,
+            maximum,
+            name,
+            false,
+        )
+    }
+
+    pub fn create_semaphore_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        count: i32,
+        maximum: i32,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            attributes,
+            count,
+            maximum,
+            name,
+            true,
+        )
+    }
+
+    pub fn create_semaphore_ex_a(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        count: i32,
+        maximum: i32,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_semaphore_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            attributes,
+            count,
+            maximum,
+            name,
+            false,
+            flags,
+            access,
+        )
+    }
+
+    pub fn create_semaphore_ex_w(
+        context: &mut ServiceContext<'_>,
+        attributes: u64,
+        count: i32,
+        maximum: i32,
+        name: u64,
+        flags: u64,
+        access: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::create_semaphore_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            attributes,
+            count,
+            maximum,
+            name,
+            true,
+            flags,
+            access,
+        )
+    }
+
+    pub fn open_semaphore_a(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        inherit: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::open_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            access,
+            inherit,
+            name,
+            false,
+        )
+    }
+
+    pub fn open_semaphore_w(
+        context: &mut ServiceContext<'_>,
+        access: u64,
+        inherit: u64,
+        name: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::open_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            access,
+            inherit,
+            name,
+            true,
+        )
+    }
+
+    pub fn release_semaphore(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        amount: i32,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::events::release_semaphore_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            amount,
+            output,
+        )
+    }
+
+    pub fn get_security_info(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        _object_type: u64,
+        requested: u64,
+        owner_out: u64,
+        group_out: u64,
+        dacl_out: u64,
+        sacl_out: u64,
+        descriptor_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::advapi::get_security_info_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            requested,
+            owner_out,
+            group_out,
+            dacl_out,
+            sacl_out,
+            descriptor_out,
+        )
     }
 
     pub fn create_event_ex(

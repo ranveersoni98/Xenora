@@ -8,6 +8,11 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Restore the handwritten file-service registrations the runtime lost in the catalog migration and remove the handwritten duplicates of catalog-migrated symbols across `files.rs` and `advapi.rs`, so the registry no longer panics on duplicate imports (`CreateDirectoryW`, `OpenProcessToken` and siblings) while non-migrated file services such as `_fullpath` resolve again. Complete the semaphore/security catalog surface: extract the semaphore implementations into typed service functions and add the missing `handlers` wrappers (`create_semaphore_*`, `open_semaphore_*`, `release_semaphore`, `get_security_info`) the generated runtime table references, and drop the orphaned `register_security_query` call.
+
+
+### Fixed
+
 - The runtime catalog generation validates again: the kernel32 heap API sets (`api-ms-win-core-heap-l1-1-0` and the obsolete heap set) are registered as kernel32 compatibility targets, and the generated runtime table is regenerated to match the current catalog.
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-shader` (#2275): the valid pre-batch base carried no SOPC bit-test or 64-bit compare lowering because the merge resolution had dropped it, and the vop3p golden files were born corrupt in their originating branch. The reconstruction restores the `ScalarBitTest` and `ScalarTest64Eq` IR operations with their lowering, emission and mapping arms from the surviving fragments, regenerates the goldens against the intact `.ir` pins, and passes the full compiler suite (94/94) including the SOPC fixture battery.

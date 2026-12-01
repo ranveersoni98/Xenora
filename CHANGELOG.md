@@ -41,6 +41,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Overlapped synthetic-file handles can now be permanently associated with a completion port. Explicit-offset read and write transfers complete immediately where possible without moving the synchronous file position, queue FIFO IOCP packets with the documented key and overlapped pointer, and keep pending operations, event signaling, `GetOverlappedResult`, pipes and non-file endpoints as explicit refusals (#2303).
+
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 
 ### Added

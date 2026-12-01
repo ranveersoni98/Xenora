@@ -3,6 +3,7 @@
 //! Bounded synthetic C: drive with no host filesystem mapping.
 
 use super::crt_files::{EEXIST, ENOENT, ENOSPC};
+use super::iocp::FileCompletion;
 use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
     ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_LOCKED, ERROR_NOT_SUPPORTED, GuestObject,
@@ -36,6 +37,8 @@ const MAX_FILES: usize = 256;
 const MAX_DIRECTORIES: usize = 256;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFER: usize = 1024 * 1024;
+/// FILE_FLAG_OVERLAPPED in CreateFile's flags-and-attributes argument.
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
 #[derive(Clone)]
 pub(super) struct OpenFile {
@@ -45,6 +48,11 @@ pub(super) struct OpenFile {
     open_access: u32,
     pub(super) access: u32,
     share: u32,
+    // Whether this open instance was created for overlapped I/O. Association
+    // is permanent once made and cloned with a duplicated handle, matching the
+    // shared file object the duplicated Win32 handles name.
+    pub(super) overlapped: bool,
+    pub(super) completion: Option<FileCompletion>,
     // A directory opens only through the backup-semantics flag and supports
     // no read or write: the handle exists so callers can prove the entry is
     // a directory and close it again, which is all the win32 opendir chain
@@ -70,6 +78,8 @@ impl OpenFile {
             open_access: access,
             access,
             share: 0,
+            overlapped: false,
+            completion: None,
             directory: false,
             reparse: false,
         }
@@ -896,13 +906,14 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         // flag bit the machine models, and it matters only for directories.
         let backup_semantics = flags & 0x0200_0000 != 0;
         let open_reparse = flags & 0x0020_0000 != 0;
+        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
         if args.r9 != 0
             // BACKUP_SEMANTICS and OPEN_REPARSE_POINT are accepted beside
             // the zero and normal attribute flags: on a file the first is a
             // no-op on Windows itself, the machine models no backup
             // privilege, and directories refuse on their own path below.
             || template != 0
-            || !matches!(flags & !0x0220_0000, 0 | 0x80)
+            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
             || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
             || share & !3 != 0
         {
@@ -944,6 +955,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: false,
                     reparse: false,
                 }),
@@ -981,6 +994,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: false,
                     reparse: true,
                 }),
@@ -1010,6 +1025,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: true,
                     reparse: false,
                 }),
@@ -1061,6 +1078,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 open_access: access,
                 access,
                 share,
+                overlapped,
+                completion: None,
                 directory: false,
                 reparse: false,
             }),
@@ -1079,9 +1098,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         // flag bit the machine models, and it matters only for directories.
         let backup_semantics = flags & 0x0200_0000 != 0;
         let open_reparse = flags & 0x0020_0000 != 0;
+        let overlapped = flags & FILE_FLAG_OVERLAPPED != 0;
         if args.r9 != 0
             || template != 0
-            || !matches!(flags & !0x0220_0000, 0 | 0x80)
+            || !matches!(flags & !(0x0220_0000 | FILE_FLAG_OVERLAPPED), 0 | 0x80)
             || access & !(READ | WRITE | WRITE_ATTRIBUTES) != 0
             || share & !3 != 0
         {
@@ -1122,6 +1142,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: false,
                     reparse: false,
                 }),
@@ -1149,6 +1171,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         open_access: access,
                         access,
                         share,
+                        overlapped,
+                        completion: None,
                         directory: false,
                         reparse: true,
                     }),
@@ -1179,6 +1203,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     open_access: access,
                     access,
                     share,
+                    overlapped,
+                    completion: None,
                     directory: true,
                     reparse: false,
                 }),
@@ -1230,6 +1256,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 open_access: access,
                 access,
                 share,
+                overlapped,
+                completion: None,
                 directory: false,
                 reparse: false,
             }),
@@ -1864,9 +1892,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     for (symbol, writing) in [("ReadFile", false), ("WriteFile", true)] {
         let state = Arc::clone(state);
         registry.register(KERNEL32, symbol, move |args, cpu, memory| {
-            if args.get(4, memory).map_err(ExitReason::MemoryFault)? != 0 {
-                return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
-            }
+            let overlapped = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
             let count = args.r8 as u32 as usize;
             if count > MAX_TRANSFER {
                 return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
@@ -1882,6 +1908,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
             };
             if let Some((pipe_state, is_write_end)) = pipe_end {
+                if overlapped != 0 {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
                 if writing != is_write_end {
                     return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
                 }
@@ -1936,6 +1965,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return Ok(1);
             }
             if !writing && args.rcx == state.standard_input_handle() {
+                if overlapped != 0 {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
                 // The standard input handle reads the captured input bytes,
                 // exactly as on Windows when input is redirected: the CRT
                 // streams and the handle layer name the same device.
@@ -1979,7 +2011,44 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 // again, never to read or write through.
                 return state.fail(cpu.gs_base, ERROR_ACCESS_DENIED, 0);
             }
-            if args.r9 == 0 || memory.check_write(args.r9, 4).is_err() {
+            let overlapped_transfer = if overlapped == 0 {
+                if file.overlapped {
+                    // An overlapped file object needs a unique OVERLAPPED for
+                    // every transfer: the explicit offset is the operation's
+                    // only position.
+                    return state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+                }
+                None
+            } else {
+                if !file.overlapped {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
+                let Some(completion) = file.completion.clone() else {
+                    // This first layer has no pending operation table, event
+                    // signaling or GetOverlappedResult. IOCP association is
+                    // therefore required before an overlapped transfer starts.
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                };
+                let offsets = overlapped
+                    .checked_add(16)
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                let event = overlapped
+                    .checked_add(24)
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                if memory.read_u64(event).map_err(ExitReason::MemoryFault)? != 0 {
+                    return state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
+                if !super::iocp::completion_has_capacity(&completion.port) {
+                    return state.fail(cpu.gs_base, ERROR_NOT_ENOUGH_MEMORY, 0);
+                }
+                Some((
+                    memory.read_u64(offsets).map_err(ExitReason::MemoryFault)?,
+                    completion,
+                ))
+            };
+            if (args.r9 == 0 && overlapped_transfer.is_none())
+                || (args.r9 != 0 && memory.check_write(args.r9, 4).is_err())
+            {
                 return state.fail(cpu.gs_base, ERROR_NOACCESS, 0);
             }
 
@@ -1999,7 +2068,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 0
             };
             let data = files.get_mut(&file.path).expect("open file exists");
-            let position = file.position.load(Ordering::Relaxed);
+            let position = overlapped_transfer.as_ref().map_or_else(
+                || file.position.load(Ordering::Relaxed),
+                |(offset, _)| *offset,
+            );
             let transferred = if writing {
                 if count == 0 {
                     0
@@ -2045,11 +2117,23 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
                 transferred
             };
-            memory
-                .write_u32(args.r9, transferred as u32)
-                .map_err(ExitReason::MemoryFault)?;
-            file.position
-                .store(position + transferred as u64, Ordering::Relaxed);
+            if args.r9 != 0 {
+                memory
+                    .write_u32(args.r9, transferred as u32)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+            if let Some((_, completion)) = overlapped_transfer {
+                super::iocp::queue_file_completion(
+                    &state,
+                    &completion.port,
+                    transferred as u32,
+                    completion.key,
+                    overlapped,
+                );
+            } else {
+                file.position
+                    .store(position + transferred as u64, Ordering::Relaxed);
+            }
             Ok(1)
         });
     }

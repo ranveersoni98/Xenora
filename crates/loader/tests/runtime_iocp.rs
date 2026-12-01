@@ -123,8 +123,8 @@ fn empty_port_timeout_writes_no_output_and_reports_wait_timeout() {
 #[test]
 fn association_and_bad_retrieval_outputs_are_explicit_errors() {
     let mut guest = guest();
-    assert_eq!(guest.call("CreateIoCompletionPort", &[4, 0, 0, 0]), 0);
-    assert_eq!(guest.error(), 50);
+    assert_eq!(guest.call("CreateIoCompletionPort", &[0xDEAD, 0, 0, 0]), 0);
+    assert_eq!(guest.error(), 6);
 
     let port = guest.call("CreateIoCompletionPort", &[u64::MAX, 0, 0, 0]);
     assert_ne!(port, 0);

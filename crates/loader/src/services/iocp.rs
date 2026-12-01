@@ -6,13 +6,14 @@
 //! "PostQueuedCompletionStatus" and "GetQueuedCompletionStatus"): a completion
 //! port owns a queue of completion packets, a post supplies an opaque completion
 //! key and overlapped pointer, and retrieval returns queued packets in FIFO
-//! order. This first slice implements exactly that manual queue for an
-//! unassociated port. Associating file handles and completing overlapped file
-//! operations is not implemented and is refused explicitly.
+//! order. A port can also be permanently associated with one overlapped
+//! synthetic-file handle; successfully completed overlapped file operations
+//! queue packets on the same bounded FIFO. Pending operations, cancellation
+//! and event signaling remain explicit boundaries.
 
 use super::{
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY,
-    ERROR_NOT_SUPPORTED, GuestObject, KERNEL32, ServicesState,
+    ERROR_NOT_SUPPORTED, GuestObject, KERNEL32, ServicesState, files,
 };
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -45,6 +46,15 @@ struct CompletionOutput {
     overlapped: u64,
 }
 
+/// The permanent association of one open overlapped file instance with one
+/// completion port. The port reference keeps the port alive after its last
+/// directly held handle closes, as the associated file handle does on Windows.
+#[derive(Clone)]
+pub(super) struct FileCompletion {
+    pub(super) port: Arc<Mutex<CompletionPort>>,
+    pub(super) key: u64,
+}
+
 /// FIFO packets and the guest TEBs parked for one.
 pub(super) struct CompletionPort {
     packets: VecDeque<CompletionPacket>,
@@ -63,6 +73,42 @@ impl CompletionPort {
     }
 }
 
+/// Whether one more completion packet fits in the bounded queue.
+pub(super) fn completion_has_capacity(port: &Arc<Mutex<CompletionPort>>) -> bool {
+    port.lock().expect("completion port").packets.len() < MAX_PACKETS
+}
+
+/// Queue one successful file completion. The caller validates capacity before
+/// starting the transfer; the deterministic import call cannot be interrupted
+/// between that validation and this queueing, so a full queue here is a logic
+/// error rather than a guest-visible race.
+pub(super) fn queue_file_completion(
+    state: &Arc<ServicesState>,
+    port: &Arc<Mutex<CompletionPort>>,
+    bytes: u32,
+    key: u64,
+    overlapped: u64,
+) {
+    let queued = {
+        let mut port = port.lock().expect("completion port");
+        if port.packets.len() < MAX_PACKETS {
+            port.packets.push_back(CompletionPacket {
+                bytes,
+                key,
+                overlapped,
+            });
+            true
+        } else {
+            false
+        }
+    };
+    assert!(
+        queued,
+        "completion capacity was validated before the transfer"
+    );
+    state.hooks.signal();
+}
+
 fn port_for(state: &Arc<ServicesState>, handle: u64) -> Option<Arc<Mutex<CompletionPort>>> {
     let objects = state.objects.lock().expect("guest object state");
     match objects.handles.get(&handle) {
@@ -77,21 +123,61 @@ fn create_port(
     teb: u64,
 ) -> Result<u64, ExitReason> {
     let (file, existing) = (args.rcx, args.rdx);
-    if file != INVALID_HANDLE_VALUE_FILE || existing != 0 {
-        // File association and overlapped file completion are the follow-up
-        // slice, not silent no-ops.
-        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    if file == INVALID_HANDLE_VALUE_FILE && existing != 0 {
+        // The documentation permits INVALID_HANDLE_VALUE only when no existing
+        // port is supplied: there would be no file to associate otherwise.
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
     // The concurrency hint does not change the deterministic scheduler.
     let mut objects = state.objects.lock().expect("guest object state");
-    let Some(handle) = objects.next_handle() else {
-        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    let existing_port = if existing == 0 {
+        None
+    } else {
+        match objects.handles.get(&existing) {
+            Some(GuestObject::CompletionPort(port)) => Some(Arc::clone(port)),
+            _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        }
     };
-    objects.insert_handle(
-        handle,
-        GuestObject::CompletionPort(Arc::new(Mutex::new(CompletionPort::new()))),
-    );
-    Ok(handle)
+    if file == INVALID_HANDLE_VALUE_FILE {
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::CompletionPort(Arc::new(Mutex::new(CompletionPort::new()))),
+        );
+        return Ok(handle);
+    }
+
+    let new_handle = if existing == 0 {
+        let Some(handle) = objects.next_handle() else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+        };
+        Some(handle)
+    } else {
+        None
+    };
+    let Some(GuestObject::File(open)) = objects.handles.get_mut(&file) else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if !open.overlapped || open.completion.is_some() {
+        // Win32 maps the NT one-association rule to ERROR_INVALID_PARAMETER.
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if open.directory || open.reparse || files::is_nul_path(&open.path) {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let port = existing_port.unwrap_or_else(|| Arc::new(Mutex::new(CompletionPort::new())));
+    open.completion = Some(FileCompletion {
+        port: Arc::clone(&port),
+        key: args.r8,
+    });
+    if let Some(handle) = new_handle {
+        objects.insert_handle(handle, GuestObject::CompletionPort(port));
+        Ok(handle)
+    } else {
+        Ok(existing)
+    }
 }
 
 fn post_packet(

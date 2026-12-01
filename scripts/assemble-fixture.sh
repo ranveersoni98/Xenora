@@ -19,7 +19,7 @@ fixtures='add bitwise-branch float-exact or shifts ashr
     scalar-alu vector-compare scalar-logic scalar-compare scalar-unary scalar-saveexec
     scalar-arith
     scalar-immediate vector-integer vector-compare-ft vector-vcc vop3-carry vop3-integer
-    vop3-compare vop3-compare64 vop3-compare-const vector-unary vector-compare-64 vector-compare-16 scalar-memory runtime-branch
+    vop3-compare vop3-compare64 vop3-compare-const vector-unary vector-compare-64 vector-compare-16 scalar-memory runtime-branch sopp-execnz
     vector-round vector-compare-f32 vop3-compare-f32
     vector-f32 vop3-float-975 vop3p-integer vop3p-dot vop3p-f16 vop3p-select llvm-xcheck
     vector-f32 vop3-float-975 llvm-xcheck
@@ -30,8 +30,9 @@ fixtures='add bitwise-branch float-exact or shifts ashr
 
     image-sample-lz-dmask1 image-sample-lz-dmask8 image-sample-lz-dmask5
     image-sample-lz-dmaskf image-sample-l-lod0 image-sample-l-lod1
-    vector-convert vop3-mul32 vop3-half-unary-coverage mubuf-atomic mubuf-load-x2 mubuf-load-x4
-    mubuf-store-x2 mubuf-store-x4 flat-copy-x4 flat-global-forms'
+    vector-convert vop3-mul32 vop3-half-unary-coverage rgb565-rgba8
+    mubuf-atomic mubuf-load-x2 mubuf-load-x4 mubuf-store-x2 mubuf-store-x4
+    flat-copy-x4 flat-global-forms'
 
 prep_fixtures='prep-vop3p-dot prep-vopc-cmpx prep-fma prep-mimg-image-load prep-mimg-image-load-mip prep-ds-exchange
     prep-mubuf-multiword prep-sopp-loop-zero prep-sopp-loop-one prep-sopp-loop-multi

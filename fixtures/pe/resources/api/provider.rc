@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+LANGUAGE 9, 1
+101 RCDATA "dll-english.bin"
+2 24 "provider.manifest"
+1 VERSIONINFO
+FILEVERSION 1,2,3,4
+PRODUCTVERSION 5,6,7,8
+FILEFLAGSMASK 0x3f
+FILEFLAGS 0
+FILEOS 0x40004
+FILETYPE 2
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Xenora DLL resource fixture"
+            VALUE "FileVersion", "1.2.3.4"
+            VALUE "ProductName", "Xenora Resources"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+LANGUAGE 12, 1
+101 RCDATA "dll-french.bin"

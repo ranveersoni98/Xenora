@@ -491,6 +491,20 @@ pub fn execute(
             Encoding::OpRegImm => write_reg(cpu, insn.reg, size, insn.imm),
             _ => write_rm(cpu, memory, insn, insn.imm & mask(size))?,
         },
+        Op::Movbe => {
+            let shift = 64 - 8 * u32::from(size);
+            match insn.encoding {
+                Encoding::RmReg => {
+                    let value = read_reg(cpu, insn.reg, size).swap_bytes() >> shift;
+                    write_rm(cpu, memory, insn, value)?;
+                }
+                Encoding::RegRm => {
+                    let value = read_rm(cpu, memory, insn)?.swap_bytes() >> shift;
+                    write_reg(cpu, insn.reg, size, value);
+                }
+                _ => unreachable!("MOVBE has only memory register forms"),
+            }
+        }
         // A non-temporal store is an ordinary store: there is no cache to bypass.
         Op::Movnti => write_rm(cpu, memory, insn, read_reg(cpu, insn.reg, size))?,
         Op::Movzx => {

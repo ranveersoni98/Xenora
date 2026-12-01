@@ -416,6 +416,16 @@ exact revision and known limitations.
   or involving an unsupported resource shape is refused. Execution requires
   copy-source and copy-destination states after preceding barriers. The command is not exposed to guests yet
   (#2076).
+- Host `GraphicsContext` D3D12-shaped samplers accept the `BORDER` (4) address mode beside `WRAP` (1),
+  `MIRROR` (2), `CLAMP` (3) and `MIRROR_ONCE` (5), with the three border
+  colours a native Metal sampler can hold: transparent black, opaque black
+  and opaque white. A border colour outside those three, including one with
+  a NaN component, is refused when an axis uses border addressing, and the
+  colour is ignored when no axis does, as in D3D12. The software reference
+  reads the border colour instead of a texel when a border axis is outside
+  the texture, and the native Metal sampler maps the mode to
+  `ClampToBorderColor` with the matching border colour. The guest
+  `XenoraCreateSampler` ABI still exposes clamp-only point sampling (#2085).
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - `advapi32.dll` now generates the security-token surface from the typed runtime-service catalog: `OpenProcessToken`, `DuplicateToken`, `GetTokenInformation`, `EqualSid`, `AccessCheck`, `CheckTokenMembership` and the honestly-refused `SetTokenInformation`, completing `register_tokens`. The fixed-identity answers are unchanged: one user, one logon session, one token, duplication yielding the same identity, the TokenUser record with its self-referencing header, byte-exact SID comparison, and the access grant that is machine truth on a machine without privilege separation. **New witness coverage written first**: `advapi_token_family.rs` pins the duplication, comparison, membership, access-check and refusal contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 

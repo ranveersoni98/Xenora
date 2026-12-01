@@ -10,6 +10,7 @@ case "${1:-}" in
   --check|"") ;;
   *) printf '%s\n' 'usage: scripts/assemble-fixture.sh [--check]' >&2; exit 2 ;;
 esac
+mode=${1:-}
 
 fixtures='add bitwise-branch float-exact or shifts ashr
     mubuf-subdword-load mubuf-subdword-store
@@ -25,17 +26,39 @@ fixtures='add bitwise-branch float-exact or shifts ashr
     image-sample-lz-dmaskf image-sample-l-lod0 image-sample-l-lod1
     vector-convert'
 
-for name in $fixtures; do
-    "$llvm_bin/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1030 -mattr=+wavefrontsize32 \
-        -filetype=obj "fixtures/rdna2/$name.s" -o "$scratch/$name.o"
-    "$llvm_bin/llvm-objcopy" -O binary --only-section=.text "$scratch/$name.o" "$scratch/$name.bin"
-done
+prep_fixtures='prep-vop3p-dot prep-vopc-cmpx prep-fma prep-mimg-image-load prep-mimg-image-load-mip prep-ds-exchange
+    prep-mubuf-multiword prep-sopp-loop-zero prep-sopp-loop-one prep-sopp-loop-multi
+    prep-sopp-loop-unproven prep-dpp-lanes'
 
-# A tool failure leaves every checked-in fixture at its original bytes.
-for name in $fixtures; do
-    if [ "${1:-}" = --check ]; then
-        cmp "$scratch/$name.bin" "fixtures/rdna2/$name.bin"
-    else
-        cp "$scratch/$name.bin" "fixtures/rdna2/$name.bin"
-    fi
-done
+assemble_set() {
+    directory=$1
+    shift
+    for name in "$@"; do
+        "$llvm_bin/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1030 -mattr=+wavefrontsize32 \
+            -filetype=obj "$directory/$name.s" -o "$scratch/$name.o"
+        "$llvm_bin/llvm-objcopy" -O binary --only-section=.text "$scratch/$name.o" "$scratch/$name.bin"
+    done
+}
+
+check_set() {
+    directory=$1
+    shift
+    # A tool failure leaves every checked-in fixture at its original bytes.
+    for name in "$@"; do
+        if [ "$mode" = --check ]; then
+            cmp "$scratch/$name.bin" "$directory/$name.bin"
+        else
+            cp "$scratch/$name.bin" "$directory/$name.bin"
+        fi
+    done
+}
+
+# The word splitting here is intentional: both variables are controlled lists.
+# shellcheck disable=SC2086
+assemble_set fixtures/rdna2 $fixtures
+# shellcheck disable=SC2086
+assemble_set fixtures/rdna2-preparation $prep_fixtures
+# shellcheck disable=SC2086
+check_set fixtures/rdna2 $fixtures
+# shellcheck disable=SC2086
+check_set fixtures/rdna2-preparation $prep_fixtures

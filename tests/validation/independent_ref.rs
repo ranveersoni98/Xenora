@@ -329,9 +329,9 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
     Ok(memory)
 }
 
-/// Per-lane vector and memory state of one wave lane.
 type PendingDsValue = Option<(u8, u32, Option<(u8, u32)>)>;
 
+/// Per-lane vector and memory state of one wave lane.
 struct Lane {
     vgpr: [Option<u32>; 256],
     pending_read: Option<PendingRead>,
@@ -2187,6 +2187,7 @@ fn check_runtime_region(
 
 /// One per-lane vector, memory or wait instruction; behaviour and errors match
 /// the former independent per-lane interpreter.
+#[allow(clippy::too_many_arguments)] // The independent lane step receives the explicit wave and memory state.
 fn lane_step(
     lane: &mut Lane,
     sgpr: &[Option<u32>; 128],
@@ -3567,7 +3568,7 @@ fn f16_fma_lane(a: u16, b: u16, c: u16) -> Option<u16> {
 
 /// The two binary16 lanes of a packed form, applying the per-half selection,
 /// the low/high negate masks and the [0.0, 1.0] CLAMP when set.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Mirrors VOP3P operand and modifier fields.
 fn packed_f16(
     opcode: u32,
     first: u32,

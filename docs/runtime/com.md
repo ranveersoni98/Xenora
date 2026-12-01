@@ -2,19 +2,21 @@
 
 Xenora's Component Object Model (COM) compatibility is partial. Import
 resolution does not mean a COM class or interface is implemented. The normal
-runtime has no registered COM classes, general class registry, cross-apartment
-marshaling, remote activation, or Windows Runtime activation. An explicitly
+runtime supports local activation of `MMDeviceEnumerator` for the bounded
+[WASAPI render client](xaudio2.md#wasapi-shared-render-client). A general class
+registry, cross-apartment marshaling, remote activation and Windows Runtime
+activation remain unsupported. An explicitly
 opt-in synthetic fixture provides one host-backed object and class factory for
 testing; it is not a Windows class. No Xbox or Windows behavior has been
 independently verified by this change.
 
 `CoInitialize` and `CoInitializeEx` record a calling thread's selected apartment
 model and count successful initializations; `CoUninitialize` balances them.
-The scheduler discards that state on thread retirement. Message dispatch,
-object teardown and other apartment effects are not modeled.
+The scheduler discards that state on thread retirement. For WASAPI, it also
+releases an outstanding render packet owned by the retiring thread. Message
+dispatch, general object teardown and other apartment effects are not modeled.
 
-`CoCreateInstance` and local `CoGetClassObject` return the uninitialized-thread
-error or class-not-registered error as applicable. `CoCreateInstanceEx`
+`CoCreateInstance` activates the bounded WASAPI endpoint enumerator or returns the uninitialized-thread or class-not-registered error as applicable. Local `CoGetClassObject` remains bounded to its existing fixture support. `CoCreateInstanceEx`
 accepts at most 64 local `MULTI_QI` entries and also reports an unregistered
 class. Xenora rejects nonzero server information and larger requests as
 unsupported. Its choice to leave the result array unchanged after class lookup

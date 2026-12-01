@@ -493,9 +493,9 @@ pub(crate) fn prepare_runtime_module_load(
             Some(&tls),
         )
         .map_err(RuntimeLoadError::InitializationPlan)?;
-        Ok(init_plan)
+        Ok((init_plan, tls))
     })();
-    let init_plan = match prepared {
+    let (init_plan, tls) = match prepared {
         Ok(done) => done,
         Err(error) => {
             *memory = before;
@@ -816,16 +816,19 @@ mod tests {
         let modules = catalog_handle.get().expect("module catalog");
         // Initialization in progress: dep and mid attached, root's DllMain
         // is in flight and about to refuse.
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let tls_templates = state.static_tls_templates_shared();
         let mut task = RuntimeLoadTask {
             calls: VecDeque::new(),
             handle: root,
             pending_dll_main: true,
-            state: Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+            state,
             catalog: catalog_handle.clone(),
             bases: vec![dep, mid, root],
             initialized: vec![dep, mid],
             in_flight: root,
             unwinding: false,
+            tls_templates,
         };
         // The refusal rebuilds the sequence: mid detaches before dep —
         // reverse initialization order — each TLS callback before its

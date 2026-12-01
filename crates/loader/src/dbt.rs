@@ -1708,6 +1708,7 @@ pub fn is_native(insn: &Insn) -> bool {
         | Op::Movntdq
         | Op::Movntdqa
         | Op::Movntps
+        | Op::Ptest
         | Op::Pblendvb
         | Op::Blendvps
         | Op::Blendvpd
@@ -2335,9 +2336,10 @@ impl Emitter<'_> {
         self.asm.str_uoff_64(high, X19, xmm_offset(index) + 8);
     }
 
-    fn vector(&mut self, insn: &Insn, completed: usize) {
+    fn vector(&mut self, insn: &Insn, completed: usize, live: u8) {
         let reg = insn.reg.index;
         match (insn.op, insn.encoding) {
+            (Op::Ptest, _) => self.ptest(insn, completed, live),
             (Op::Movd, Encoding::XmmGpr) => {
                 self.load_rm(X9, insn, completed);
                 if insn.size == 4 {
@@ -2428,6 +2430,55 @@ impl Emitter<'_> {
                     asm.neon3(base, 0, 0, 1);
                 }
                 asm.str_q_uoff(0, X19, xmm_offset(reg));
+            }
+        }
+    }
+
+    /// Lower legacy PTEST. The XMM state is already two scalar qwords, so the
+    /// conjunctions are cheaper and easier to audit in GPRs than through NEON.
+    /// A memory source is loaded completely before any flag is committed.
+    fn ptest(&mut self, insn: &Insn, completed: usize, live: u8) {
+        match insn.rm {
+            Some(RmOperand::Mem(operand)) => {
+                self.load_wide(insn, &operand, completed);
+                self.asm.mov_reg_64(X11, X0);
+                self.asm.mov_reg_64(X12, X1);
+            }
+            Some(RmOperand::Reg(source)) => {
+                self.asm.ldr_uoff_64(X11, X19, xmm_offset(source.index));
+                self.asm.ldr_uoff_64(X12, X19, xmm_offset(source.index) + 8);
+            }
+            None => unreachable!("PTEST always has a ModRM source"),
+        }
+        self.asm.ldr_uoff_64(X9, X19, xmm_offset(insn.reg.index));
+        self.asm
+            .ldr_uoff_64(X10, X19, xmm_offset(insn.reg.index) + 8);
+
+        // ZF = ((dst & src) == 0), OR-reduced across both qwords.
+        self.asm.and_reg_64(X13, X9, X11);
+        self.asm.and_reg_64(X14, X10, X12);
+        self.asm.orr_reg_64(X13, X13, X14);
+        // CF = ((~dst & src) == 0), likewise across both qwords.
+        self.asm.mvn_64(X15, X9);
+        self.asm.and_reg_64(X15, X15, X11);
+        self.asm.mvn_64(X16, X10);
+        self.asm.and_reg_64(X16, X16, X12);
+        self.asm.orr_reg_64(X15, X15, X16);
+
+        if live & ZF_BIT != 0 {
+            self.asm.tst_reg_64(X13, X13);
+            self.asm.cset_32(X17, Condition::Eq);
+            self.asm.strb_uoff(X17, X19, ZF);
+        }
+        if live & CF_BIT != 0 {
+            self.asm.tst_reg_64(X15, X15);
+            self.asm.cset_32(X17, Condition::Eq);
+            self.asm.strb_uoff(X17, X19, CF);
+        }
+        // PTEST clears OF, SF, AF and PF (Intel SDM Vol. 2B, "PTEST").
+        for (bit, offset) in [(OF_BIT, OF), (SF_BIT, SF), (AF_BIT, AF), (PF_BIT, PF)] {
+            if live & bit != 0 {
+                self.asm.strb_uoff(XZR, X19, offset);
             }
         }
     }
@@ -2963,7 +3014,7 @@ impl Emitter<'_> {
             // conservative lowering avoids inventing per-instruction reordering
             // rules before concurrent guest scheduling exists.
             Op::Lfence | Op::Mfence | Op::Sfence => self.asm.dmb_ish(),
-            _ if insn.op.is_vector() => self.vector(insn, completed),
+            _ if insn.op.is_vector() => self.vector(insn, completed, live),
             Op::Neg => {
                 self.load_rm(X10, insn, completed);
                 self.asm.mov_reg_64(X21, X10);

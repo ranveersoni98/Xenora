@@ -3835,3 +3835,56 @@ fn wave42_d3d_device_fixture() {
     g.memory.write_u32(cfg, 0).unwrap();
     assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[cfg]), 0x80004001);
 }
+
+#[test]
+fn wave43_chad_tagged_dsp() {
+    const D: &str = "chad.dll";
+    const I: &[(&str, &str)] = &[
+        (D, "XDspConnectWithMaximumStreamLimit"),
+        (D, "XDspActivate"),
+        (D, "XDspSubmitCommand"),
+        (D, "XDspDeactivate"),
+        (D, "XDspDisconnect"),
+    ];
+    let mut g = Guest::new(I, &[]);
+    let tag = 0x3150_5344_4152_4f4e;
+    let co = SCRATCH + 32;
+    let so = SCRATCH + 40;
+    let taps = SCRATCH + 64;
+    let input = SCRATCH + 128;
+    let output = SCRATCH + 256;
+    g.memory.write_u64(co, 0xdead).unwrap();
+    assert_eq!(
+        g.call("XDspConnectWithMaximumStreamLimit", &[0, 1, co, 0]),
+        0x80004001
+    );
+    assert_eq!(g.u64_at(co), 0xdead);
+    assert_eq!(
+        g.call("XDspConnectWithMaximumStreamLimit", &[tag, 1, co, 0]),
+        0
+    );
+    let client = g.u64_at(co);
+    g.memory.write_bytes(taps, &[0, 64, 0, 64]).unwrap();
+    assert_eq!(g.call("XDspActivate", &[client, taps, 2, so]), 0);
+    let stream = g.u64_at(so);
+    assert_eq!(g.call("XDspActivate", &[client, taps, 2, so]), 0x8007000e);
+    assert_eq!(g.u64_at(so), stream);
+    g.memory.write_bytes(input, &[0xe8, 3, 0xb8, 11]).unwrap();
+    assert_eq!(
+        g.call("XDspSubmitCommand", &[stream, input, 0, 2]),
+        0x80070057
+    );
+    assert_eq!(g.call("XDspSubmitCommand", &[stream, input, output, 2]), 0);
+    assert_eq!(g.u16_at(output), 500);
+    assert_eq!(g.u16_at(output + 2), 2000);
+    g.memory.write_bytes(input, &5000i16.to_le_bytes()).unwrap();
+    assert_eq!(g.call("XDspSubmitCommand", &[stream, input, input, 1]), 0);
+    assert_eq!(g.u16_at(input), 4000);
+    assert_eq!(g.call("XDspDisconnect", &[client]), 0x8ac810a4);
+    assert_eq!(g.call("XDspDeactivate", &[stream]), 0);
+    assert_eq!(
+        g.call("XDspSubmitCommand", &[stream, input, output, 1]),
+        0x80070057
+    );
+    assert_eq!(g.call("XDspDisconnect", &[client]), 0);
+}

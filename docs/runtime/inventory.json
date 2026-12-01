@@ -1614,36 +1614,6 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
-      "canonical_symbol": "CreateIoCompletionPort",
-      "kind": "name",
-      "library": "api-ms-win-core-io-l1-1-0.dll",
-      "status": "partial",
-      "symbol": "CreateIoCompletionPort"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
-      "canonical_symbol": "GetQueuedCompletionStatus",
-      "kind": "name",
-      "library": "api-ms-win-core-io-l1-1-0.dll",
-      "status": "partial",
-      "symbol": "GetQueuedCompletionStatus"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
-      "canonical_symbol": "PostQueuedCompletionStatus",
-      "kind": "name",
-      "library": "api-ms-win-core-io-l1-1-0.dll",
-      "status": "partial",
-      "symbol": "PostQueuedCompletionStatus"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetStartupInfoA",
       "kind": "name",
       "library": "api-ms-win-core-kernel32-legacy-l1-1-0.dll",
@@ -12508,16 +12478,6 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
-      "symbol": "CreateIoCompletionPort"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
       "symbol": "CreateMutexA"
     },
     {
@@ -12605,7 +12565,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreA"
@@ -12615,7 +12575,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreExA"
@@ -12625,7 +12585,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreExW"
@@ -12635,7 +12595,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateSemaphoreW"
@@ -13165,7 +13125,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineA"
@@ -13175,7 +13135,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCommandLineW"
@@ -13785,7 +13745,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetProcessHeap"
@@ -13835,16 +13795,6 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "GetQueuedCompletionStatus"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "kernel32.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
@@ -13855,7 +13805,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetStartupInfoW"
@@ -14145,7 +14095,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GlobalAlloc"
@@ -14155,7 +14105,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GlobalFree"
@@ -14175,7 +14125,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapAlloc"
@@ -14185,7 +14135,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapCompact"
@@ -14195,7 +14145,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapCreate"
@@ -14205,7 +14155,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapDestroy"
@@ -14215,7 +14165,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapFree"
@@ -14225,7 +14175,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapReAlloc"
@@ -14235,7 +14185,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapSize"
@@ -14245,7 +14195,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "HeapValidate"
@@ -14705,7 +14655,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenSemaphoreA"
@@ -14715,7 +14665,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "OpenSemaphoreW"
@@ -14779,16 +14729,6 @@
       "status": "implemented",
       "status_explicit": false,
       "symbol": "PeekNamedPipe"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "kernel32.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "PostQueuedCompletionStatus"
     },
     {
       "data_import": false,
@@ -14995,7 +14935,7 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "ReleaseSemaphore"
@@ -20015,7 +19955,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_narrow_winmain_command_line"
@@ -20045,7 +19985,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_get_wide_winmain_command_line"
@@ -25185,7 +25125,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XNetworkingGetConnectivityHint"
@@ -25195,7 +25135,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XNetworkingQueryConfigurationSetting"
@@ -25205,7 +25145,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XNetworkingQueryPreferredLocalUdpMultiplayerPort"
@@ -25215,7 +25155,7 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
-      "source": "typed",
+      "source": "manual",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XNetworkingQueryStatistics"
@@ -25333,16 +25273,6 @@
     {
       "data_import": false,
       "family": "other",
-      "kind": "ordinal",
-      "library": "xinput1_3.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "Ordinal#100"
-    },
-    {
-      "data_import": false,
-      "family": "other",
       "kind": "name",
       "library": "xinput1_3.dll",
       "source": "typed",
@@ -25414,7 +25344,7 @@
       "data_import": false,
       "family": "other",
       "kind": "ordinal",
-      "library": "xinput1_4.dll",
+      "library": "xinput1_3.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
@@ -25489,6 +25419,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "XInputSetState"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "ordinal",
+      "library": "xinput1_4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Ordinal#100"
     },
     {
       "data_import": false,
@@ -25722,20 +25662,21 @@
     }
   ],
   "summary": {
-    "aliases": 1115,
-    "api_set_aliases": 900,
-    "canonical_services": 1395,
+    "aliases": 1112,
+    "api_set_aliases": 897,
+    "canonical_services": 1392,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 322,
     "implicit_status_services": 78,
     "libraries": 33,
-    "manual_services": 925,
+    "manual_services": 932,
     "ordinal_aliases": 35,
-    "partial": 1076,
+    "partial": 1070,
+    "structural_consistency_findings": 8,
     "stub": 0,
-    "typed_registry_entries": 470,
-    "typed_services": 470,
+    "typed_registry_entries": 460,
+    "typed_services": 460,
     "wanted_imports": null,
     "wanted_missing": null
   },

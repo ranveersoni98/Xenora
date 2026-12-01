@@ -8,6 +8,22 @@ exact revision and known limitations.
 
 ### Added
 
+- Added seven original compiled PE32+ witnesses for ordinary and 64-bit file I/O, sector-aligned unbuffered reads, recursive directory traversal, high-resolution counter and condition-variable timing, waitable timers, and the multimedia clock (#2357). On upstream `869338b8e`, the ordinary-file, recursive-directory and condition-variable controls exited zero through the native Xenora CLI; the >4 GiB write and unbuffered open reached guest diagnostics 23 and 45, and the two other timer witnesses refused unresolved imports before entry.
+
+- Added independent host-side archive streaming (`xenora-streaming`, #2343). Original synthetic chunk archives support stored bytes, zlib, raw DEFLATE and raw LZ4 with exact lengths, strict framing and a 64 MiB decoded limit. Eleven CPU tests cover multi-megabyte archives, malformed streams and concurrent decoding. An optional staging path decodes directly into an existing `UmaSharedBuffer`, using at most one chunk of scratch for a terminal compressed block and exposing the buffer only on complete success. The separately optional native Metal I/O path loads Apple-compressed zlib and LZ4 files in batches into shared buffers with event completion. Independent Metal compute codecs also decode the original framed zlib, raw DEFLATE and LZ4 chunks directly on the GPU, with a 16 MiB aggregate limit, a 256 KiB decoded chunk limit and bounded DEFLATE block work. Fourteen native tests passed on the local Apple M1 Max with API and GPU validation, including byte-exact 4 MiB compute decoding, direct GPU consumption of the UMA-staged archive, malformed stream refusal and concurrent callers. Guest DirectStorage and authentic Xbox archive formats remain outside this component.
+
+- Added bounded host archive file and submitted-batch scheduling (`xenora-streaming`, #2343). Explicitly opened regular files support checked 64-bit positioned reads. A single scheduler owner processes priority-ordered queues with FIFO completions, ordered fence/event markers, first-failure records and real condition-variable wait timeouts. Original sparse-file tests read and decode a mixed 4 MiB archive beyond 4 GiB through CPU, native Metal Compute and UMA, with an independent waiting thread. Local tests also verify release of retained file and marker references on completion or factory drop. Guest file/queue bindings still require coordinated runtime integration.
+
+- Bounded native compressed Metal I/O to sixteen active requests, retaining the admission slot and private source file until the completion callback releases them. Completion now wakes a condition-variable waiter with the original ten-second deadline instead of polling command status. A local native control reproduced LZ4 low-priority timeouts with both batched and single-command Metal loads while normal-priority LZ4 completed. The strict low-priority test remains enabled; cancellation still requests native completion.
+
+- Added an original freestanding C++20 Microsoft x64 FrameHandler4 hierarchy witness (#2351). The pinned public experimental Clang producer built natively for ARM64 emits real PE32+ FH4 metadata with nine function records using FH4, fourteen unwind states, four try blocks, typed reference and catch-all handling. An independent bounded inspector checks the emitted compact tables and exact handler import. The native C++ language-level normal and nested-rethrow traces pass, and the normal PE control returned zero through Xenora on `dd3004b77`. The hierarchy PE is blocked at the unresolved `vcruntime140.dll!__RTDynamicCast` import before entry. Runtime exception execution remains unverified.
+
+- `kernel32.dll` now generates the copy and temporary-name services from the typed runtime-service catalog: `CopyFileW`, `CopyFileA` and `GetTempFileNameA`. The contracts are unchanged: the copy honors the fail-if-exists flag through the shared drive helper, and the temporary name materializes the empty file it reserves with the lowercased three-byte prefix, the guest-or-allocated unique number and the documented refusal ordering. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
+
+- The kernel32 yield service `SwitchToThread` now generates from the typed runtime-service catalog alongside the rest of the thread query family, with `crates/loader/tests/runtime_thread_queries.rs` witnessing the one-thread case (`#2142`).
+
+- The kernel32 file-mapping and virtual-query services `CreateFileMappingA/W`, `MapViewOfFile/Ex`, `FlushViewOfFile`, `UnmapViewOfFile` and `VirtualQueryEx` now generate from the typed runtime-service catalog while preserving `PAGE_WRITECOPY`/`FILE_MAP_COPY` view semantics (`#2141`).
+
 - The kernel32 error-reporting tail `UnhandledExceptionFilter` now generates from the typed runtime-service catalog alongside `WerRegisterFile`, preserving the fail-safe zero of a machine with no host unhandled-filter or error-reporting integration (`#2140`).
 
 - The kernel32 cross-process services `CreateRemoteThread`, `ReadDirectoryChangesW` and `CreateNamedPipeA` now generate from the typed runtime-service catalog as honestly unsupported stubs (`#2139`).
@@ -34,8 +50,6 @@ exact revision and known limitations.
 
 - `ucrtbase.dll` now generates the twelve integer parse services from the typed runtime-service catalog: `strtol`, `strtoul`, `wcstol`, `wcstoul`, `strtoll`, `strtoull`, `wcstoll`, `wcstoull` and the legacy underscore spellings `_strtoi64`, `_strtoui64`, `_wcstoi64`, `_wcstoui64`, each resolving through the convert API set and the legacy `msvcrt.dll` spelling (#2074).
 
-- Added seven original compiled PE32+ witnesses for ordinary and 64-bit file I/O, sector-aligned unbuffered reads, recursive directory traversal, high-resolution counter and condition-variable timing, waitable timers, and the multimedia clock (#2357). On upstream `869338b8e`, the ordinary-file, recursive-directory and condition-variable controls exited zero through the native Xenora CLI; the >4 GiB write and unbuffered open reached guest diagnostics 23 and 45, and the two other timer witnesses refused unresolved imports before entry.
-
 - The MSVCP ios lifecycle surface moved into the typed runtime-service catalog as seventeen partial-status entries: the ios_base and basic_ios constructor/destructor pairs, the stream buffer binding and replacement operations, and the istream/iostream constructor-destructor pairs in narrow and wide spellings (#2031).
 
 - The MSVCP atomic-wait deadline arithmetic (`__std_atomic_wait_get_deadline` and `__std_atomic_wait_get_remaining_timeout`) moved into the typed runtime-service catalog as partial-status entries, the uptime conversion and saturating clamp moving verbatim — the first catalog surface for the msvcp140_atomic_wait module (#2022).
@@ -50,13 +64,13 @@ exact revision and known limitations.
 
 - The process-exit and initializer-table services (`_cexit`, `exit`, `_initterm`, `_initterm_e`) along with `FlsFree` and the search/sort callbacks (`qsort`, `qsort_s`, `bsearch`, `bsearch_s`) are generated in the typed runtime-service catalog (#1991).
 
-- Added independent host-side archive streaming (`xenora-streaming`, #2343). Original synthetic chunk archives support stored bytes, zlib, raw DEFLATE and raw LZ4 with exact lengths, strict framing and a 64 MiB decoded limit. Eleven CPU tests cover multi-megabyte archives, malformed streams and concurrent decoding. An optional staging path decodes directly into an existing `UmaSharedBuffer`, using at most one chunk of scratch for a terminal compressed block and exposing the buffer only on complete success. The separately optional native Metal I/O path loads Apple-compressed zlib and LZ4 files in batches into shared buffers with event completion. Independent Metal compute codecs also decode the original framed zlib, raw DEFLATE and LZ4 chunks directly on the GPU, with a 16 MiB aggregate limit, a 256 KiB decoded chunk limit and bounded DEFLATE block work. Fourteen native tests passed on the local Apple M1 Max with API and GPU validation, including byte-exact 4 MiB compute decoding, direct GPU consumption of the UMA-staged archive, malformed stream refusal and concurrent callers. Guest DirectStorage and authentic Xbox archive formats remain outside this component.
-
-- Added bounded host archive file and submitted-batch scheduling (`xenora-streaming`, #2343). Explicitly opened regular files support checked 64-bit positioned reads. A single scheduler owner processes priority-ordered queues with FIFO completions, ordered fence/event markers, first-failure records and real condition-variable wait timeouts. Original sparse-file tests read and decode a mixed 4 MiB archive beyond 4 GiB through CPU, native Metal Compute and UMA, with an independent waiting thread. Local tests also verify release of retained file and marker references on completion or factory drop. Guest file/queue bindings still require coordinated runtime integration.
-
-- Bounded native compressed Metal I/O to sixteen active requests, retaining the admission slot and private source file until the completion callback releases them. Completion now wakes a condition-variable waiter with the original ten-second deadline instead of polling command status. A local native control reproduced LZ4 low-priority timeouts with both batched and single-command Metal loads while normal-priority LZ4 completed. The strict low-priority test remains enabled; cancellation still requests native completion.
-
-- Added an original freestanding C++20 Microsoft x64 FrameHandler4 hierarchy witness (#2351). The pinned public experimental Clang producer built natively for ARM64 emits real PE32+ FH4 metadata with nine function records using FH4, fourteen unwind states, four try blocks, typed reference and catch-all handling. An independent bounded inspector checks the emitted compact tables and exact handler import. The native C++ language-level normal and nested-rethrow traces pass, and the normal PE control returned zero through Xenora on `dd3004b77`. The hierarchy PE is blocked at the unresolved `vcruntime140.dll!__RTDynamicCast` import before entry. Runtime exception execution remains unverified.
+- `V_CVT_FLR_I32_F32` and `V_CVT_RPI_I32_F32` now have VOP1 and VOP3
+  implementations. FLR rounds down and RPI rounds to nearest with ties toward
+  positive infinity before the bounded saturating i32 conversion. The CPU and
+  native Metal regression cases include half ties and large exact inputs. The
+  local suite passed 153 cases in each CPU reference and 153 native Metal
+  cases in 120 programs on Apple M1 Max (class A readback). Independent
+  acceptance remains pending (#2344).
 
 - `RtlVirtualUnwind` now fills the optional x64 `KNONVOLATILE_CONTEXT_POINTERS` slots for nonvolatile integer and XMM registers actually restored during virtual unwinding, including prolog, chained metadata and recognized epilog pops. Slots for registers not restored remain caller-owned; machine-frame unwinding does not invent nonvolatile pointers (#2312).
 
@@ -95,6 +109,8 @@ exact revision and known limitations.
 
 - Overlapped synthetic-file handles can now be permanently associated with a completion port. Explicit-offset read and write transfers complete immediately where possible without moving the synchronous file position, queue FIFO IOCP packets with the documented key and overlapped pointer, and keep pending operations, event signaling, `GetOverlappedResult`, pipes and non-file endpoints as explicit refusals (#2303).
 
+- Added native Metal regression coverage for software-masked binary32 sums and binary16 minimum and maximum (#654). The tests query the pipeline SIMD width and check full and alternating masks against exact CPU expectations. A segmented sum checks two separate logical groups within each physical SIMD group.
+
 - The translated graphics stages now accept the VOP3 `_e64` unary encodings
   (`v_cvt_f32_i32/u32/ubyte*`, `v_trunc/ceil/rndne/floor_f32` and the bitwise
   scans) through the existing unary expression and helper path. A new pixel
@@ -102,6 +118,16 @@ exact revision and known limitations.
   and `V_RNDNE_F32` `_e64` and expects 255/0/255/255 pixels (#2334). The native
   timeline test harness also constructs its errors through their public fields,
   restoring compilation of the shared native GPU test target.
+
+- The VOP3 `_e64` encodings of six binary16 conversions and seven binary16
+  rounding, fract and frexp operations now reuse the VOP1 kernels through the
+  bounded VGPR-only unary path in the compiler and both CPU references. The
+  translated graphics stages admit these encodings, and new compute and pixel
+  fixtures exercise the conversion and rounding paths. Local CPU suites and
+  native Metal readback passed on Apple M1 Max (204 conversion and 285
+  rounding cases, class A readback). The 17 added forms pass the focused
+  LLVM three-way fixture comparison. Independent acceptance remains pending
+  (#2336).
 
 - Repaired the 2026-12-01 merge-batch corruption in `xenora-metal::compute` (#2273): interleaved conflict resolutions had shredded the zero-copy UMA buffer methods and the visibility the intact `timeline` and `texture_detile` consumers need, so the crate no longer compiled. The reconstruction restores the valid pre-batch base, re-applies the surviving UMA fragments with the signatures pinned by the intact GPU test, and passes the real-hardware `uma_nocopy` suite.
 
@@ -379,6 +405,27 @@ exact revision and known limitations.
 
 - `advapi32.dll` now generates the legacy cryptographic randomness and user identity surface from the typed runtime-service catalog: `CryptAcquireContextA`, `CryptReleaseContext`, `CryptGenRandom`, `SystemFunction036` (RtlGenRandom) and `GetUserNameA`. The provider tokens move from a closure capture into the services state as the process-table lifecycle they model, fresh for each spawned child exactly as a process-local token table should be; the randomness remains real host entropy and the fixed-user answer keeps its terminator-inclusive size contract. The internal lifecycle test now exercises the services through the standard registry, cross-validating the cataloged implementations. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
+- A command list can clear a render target explicitly with
+  `cmd_clear_render_target`, which fills every texel of the target with one
+  colour when the command is reached in the list. The scissor rectangle and
+  the viewport do not limit the clear, the draws recorded after it compose
+  over the cleared texels, and a clear of the bound target replaces the frame
+  the execution reports, so a list that only clears still shows the cleared
+  colour. The clear accepts a nonempty, single-subresource `R8G8B8A8_UNORM`
+  2D texture owned by the command list's device and checks `RENDER_TARGET`
+  state when executed, after preceding barriers. Unsupported targets record
+  nothing, and an unknown handle is refused. Rectangles, depth and stencil
+  clears and float colours are not supported, and the command has no guest
+  export yet (#2071).
+- Command lists can copy a whole resource with `cmd_copy_resource`. The copy
+  runs in command order when the list executes, so the draws recorded around
+  it observe the copied contents, and a copy into the bound render target
+  replaces that target's contents. A copy between resources that differ in
+  type, size or format is refused with `GraphicsError::CopyResourceMismatch`,
+  and a copy within one resource, across devices, into a guest-backed resource
+  or involving an unsupported resource shape is refused. Execution requires
+  copy-source and copy-destination states after preceding barriers. The command is not exposed to guests yet
+  (#2076).
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 - `advapi32.dll` now generates the security-token surface from the typed runtime-service catalog: `OpenProcessToken`, `DuplicateToken`, `GetTokenInformation`, `EqualSid`, `AccessCheck`, `CheckTokenMembership` and the honestly-refused `SetTokenInformation`, completing `register_tokens`. The fixed-identity answers are unchanged: one user, one logon session, one token, duplication yielding the same identity, the TokenUser record with its self-referencing header, byte-exact SID comparison, and the access grant that is machine truth on a machine without privilege separation. **New witness coverage written first**: `advapi_token_family.rs` pins the duplication, comparison, membership, access-check and refusal contracts the compiled guests never exercised. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
@@ -572,6 +619,7 @@ exact revision and known limitations.
 - A freestanding tagged-counter guest fixture now stresses locked CMPXCHG16B through four contending scheduler threads at multiple deterministic quanta, validating exact 128-bit count/tag pairing and final totals. The evidence remains limited to Xenora's one-host-thread interleaving model (#2224).
 - RDTSCP now decodes and executes in both CPU engines using the documented deterministic guest time-stamp counter, returning zero for the fixed TSC_AUX contract and reporting its CPUID feature bit; no host timer, frequency, writable MSR or hardware comparison is implied (#2194).
 
+- A bounded gfx1030 Local Data Share subset decodes, interprets and lowers `ds_write_b32`, `ds_write2_b32`, `ds_read_b32`, `ds_read2_b32`, `ds_add_u32`, `ds_add_rtn_u32` and `s_barrier`. Each synthetic Wave32 wave owns a 1024-byte zero-initialized allocation. Translation requires provable alignment, bounds and full EXEC, and allows one outstanding returning DS operation completed by `s_waitcnt lgkmcnt(0)`. Metal uses atomic threadgroup words throughout, avoiding non-atomic memory races, and declares a 512-thread pipeline ceiling for the backed wave partitions. Deterministic fixtures require disjoint ordinary writes and barrier-separated cross-lane dependencies. Equal paired offsets use one access, and both CPU references reject overlapping ordinary writes. The six independent cases, three assembled fixtures and threadgroup-width boundary passed local native tests on Apple M1 Max with Metal API and shader validation, including the effective limit of 512 threads and refusal of 513. Independent acceptance is pending (#2178).
 - The MSVCP codecvt locale::id data exports moved into the typed runtime-service catalog as partial-status entries: the four zero-initialized specialization cells, lazily allocated on first binding, with their lazy-slot state moving into the shared services state.
 
 - The MSVCP ios_base sparse-storage surface moved into the typed runtime-service catalog as five partial-status entries: the xalloc index allocation, the iword/pword slot references, the _Findarr node resolution with its bounded chain walk, and the _Index counter data export — the sparse storage state moving into the shared services state.

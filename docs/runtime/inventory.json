@@ -19506,7 +19506,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_findclose"
@@ -19516,7 +19516,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_findfirst64i32"
@@ -19526,7 +19526,7 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
-      "source": "manual",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "_findnext64i32"
@@ -25321,13 +25321,13 @@
     "implemented": 293,
     "implicit_status_services": 25,
     "libraries": 31,
-    "manual_services": 424,
+    "manual_services": 421,
     "ordinal_aliases": 35,
     "partial": 1077,
     "structural_consistency_findings": 4,
     "stub": 7,
-    "typed_registry_entries": 953,
-    "typed_services": 953,
+    "typed_registry_entries": 956,
+    "typed_services": 956,
     "wanted_imports": null,
     "wanted_missing": null
   },

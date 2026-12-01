@@ -296,4 +296,7 @@ Upstream commit `d59e4f0e8` grouped fixture imports by module, preserving the
 descriptor limit. On the latest base `590631df7`, workspace formatting and
 strict Clippy passed, along with the generated x86 table, status, runtime
 inventory, claims and dependency audits and all three fixture reproduction
-checks. No ignored GPU test is counted as native GPU verification.
+checks. The full native workspace command then succeeded on `590631df7`
+with 3,483 passed, zero failed and 139 ignored tests. All 174 runtime-service
+tests passed, as did the wide-ostream control. No ignored GPU test is counted
+as native GPU verification.

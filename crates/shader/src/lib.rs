@@ -2908,14 +2908,13 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
     for (index, instruction) in decoded.iter().enumerate() {
         let offset = instruction.offset;
         if let Some(target) = instruction.branch_target()
-            && (target <= offset
-                || decoded
-                    .binary_search_by_key(&target, |instruction| instruction.offset)
-                    .is_err())
+            && decoded
+                .binary_search_by_key(&target, |instruction| instruction.offset)
+                .is_err()
         {
             return Err(CompileError::Verify {
                 offset,
-                reason: "branch target must be a forward instruction boundary",
+                reason: "branch target must be an instruction boundary",
             });
         }
         let reason = match instruction.instruction {
@@ -2952,17 +2951,28 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         return Err(CompileError::Verify { offset, reason });
     }
 
-    for instruction in decoded {
+    // Index-based control flow: compile-time backward branches rewind `pc`
+    // for bounded loop unrolling, and `fuel` bounds the total lifted
+    // instructions so a non-terminating static loop is a compile error.
+    let mut pc = 0;
+    let mut fuel = 65536usize;
+    while pc < decoded.len() {
+        fuel = fuel.checked_sub(1).ok_or_else(|| CompileError::Verify {
+            offset: decoded[pc].offset,
+            reason: "compile-time loop does not terminate within the lifting budget",
+        })?;
+        let instruction = &decoded[pc];
+        pc += 1;
         let offset = instruction.offset;
         let error = |reason| CompileError::Verify { offset, reason };
-        if let Some(Region {
-            end,
-            test,
-            mask,
-            before,
-            fallthrough,
-        }) = region.take_if(|region| offset >= region.end)
-        {
+        if let Some(region) = region.take_if(|region| offset >= region.end) {
+            let Region {
+                end,
+                test,
+                mask,
+                before,
+                fallthrough,
+            } = region;
             // Without an `else`, the taken path leaves the VGPRs as they were.
             let (fallthrough, taken) = match fallthrough {
                 Some(fallthrough) => (fallthrough, registers),
@@ -4154,6 +4164,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             _ => None,
                         };
                         if let Some((test, mask)) = runtime {
+                            if target <= offset {
+                                return Err(error("a run-time branch requires a forward target"));
+                            }
                             if pending_load.is_some() {
                                 return Err(error(
                                     "a runtime branch requires no outstanding vector load",
@@ -4192,8 +4205,22 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                                     unreachable!()
                                 }
                             };
-                            if taken {
+                            if taken && target > offset {
                                 skip_before = target;
+                            } else if taken {
+                                // A backward compile-time branch is a bounded
+                                // loop iteration: rewind the lifting cursor.
+                                // Run-time regions inside loops are future work.
+                                if region.is_some() {
+                                    return Err(error(
+                                        "a loop body may not contain a run-time branch region",
+                                    ));
+                                }
+                                pc = decoded
+                                    .binary_search_by_key(&target, |instruction| instruction.offset)
+                                    .map_err(|_| {
+                                        error("branch target must be an instruction boundary")
+                                    })?;
                             }
                             (None, Op::ScalarBranch { target, taken })
                         }

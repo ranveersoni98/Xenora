@@ -45,6 +45,7 @@ pub mod gaming_runtime;
 mod gdk_queue;
 mod graphics;
 mod heap;
+mod iocp;
 mod locale;
 pub(crate) mod modules;
 mod msvc_basic_ios;
@@ -235,6 +236,7 @@ enum GuestObject {
         backing: Arc<Mutex<Vec<u8>>>,
         protection: u32,
     },
+    CompletionPort(Arc<Mutex<iocp::CompletionPort>>),
     Pipe {
         state: Arc<Mutex<files::PipeState>>,
         write: bool,
@@ -1280,6 +1282,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 Some(GuestObject::ChildProcess(process)) => {
                     (0, GuestObject::ChildProcess(Arc::clone(process)))
                 }
+                Some(GuestObject::CompletionPort(port)) => {
+                    (0, GuestObject::CompletionPort(Arc::clone(port)))
+                }
                 Some(
                     GuestObject::Search(_)
                     | GuestObject::FileMapping { .. }
@@ -1313,7 +1318,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             // what the handle can do, not the duplication rights. An exited
             // child's rights are as fixed: terminated processes stay waitable
             // and readable however the handle is duplicated.
-            GuestObject::Pipe { .. } | GuestObject::ChildProcess(_) => {}
+            GuestObject::Pipe { .. }
+            | GuestObject::ChildProcess(_)
+            | GuestObject::CompletionPort(_) => {}
             GuestObject::Search(_)
             | GuestObject::FileMapping { .. }
             | GuestObject::Snapshot
@@ -1335,6 +1342,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_spawn_wait(registry, &state);
     crt::register_utilities(registry);
     crt::register_directories(registry, &state);
+    iocp::register(registry, &state);
     advapi::register_tokens(registry, &state);
     advapi::register_safer(registry, &state);
     advapi::register_security_query(registry, &state);

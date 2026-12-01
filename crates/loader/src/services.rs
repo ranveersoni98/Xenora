@@ -7223,4 +7223,88 @@ pub(crate) mod handlers {
         let teb = context.teb;
         super::files::remove_directory_typed(context.state, context.memory, teb, path, true)
     }
+
+    pub fn unlock_file(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        offset_low: u64,
+        offset_high: u64,
+        length_low: u64,
+        length_high: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::lock_file_plain_typed(
+            context.state,
+            teb,
+            handle,
+            offset_low,
+            offset_high,
+            length_low,
+            length_high,
+            true,
+        )
+    }
+
+    pub fn lock_file(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        offset_low: u64,
+        offset_high: u64,
+        length_low: u64,
+        length_high: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::lock_file_plain_typed(
+            context.state,
+            teb,
+            handle,
+            offset_low,
+            offset_high,
+            length_low,
+            length_high,
+            false,
+        )
+    }
+
+    pub fn lock_file_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        flags: u64,
+        _reserved: u64,
+        length_low: u64,
+        length_high: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::lock_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            flags,
+            length_low,
+            length_high,
+            overlapped,
+        )
+    }
+
+    pub fn unlock_file_ex(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        _reserved: u64,
+        length_low: u64,
+        length_high: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::unlock_file_ex_typed(
+            context.state,
+            context.memory,
+            teb,
+            handle,
+            length_low,
+            length_high,
+            overlapped,
+        )
+    }
 }

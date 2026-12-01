@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Original constant-returning guest code spanning two 4 KiB guest pages.
+//! Original constant-returning guest code spanning 4 KiB guest-page and
+//! 16 KiB mapping boundaries.
 //! The checked host memory model supports executable synthetic mappings;
 //! guest virtual-memory services currently support only non-executable pages.
 
@@ -13,11 +14,9 @@ use xenora_loader::memory::{GuestMemory, MemoryError, MemoryPermissions as P};
 
 const PAGE: usize = 4096;
 const A: u64 = 0x4000_0000;
-const SECOND: u64 = A + PAGE as u64;
-const B: u64 = SECOND - 2;
 const RETURN: u64 = A + 5;
 const HALT: u64 = A + 11;
-const STACK: u64 = A + 0x4000;
+const STACK: u64 = A + 0x1_0000;
 const STACK_TOP: u64 = STACK + PAGE as u64;
 const PASSES: usize = 8;
 const BUDGET: usize = 128;
@@ -27,30 +26,32 @@ fn expected_value(middle: u16) -> u64 {
     0x2900_00a5 | (u64::from(middle) << 8)
 }
 
-fn mapped_program(middle: u16, second_permissions: P) -> GuestMemory {
-    let mut first = [0; PAGE];
-    let mut second = [0; PAGE];
+fn mapped_program<const MAPPING_BYTES: usize>(middle: u16, second_permissions: P) -> GuestMemory {
+    let second_address = A + MAPPING_BYTES as u64;
+    let helper = second_address - 2;
+    let mut first = [0; MAPPING_BYTES];
+    let mut second = [0; MAPPING_BYTES];
 
     // A: call B; sub rcx, 1; jnz A; hlt
     first[0] = 0xe8;
-    first[1..5].copy_from_slice(&((B - RETURN) as i32).to_le_bytes());
+    first[1..5].copy_from_slice(&((helper - RETURN) as i32).to_le_bytes());
     first[5..12].copy_from_slice(&[
         0x48, 0x83, 0xe9, 0x01, // sub rcx, 1
         0x75, 0xf5, // jnz A (relative to A + 11)
         0xf4, // hlt
     ]);
     // B: mov eax, 0x29XXXXa5. The first two bytes are on page one.
-    first[PAGE - 2..].copy_from_slice(&[0xb8, 0xa5]);
+    first[MAPPING_BYTES - 2..].copy_from_slice(&[0xb8, 0xa5]);
     second[..2].copy_from_slice(&middle.to_le_bytes());
     second[2] = 0x29;
     second[3] = 0xc3; // ret
 
     let mut memory = GuestMemory::new();
     memory
-        .map_region_with_data(A, PAGE, P::READ_EXECUTE, &first)
+        .map_region_with_data(A, MAPPING_BYTES, P::READ_EXECUTE, &first)
         .unwrap();
     memory
-        .map_region_with_data(SECOND, PAGE, second_permissions, &second)
+        .map_region_with_data(second_address, MAPPING_BYTES, second_permissions, &second)
         .unwrap();
     memory.map_region(STACK, PAGE, P::READ_WRITE).unwrap();
     memory
@@ -69,12 +70,13 @@ fn run_program(engine: &mut DbtEngine, memory: &mut GuestMemory, middle: u16) {
     assert_eq!(cpu.get(Register::Rsp), STACK_TOP);
 }
 
-#[test]
-fn partial_writes_to_an_instruction_spanning_guest_pages() {
+fn stress_mapping_boundary<const MAPPING_BYTES: usize>() {
+    let second_address = A + MAPPING_BYTES as u64;
+    let helper = second_address - 2;
     for linking in [false, true] {
         // Changes occur through checked host writes between bounded runs.
         // Guest executable permissions apply to synthetic guest bytes.
-        let mut memory = mapped_program(0x1000, P::READ_WRITE_EXECUTE);
+        let mut memory = mapped_program::<MAPPING_BYTES>(0x1000, P::READ_WRITE_EXECUTE);
         let mut engine = DbtEngine::new(1024 * 1024).unwrap();
         engine.set_block_linking(linking);
         run_program(&mut engine, &mut memory, 0x1000);
@@ -91,7 +93,9 @@ fn partial_writes_to_an_instruction_spanning_guest_pages() {
             let followed = engine.link_metrics.links_followed;
 
             // Change only two of the immediate's four bytes, on page two.
-            memory.write_bytes(SECOND, &middle.to_le_bytes()).unwrap();
+            memory
+                .write_bytes(second_address, &middle.to_le_bytes())
+                .unwrap();
             run_program(&mut engine, &mut memory, middle);
 
             // Only B intersects page two. The three main-loop blocks on
@@ -111,30 +115,42 @@ fn partial_writes_to_an_instruction_spanning_guest_pages() {
         // This exercises their execute permissions and address reuse without
         // claiming executable VirtualAlloc/VirtualProtect guest support.
         let middle = 0x1000 ^ (UPDATES * 0x0101);
-        let mut non_executable = mapped_program(middle, P::READ_WRITE);
+        let mut non_executable = mapped_program::<MAPPING_BYTES>(middle, P::READ_WRITE);
         let mut cpu = CpuState::new(A, STACK_TOP);
         cpu.set(Register::Rcx, PASSES as u64);
         let result = engine.run(&mut cpu, &mut non_executable, BUDGET);
         assert_eq!(
             result.exit_reason,
             ExitReason::MemoryFault(MemoryError::PermissionViolation {
-                address: SECOND,
+                address: second_address,
                 required: "execute",
             })
         );
         assert_eq!(result.instructions_executed, 1);
-        assert_eq!(cpu.rip, B);
+        assert_eq!(cpu.rip, helper);
         assert_eq!(cpu.get(Register::Rcx), PASSES as u64);
         assert_eq!(cpu.get(Register::Rsp), STACK_TOP - 8);
         assert_eq!(non_executable.read_u64(STACK_TOP - 8), Ok(RETURN));
 
         // Restore equivalent executable bytes, then use different bytes at
         // the very same guest addresses in a subsequent memory instance.
-        let mut restored = mapped_program(middle, P::READ_EXECUTE);
+        let mut restored = mapped_program::<MAPPING_BYTES>(middle, P::READ_EXECUTE);
         run_program(&mut engine, &mut restored, middle);
-        let mut replacement = mapped_program(0xfedc, P::READ_EXECUTE);
+        let mut replacement = mapped_program::<MAPPING_BYTES>(0xfedc, P::READ_EXECUTE);
         run_program(&mut engine, &mut replacement, 0xfedc);
     }
+}
+
+#[test]
+fn partial_writes_to_an_instruction_spanning_guest_pages() {
+    stress_mapping_boundary::<4096>();
+}
+
+#[test]
+fn partial_writes_at_a_16_kib_mapping_boundary() {
+    // This is also a guest 4 KiB page boundary. It does not change the guest
+    // page size or assume the host page size from the guest mapping length.
+    stress_mapping_boundary::<16384>();
 }
 
 #[test]

@@ -389,3 +389,40 @@ fn wholly_clipped_output_reports_an_empty_rectangle_and_leaves_cells_unchanged()
     );
     assert_eq!(cells::<16>(&guest, TARGET), [SENTINEL; 16]);
 }
+
+#[test]
+fn console_output_api_set_preserves_width_and_validation() {
+    const API_SET: &str = "api-ms-win-core-console-l2-1-0.dll";
+    const ALIAS_IMPORTS: &[(&str, &str)] = &[
+        (KERNEL32, "GetLastError"),
+        (KERNEL32, "CreateConsoleScreenBuffer"),
+        (KERNEL32, "SetConsoleScreenBufferSize"),
+        (API_SET, "WriteConsoleOutputA"),
+        (API_SET, "WriteConsoleOutputW"),
+        (API_SET, "ReadConsoleOutputA"),
+        (API_SET, "ReadConsoleOutputW"),
+    ];
+    let mut guest = Guest::new(ALIAS_IMPORTS, &[]);
+    let handle = small_grid(&mut guest);
+    let one_cell = 1 | (1 << 16);
+    let single_region = [0, 0, 0, 0];
+    set_cells(&mut guest, CELLS, &[0x1234_0141]);
+    for ((write, read), expected) in PAIRS.into_iter().zip([0x1234_0041, 0x1234_0141]) {
+        set_region(&mut guest, single_region);
+        assert_eq!(guest.call(write, &[handle, CELLS, one_cell, 0, REGION]), 1);
+        assert_eq!(region(&guest), single_region);
+        assert_eq!(guest.call(read, &[handle, TARGET, one_cell, 0, REGION]), 1);
+        assert_eq!(guest.u32_at(TARGET), expected);
+
+        for symbol in [write, read] {
+            for (args, code) in [
+                ([u64::MAX, CELLS, one_cell, 0, REGION], ERROR_INVALID_HANDLE),
+                ([handle, 0, one_cell, 0, REGION], 998),
+                ([handle, CELLS, 0, 0, REGION], 87),
+            ] {
+                assert_eq!(guest.call(symbol, &args), 0);
+                assert_eq!(guest.call("GetLastError", &[]) & 0xffff_ffff, code);
+            }
+        }
+    }
+}

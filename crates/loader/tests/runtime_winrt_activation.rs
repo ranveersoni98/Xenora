@@ -13,6 +13,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "WindowsCreateString"),
     (COM, "WindowsDeleteString"),
     (COM, "WindowsGetStringLen"),
+    (COM, "CoTaskMemFree"),
     (WINRT, "RoInitialize"),
     (WINRT, "RoUninitialize"),
     (WINRT, "RoActivateInstance"),
@@ -36,6 +37,7 @@ const E_INVALIDARG: u64 = 0x8007_0057;
 const REGDB_E_CLASSNOTREG: u64 = 0x8004_0154;
 const CO_E_NOTINITIALIZED: u64 = 0x8004_01f0;
 const E_FAIL: u64 = 0x8000_4005;
+const E_NOTIMPL: u64 = 0x8000_4001;
 const OUT: u64 = SCRATCH;
 const ARG1: u64 = SCRATCH + 8;
 const ARG2: u64 = SCRATCH + 0x10;
@@ -137,15 +139,77 @@ fn winrt_activation_registers_buffer_class_and_lifetime() {
         CO_E_NOTINITIALIZED
     );
     assert_eq!(guest.call("RoInitialize", &[1]), 0);
-    assert_eq!(guest.call("RoActivateInstance", &[class, OUT + 0x30]), 0);
-    let buffer = guest.u64_at(OUT + 0x30);
+    // Buffer is activatable only through IBufferFactory::Create(capacity);
+    // default activation is an explicit E_NOTIMPL result, not a fabricated object.
+    assert_eq!(
+        guest.call("RoActivateInstance", &[class, OUT + 0x30]),
+        E_NOTIMPL
+    );
+    assert_eq!(guest.u64_at(OUT + 0x30), 0);
+
+    let activation_iid = guid(0x35, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+    guest.memory.write_bytes(TEXT, &activation_iid).unwrap();
+    assert_eq!(
+        guest.call("RoGetActivationFactory", &[class, TEXT, OUT + 0x48]),
+        0
+    );
+    let factory = guest.u64_at(OUT + 0x48);
+    assert_ne!(factory, 0);
+    // WinRT IInspectable methods occupy slots 3-5. GetIids returns a
+    // CoTaskMem-owned interface array containing IActivationFactory.
+    assert_eq!(
+        invoke(&mut guest, SLOT3, factory, OUT + 0x58, OUT + 0x60, 0, 0),
+        0
+    );
+    assert_eq!(guest.u32_at(OUT + 0x58), 1);
+    let iids = guest.u64_at(OUT + 0x60);
+    let mut returned = [0; 16];
+    guest.memory.read_bytes(iids, &mut returned).unwrap();
+    assert_eq!(returned, activation_iid);
+    guest.call("CoTaskMemFree", &[iids]);
+    assert_eq!(
+        invoke(&mut guest, CLASSNAME, factory, OUT + 0x40, 0, 0, 0),
+        0
+    );
+    let name = guest.u64_at(OUT + 0x40);
+    assert_eq!(guest.call("WindowsGetStringLen", &[name]), 30);
+    assert_eq!(guest.call("WindowsDeleteString", &[name]), 0);
+    // IActivationFactory::ActivateInstance is slot 6 (x64 offset 0x30).
+    assert_eq!(
+        invoke(&mut guest, CAPACITY, factory, OUT + 0x50, 0, 0, 0),
+        E_NOTIMPL
+    );
+    assert_eq!(invoke(&mut guest, RELEASE, factory, 0, 0, 0, 0), 0);
+
+    // Requesting IBufferFactory directly returns the parameterized factory.
+    let buffer_factory_iid = guid(
+        0x905a0fe0,
+        0xbc53,
+        0x11df,
+        [0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda],
+    );
+    guest.memory.write_bytes(TEXT, &buffer_factory_iid).unwrap();
+    assert_eq!(
+        guest.call("RoGetActivationFactory", &[class, TEXT, OUT + 0x48]),
+        0
+    );
+    let factory = guest.u64_at(OUT + 0x48);
+    assert_ne!(factory, 0);
+    assert_eq!(
+        invoke(&mut guest, CAPACITY, factory, 32, OUT + 0x50, 0, 0),
+        0
+    );
+    let buffer = guest.u64_at(OUT + 0x50);
     assert_ne!(buffer, 0);
     assert_eq!(invoke(&mut guest, CAPACITY, buffer, OUT + 0x38, 0, 0, 0), 0);
-    assert_eq!(guest.u32_at(OUT + 0x38), 0);
+    assert_eq!(guest.u32_at(OUT + 0x38), 32);
     assert_eq!(invoke(&mut guest, LENGTH, buffer, OUT + 0x38, 0, 0, 0), 0);
     assert_eq!(guest.u32_at(OUT + 0x38), 0);
+    assert_eq!(invoke(&mut guest, PUTLENGTH, buffer, 17, 0, 0, 0), 0);
+    assert_eq!(invoke(&mut guest, LENGTH, buffer, OUT + 0x38, 0, 0, 0), 0);
+    assert_eq!(guest.u32_at(OUT + 0x38), 17);
     assert_eq!(
-        invoke(&mut guest, PUTLENGTH, buffer, 1, 0, 0, 0),
+        invoke(&mut guest, PUTLENGTH, buffer, 33, 0, 0, 0),
         E_INVALIDARG
     );
     assert_eq!(
@@ -156,18 +220,6 @@ fn winrt_activation_registers_buffer_class_and_lifetime() {
     assert_eq!(guest.call("WindowsGetStringLen", &[name]), 30);
     assert_eq!(guest.call("WindowsDeleteString", &[name]), 0);
     assert_eq!(invoke(&mut guest, RELEASE, buffer, 0, 0, 0, 0), 0);
-
-    let iid = guid(0x35, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
-    guest.memory.write_bytes(TEXT, &iid).unwrap();
-    assert_eq!(
-        guest.call("RoGetActivationFactory", &[class, TEXT, OUT + 0x48]),
-        0
-    );
-    let factory = guest.u64_at(OUT + 0x48);
-    assert_eq!(invoke(&mut guest, SLOT3, factory, OUT + 0x50, 0, 0, 0), 0);
-    let instance = guest.u64_at(OUT + 0x50);
-    assert_ne!(instance, 0);
-    assert_eq!(invoke(&mut guest, RELEASE, instance, 0, 0, 0, 0), 0);
     assert_eq!(invoke(&mut guest, RELEASE, factory, 0, 0, 0, 0), 0);
 
     let bad = wide(&mut guest, "Contoso.DoesNotExist");
@@ -269,7 +321,7 @@ fn originate_error_w_bounds_and_truncates_messages() {
         guest.memory.write_u16(TEXT + 2 * i as u64, unit).unwrap();
     }
     assert_eq!(
-        guest.call("RoOriginateErrorW", &[E_FAIL as u32 as u64, 3, TEXT]),
+        guest.call("RoOriginateErrorW", &[E_FAIL as u32 as u64, 0, TEXT]),
         1
     );
     assert_eq!(guest.call("GetRestrictedErrorInfo", &[OUT + 0x30]), S_OK);
@@ -286,7 +338,7 @@ fn originate_error_w_bounds_and_truncates_messages() {
         ),
         0
     );
-    assert_eq!(guest.call("SysStringLen", &[guest.u64_at(OUT + 0x38)]), 3);
+    assert_eq!(guest.call("SysStringLen", &[guest.u64_at(OUT + 0x38)]), 6);
     guest.call("SysFreeString", &[guest.u64_at(OUT + 0x38)]);
     guest.call("SysFreeString", &[guest.u64_at(OUT + 0x48)]);
     assert_eq!(invoke(&mut guest, RELEASE, info, 0, 0, 0, 0), 0);

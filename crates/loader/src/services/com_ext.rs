@@ -60,11 +60,17 @@ const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
 }
 const IID_UNKNOWN: [u8; 16] = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_STREAM: [u8; 16] = guid(0x0c, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
-const IID_AGILE_REFERENCE: [u8; 16] = guid(
+const IID_AGILE_OBJECT: [u8; 16] = guid(
     0x94ea2b94,
     0xe9cc,
     0x49e0,
     [0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90],
+);
+const IID_AGILE_REFERENCE: [u8; 16] = guid(
+    0xc03f6a43,
+    0x65a4,
+    0x9818,
+    [0x98, 0x7e, 0xe0, 0xb8, 0x10, 0xd2, 0xa6, 0xf2],
 );
 const IID_MARSHAL: [u8; 16] = guid(0x03, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 pub(super) const IID_ACTIVATION_FACTORY: [u8; 16] =
@@ -77,6 +83,12 @@ pub(super) const IID_RESTRICTED_ERROR_INFO: [u8; 16] = guid(
 );
 pub(super) const IID_BUFFER: [u8; 16] = guid(
     0x905a0fe1,
+    0xbc53,
+    0x11df,
+    [0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda],
+);
+pub(super) const IID_BUFFER_FACTORY: [u8; 16] = guid(
+    0x905a0fe0,
     0xbc53,
     0x11df,
     [0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda],
@@ -107,9 +119,11 @@ pub(super) enum Data {
     RestrictedError(RestrictedErrorData),
     ActivationFactory,
     Buffer {
+        base: u64,
         length: u32,
         capacity: u32,
     },
+    BufferFactory,
     BufferMarshaler,
 }
 #[derive(Clone)]
@@ -126,6 +140,7 @@ pub(super) enum Kind {
     RestrictedError,
     ActivationFactory,
     Buffer,
+    BufferFactory,
     BufferMarshaler,
 }
 struct Object {
@@ -153,10 +168,19 @@ fn supported(kind: Kind, iid: &[u8; 16]) -> bool {
         || match kind {
             Kind::Stream => *iid == IID_STREAM,
             Kind::FreeThreadedMarshaler => *iid == IID_MARSHAL,
-            Kind::AgileReference => *iid == IID_AGILE_REFERENCE,
+            Kind::AgileReference => *iid == IID_AGILE_REFERENCE || *iid == IID_AGILE_OBJECT,
             Kind::RestrictedError => *iid == IID_RESTRICTED_ERROR_INFO,
-            Kind::ActivationFactory => *iid == IID_ACTIVATION_FACTORY,
-            Kind::Buffer => *iid == IID_BUFFER || *iid == IID_INSPECTABLE,
+            Kind::ActivationFactory => {
+                *iid == IID_ACTIVATION_FACTORY
+                    || *iid == IID_INSPECTABLE
+                    || *iid == IID_AGILE_OBJECT
+            }
+            Kind::Buffer => {
+                *iid == IID_BUFFER || *iid == IID_INSPECTABLE || *iid == IID_AGILE_OBJECT
+            }
+            Kind::BufferFactory => {
+                *iid == IID_BUFFER_FACTORY || *iid == IID_INSPECTABLE || *iid == IID_AGILE_OBJECT
+            }
             Kind::BufferMarshaler => *iid == IID_MARSHAL,
         }
 }
@@ -189,7 +213,8 @@ pub(super) fn allocate_object(
     };
     let slots = match kind {
         Kind::Stream => 14,
-        Kind::AgileReference | Kind::RestrictedError | Kind::ActivationFactory => 4,
+        Kind::AgileReference | Kind::RestrictedError => 4,
+        Kind::ActivationFactory | Kind::BufferFactory => 7,
         Kind::Buffer | Kind::BufferMarshaler => 9,
         Kind::FreeThreadedMarshaler => 3,
     };
@@ -233,13 +258,25 @@ pub(super) fn allocate_object(
             method("QueryInterface"),
             method("AddRef"),
             method("Release"),
+            method("InspectableGetIids"),
+            method("FactoryRuntimeClassName"),
+            method("BufferTrustLevel"),
             method("FactoryActivateInstance"),
+        ],
+        Kind::BufferFactory => vec![
+            method("QueryInterface"),
+            method("AddRef"),
+            method("Release"),
+            method("InspectableGetIids"),
+            method("FactoryRuntimeClassName"),
+            method("BufferTrustLevel"),
+            method("BufferFactoryCreate"),
         ],
         Kind::Buffer => vec![
             method("QueryInterface"),
             method("AddRef"),
             method("Release"),
-            method("Unsupported"),
+            method("InspectableGetIids"),
             method("BufferRuntimeClassName"),
             method("BufferTrustLevel"),
             method("BufferGetCapacity"),
@@ -302,9 +339,14 @@ fn release_object(state: &ServicesState, memory: &mut GuestMemory, address: u64)
             base,
             release_memory: true,
             ..
-        } = object.data
+        } = &object.data
         {
-            memory.release_heap_allocation(PROCESS_HEAP, base);
+            memory.release_heap_allocation(PROCESS_HEAP, *base);
+        }
+        if let Data::Buffer { base, .. } = object.data {
+            if base != 0 {
+                memory.release_heap_allocation(PROCESS_HEAP, base);
+            }
         }
         let heap = ext.heap.ok_or(ExitReason::IllegalInstruction(0xfe))?;
         if !memory.release_heap_allocation(heap, address) {
@@ -814,7 +856,10 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
         "Unsupported",
         "AgileResolve",
         "RestrictedGetErrorDetails",
+        "InspectableGetIids",
+        "FactoryRuntimeClassName",
         "FactoryActivateInstance",
+        "BufferFactoryCreate",
         "BufferRuntimeClassName",
         "BufferTrustLevel",
         "BufferGetCapacity",
@@ -970,24 +1015,87 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                         .map_err(fault)?;
                     Ok(0)
                 }
-                "FactoryActivateInstance" => {
+                "InspectableGetIids" => {
+                    if args.rdx == 0 || args.r8 == 0 {
+                        return Ok(E_POINTER as u32 as u64);
+                    }
+                    memory.write_u32(args.rdx, 0).map_err(fault)?;
+                    memory.write_u64(args.r8, 0).map_err(fault)?;
+                    let ext = ext(&state);
+                    let Some(object) = ext.objects.get(&args.rcx) else {
+                        return Err(ExitReason::IllegalInstruction(0xfe));
+                    };
+                    let iid = match object.kind {
+                        Kind::ActivationFactory => IID_ACTIVATION_FACTORY,
+                        Kind::Buffer => IID_BUFFER,
+                        Kind::BufferFactory => IID_BUFFER_FACTORY,
+                        _ => return Ok(E_INVALIDARG as u32 as u64),
+                    };
+                    drop(ext);
+                    let Some(heap) = super::com::task_heap(&state, memory) else {
+                        return Ok(E_OUTOFMEMORY as u32 as u64);
+                    };
+                    let allocation = memory.map_heap_allocation(heap, 16).unwrap_or(0);
+                    if allocation == 0 {
+                        return Ok(E_OUTOFMEMORY as u32 as u64);
+                    }
+                    memory.write_bytes(allocation, &iid).map_err(fault)?;
+                    memory.write_u32(args.rdx, 1).map_err(fault)?;
+                    memory.write_u64(args.r8, allocation).map_err(fault)?;
+                    Ok(0)
+                }
+                "FactoryRuntimeClassName" => {
                     if args.rdx == 0 {
                         return Ok(E_POINTER as u32 as u64);
                     }
                     memory.write_u64(args.rdx, 0).map_err(fault)?;
+                    let units: Vec<u16> = "Windows.Storage.Streams.Buffer".encode_utf16().collect();
+                    let string =
+                        super::winrt::create_owned_hstring(&state, memory, &units).unwrap_or(0);
+                    if string == 0 {
+                        return Ok(E_OUTOFMEMORY as u32 as u64);
+                    }
+                    memory.write_u64(args.rdx, string).map_err(fault)?;
+                    Ok(0)
+                }
+                "FactoryActivateInstance" => {
+                    if args.rdx == 0 {
+                        return Ok(E_INVALIDARG as u32 as u64);
+                    }
+                    memory.write_u64(args.rdx, 0).map_err(fault)?;
+                    // Windows.Storage.Streams.Buffer is activatable only through
+                    // IBufferFactory::Create(capacity); it has no zero-argument
+                    // default constructor, so this is the documented factory result.
+                    Ok(0x8000_4001u32 as u64) // E_NOTIMPL
+                }
+                "BufferFactoryCreate" => {
+                    if args.r8 == 0 {
+                        return Ok(E_POINTER as u32 as u64);
+                    }
+                    memory.write_u64(args.r8, 0).map_err(fault)?;
+                    let capacity = args.rdx as u32;
+                    if capacity > 0x7fff_ffff {
+                        return Ok(E_INVALIDARG as u32 as u64);
+                    }
+                    let bytes = capacity.max(1) as usize;
+                    let Ok(base) = memory.map_heap_allocation(PROCESS_HEAP, bytes) else {
+                        return Ok(E_OUTOFMEMORY as u32 as u64);
+                    };
                     let object = allocate_object(
                         &state,
                         memory,
                         Kind::Buffer,
                         Data::Buffer {
+                            base,
                             length: 0,
-                            capacity: 0,
+                            capacity,
                         },
                     )?;
                     if object == 0 {
+                        memory.release_heap_allocation(PROCESS_HEAP, base);
                         return Ok(E_OUTOFMEMORY as u32 as u64);
                     }
-                    memory.write_u64(args.rdx, object).map_err(fault)?;
+                    memory.write_u64(args.r8, object).map_err(fault)?;
                     Ok(0)
                 }
                 "BufferRuntimeClassName" => {
@@ -1019,7 +1127,10 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     let Some(object) = ext.objects.get(&args.rcx) else {
                         return Err(ExitReason::IllegalInstruction(0xfe));
                     };
-                    let Data::Buffer { length, capacity } = object.data else {
+                    let Data::Buffer {
+                        length, capacity, ..
+                    } = object.data
+                    else {
                         return Ok(E_INVALIDARG as u32 as u64);
                     };
                     memory
@@ -1037,7 +1148,10 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                 "BufferPutLength" => {
                     let mut ext = ext(&state);
                     let object = object_mut(&mut ext, args.rcx)?;
-                    let Data::Buffer { length, capacity } = &mut object.data else {
+                    let Data::Buffer {
+                        length, capacity, ..
+                    } = &mut object.data
+                    else {
                         return Ok(E_INVALIDARG as u32 as u64);
                     };
                     let requested = args.rdx as u32;
@@ -1067,7 +1181,10 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
         "Unsupported",
         "AgileResolve",
         "RestrictedGetErrorDetails",
+        "InspectableGetIids",
+        "FactoryRuntimeClassName",
         "FactoryActivateInstance",
+        "BufferFactoryCreate",
         "BufferRuntimeClassName",
         "BufferTrustLevel",
         "BufferGetCapacity",

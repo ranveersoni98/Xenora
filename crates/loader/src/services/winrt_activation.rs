@@ -109,17 +109,15 @@ fn activation_factory(
         return Ok(REGDB_E_CLASSNOTREG);
     }
     let requested = read_guid(context.memory, iid)?;
-    if requested != com_ext::IID_ACTIVATION_FACTORY
-        && requested != [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
-    {
+    let unknown = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+    let (kind, data) = if requested == com_ext::IID_BUFFER_FACTORY {
+        (Kind::BufferFactory, Data::BufferFactory)
+    } else if requested == com_ext::IID_ACTIVATION_FACTORY || requested == unknown {
+        (Kind::ActivationFactory, Data::ActivationFactory)
+    } else {
         return Ok(E_NOINTERFACE);
-    }
-    let object = com_ext::create_object(
-        context.state,
-        context.memory,
-        Kind::ActivationFactory,
-        Data::ActivationFactory,
-    )?;
+    };
+    let object = com_ext::create_object(context.state, context.memory, kind, data)?;
     if object == 0 {
         return Ok(E_OUTOFMEMORY);
     }
@@ -157,20 +155,9 @@ pub(crate) fn ro_activate_instance(
     if name != BUFFER_CLASS {
         return Ok(REGDB_E_CLASSNOTREG);
     }
-    let object = com_ext::create_object(
-        context.state,
-        context.memory,
-        Kind::Buffer,
-        Data::Buffer {
-            length: 0,
-            capacity: 0,
-        },
-    )?;
-    if object == 0 {
-        return Ok(E_OUTOFMEMORY);
-    }
-    write_object(context.memory, output, object)?;
-    Ok(S_OK)
+    // Buffer has only the parameterized IBufferFactory::Create(capacity)
+    // constructor. Its activation factory deliberately has no default object.
+    Ok(0x8000_4001u32 as i32) // E_NOTIMPL
 }
 
 /// RoGetBufferMarshaler returns Xenora's bounded IMarshal object. Its IMarshal methods
@@ -252,7 +239,11 @@ pub(crate) fn ro_originate_error_w(
     if message == 0 {
         return Ok(originate(context, error, "Error".encode_utf16().collect()));
     }
-    let limit = max_chars.clamp(1, 512);
+    let limit = if max_chars == 0 {
+        512
+    } else {
+        max_chars.min(512)
+    };
     let mut units = Vec::new();
     for index in 0..limit {
         let unit = context

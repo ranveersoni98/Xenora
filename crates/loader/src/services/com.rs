@@ -192,7 +192,7 @@ pub(crate) fn co_create_guid(context: &mut ServiceContext<'_>, guid: OutPtr<16>)
 }
 
 /// Fill `bytes` from the host's cryptographic entropy source.
-fn host_entropy(bytes: &mut [u8]) -> bool {
+pub(super) fn host_entropy(bytes: &mut [u8]) -> bool {
     #[cfg(unix)]
     {
         // `getentropy` accepts at most 256 bytes; every caller here asks for

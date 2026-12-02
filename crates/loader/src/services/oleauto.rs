@@ -115,20 +115,24 @@ pub(crate) fn sys_alloc_string_len(
     input: u64,
     len: u32,
 ) -> Outcome<u64> {
-    if input == 0 && len != 0 {
-        return Ok(0);
-    }
     if len == 0 {
         return Ok(0);
     }
     let mut units = Vec::with_capacity(len as usize);
-    for index in 0..len {
-        units.push(
-            context
-                .memory
-                .read_u16(input + 2 * u64::from(index))
-                .map_err(fault)?,
-        );
+    if input == 0 {
+        // The documented uninitialized payload has no meaningful bytes. Xenora's
+        // deterministic zero page contents are one valid realization of that
+        // uninitialized memory; the terminator is written by the allocator.
+        units.resize(len as usize, 0);
+    } else {
+        for index in 0..len {
+            units.push(
+                context
+                    .memory
+                    .read_u16(input + 2 * u64::from(index))
+                    .map_err(fault)?,
+            );
+        }
     }
     alloc_bstr_units(context.state, context.memory, &units)
 }

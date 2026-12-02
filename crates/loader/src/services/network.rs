@@ -152,7 +152,11 @@ pub(crate) fn rtl_ipv4_string_to_address_ex_w(
         Some((a, p)) => (a, p),
         None => (string.as_str(), "0"),
     };
-    if strict != 0 && address_text.starts_with('0') && address_text.len() > 1 {
+    if strict != 0
+        && address_text
+            .split('.')
+            .any(|part| part.len() > 1 && part.starts_with('0'))
+    {
         return Ok(STATUS_INVALID_PARAMETER);
     }
     let units: Vec<_> = address_text.encode_utf16().collect();
@@ -250,7 +254,7 @@ pub(crate) fn get_ip_addr_table(
     packed[8..12].copy_from_slice(&LOOPBACK_INDEX.to_le_bytes());
     packed[12..16].copy_from_slice(&[255, 0, 0, 0]);
     packed[20..24].copy_from_slice(&0xffffu32.to_le_bytes());
-    packed[24..26].copy_from_slice(&4u16.to_le_bytes());
+    packed[26..28].copy_from_slice(&1u16.to_le_bytes()); // MIB_IPADDR_PRIMARY
     context
         .memory
         .write_bytes(table, &packed[..required])
@@ -418,7 +422,7 @@ pub(crate) fn get_adapters_addresses(
     if size == 0 || family > 23 {
         return Ok(ERROR_INVALID_PARAMETER);
     }
-    if flags & !0x7f != 0 {
+    if flags & !0x1ff != 0 {
         return Ok(ERROR_INVALID_PARAMETER);
     }
     let required = ADAPTER_SIZE + 64;

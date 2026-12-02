@@ -36,12 +36,18 @@ fn eventing(state: &ServicesState) -> std::sync::MutexGuard<'_, Eventing> {
 }
 
 fn uuid() -> [u8; 16] {
+    let mut out = [0u8; 16];
+    if super::com::host_entropy(&mut out) {
+        out[6] = (out[6] & 0x0f) | 0x40;
+        out[8] = (out[8] & 0x3f) | 0x80;
+        return out;
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let counter = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let mut out = [0u8; 16];
+    out = [0u8; 16];
     out[..8].copy_from_slice(&(now as u64).to_le_bytes());
     out[8..].copy_from_slice(&counter.to_le_bytes());
     for (index, byte) in out.iter_mut().enumerate() {

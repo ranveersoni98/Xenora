@@ -692,6 +692,24 @@ pub(crate) fn variant_change_type(
         .map_err(fault)?;
     Ok(S_OK)
 }
+
+/// VariantChangeTypeEx applies the bounded scalar conversion using the invariant
+/// locale only. Other LCIDs require locale data that Xenora does not fabricate.
+pub(crate) fn variant_change_type_ex(
+    context: &mut ServiceContext<'_>,
+    output: u64,
+    input: u64,
+    lcid: u32,
+    flags: u32,
+    target: u32,
+) -> Outcome<i32> {
+    const LOCALE_INVARIANT: u32 = 0x7f;
+    if lcid != LOCALE_INVARIANT {
+        return Ok(DISP_E_TYPEMISMATCH);
+    }
+    variant_change_type(context, output, input, flags, target)
+}
+
 /// SysAddRefString increments the documented pinning count for an owned BSTR.
 pub(crate) fn sys_add_ref_string(context: &mut ServiceContext<'_>, text: u64) -> Outcome<i32> {
     if text == 0 {

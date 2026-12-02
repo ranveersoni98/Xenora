@@ -8809,6 +8809,13 @@ service oleaut32.dll SysAllocStringLen(input: ptr, length: u32) -> ptr
     ref oleauto.h SysAllocStringLen
     test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
 
+service oleaut32.dll SysAllocStringByteLen(input: ptr, length: u32) -> ptr
+    handler sys_alloc_string_byte_len
+    status implemented
+    fails null for zero length, oversized input, unreadable non-null input, or allocation failure; null input allocates an uninitialized payload of the requested byte length
+    ref oleauto.h SysAllocStringByteLen
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
 service oleaut32.dll SysFreeString(text: ptr) -> void
     handler sys_free_string
     status implemented

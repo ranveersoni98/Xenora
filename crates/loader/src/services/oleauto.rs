@@ -68,6 +68,47 @@ pub(crate) fn alloc_bstr_units(
     Ok(text)
 }
 
+fn alloc_bstr_bytes(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    payload: Option<&[u8]>,
+    byte_len: usize,
+) -> Outcome<u64> {
+    if byte_len > MAX_BSTR_CHARS * 2 {
+        return Ok(0);
+    }
+    let bytes = 4 + byte_len + 2;
+    let mut ole = ole(state);
+    let heap = match ole.heap.filter(|heap| memory.has_heap(*heap)) {
+        Some(heap) => heap,
+        None => {
+            let Some(heap) = memory.create_private_heap(0) else {
+                return Ok(0);
+            };
+            ole.heap = Some(heap);
+            heap
+        }
+    };
+    let Ok(base) = memory.map_heap_allocation(heap, bytes) else {
+        return Ok(0);
+    };
+    let mut image = Vec::with_capacity(bytes);
+    image.extend_from_slice(&(byte_len as u32).to_le_bytes());
+    if let Some(payload) = payload {
+        image.extend_from_slice(payload);
+    } else {
+        image.resize(4 + byte_len, 0);
+    }
+    image.extend_from_slice(&0u16.to_le_bytes());
+    if let Err(error) = memory.write_bytes(base, &image) {
+        memory.release_heap_allocation(heap, base);
+        return Err(fault(error));
+    }
+    let text = base + 4;
+    ole.strings.insert(text, byte_len as u32);
+    Ok(text)
+}
+
 pub(crate) fn free_bstr(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -135,6 +176,34 @@ pub(crate) fn sys_alloc_string_len(
         }
     }
     alloc_bstr_units(context.state, context.memory, &units)
+}
+
+/// SysAllocStringByteLen copies exactly len bytes without ANSI/Unicode conversion.
+pub(crate) fn sys_alloc_string_byte_len(
+    context: &mut ServiceContext<'_>,
+    input: u64,
+    len: u32,
+) -> Outcome<u64> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let len = len as usize;
+    let payload = if input == 0 {
+        None
+    } else {
+        let mut bytes = vec![0; len];
+        context
+            .memory
+            .read_bytes(input, &mut bytes)
+            .map_err(fault)?;
+        Some(bytes)
+    };
+    alloc_bstr_bytes(
+        context.state,
+        context.memory,
+        payload.as_deref(),
+        len,
+    )
 }
 
 /// SysAllocString copies a null-terminated UTF-16 string; NULL means the empty BSTR.

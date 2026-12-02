@@ -12,11 +12,11 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1523 |
-| Typed registry services | 1079 |
+| Canonical services | 1524 |
+| Typed registry services | 1080 |
 | Manual code registrations | 444 |
 | Canonical libraries | 39 |
-| Implemented | 337 |
+| Implemented | 338 |
 | Partial | 1179 |
 | Stub | 7 |
 | Data-import services | 20 |
@@ -48,7 +48,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
 | <code>ntdll.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 2 | 0 | 0 | 0 |
-| <code>oleaut32.dll</code> | <code>other</code> | 12 | 12 | 0 | 0 | 9 | 3 | 0 | 0 |
+| <code>oleaut32.dll</code> | <code>other</code> | 13 | 13 | 0 | 0 | 10 | 3 | 0 | 0 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>rpcrt4.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 |
 | <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 326 | 25 | 0 | 116 | 235 | 0 | 2 |

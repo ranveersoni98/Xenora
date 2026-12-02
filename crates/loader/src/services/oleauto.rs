@@ -198,12 +198,7 @@ pub(crate) fn sys_alloc_string_byte_len(
             .map_err(fault)?;
         Some(bytes)
     };
-    alloc_bstr_bytes(
-        context.state,
-        context.memory,
-        payload.as_deref(),
-        len,
-    )
+    alloc_bstr_bytes(context.state, context.memory, payload.as_deref(), len)
 }
 
 /// SysAllocString copies a null-terminated UTF-16 string; NULL means the empty BSTR.
@@ -304,7 +299,12 @@ pub(crate) fn variant_clear(context: &mut ServiceContext<'_>, variant: u64) -> O
     Ok(S_OK)
 }
 
-fn copy_variant_bytes_impl(context: &mut ServiceContext<'_>, output: u64, bytes: &mut [u8; 24], clear_destination: bool) -> Outcome<i32> {
+fn copy_variant_bytes_impl(
+    context: &mut ServiceContext<'_>,
+    output: u64,
+    bytes: &mut [u8; 24],
+    clear_destination: bool,
+) -> Outcome<i32> {
     let vt = u16::from_le_bytes(bytes[..2].try_into().expect("variant type"));
     if vt & (VT_BYREF | 0x2000) != 0 {
         return Ok(DISP_E_BADVARTYPE);
@@ -325,12 +325,7 @@ fn copy_variant_bytes_impl(context: &mut ServiceContext<'_>, output: u64, bytes:
             };
             let mut raw = vec![0u8; byte_len];
             context.memory.read_bytes(text, &mut raw).map_err(fault)?;
-            let duplicated = alloc_bstr_bytes(
-                context.state,
-                context.memory,
-                Some(&raw),
-                byte_len,
-            )?;
+            let duplicated = alloc_bstr_bytes(context.state, context.memory, Some(&raw), byte_len)?;
             if duplicated == 0 && byte_len != 0 {
                 return Ok(0x8007_000eu32 as i32);
             }
@@ -352,7 +347,11 @@ fn copy_variant_bytes_impl(context: &mut ServiceContext<'_>, output: u64, bytes:
     Ok(S_OK)
 }
 
-fn copy_variant_bytes(context: &mut ServiceContext<'_>, output: u64, bytes: &mut [u8; 24]) -> Outcome<i32> {
+fn copy_variant_bytes(
+    context: &mut ServiceContext<'_>,
+    output: u64,
+    bytes: &mut [u8; 24],
+) -> Outcome<i32> {
     copy_variant_bytes_impl(context, output, bytes, true)
 }
 
@@ -375,12 +374,12 @@ pub(crate) fn variant_copy(
 
 fn scalar_width(vt: u16) -> Option<usize> {
     match vt {
-        0 | 1 => Some(0),          // VT_EMPTY, VT_NULL
-        2 | 11 | 18 => Some(2),    // VT_I2, VT_BOOL, VT_UI2
+        0 | 1 => Some(0),                      // VT_EMPTY, VT_NULL
+        2 | 11 | 18 => Some(2),                // VT_I2, VT_BOOL, VT_UI2
         3 | 10 | 19 | 22 | 23 | 25 => Some(4), // common 32-bit scalar types
-        4 => Some(4),              // VT_R4
+        4 => Some(4),                          // VT_R4
         5 | 6 | 7 | 20 | 21 | 64 => Some(8),   // 64-bit scalar types
-        16 | 17 => Some(1),        // VT_I1, VT_UI1
+        16 | 17 => Some(1),                    // VT_I1, VT_UI1
         _ => None,
     }
 }
@@ -455,7 +454,12 @@ pub(crate) fn variant_copy_ind(
     if bytes[..2] == [0, 0] && vt & VT_BYREF != 0 {
         return Ok(E_INVALIDARG);
     }
-    copy_variant_bytes_impl(context, output, &mut bytes, !(source_was_byref && output == input))
+    copy_variant_bytes_impl(
+        context,
+        output,
+        &mut bytes,
+        !(source_was_byref && output == input),
+    )
 }
 
 /// SysAddRefString increments the documented pinning count for an owned BSTR.

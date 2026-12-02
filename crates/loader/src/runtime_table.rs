@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1088] = [
+pub static SERVICES: [ServiceMetadata; 1089] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11967,6 +11967,17 @@ pub static SERVICES: [ServiceMetadata; 1088] = [
     },
     ServiceMetadata {
         library: "oleaut32.dll",
+        symbol: "VariantChangeType",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "target", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "DISP_E_TYPEMISMATCH for unimplemented string, date, currency, decimal, object-value and non-scalar coercions or DISP_E_OVERFLOW when the value cannot fit the destination",
+        reference: "oleauto.h VariantChangeType and documented Dutch round-half-even numeric coercion",
+        tests: &["runtime_eventing_ole::variant_change_type_numeric_boolean_and_inplace_semantics"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
         symbol: "VariantCopy",
         parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }],
         result: "i32",
@@ -21732,6 +21743,17 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::variant_clear(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantChangeType", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u32(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_change_type(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

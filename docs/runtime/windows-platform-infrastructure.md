@@ -99,6 +99,11 @@ layouts and deep-copy BSTR payloads; `VariantCopyInd` recursively removes
 supported VT_BYREF indirection. Xenora-owned interface-valued variants use COM reference counting; foreign
 interface values, arrays, vectors and by-reference variants return explicit
 bad-type failures because Xenora cannot prove their ownership.
+`VariantChangeType` implements bounded scalar numeric and boolean coercion,
+including range validation, round-half-even floating-point conversion, in-place
+conversion and invariant boolean strings. Locale-sensitive string, date,
+currency, decimal, object-value and array coercions remain explicit unsupported
+failures rather than fabricated locale behavior.
 
 ## Verification boundary
 

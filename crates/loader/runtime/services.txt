@@ -9054,6 +9054,13 @@ service oleaut32.dll VariantClear(variant: ptr) -> i32
     ref oleauto.h VariantClear
     test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
 
+service oleaut32.dll VariantChangeType(output: ptr, input: ptr, flags: u32, target: u32) -> i32
+    handler variant_change_type
+    status partial
+    fails DISP_E_TYPEMISMATCH for unimplemented string, date, currency, decimal, object-value and non-scalar coercions or DISP_E_OVERFLOW when the value cannot fit the destination
+    ref oleauto.h VariantChangeType and documented Dutch round-half-even numeric coercion
+    test runtime_eventing_ole::variant_change_type_numeric_boolean_and_inplace_semantics
+
 service oleaut32.dll VariantCopy(output: ptr, input: ptr) -> i32
     handler variant_copy
     status partial

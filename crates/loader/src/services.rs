@@ -2616,7 +2616,7 @@ pub(crate) mod handlers {
     pub(crate) use super::oleauto::{
         sys_add_ref_string, sys_alloc_string, sys_alloc_string_byte_len, sys_alloc_string_len,
         sys_free_string, sys_realloc_string, sys_realloc_string_len, sys_release_string,
-        sys_string_byte_len, sys_string_len, variant_clear, variant_copy, variant_copy_ind,
+        sys_string_byte_len, sys_string_len, variant_change_type, variant_clear, variant_copy, variant_copy_ind,
         variant_init,
     };
 

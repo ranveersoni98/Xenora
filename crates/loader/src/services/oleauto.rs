@@ -263,6 +263,10 @@ const VT_BSTR: u16 = 8;
 const VT_BYREF: u16 = 0x4000;
 const S_OK: i32 = 0;
 const DISP_E_BADVARTYPE: i32 = 0x8002_0008u32 as i32;
+const DISP_E_TYPEMISMATCH: i32 = 0x8002_0005u32 as i32;
+const DISP_E_OVERFLOW: i32 = 0x8002_000au32 as i32;
+const E_OUTOFMEMORY: i32 = 0x8007_000eu32 as i32;
+const VARIANT_ALPHABOOL: u32 = 0x2;
 
 fn write_variant_empty(memory: &mut GuestMemory, address: u64) -> Outcome<()> {
     memory.write_bytes(address, &[0; 24]).map_err(fault)
@@ -471,6 +475,223 @@ pub(crate) fn variant_copy_ind(
     )
 }
 
+#[derive(Clone, Copy)]
+enum NumericScalar {
+    Integer(i128),
+    Float(f64),
+    Boolean(i16),
+}
+
+fn numeric_scalar(bytes: &[u8; 24]) -> Result<(u16, NumericScalar), i32> {
+    let vt = u16::from_le_bytes(bytes[..2].try_into().expect("variant type"));
+    let payload = &bytes[8..16];
+    let scalar = match vt {
+        2 => NumericScalar::Integer(i128::from(i16::from_le_bytes(
+            payload[..2].try_into().expect("i16 payload"),
+        ))),
+        3 | 22 => NumericScalar::Integer(i128::from(i32::from_le_bytes(
+            payload[..4].try_into().expect("i32 payload"),
+        ))),
+        4 => NumericScalar::Float(f64::from(f32::from_le_bytes(
+            payload[..4].try_into().expect("r4 payload"),
+        ))),
+        5 => NumericScalar::Float(f64::from_le_bytes(
+            payload[..8].try_into().expect("r8 payload"),
+        )),
+        11 => NumericScalar::Boolean(i16::from_le_bytes(
+            payload[..2].try_into().expect("bool payload"),
+        )),
+        16 => NumericScalar::Integer(i128::from(payload[0] as i8)),
+        17 => NumericScalar::Integer(i128::from(payload[0])),
+        18 => NumericScalar::Integer(i128::from(u16::from_le_bytes(
+            payload[..2].try_into().expect("ui2 payload"),
+        ))),
+        19 | 23 => NumericScalar::Integer(i128::from(u32::from_le_bytes(
+            payload[..4].try_into().expect("ui4 payload"),
+        ))),
+        20 => NumericScalar::Integer(i128::from(i64::from_le_bytes(
+            payload[..8].try_into().expect("i8 payload"),
+        ))),
+        21 => NumericScalar::Integer(i128::from(u64::from_le_bytes(
+            payload[..8].try_into().expect("ui8 payload"),
+        ))),
+        _ => return Err(DISP_E_TYPEMISMATCH),
+    };
+    Ok((vt, scalar))
+}
+
+fn integer_range(vt: u16) -> Option<(i128, i128, usize)> {
+    match vt {
+        16 => Some((i128::from(i8::MIN), i128::from(i8::MAX), 1)),
+        17 => Some((0, i128::from(u8::MAX), 1)),
+        2 => Some((i128::from(i16::MIN), i128::from(i16::MAX), 2)),
+        18 => Some((0, i128::from(u16::MAX), 2)),
+        3 | 22 => Some((i128::from(i32::MIN), i128::from(i32::MAX), 4)),
+        19 | 23 => Some((0, i128::from(u64::from(u32::MAX)), 4)),
+        20 => Some((i128::from(i64::MIN), i128::from(i64::MAX), 8)),
+        21 => Some((0, i128::from(u64::MAX), 8)),
+        _ => None,
+    }
+}
+
+fn rounded_integer(value: f64, min: i128, max: i128) -> Result<i128, i32> {
+    if !value.is_finite() {
+        return Err(DISP_E_OVERFLOW);
+    }
+    // OLE numeric coercion uses the documented Dutch/round-half-even rule.
+    let rounded = value.round_ties_even();
+    if rounded.is_nan() {
+        return Err(DISP_E_OVERFLOW);
+    }
+    let integer = rounded as i128;
+    if integer < min || integer > max {
+        return Err(DISP_E_OVERFLOW);
+    }
+    Ok(integer)
+}
+
+fn integer_payload(value: i128, width: usize, signed: bool, bytes: &mut [u8; 24]) {
+    match (width, signed) {
+        (1, true) => bytes[8] = (value as i8) as u8,
+        (1, false) => bytes[8] = value as u8,
+        (2, _) => bytes[8..10].copy_from_slice(&(value as i16).to_le_bytes()),
+        (4, true) => bytes[8..12].copy_from_slice(&(value as i32).to_le_bytes()),
+        (4, false) => bytes[8..12].copy_from_slice(&(value as u32).to_le_bytes()),
+        (8, true) => bytes[8..16].copy_from_slice(&(value as i64).to_le_bytes()),
+        (8, false) => bytes[8..16].copy_from_slice(&(value as u64).to_le_bytes()),
+        _ => unreachable!("validated integer payload width"),
+    }
+}
+
+fn numeric_target(scalar: NumericScalar, target: u16, bytes: &mut [u8; 24]) -> Result<(), i32> {
+    if target == 11 {
+        let truth = match scalar {
+            NumericScalar::Integer(value) => value != 0,
+            NumericScalar::Float(value) => value != 0.0,
+            NumericScalar::Boolean(value) => value != 0,
+        };
+        bytes[8..10].copy_from_slice(&(if truth { -1i16 } else { 0i16 }).to_le_bytes());
+        return Ok(());
+    }
+    if target == 4 || target == 5 {
+        let value = match scalar {
+            NumericScalar::Integer(value) => value as f64,
+            NumericScalar::Float(value) => value,
+            NumericScalar::Boolean(value) => f64::from(value),
+        };
+        if target == 4 {
+            let narrowed = value as f32;
+            if narrowed.is_infinite() && value.is_finite() {
+                return Err(DISP_E_OVERFLOW);
+            }
+            bytes[8..12].copy_from_slice(&narrowed.to_le_bytes());
+        } else {
+            bytes[8..16].copy_from_slice(&value.to_le_bytes());
+        }
+        return Ok(());
+    }
+    let Some((min, max, width)) = integer_range(target) else {
+        return Err(DISP_E_BADVARTYPE);
+    };
+    let unsigned = min == 0;
+    let value = match scalar {
+        NumericScalar::Integer(value) => {
+            if value < min || value > max {
+                return Err(DISP_E_OVERFLOW);
+            }
+            value
+        }
+        NumericScalar::Float(value) => rounded_integer(value, min, max)?,
+        NumericScalar::Boolean(value) => {
+            // Wine-compatible unsigned boolean bit behavior is not established
+            // by the public contract. Reject it explicitly rather than inventing
+            // whether VARIANT_TRUE means 1 or a sign-extended bit pattern.
+            if unsigned && value != 0 {
+                return Err(DISP_E_TYPEMISMATCH);
+            }
+            i128::from(value)
+        }
+    };
+    integer_payload(value, width, !unsigned, bytes);
+    Ok(())
+}
+
+/// VariantChangeType converts bounded numeric and boolean scalar variants.
+/// String, date, currency, decimal, object default-value and array coercions are
+/// explicit unsupported boundaries rather than fabricated locale behavior.
+pub(crate) fn variant_change_type(
+    context: &mut ServiceContext<'_>,
+    output: u64,
+    input: u64,
+    flags: u32,
+    target: u32,
+) -> Outcome<i32> {
+    if output == 0 || input == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    // wFlags and VARTYPE are 16-bit ABI inputs even though the generic
+    // dispatcher carries registers as wider words; upper bits are undefined.
+    let flags = flags & 0xffff;
+    let target = (target & 0xffff) as u16;
+    if target & (VT_BYREF | 0x2000) != 0 {
+        return Ok(DISP_E_BADVARTYPE);
+    }
+    let mut source = [0; 24];
+    context
+        .memory
+        .read_bytes(input, &mut source)
+        .map_err(fault)?;
+    let source_vt = u16::from_le_bytes(source[..2].try_into().expect("variant type"));
+    if source_vt & (VT_BYREF | 0x2000) != 0 {
+        return Ok(DISP_E_BADVARTYPE);
+    }
+    if source_vt == target {
+        return copy_variant_bytes(context, output, &mut source);
+    }
+
+    let (_, scalar) = match numeric_scalar(&source) {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+    let mut converted = [0; 24];
+    converted[..2].copy_from_slice(&target.to_le_bytes());
+
+    if target == VT_BSTR {
+        let NumericScalar::Boolean(value) = scalar else {
+            return Ok(DISP_E_TYPEMISMATCH);
+        };
+        if flags & 0x10 != 0 {
+            // VARIANT_LOCALBOOL requires a real user-locale database, which
+            // Xenora does not fabricate.
+            return Ok(DISP_E_TYPEMISMATCH);
+        }
+        let text = if flags & VARIANT_ALPHABOOL != 0 {
+            if value == 0 { "False" } else { "True" }
+        } else if value == 0 {
+            "0"
+        } else {
+            "-1"
+        };
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let bstr = alloc_bstr_units(context.state, context.memory, &units)?;
+        if bstr == 0 {
+            return Ok(E_OUTOFMEMORY);
+        }
+        converted[8..16].copy_from_slice(&bstr.to_le_bytes());
+    } else if let Err(error) = numeric_target(scalar, target, &mut converted) {
+        return Ok(error);
+    }
+
+    let clear = variant_clear(context, output)?;
+    if clear != S_OK {
+        return Ok(clear);
+    }
+    context
+        .memory
+        .write_bytes(output, &converted)
+        .map_err(fault)?;
+    Ok(S_OK)
+}
 /// SysAddRefString increments the documented pinning count for an owned BSTR.
 pub(crate) fn sys_add_ref_string(context: &mut ServiceContext<'_>, text: u64) -> Outcome<i32> {
     if text == 0 {

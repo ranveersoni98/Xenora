@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1088 |
+| Services with a declared ABI | 1089 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1073 |
-| Unique handler implementations | 997 |
+| Generated adapters | 1074 |
+| Unique handler implementations | 998 |
 | Implemented | 265 |
-| Partial | 816 |
+| Partial | 817 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1088 |
+| Conformance-tested through guest dispatch | 1089 |
 | API-set aliases (not services) | 951 |
 | Independently accepted | 0 |
 
@@ -1105,5 +1105,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `oleaut32.dll!SysReAllocString` | `(text: ptr, input: ptr) -> i32` | implemented | E_INVALIDARG for null text pointer or allocation failure |
 | `oleaut32.dll!VariantInit` | `(variant: ptr) -> void` | implemented | never for writable memory; null memory faults as an invalid raw output pointer |
 | `oleaut32.dll!VariantClear` | `(variant: ptr) -> i32` | partial | E_INVALIDARG for null input or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms whose ownership Xenora cannot prove |
+| `oleaut32.dll!VariantChangeType` | `(output: ptr, input: ptr, flags: u32, target: u32) -> i32` | partial | DISP_E_TYPEMISMATCH for unimplemented string, date, currency, decimal, object-value and non-scalar coercions or DISP_E_OVERFLOW when the value cannot fit the destination |
 | `oleaut32.dll!VariantCopy` | `(output: ptr, input: ptr) -> i32` | partial | E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms; scalar payloads are copied bitwise, BSTRs deeply, and Xenora interfaces by reference count |
 | `oleaut32.dll!SysReleaseString` | `(text: ptr) -> void` | implemented | never for null or owned strings; foreign non-null memory faults because ownership cannot be honored |

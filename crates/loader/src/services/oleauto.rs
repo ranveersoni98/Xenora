@@ -68,6 +68,47 @@ pub(crate) fn alloc_bstr_units(
     Ok(text)
 }
 
+fn alloc_bstr_bytes(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    payload: Option<&[u8]>,
+    byte_len: usize,
+) -> Outcome<u64> {
+    if byte_len > MAX_BSTR_CHARS * 2 {
+        return Ok(0);
+    }
+    let bytes = 4 + byte_len + 2;
+    let mut ole = ole(state);
+    let heap = match ole.heap.filter(|heap| memory.has_heap(*heap)) {
+        Some(heap) => heap,
+        None => {
+            let Some(heap) = memory.create_private_heap(0) else {
+                return Ok(0);
+            };
+            ole.heap = Some(heap);
+            heap
+        }
+    };
+    let Ok(base) = memory.map_heap_allocation(heap, bytes) else {
+        return Ok(0);
+    };
+    let mut image = Vec::with_capacity(bytes);
+    image.extend_from_slice(&(byte_len as u32).to_le_bytes());
+    if let Some(payload) = payload {
+        image.extend_from_slice(payload);
+    } else {
+        image.resize(4 + byte_len, 0);
+    }
+    image.extend_from_slice(&0u16.to_le_bytes());
+    if let Err(error) = memory.write_bytes(base, &image) {
+        memory.release_heap_allocation(heap, base);
+        return Err(fault(error));
+    }
+    let text = base + 4;
+    ole.strings.insert(text, byte_len as u32);
+    Ok(text)
+}
+
 pub(crate) fn free_bstr(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -135,6 +176,34 @@ pub(crate) fn sys_alloc_string_len(
         }
     }
     alloc_bstr_units(context.state, context.memory, &units)
+}
+
+/// SysAllocStringByteLen copies exactly len bytes without ANSI/Unicode conversion.
+pub(crate) fn sys_alloc_string_byte_len(
+    context: &mut ServiceContext<'_>,
+    input: u64,
+    len: u32,
+) -> Outcome<u64> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let len = len as usize;
+    let payload = if input == 0 {
+        None
+    } else {
+        let mut bytes = vec![0; len];
+        context
+            .memory
+            .read_bytes(input, &mut bytes)
+            .map_err(fault)?;
+        Some(bytes)
+    };
+    alloc_bstr_bytes(
+        context.state,
+        context.memory,
+        payload.as_deref(),
+        len,
+    )
 }
 
 /// SysAllocString copies a null-terminated UTF-16 string; NULL means the empty BSTR.
@@ -235,6 +304,58 @@ pub(crate) fn variant_clear(context: &mut ServiceContext<'_>, variant: u64) -> O
     Ok(S_OK)
 }
 
+fn copy_variant_bytes_impl(context: &mut ServiceContext<'_>, output: u64, bytes: &mut [u8; 24], clear_destination: bool) -> Outcome<i32> {
+    let vt = u16::from_le_bytes(bytes[..2].try_into().expect("variant type"));
+    if vt & (VT_BYREF | 0x2000) != 0 {
+        return Ok(DISP_E_BADVARTYPE);
+    }
+    if vt == 9 || vt == 13 {
+        return Ok(DISP_E_BADVARTYPE);
+    }
+    // Copying a variant in place must duplicate any owned payload before the
+    // destination clear can release the source payload.
+    let bstr_duplicate = if vt == VT_BSTR {
+        let text = u64::from_le_bytes(bytes[8..16].try_into().expect("variant payload"));
+        if text == 0 {
+            Some(0)
+        } else {
+            let byte_len = match bstr_len(context.state, text) {
+                Some(len) => len as usize,
+                None => return Err(fault(MemoryError::UnmappedAddress(text))),
+            };
+            let mut raw = vec![0u8; byte_len];
+            context.memory.read_bytes(text, &mut raw).map_err(fault)?;
+            let duplicated = alloc_bstr_bytes(
+                context.state,
+                context.memory,
+                Some(&raw),
+                byte_len,
+            )?;
+            if duplicated == 0 && byte_len != 0 {
+                return Ok(0x8007_000eu32 as i32);
+            }
+            Some(duplicated)
+        }
+    } else {
+        None
+    };
+    if clear_destination {
+        let result = variant_clear(context, output)?;
+        if result != S_OK {
+            return Ok(result);
+        }
+    }
+    if let Some(duplicate) = bstr_duplicate {
+        bytes[8..16].copy_from_slice(&duplicate.to_le_bytes());
+    }
+    context.memory.write_bytes(output, bytes).map_err(fault)?;
+    Ok(S_OK)
+}
+
+fn copy_variant_bytes(context: &mut ServiceContext<'_>, output: u64, bytes: &mut [u8; 24]) -> Outcome<i32> {
+    copy_variant_bytes_impl(context, output, bytes, true)
+}
+
 /// VariantCopy performs a deep copy of scalar payload bits and owned BSTR strings.
 pub(crate) fn variant_copy(
     context: &mut ServiceContext<'_>,
@@ -244,48 +365,97 @@ pub(crate) fn variant_copy(
     if output == 0 || input == 0 {
         return Ok(E_INVALIDARG);
     }
-    let vt = context.memory.read_u16(input).map_err(fault)?;
-    let result = variant_clear(context, output)?;
-    if result != S_OK {
-        return Ok(result);
-    }
-    if vt & (VT_BYREF | 0x2000) != 0 {
-        return Ok(DISP_E_BADVARTYPE);
-    }
     let mut bytes = [0; 24];
     context
         .memory
         .read_bytes(input, &mut bytes)
         .map_err(fault)?;
-    if vt == VT_BSTR {
-        let text = u64::from_le_bytes(bytes[8..16].try_into().expect("variant payload"));
-        let duplicate = if text == 0 {
-            0
-        } else {
-            let byte_len = match bstr_len(context.state, text) {
-                Some(len) => len as usize,
-                None => return Err(fault(MemoryError::UnmappedAddress(text))),
-            };
-            let mut raw = vec![0u8; byte_len + 2];
-            context.memory.read_bytes(text, &mut raw).map_err(fault)?;
-            let units: Vec<u16> = raw[..byte_len]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            let duplicated = alloc_bstr_units(context.state, context.memory, &units)?;
-            if duplicated == 0 && !units.is_empty() {
-                return Ok(0x8007_000eu32 as i32);
-            }
-            duplicated
-        };
-        bytes[8..16].copy_from_slice(&duplicate.to_le_bytes());
-    } else if vt == 9 || vt == 13 {
-        return Ok(DISP_E_BADVARTYPE);
+    copy_variant_bytes(context, output, &mut bytes)
+}
+
+fn scalar_width(vt: u16) -> Option<usize> {
+    match vt {
+        0 | 1 => Some(0),          // VT_EMPTY, VT_NULL
+        2 | 11 | 18 => Some(2),    // VT_I2, VT_BOOL, VT_UI2
+        3 | 10 | 19 | 22 | 23 | 25 => Some(4), // common 32-bit scalar types
+        4 => Some(4),              // VT_R4
+        5 | 6 | 7 | 20 | 21 | 64 => Some(8),   // 64-bit scalar types
+        16 | 17 => Some(1),        // VT_I1, VT_UI1
+        _ => None,
     }
-    context.memory.write_bytes(output, &bytes).map_err(fault)?;
-    Ok(S_OK)
+}
+
+/// VariantCopyInd copies a variant while recursively removing documented VT_BYREF indirection.
+pub(crate) fn variant_copy_ind(
+    context: &mut ServiceContext<'_>,
+    output: u64,
+    input: u64,
+) -> Outcome<i32> {
+    if output == 0 || input == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let mut source = [0; 24];
+    context
+        .memory
+        .read_bytes(input, &mut source)
+        .map_err(fault)?;
+    let mut vt = u16::from_le_bytes(source[..2].try_into().expect("variant type"));
+    let source_was_byref = vt & VT_BYREF != 0;
+    if vt & VT_BYREF == 0 {
+        return copy_variant_bytes(context, output, &mut source);
+    }
+
+    // Resolve a bounded chain of by-reference scalar or variant payloads. The
+    // documented recursion is small; the bound prevents cyclic guest memory from
+    // trapping the runtime.
+    let mut bytes = [0; 24];
+    for _ in 0..8 {
+        let base = vt & !VT_BYREF;
+        if base == 0 || base & 0x2000 != 0 {
+            return Ok(E_INVALIDARG);
+        }
+        let indirect = u64::from_le_bytes(source[8..16].try_into().expect("variant payload"));
+        if indirect == 0 {
+            return Ok(E_INVALIDARG);
+        }
+        if base == 12 {
+            // VT_VARIANT | VT_BYREF points at another complete VARIANT.
+            context
+                .memory
+                .read_bytes(indirect, &mut source)
+                .map_err(fault)?;
+            vt = u16::from_le_bytes(source[..2].try_into().expect("variant type"));
+            if vt & VT_BYREF != 0 {
+                continue;
+            }
+            if vt & 0x2000 != 0 {
+                return Ok(DISP_E_BADVARTYPE);
+            }
+            bytes = source;
+            break;
+        }
+        if base == VT_BSTR {
+            let text = context.memory.read_u64(indirect).map_err(fault)?;
+            bytes[..2].copy_from_slice(&VT_BSTR.to_le_bytes());
+            bytes[8..16].copy_from_slice(&text.to_le_bytes());
+            break;
+        }
+        let Some(width) = scalar_width(base) else {
+            return Ok(E_INVALIDARG);
+        };
+        bytes[..2].copy_from_slice(&base.to_le_bytes());
+        if width != 0 {
+            context
+                .memory
+                .read_bytes(indirect, &mut bytes[8..8 + width])
+                .map_err(fault)?;
+        }
+        break;
+    }
+    if bytes[..2] == [0, 0] && vt & VT_BYREF != 0 {
+        return Ok(E_INVALIDARG);
+    }
+    copy_variant_bytes_impl(context, output, &mut bytes, !(source_was_byref && output == input))
 }
 
 /// SysAddRefString increments the documented pinning count for an owned BSTR.

@@ -11,7 +11,7 @@ use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use crate::runtime::ServiceContext;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const MODULE: &str = "xenora_com_objects.dll";
@@ -93,6 +93,12 @@ pub(super) const IID_BUFFER_FACTORY: [u8; 16] = guid(
     0x11df,
     [0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda],
 );
+pub(super) const IID_BUFFER_BYTE_ACCESS: [u8; 16] = guid(
+    0x905a0fef,
+    0xbc53,
+    0x11df,
+    [0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda],
+);
 pub(super) const IID_INSPECTABLE: [u8; 16] = guid(
     0xaf86e2e0,
     0xb12d,
@@ -123,8 +129,8 @@ pub(super) enum Data {
         length: u32,
         capacity: u32,
     },
-    BufferFactory,
     BufferMarshaler,
+    InterfaceView,
 }
 #[derive(Clone)]
 pub(super) struct RestrictedErrorData {
@@ -141,12 +147,14 @@ pub(super) enum Kind {
     ActivationFactory,
     Buffer,
     BufferFactory,
+    BufferByteAccess,
     BufferMarshaler,
 }
 struct Object {
     kind: Kind,
     references: u32,
     data: Data,
+    owner: Option<u64>,
 }
 
 #[derive(Default)]
@@ -154,6 +162,7 @@ pub(crate) struct ComExt {
     methods: Option<BTreeMap<&'static str, u64>>,
     heap: Option<u64>,
     objects: BTreeMap<u64, Object>,
+    aliases: BTreeMap<u64, BTreeSet<u64>>,
     mta_cookies: BTreeMap<u64, u32>,
     next_cookie: u64,
     mta_users: u32,
@@ -175,8 +184,11 @@ fn supported(kind: Kind, iid: &[u8; 16]) -> bool {
                     || *iid == IID_INSPECTABLE
                     || *iid == IID_AGILE_OBJECT
             }
-            Kind::Buffer => {
-                *iid == IID_BUFFER || *iid == IID_INSPECTABLE || *iid == IID_AGILE_OBJECT
+            Kind::Buffer | Kind::BufferByteAccess => {
+                *iid == IID_BUFFER
+                    || *iid == IID_BUFFER_BYTE_ACCESS
+                    || *iid == IID_INSPECTABLE
+                    || *iid == IID_AGILE_OBJECT
             }
             Kind::BufferFactory => {
                 *iid == IID_BUFFER_FACTORY || *iid == IID_INSPECTABLE || *iid == IID_AGILE_OBJECT
@@ -215,6 +227,7 @@ pub(super) fn allocate_object(
         Kind::Stream => 14,
         Kind::AgileReference | Kind::RestrictedError => 4,
         Kind::ActivationFactory | Kind::BufferFactory => 7,
+        Kind::BufferByteAccess => 4,
         Kind::Buffer | Kind::BufferMarshaler => 9,
         Kind::FreeThreadedMarshaler => 3,
     };
@@ -283,6 +296,12 @@ pub(super) fn allocate_object(
             method("BufferGetLength"),
             method("BufferPutLength"),
         ],
+        Kind::BufferByteAccess => vec![
+            method("QueryInterface"),
+            method("AddRef"),
+            method("Release"),
+            method("BufferByteAccessBuffer"),
+        ],
         Kind::BufferMarshaler => vec![
             method("QueryInterface"),
             method("AddRef"),
@@ -313,6 +332,7 @@ pub(super) fn allocate_object(
             kind,
             references: 1,
             data,
+            owner: None,
         },
     );
     Ok(address)
@@ -324,13 +344,171 @@ fn object_mut(ext: &mut ComExt, address: u64) -> Result<&mut Object, ExitReason>
         .ok_or(ExitReason::IllegalInstruction(0xfe))
 }
 
-fn release_object(state: &ServicesState, memory: &mut GuestMemory, address: u64) -> Outcome<u32> {
+fn canonical_address(ext: &ComExt, address: u64) -> Result<u64, ExitReason> {
+    let object = ext
+        .objects
+        .get(&address)
+        .ok_or(ExitReason::IllegalInstruction(0xfe))?;
+    Ok(object.owner.unwrap_or(address))
+}
+
+fn canonical_object_mut(ext: &mut ComExt, address: u64) -> Result<&mut Object, ExitReason> {
+    let canonical = canonical_address(ext, address)?;
+    ext.objects
+        .get_mut(&canonical)
+        .ok_or(ExitReason::IllegalInstruction(0xfe))
+}
+
+/// Returns or allocates the guest-visible view for one interface of a canonical object.
+///
+/// All views share the canonical object's reference count. The view allocation itself does
+/// not own a reference; callers add the reference when returning the view through QI-like logic.
+fn interface_view(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    canonical: u64,
+    kind: Kind,
+) -> Outcome<u64> {
+    {
+        let ext = ext(state);
+        if !ext.objects.contains_key(&canonical) {
+            return Err(ExitReason::IllegalInstruction(0xfe));
+        }
+        if let Some(existing) = ext.aliases.get(&canonical).and_then(|aliases| {
+            aliases.iter().copied().find(|address| {
+                ext.objects
+                    .get(address)
+                    .is_some_and(|object| object.kind == kind)
+            })
+        }) {
+            return Ok(existing);
+        }
+    }
+    let view = allocate_object(state, memory, kind, Data::InterfaceView)?;
+    if view == 0 {
+        return Ok(0);
+    }
     let mut ext = ext(state);
-    let object = object_mut(&mut ext, address)?;
+    if !ext.objects.contains_key(&canonical) {
+        return Err(ExitReason::IllegalInstruction(0xfe));
+    }
+    let object = object_mut(&mut ext, view)?;
+    object.owner = Some(canonical);
+    object.references = 0;
+    ext.aliases.entry(canonical).or_default().insert(view);
+    Ok(view)
+}
+
+/// Maps an IID implemented by a canonical object to either the canonical pointer (`None`)
+/// or an interface-specific view kind (`Some(kind)`). The outer `None` means unsupported.
+fn requested_interface(kind: Kind, iid: &[u8; 16]) -> Option<Option<Kind>> {
+    if *iid == IID_UNKNOWN {
+        return Some(None);
+    }
+    match kind {
+        Kind::Stream => (*iid == IID_STREAM).then_some(Some(Kind::Stream)),
+        Kind::FreeThreadedMarshaler => {
+            (*iid == IID_MARSHAL).then_some(Some(Kind::FreeThreadedMarshaler))
+        }
+        Kind::AgileReference => {
+            if *iid == IID_AGILE_OBJECT {
+                Some(None)
+            } else {
+                (*iid == IID_AGILE_REFERENCE).then_some(Some(Kind::AgileReference))
+            }
+        }
+        Kind::RestrictedError => {
+            (*iid == IID_RESTRICTED_ERROR_INFO).then_some(Some(Kind::RestrictedError))
+        }
+        Kind::ActivationFactory => {
+            if *iid == IID_INSPECTABLE || *iid == IID_AGILE_OBJECT {
+                Some(None)
+            } else if *iid == IID_ACTIVATION_FACTORY {
+                Some(Some(Kind::ActivationFactory))
+            } else {
+                (*iid == IID_BUFFER_FACTORY).then_some(Some(Kind::BufferFactory))
+            }
+        }
+        Kind::Buffer => {
+            if *iid == IID_INSPECTABLE || *iid == IID_AGILE_OBJECT {
+                Some(None)
+            } else if *iid == IID_BUFFER {
+                Some(Some(Kind::Buffer))
+            } else {
+                (*iid == IID_BUFFER_BYTE_ACCESS).then_some(Some(Kind::BufferByteAccess))
+            }
+        }
+        Kind::BufferMarshaler => (*iid == IID_MARSHAL).then_some(Some(Kind::BufferMarshaler)),
+        // These kinds are views, never canonical logical objects.
+        Kind::BufferFactory | Kind::BufferByteAccess => None,
+    }
+}
+
+/// Resolves the correct guest interface pointer without changing the shared reference count.
+/// `Some(0)` denotes allocation failure; `None` means the interface is unsupported.
+pub(super) fn interface_pointer(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    iid: &[u8; 16],
+) -> Outcome<Option<u64>> {
+    let (canonical, current_kind, canonical_kind, request) = {
+        let ext = ext(state);
+        let object = ext
+            .objects
+            .get(&address)
+            .ok_or(ExitReason::IllegalInstruction(0xfe))?;
+        let canonical = object.owner.unwrap_or(address);
+        let canonical_kind = ext
+            .objects
+            .get(&canonical)
+            .ok_or(ExitReason::IllegalInstruction(0xfe))?
+            .kind;
+        let Some(request) = requested_interface(canonical_kind, iid) else {
+            return Ok(None);
+        };
+        (canonical, object.kind, canonical_kind, request)
+    };
+    let Some(target) = request else {
+        return Ok(Some(canonical));
+    };
+    if target == current_kind {
+        return Ok(Some(address));
+    }
+    if target == canonical_kind {
+        return Ok(Some(canonical));
+    }
+    interface_view(state, memory, canonical, target).map(Some)
+}
+
+pub(super) fn release_object(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Outcome<u32> {
+    let mut ext = ext(state);
+    let canonical = canonical_address(&ext, address)?;
+    let object = ext
+        .objects
+        .get_mut(&canonical)
+        .ok_or(ExitReason::IllegalInstruction(0xfe))?;
     object.references = object.references.saturating_sub(1);
     let remaining = object.references;
     if remaining == 0 {
-        let object = ext.objects.remove(&address).expect("object still present");
+        let object = ext
+            .objects
+            .remove(&canonical)
+            .expect("object still present");
+        let mut views = ext
+            .aliases
+            .remove(&canonical)
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>();
+        views.sort_unstable();
+        for view in &views {
+            ext.objects.remove(view);
+        }
         let agile_target = match &object.data {
             Data::AgileReference { target, .. } => Some(*target),
             _ => None,
@@ -349,8 +527,10 @@ fn release_object(state: &ServicesState, memory: &mut GuestMemory, address: u64)
             }
         }
         let heap = ext.heap.ok_or(ExitReason::IllegalInstruction(0xfe))?;
-        if !memory.release_heap_allocation(heap, address) {
-            return Err(fault(MemoryError::UnmappedAddress(address)));
+        for allocation in views.iter().chain([canonical].iter()) {
+            if !memory.release_heap_allocation(heap, *allocation) {
+                return Err(fault(MemoryError::UnmappedAddress(*allocation)));
+            }
         }
         drop(ext);
         if let Some(target) = agile_target {
@@ -426,9 +606,13 @@ fn stream_read_bytes(
 }
 
 pub(super) fn object_data(state: &ServicesState, address: u64) -> Option<(Kind, Data)> {
-    ext(state)
+    let ext = ext(state);
+    let canonical = ext
         .objects
         .get(&address)
+        .map(|object| object.owner.unwrap_or(address))?;
+    ext.objects
+        .get(&canonical)
         .map(|object| (object.kind, object.data.clone()))
 }
 
@@ -633,9 +817,13 @@ pub(crate) fn co_marshal_interface(
         return Ok(CO_E_NOT_SUPPORTED);
     }
     let iid = read_guid(context.memory, iid_address)?;
-    {
+    let canonical = {
         let mut ext = ext(context.state);
-        let Some(target) = ext.objects.get_mut(&object) else {
+        let Some(entry) = ext.objects.get(&object) else {
+            return Ok(E_INVALIDARG);
+        };
+        let canonical = entry.owner.unwrap_or(object);
+        let Some(target) = ext.objects.get_mut(&canonical) else {
             return Ok(E_INVALIDARG);
         };
         if !supported(target.kind, &iid) {
@@ -645,11 +833,12 @@ pub(crate) fn co_marshal_interface(
             Some(value) => value,
             None => return Ok(E_OUTOFMEMORY),
         };
-    }
-    let record = marshal_record(object, &iid);
+        canonical
+    };
+    let record = marshal_record(canonical, &iid);
     let result = stream_write_bytes(context.state, context.memory, stream, &record);
     if result != 0 {
-        let _ = release_object(context.state, context.memory, object);
+        let _ = release_object(context.state, context.memory, canonical);
     }
     Ok(result)
 }
@@ -674,13 +863,20 @@ pub(crate) fn co_get_interface_and_release_stream(
     {
         let requested = read_guid(context.memory, iid_address)?;
         if requested == marshaled_iid {
-            let ext = ext(context.state);
-            if let Some(target) = ext.objects.get(&object) {
-                if supported(target.kind, &requested) {
-                    context.memory.write_u64(output, object).map_err(fault)?;
-                    result = 0;
-                } else {
-                    result = E_NOINTERFACE
+            let exists = {
+                let ext = ext(context.state);
+                ext.objects
+                    .get(&object)
+                    .is_some_and(|target| supported(target.kind, &requested))
+            };
+            if exists {
+                match interface_pointer(context.state, context.memory, object, &requested)? {
+                    Some(0) => result = E_OUTOFMEMORY,
+                    Some(pointer) => {
+                        context.memory.write_u64(output, pointer).map_err(fault)?;
+                        result = 0;
+                    }
+                    None => result = E_NOINTERFACE,
                 }
             }
         }
@@ -721,9 +917,13 @@ pub(crate) fn ro_get_agile_reference(
         return Ok(E_INVALIDARG);
     }
     let iid = read_guid(context.memory, iid_address)?;
-    {
+    let canonical = {
         let mut ext = ext(context.state);
-        let Some(target) = ext.objects.get_mut(&object) else {
+        let Some(entry) = ext.objects.get(&object) else {
+            return Ok(E_INVALIDARG);
+        };
+        let canonical = entry.owner.unwrap_or(object);
+        let Some(target) = ext.objects.get_mut(&canonical) else {
             return Ok(E_INVALIDARG);
         };
         if !supported(target.kind, &iid) {
@@ -733,18 +933,19 @@ pub(crate) fn ro_get_agile_reference(
             Some(value) => value,
             None => return Ok(E_OUTOFMEMORY),
         };
-    }
+        canonical
+    };
     let agile = allocate_object(
         context.state,
         context.memory,
         Kind::AgileReference,
         Data::AgileReference {
-            target: object,
+            target: canonical,
             iid,
         },
     )?;
     if agile == 0 {
-        let _ = release_object(context.state, context.memory, object);
+        let _ = release_object(context.state, context.memory, canonical);
         return Ok(E_OUTOFMEMORY);
     }
     context.memory.write_u64(output, agile).map_err(fault)?;
@@ -761,16 +962,20 @@ fn query_interface(
     }
     memory.write_u64(args.r8, 0).map_err(fault)?;
     let iid = read_guid(memory, args.rdx)?;
-    let mut ext = ext(state);
-    let object = object_mut(&mut ext, args.rcx)?;
-    if !supported(object.kind, &iid) {
+    let Some(pointer) = interface_pointer(state, memory, args.rcx, &iid)? else {
         return Ok(E_NOINTERFACE as u32 as u64);
+    };
+    if pointer == 0 {
+        return Ok(E_OUTOFMEMORY as u32 as u64);
     }
+    let mut ext = ext(state);
+    let object = canonical_object_mut(&mut ext, args.rcx)?;
     object.references = object
         .references
         .checked_add(1)
         .ok_or(ExitReason::IllegalInstruction(0xfe))?;
-    memory.write_u64(args.r8, args.rcx).map_err(fault)?;
+    drop(ext);
+    memory.write_u64(args.r8, pointer).map_err(fault)?;
     Ok(0)
 }
 
@@ -865,6 +1070,7 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
         "BufferGetCapacity",
         "BufferGetLength",
         "BufferPutLength",
+        "BufferByteAccessBuffer",
     ];
     names.dedup();
     for name in names {
@@ -877,7 +1083,7 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                 "QueryInterface" => query_interface(&state, args, memory),
                 "AddRef" => {
                     let mut ext = ext(&state);
-                    let object = object_mut(&mut ext, args.rcx)?;
+                    let object = canonical_object_mut(&mut ext, args.rcx)?;
                     object.references = object
                         .references
                         .checked_add(1)
@@ -961,8 +1167,8 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     }
                     memory.write_u64(args.r8, 0).map_err(fault)?;
                     let iid = read_guid(memory, args.rdx)?;
-                    let mut ext = ext(&state);
-                    let object = object_mut(&mut ext, args.rcx)?;
+                    let mut object_ext = ext(&state);
+                    let object = object_mut(&mut object_ext, args.rcx)?;
                     let Data::AgileReference {
                         target,
                         iid: captured,
@@ -973,15 +1179,28 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     if iid != captured {
                         return Ok(E_NOINTERFACE as u32 as u64);
                     }
-                    let target_object = object_mut(&mut ext, target)?;
-                    if !supported(target_object.kind, &iid) {
+                    if !object_ext
+                        .objects
+                        .get(&target)
+                        .is_some_and(|target_object| supported(target_object.kind, &iid))
+                    {
                         return Ok(E_NOINTERFACE as u32 as u64);
                     }
+                    drop(object_ext);
+                    let Some(pointer) = interface_pointer(&state, memory, target, &iid)? else {
+                        return Ok(E_NOINTERFACE as u32 as u64);
+                    };
+                    if pointer == 0 {
+                        return Ok(E_OUTOFMEMORY as u32 as u64);
+                    }
+                    let mut target_ext = ext(&state);
+                    let target_object = canonical_object_mut(&mut target_ext, target)?;
                     target_object.references = target_object
                         .references
                         .checked_add(1)
                         .ok_or(ExitReason::IllegalInstruction(0xfe))?;
-                    memory.write_u64(args.r8, target).map_err(fault)?;
+                    drop(target_ext);
+                    memory.write_u64(args.r8, pointer).map_err(fault)?;
                     Ok(0)
                 }
                 "RestrictedGetErrorDetails" => {
@@ -1022,25 +1241,30 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     memory.write_u32(args.rdx, 0).map_err(fault)?;
                     memory.write_u64(args.r8, 0).map_err(fault)?;
                     let ext = ext(&state);
-                    let Some(object) = ext.objects.get(&args.rcx) else {
+                    let canonical = canonical_address(&ext, args.rcx)?;
+                    let Some(object) = ext.objects.get(&canonical) else {
                         return Err(ExitReason::IllegalInstruction(0xfe));
                     };
-                    let iid = match object.kind {
-                        Kind::ActivationFactory => IID_ACTIVATION_FACTORY,
-                        Kind::Buffer => IID_BUFFER,
-                        Kind::BufferFactory => IID_BUFFER_FACTORY,
+                    let iids: Vec<[u8; 16]> = match object.kind {
+                        Kind::ActivationFactory => vec![IID_ACTIVATION_FACTORY, IID_BUFFER_FACTORY],
+                        Kind::Buffer => vec![IID_BUFFER],
                         _ => return Ok(E_INVALIDARG as u32 as u64),
                     };
                     drop(ext);
                     let Some(heap) = super::com::task_heap(&state, memory) else {
                         return Ok(E_OUTOFMEMORY as u32 as u64);
                     };
-                    let allocation = memory.map_heap_allocation(heap, 16).unwrap_or(0);
+                    let bytes = 16 * iids.len();
+                    let allocation = memory.map_heap_allocation(heap, bytes).unwrap_or(0);
                     if allocation == 0 {
                         return Ok(E_OUTOFMEMORY as u32 as u64);
                     }
-                    memory.write_bytes(allocation, &iid).map_err(fault)?;
-                    memory.write_u32(args.rdx, 1).map_err(fault)?;
+                    for (index, iid) in iids.iter().enumerate() {
+                        memory
+                            .write_bytes(allocation + (16 * index) as u64, iid)
+                            .map_err(fault)?;
+                    }
+                    memory.write_u32(args.rdx, iids.len() as u32).map_err(fault)?;
                     memory.write_u64(args.r8, allocation).map_err(fault)?;
                     Ok(0)
                 }
@@ -1096,6 +1320,22 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                         return Ok(E_OUTOFMEMORY as u32 as u64);
                     }
                     memory.write_u64(args.r8, object).map_err(fault)?;
+                    Ok(0)
+                }
+                "BufferByteAccessBuffer" => {
+                    if args.rdx == 0 {
+                        return Ok(E_POINTER as u32 as u64);
+                    }
+                    memory.write_u64(args.rdx, 0).map_err(fault)?;
+                    let ext = ext(&state);
+                    let canonical = canonical_address(&ext, args.rcx)?;
+                    let Some(object) = ext.objects.get(&canonical) else {
+                        return Err(ExitReason::IllegalInstruction(0xfe));
+                    };
+                    let Data::Buffer { base, .. } = object.data else {
+                        return Ok(E_INVALIDARG as u32 as u64);
+                    };
+                    memory.write_u64(args.rdx, base).map_err(fault)?;
                     Ok(0)
                 }
                 "BufferRuntimeClassName" => {
@@ -1190,6 +1430,7 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
         "BufferGetCapacity",
         "BufferGetLength",
         "BufferPutLength",
+        "BufferByteAccessBuffer",
     ] {
         if let Some(index) = registry.service_index(MODULE, name) {
             methods.insert(name, trampolines.expose(index));

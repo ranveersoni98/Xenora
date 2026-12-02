@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1113] = [
+pub static SERVICES: [ServiceMetadata; 1114] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11450,6 +11450,17 @@ pub static SERVICES: [ServiceMetadata; 1113] = [
     },
     ServiceMetadata {
         library: "combase.dll",
+        symbol: "CoGetMarshalSizeMax",
+        parameters: &[Parameter { name: "size", kind: "ptr" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "destination", kind: "u32" }, Parameter { name: "reserved", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "CO_E_NOTINITIALIZED before COM initialization, E_POINTER for null size/object, E_INVALIDARG for unknown objects or invalid input, E_NOINTERFACE for unsupported interface IDs and CO_E_NOT_SUPPORTED outside normal in-process marshaling; size is Xenora's exact process-local record bound rather than a COM/RPC wire OBJREF bound",
+        reference: "combaseapi.h CoGetMarshalSizeMax",
+        tests: &["runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
         symbol: "CoMarshalInterThreadInterfaceInStream",
         parameters: &[Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "stream", kind: "ptr" }],
         result: "i32",
@@ -21568,6 +21579,19 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a5 = call.u32(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_marshal_interface(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoGetMarshalSizeMax", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u32(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_get_marshal_size_max(&mut context, a0, a1, a2, a3, a4, a5)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1113 |
+| Services with a declared ABI | 1114 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1098 |
-| Unique handler implementations | 1022 |
+| Generated adapters | 1099 |
+| Unique handler implementations | 1023 |
 | Implemented | 278 |
-| Partial | 828 |
+| Partial | 829 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1113 |
-| API-set aliases (not services) | 951 |
+| Conformance-tested through guest dispatch | 1114 |
+| API-set aliases (not services) | 953 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -1058,6 +1058,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CreateStreamOnHGlobal` | `(global: handle, delete_on_release: bool32, stream: ptr) -> i32` | partial | E_POINTER for a null output, E_INVALIDARG for memory not owned by the process heap, or E_OUTOFMEMORY; CopyTo, locking and Clone explicitly fail as unsupported |
 | `combase.dll!CoCreateFreeThreadedMarshaler` | `(outer: ptr, marshaler: ptr) -> i32` | partial | E_POINTER for a null output or E_OUTOFMEMORY; aggregation delegation is stored but cross-apartment proxy semantics are not modelled |
 | `combase.dll!CoMarshalInterface` | `(stream: ptr, iid: ptr, object: ptr, destination: u32, reserved: ptr, flags: u32) -> i32` | partial | CO_E_NOTINITIALIZED before COM initialization, E_INVALIDARG or E_NOINTERFACE for invalid inputs, CO_E_NOT_SUPPORTED outside MSHCTX_INPROC/MSHLFLAGS_NORMAL or for objects Xenora did not create |
+| `combase.dll!CoGetMarshalSizeMax` | `(size: ptr, iid: ptr, object: ptr, destination: u32, reserved: ptr, flags: u32) -> i32` | partial | CO_E_NOTINITIALIZED before COM initialization, E_POINTER for null size/object, E_INVALIDARG for unknown objects or invalid input, E_NOINTERFACE for unsupported interface IDs and CO_E_NOT_SUPPORTED outside normal in-process marshaling; size is Xenora's exact process-local record bound rather than a COM/RPC wire OBJREF bound |
 | `combase.dll!CoMarshalInterThreadInterfaceInStream` | `(iid: ptr, object: ptr, stream: ptr) -> i32` | partial | CO_E_NOT_SUPPORTED outside Xenora's bounded in-process marshal model or E_NOINTERFACE for unsupported interfaces; wire/table marshaling is unsupported |
 | `combase.dll!CoUnmarshalInterface` | `(stream: ptr, iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for malformed, consumed or foreign in-process marshal records and E_NOINTERFACE when the target lacks the requested interface; cross-apartment/wire unmarshaling is unsupported |
 | `combase.dll!CoGetInterfaceAndReleaseStream` | `(stream: ptr, iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for malformed data and releases the stream even on failure; only Xenora in-proc marshal records are supported |

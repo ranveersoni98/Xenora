@@ -872,6 +872,48 @@ pub(crate) fn co_create_free_threaded_marshaler(
     Ok(S_OK)
 }
 
+/// CoGetMarshalSizeMax reports the exact size of Xenora's in-process marshal record.
+pub(crate) fn co_get_marshal_size_max(
+    context: &mut ServiceContext<'_>,
+    size: u64,
+    iid_address: u64,
+    object: u64,
+    destination: u32,
+    reserved: u64,
+    flags: u32,
+) -> Outcome<i32> {
+    if size == 0 || object == 0 {
+        return Ok(E_POINTER);
+    }
+    if iid_address == 0 || reserved != 0 {
+        return Ok(E_INVALIDARG);
+    }
+    if !context.state.com().apartment_type(context.teb).is_some() {
+        return Ok(CO_E_NOTINITIALIZED);
+    }
+    if destination != MSHCTX_INPROC || flags != MSHLFLAGS_NORMAL {
+        return Ok(CO_E_NOT_SUPPORTED);
+    }
+    let iid = read_guid(context.memory, iid_address)?;
+    let ext = ext(context.state);
+    let Some(entry) = ext.objects.get(&object) else {
+        return Ok(E_INVALIDARG);
+    };
+    let canonical = entry.owner.unwrap_or(object);
+    let Some(target) = ext.objects.get(&canonical) else {
+        return Ok(E_INVALIDARG);
+    };
+    if !supported(target.kind, &iid) {
+        return Ok(E_NOINTERFACE);
+    }
+    drop(ext);
+    context
+        .memory
+        .write_u32(size, MARSHAL_LEN as u32)
+        .map_err(fault)?;
+    Ok(S_OK)
+}
+
 /// CoMarshalInterface serializes a bounded in-proc object reference into a host stream.
 pub(crate) fn co_marshal_interface(
     context: &mut ServiceContext<'_>,

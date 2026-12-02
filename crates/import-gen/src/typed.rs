@@ -36,6 +36,8 @@ pub struct Service {
     /// handler receives the services state, guest memory, TEB, scratch
     /// address and typed parameters, answering a `CallbackStart`.
     pub callback: bool,
+    /// Ordinary module query carrying the owning registry’s module handles.
+    pub module_service: bool,
     pub before: Option<String>,
     pub status: String,
     pub aliases: Vec<String>,
@@ -139,8 +141,10 @@ pub fn parse_with_test_suites(
         }
         let (keyword, rest) = line.split_once(' ').ok_or_else(|| at("missing value"))?;
         let rest = rest.trim();
-        if keyword == "service" {
-            services.push(parse_signature(rest).map_err(|message| at(&message))?);
+        if matches!(keyword, "service" | "module_service") {
+            let mut service = parse_signature(rest).map_err(|message| at(&message))?;
+            service.module_service = keyword == "module_service";
+            services.push(service);
             seen_fields.clear();
             continue;
         }
@@ -214,6 +218,7 @@ fn parse_signature(text: &str) -> Result<Service, String> {
         handler: String::new(),
         provider: None,
         callback: false,
+        module_service: false,
         notes: Vec::new(),
         before: None,
         status: String::new(),
@@ -240,6 +245,7 @@ fn parse_data_signature(text: &str) -> Result<Service, String> {
         handler: String::new(),
         provider: None,
         callback: false,
+        module_service: false,
         notes: Vec::new(),
         before: None,
         status: String::new(),
@@ -501,6 +507,9 @@ pub fn generate_rust(services: &[Service]) -> String {
             }
             continue;
         }
+        if service.module_service {
+            out.push_str("    let module_context = crate::services::modules::ModuleServiceContext::new(registry);\n");
+        }
         let _ = writeln!(
             out,
             "    let s = state.clone();\n    registry.register_with_status({:?}, {:?}, ServiceStatus::{}, move |args, cpu, memory| {{",
@@ -558,9 +567,14 @@ pub fn generate_rust(services: &[Service]) -> String {
         } else {
             "Ok(result.place(cpu))"
         };
+        let registry_context = if service.module_service {
+            ", &module_context"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "        let mut context = ServiceContext {{ state: &s, memory, teb: cpu.gs_base }};\n        {binding} = handlers::{}(&mut context{names})?;\n        {place}\n    }});",
+            "        let mut context = ServiceContext {{ state: &s, memory, teb: cpu.gs_base }};\n        {binding} = handlers::{}(&mut context{registry_context}{names})?;\n        {place}\n    }});",
             service.handler
         );
         if let Some((ordinal, _)) = &service.ordinal {
@@ -658,6 +672,20 @@ mod tests {
     fn rejects(text: &str, message: &str) {
         let error = parse(text, TESTS).unwrap_err();
         assert!(error.contains(message), "{error}");
+    }
+
+    #[test]
+    fn module_services_capture_the_owning_registry() {
+        let regular = entry("kernel32.dll F() -> void", "");
+        let module =
+            entry("kernel32.dll G() -> void", "").replacen("service ", "module_service ", 1);
+        let rust = generate_rust(&parse(&(regular + &module), TESTS).unwrap());
+        assert_eq!(
+            rust.matches("ModuleServiceContext::new(registry)").count(),
+            1
+        );
+        assert!(rust.contains("handlers::h(&mut context, &module_context)?"));
+        assert!(rust.contains("handlers::h(&mut context)?"));
     }
 
     #[test]

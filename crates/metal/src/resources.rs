@@ -224,13 +224,62 @@ struct ArenaState {
     resource_options: MTLResourceOptions,
     capacity: usize,
     used_bytes: usize,
+    staging_count: usize,
     next_id: u64,
     free_ranges: Vec<FreeRange>,
     live: BTreeMap<HeapResourceId, LiveAllocation>,
     retired: BTreeSet<HeapResourceId>,
 }
 
+struct PlacedBuffer {
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    offset: usize,
+    size: usize,
+}
+
 impl ArenaState {
+    fn place_buffer(&mut self, byte_len: usize) -> Result<PlacedBuffer, MetalError> {
+        let size_align = self
+            .device
+            .0
+            .heapBufferSizeAndAlignWithLength_options(byte_len, self.resource_options);
+        if size_align.size == 0 || !size_align.align.is_power_of_two() {
+            return Err(MetalError::new(
+                "heapBufferSizeAndAlign",
+                "device returned invalid buffer size or alignment",
+            ));
+        }
+
+        let offset = self.alloc_interval(size_align.size, size_align.align)?;
+        // SAFETY: `offset + size_align.size <= self.capacity` and `offset % size_align.align == 0`
+        // as guaranteed by `alloc_interval` over disjoint ranges of the placement heap, and
+        // `self.resource_options` matches the heap storage mode.
+        let buffer = match unsafe {
+            self.heap
+                .0
+                .newBufferWithLength_options_offset(byte_len, self.resource_options, offset)
+        } {
+            Some(buffer) => buffer,
+            None => {
+                self.free_interval(offset, size_align.size);
+                return Err(MetalError::new(
+                    "newBufferWithLength_options_offset",
+                    "placement buffer allocation failed on heap",
+                ));
+            }
+        };
+
+        Ok(PlacedBuffer {
+            buffer,
+            offset,
+            size: size_align.size,
+        })
+    }
+
+    fn active_allocations(&self) -> usize {
+        self.live.len() + self.staging_count
+    }
+
     fn alloc_interval(&mut self, size: usize, align: usize) -> Result<usize, MetalError> {
         if size == 0 || !align.is_power_of_two() {
             return Err(MetalError::new(
@@ -238,7 +287,7 @@ impl ArenaState {
                 "allocation size must be nonzero and alignment must be a power of two",
             ));
         }
-        if self.live.len() >= MAX_HEAP_ALLOCATIONS {
+        if self.active_allocations() >= MAX_HEAP_ALLOCATIONS {
             return Err(MetalError::new(
                 "allocation limit",
                 format!("at most {MAX_HEAP_ALLOCATIONS} live allocations may share one heap"),
@@ -405,6 +454,7 @@ impl HeapArena {
                 resource_options,
                 capacity: actual_capacity,
                 used_bytes: 0,
+                staging_count: 0,
                 next_id: 1,
                 free_ranges: vec![FreeRange {
                     offset: 0,
@@ -434,7 +484,7 @@ impl HeapArena {
             used_bytes: state.used_bytes,
             available_bytes,
             free_range_count: state.free_ranges.len(),
-            active_allocations: state.live.len(),
+            active_allocations: state.active_allocations(),
             residency_allocated_size: state.residency_set.0.allocatedSize(),
         }
     }
@@ -449,45 +499,18 @@ impl HeapArena {
         let mut state = self.lock();
         state.check_guest_range(guest_address, guest_end)?;
 
-        let size_align = state
-            .device
-            .0
-            .heapBufferSizeAndAlignWithLength_options(byte_len, state.resource_options);
-        if size_align.size == 0 || !size_align.align.is_power_of_two() {
-            return Err(MetalError::new(
-                "heapBufferSizeAndAlign",
-                "device returned invalid buffer size or alignment",
-            ));
-        }
-
-        let offset = state.alloc_interval(size_align.size, size_align.align)?;
-        // SAFETY: `offset + size_align.size <= state.capacity` and `offset % size_align.align == 0`
-        // as guaranteed by `alloc_interval` over disjoint ranges of the placement heap, and
-        // `state.resource_options` matches the heap storage mode.
-        let buffer = match unsafe {
-            state.heap.0.newBufferWithLength_options_offset(
-                byte_len,
-                state.resource_options,
-                offset,
-            )
-        } {
-            Some(buffer) => buffer,
-            None => {
-                state.free_interval(offset, size_align.size);
-                return Err(MetalError::new(
-                    "newBufferWithLength_options_offset",
-                    "placement buffer allocation failed on heap",
-                ));
-            }
-        };
-
+        let PlacedBuffer {
+            buffer,
+            offset,
+            size,
+        } = state.place_buffer(byte_len)?;
         let id = HeapResourceId(state.next_id);
         state.next_id += 1;
         state.live.insert(
             id,
             LiveAllocation {
                 offset,
-                aligned_size: size_align.size,
+                aligned_size: size,
                 guest_address,
                 guest_end,
                 kind: HeapAllocationKind::Buffer,
@@ -499,7 +522,7 @@ impl HeapArena {
             id,
             arena: Arc::clone(&self.state),
             offset,
-            aligned_size: size_align.size,
+            aligned_size: size,
             byte_len,
             guest_address,
             storage: state.storage,
@@ -514,11 +537,16 @@ impl HeapArena {
         desc: Rgba8TextureDesc,
     ) -> Result<HeapTexture, MetalError> {
         let validated = Rgba8TextureDesc::new(desc.width, desc.height, desc.mips)?;
-        let guest_bytes = validated
-            .width
-            .checked_mul(validated.height)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| MetalError::new("texture size", "texture byte footprint overflow"))?;
+        // Guest addresses describe tightly packed texels, not the driver's
+        // padded placement interval. Each mip belongs to the live texture.
+        let guest_bytes = (0..validated.mips).try_fold(0usize, |total, level| {
+            let (width, height) = validated.mip_extent(level)?;
+            width
+                .checked_mul(height)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| MetalError::new("texture size", "texture byte footprint overflow"))
+        })?;
         let guest_end = guest_address.checked_range(guest_bytes)?;
 
         let mut state = self.lock();
@@ -659,8 +687,46 @@ impl HeapArena {
         )
     }
 
+    fn readback_staging(&self, byte_len: usize) -> Result<ReadbackStaging<'_>, MetalError> {
+        let mut state = self.lock();
+        let PlacedBuffer {
+            buffer,
+            offset,
+            size,
+        } = state.place_buffer(byte_len)?;
+        state.staging_count += 1;
+        Ok(ReadbackStaging {
+            buffer,
+            _placement: StagingPlacement {
+                arena: self,
+                offset,
+                size,
+            },
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, ArenaState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+// Field order matters: release the Metal object before returning its interval.
+struct ReadbackStaging<'a> {
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    _placement: StagingPlacement<'a>,
+}
+
+struct StagingPlacement<'a> {
+    arena: &'a HeapArena,
+    offset: usize,
+    size: usize,
+}
+
+impl Drop for StagingPlacement<'_> {
+    fn drop(&mut self) {
+        let mut state = self.arena.lock();
+        state.free_interval(self.offset, self.size);
+        state.staging_count -= 1;
     }
 }
 
@@ -928,20 +994,24 @@ impl HeapTexture {
         compute: &NativeCompute,
         arena: &HeapArena,
     ) -> Result<Vec<u8>, MetalError> {
-        let byte_len = self
-            .desc
-            .width
-            .checked_mul(self.desc.height)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| MetalError::new("texture size", "readback overflow"))?;
-        let texture = self
-            .texture
-            .as_ref()
-            .ok_or_else(|| MetalError::new("use-after-release", "heap texture was released"))?;
-        let mut staging = arena.allocate_buffer(
-            GuestGpuAddress(0x7000_0000_0000_0000 + self.id.0 * 0x1000_0000),
-            byte_len,
-        )?;
+        self.read_mip_rgba8(compute, arena, 0)
+    }
+
+    /// Read one mip of a shared placement texture as tightly packed RGBA8 rows.
+    /// The staging buffer and texture must use the same resident heap.
+    pub fn read_mip_rgba8(
+        &self,
+        compute: &NativeCompute,
+        arena: &HeapArena,
+        level: u32,
+    ) -> Result<Vec<u8>, MetalError> {
+        let (width, height) = self.desc.mip_extent(level)?;
+        if !Arc::ptr_eq(&self.arena, &arena.state) {
+            return Err(MetalError::new(
+                "heap ownership",
+                "texture belongs to a different placement heap",
+            ));
+        }
         let residency = {
             let state = arena.lock();
             if state.storage != MTLStorageMode::Shared {
@@ -950,8 +1020,25 @@ impl HeapTexture {
                     "staging readback requires a Shared heap",
                 ));
             }
+            if state.device.0.registryID() != compute.device().registryID() {
+                return Err(MetalError::new(
+                    "heap device",
+                    "command queue and texture must use the same device",
+                ));
+            }
             state.residency_set.clone()
         };
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or_else(|| MetalError::new("texture size", "readback row overflow"))?;
+        let byte_len = row_bytes
+            .checked_mul(height)
+            .ok_or_else(|| MetalError::new("texture size", "readback overflow"))?;
+        let texture = self
+            .texture
+            .as_ref()
+            .ok_or_else(|| MetalError::new("use-after-release", "heap texture was released"))?;
+        let staging = arena.readback_staging(byte_len)?;
         autoreleasepool(|_| {
             let command = compute
                 .queue()
@@ -967,31 +1054,33 @@ impl HeapTexture {
             let blit = command.blitCommandEncoder().ok_or_else(|| {
                 MetalError::new("blitCommandEncoder", "failed to create blit encoder")
             })?;
-            let staging_buf = staging.buffer.as_ref().expect("live staging buffer");
-            // SAFETY: Dimensions and `byte_len` match the allocated RGBA8 level-0 texture and staging buffer.
+            // SAFETY: Dimensions and `byte_len` match the selected RGBA8 mip and staging buffer.
             unsafe {
                 blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                     &texture.0,
                     0,
-                    0,
+                    level as usize,
                     MTLOrigin { x: 0, y: 0, z: 0 },
                     MTLSize {
-                        width: self.desc.width,
-                        height: self.desc.height,
+                        width,
+                        height,
                         depth: 1,
                     },
-                    &staging_buf.0,
+                    &staging.buffer,
                     0,
-                    self.desc.width * 4,
+                    row_bytes,
                     byte_len,
                 );
             }
             blit.endEncoding();
             crate::compute::complete_command(&command)
         })?;
-        let words = staging.read_words(byte_len / 4)?;
-        let _ = &mut staging;
-        Ok(words.into_iter().flat_map(u32::to_le_bytes).collect())
+        // SAFETY: the completed blit initialized exactly byte_len bytes of this
+        // shared staging buffer. Its interval is live until the copy finishes.
+        Ok(unsafe {
+            std::slice::from_raw_parts(staging.buffer.contents().cast::<u8>().as_ptr(), byte_len)
+        }
+        .to_vec())
     }
 
     pub fn release(mut self) {

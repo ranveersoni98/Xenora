@@ -17,6 +17,7 @@ Guest imports resolve through one lookup, `ImportRegistry::resolve`. Binding, th
 - An API set resolves only if the registry lists that exact set for that symbol. A similar name forwards nowhere.
 - An optional `ordinal <number> <source>` field adds an ordinal for the canonical DLL. Cite the export catalog and version that establish the mapping. Named and ordinal imports share the same adapter. The ordinal applies only to the canonical DLL.
 - An optional `before <hook>(<parameter>)` field emits a catalogued pre-handler statement in the generated adapter. The only current hook is `run_pending_writer_for_fd(fd)`: before CRT `_read` drains a descriptor, it runs the deferred `CreateProcess` child feeding that pipe. The generator validates the hook name, parameter name and parameter type, so adapters stay reproducible from this catalog.
+- A `module_service` entry uses the ordinary Win64 adapter and additionally captures the module catalog and dynamic service trampolines of its own import registry. Registry-local module identities remain separate even when several registries share service state.
 - Registering a key twice is an error. A host module cannot replace a standard service.
 - Binding resolves every import before it writes any slot. A malformed table or an unresolved import leaves every slot unbound.
 - A service call reads its return address first, and stops the guest with `ServiceAbiViolation` if the service changed a nonvolatile register, including XMM6 to XMM15.

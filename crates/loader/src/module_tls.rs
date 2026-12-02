@@ -539,24 +539,41 @@ pub fn initialize_worker_static_tls(
         let slot = worker_tls_base
             .checked_add(u64::from(template.tls_index) * 8)
             .ok_or(MemoryError::Overflow)?;
-        if template.total_size == 0 {
-            memory.write_u64(slot, EMPTY_TLS_RESERVATION)?;
-            continue;
-        }
-        let storage =
-            memory.map_thread_region(0, template.total_size, MemoryPermissions::READ_WRITE)?;
-        allocations.push(storage);
-        if let Err(error) = copy_template(
-            memory,
-            template.template_start,
-            storage,
-            template.template_len,
-        ) {
-            memory.release_thread_region(storage);
-            allocations.pop();
+        let storage = if template.total_size == 0 {
+            None
+        } else {
+            let storage =
+                memory.map_thread_region(0, template.total_size, MemoryPermissions::READ_WRITE)?;
+            if let Err(error) = copy_template(
+                memory,
+                template.template_start,
+                storage,
+                template.template_len,
+            ) {
+                memory.release_thread_region(storage);
+                return Err(error);
+            }
+            Some(storage)
+        };
+        if let Err(error) = memory.write_u64(slot, storage.unwrap_or(EMPTY_TLS_RESERVATION)) {
+            if let Some(storage) = storage {
+                memory.release_thread_region(storage);
+            }
             return Err(error);
         }
-        memory.write_u64(slot, storage)?;
+        if template.owner_base != 0 {
+            // Runtime TLS can end with either the thread or the DLL. The
+            // memory owner tracks its allocation separately from the fixed
+            // worker-region list so a reused address cannot be freed twice.
+            memory.record_runtime_tls_slot(
+                template.owner_base,
+                worker_tls_base,
+                template.tls_index,
+                storage,
+            );
+        } else if let Some(storage) = storage {
+            allocations.push(storage);
+        }
     }
     Ok(())
 }
@@ -566,6 +583,26 @@ pub fn prepare_module_tls(
     reservations: &[ModuleReservation],
     memory: &mut GuestMemory,
     thread_tls_base: u64,
+) -> Result<Vec<ModuleTlsReport>, ModuleTlsError> {
+    let reports =
+        prepare_module_tls_across_threads(images, reservations, memory, thread_tls_base, &[])?;
+    for report in &reports {
+        if let Some(prepared) = &report.prepared {
+            memory.reserve_initial_tls_index(prepared.tls_index);
+        }
+    }
+    Ok(reports)
+}
+
+/// Prepare one module index consistently across all existing pointer arrays.
+/// Runtime loading copies the storage into the other arrays inside its outer
+/// memory transaction; the public single-thread preparation uses no others.
+pub(crate) fn prepare_module_tls_across_threads(
+    images: &[ExplicitModuleImage<'_>],
+    reservations: &[ModuleReservation],
+    memory: &mut GuestMemory,
+    thread_tls_base: u64,
+    other_tls_bases: &[u64],
 ) -> Result<Vec<ModuleTlsReport>, ModuleTlsError> {
     let ordered = validate_reservations(images, reservations).map_err(ModuleTlsError::from)?;
     if thread_tls_base == 0 || thread_tls_base & 7 != 0 {
@@ -608,6 +645,7 @@ pub fn prepare_module_tls(
         thread_tls_base,
         tls_count,
         &mut allocations,
+        other_tls_bases,
     );
     let reports = match staged {
         Ok(reports) => reports,
@@ -653,6 +691,7 @@ fn stage_module_tls(
     thread_tls_base: u64,
     tls_count: usize,
     allocations: &mut Vec<u64>,
+    other_tls_bases: &[u64],
 ) -> Result<Vec<ModuleTlsReport>, ModuleTlsError> {
     if !memory.can_write(thread_tls_base, TLS_ARRAY_SIZE) {
         let base = memory
@@ -668,7 +707,15 @@ fn stage_module_tls(
         allocations.push(base);
     }
 
-    let available_indexes = find_free_tls_slots(memory, thread_tls_base, tls_count)?;
+    for &base in other_tls_bases {
+        if base == 0 || base & 7 != 0 || !memory.can_write(base, TLS_ARRAY_SIZE) {
+            return Err(ModuleTlsError::InvalidThreadTlsBase {
+                thread_tls_base: base,
+            });
+        }
+    }
+    let available_indexes =
+        find_free_tls_slots(memory, thread_tls_base, other_tls_bases, tls_count)?;
     let mut reports = Vec::with_capacity(validated.len());
     let mut available_indexes = available_indexes.into_iter();
     for (image_index, prepared) in validated.into_iter().enumerate() {
@@ -705,24 +752,32 @@ fn stage_module_tls(
 fn find_free_tls_slots(
     memory: &GuestMemory,
     thread_tls_base: u64,
+    other_tls_bases: &[u64],
     needed: usize,
 ) -> Result<Vec<u32>, ModuleTlsError> {
     let mut indexes = Vec::with_capacity(needed);
     for index in 0..TLS_INDEX_LIMIT {
-        let slot = thread_tls_base.checked_add(index as u64 * 8).ok_or(
-            ModuleTlsError::PreparationFailed {
-                image_index: None,
-                source: MemoryError::Overflow,
-            },
-        )?;
-        let occupied =
-            memory
-                .read_u64(slot)
-                .map_err(|source| ModuleTlsError::PreparationFailed {
-                    image_index: None,
-                    source,
-                })?;
-        if occupied == 0 {
+        if memory.runtime_tls_index_in_use(index as u32) {
+            continue;
+        }
+        let mut occupied = false;
+        for base in std::iter::once(thread_tls_base).chain(other_tls_bases.iter().copied()) {
+            let slot =
+                base.checked_add(index as u64 * 8)
+                    .ok_or(ModuleTlsError::PreparationFailed {
+                        image_index: None,
+                        source: MemoryError::Overflow,
+                    })?;
+            occupied |=
+                memory
+                    .read_u64(slot)
+                    .map_err(|source| ModuleTlsError::PreparationFailed {
+                        image_index: None,
+                        source,
+                    })?
+                    != 0;
+        }
+        if !occupied {
             indexes.push(index as u32);
             if indexes.len() == needed {
                 return Ok(indexes);
@@ -1072,6 +1127,29 @@ mod tests {
                 .read_u32(module_fixture.bases[1] + u64::from(INDEX_RVA))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn initial_static_index_reservation_survives_guest_slot_changes() {
+        let spec = TlsSpec::valid(2, 0);
+        let (fixture, mut memory) = fixture(&[Some(spec.clone()), Some(spec)]);
+        let images = fixture.images();
+        let first_reservations = [reservation(0, fixture.bases[0])];
+        let first =
+            prepare_module_tls(&images[..1], &first_reservations, &mut memory, THREAD_TLS).unwrap();
+        assert_eq!(first[0].prepared.as_ref().unwrap().tls_index, 0);
+        memory.write_u64(THREAD_TLS, 0).unwrap();
+        let second_reservations = [reservation(0, fixture.bases[1])];
+        let second = prepare_module_tls_across_threads(
+            &images[1..],
+            &second_reservations,
+            &mut memory,
+            THREAD_TLS,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(second[0].prepared.as_ref().unwrap().tls_index, 1);
+        assert_eq!(memory.read_u64(THREAD_TLS), Ok(0));
     }
 
     #[test]

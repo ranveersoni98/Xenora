@@ -5,6 +5,9 @@
 #[path = "runner_export.rs"]
 pub mod guest_file_export;
 
+#[path = "runner_diagnostics/frame_profile.rs"]
+pub mod frame_profile;
+
 #[path = "runner_graphics.rs"]
 pub mod hosted_graphics;
 

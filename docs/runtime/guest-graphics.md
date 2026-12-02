@@ -66,6 +66,7 @@ before creating the object.
 | `XenoraCreateDescriptorHeap` | `device`, `heapType`, `numDescriptors`, `ppHeap` | Creates a descriptor heap. `heapType` is `0` (`CBV_SRV_UAV`) or `1` (`SAMPLER`). |
 | `XenoraCreateShaderResourceView` | `device`, `heap`, `slot`, `resource`, `format` | Writes a shader resource view over `resource` into the heap slot. The format must equal the resource's. |
 | `XenoraCreateSampler` | `device`, `heap`, `slot`, `filter`, `addressU`, `addressV`, `addressW` | Writes a sampler into the heap slot. The filter must be `0` (point). U and V each accept clamp (`1` or `3`), mirror (`2`), or mirror-once (`5`); W must be clamp. |
+| `XenoraCreateSamplerFromDesc` | `device`, `heap`, `slot`, `guestDesc` | Reads one aligned 52-byte `D3D12_SAMPLER_DESC` from guest memory. Unlike the legacy call, U/V value `1` means wrap; border (`4`) uses the supplied colour. |
 | `XenoraCreateRootSignature` | `device`, `srvParameter`, `samplerParameter`, `ppRootSignature` | Creates a root signature with exactly two pixel-stage descriptor tables: one for the shader resource view at root parameter index `srvParameter` and one for the sampler at `samplerParameter`. The two indices must differ. |
 | `XenoraSetDescriptorHeaps` | `list`, `srvHeap`, `samplerHeap` | Binds at most one heap of each type. A heap of `0` means no heap of that type. |
 | `XenoraSetGraphicsRootSignature` | `list`, `rootSignature` | Binds the root signature. |
@@ -170,7 +171,7 @@ reference rasteriser remains the default on hosts without a GPU.
 - Vertex records are a `float4` position, plus a `float4` texture coordinate
   for a textured draw.
 - Render targets remain `R8G8B8A8_UNORM`. Sampled textures can also use `BC1_UNORM`, with both dimensions divisible by four. Both targets and textures are limited to 64 by 64 texels.
-- The 2D point sampler supports clamp, mirror and mirror-once. Value `1` retains its legacy guest meaning of clamp, not wrap. Border addressing and other filter modes are not exposed.
+- The 2D point sampler supports clamp, mirror and mirror-once. Value `1` retains its legacy guest meaning of clamp, not wrap. The descriptor entry point additionally supports wrap and border on U/V; W remains clamp. It requires point filtering, zero bias and minimum LOD, finite nonnegative maximum LOD, anisotropy 1 and comparison NEVER. Border colours are transparent black, opaque black and opaque white.
 - Descriptor heaps, shader resource views, samplers and root signatures are
   reachable, but constant buffers, upload or readback heaps, render target
   views and depth views are not.

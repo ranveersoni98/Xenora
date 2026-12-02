@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Guest programs can bind point samplers from a checked `D3D12_SAMPLER_DESC`, including wrap and the three supported border colours. The older scalar-argument sampler retains its historical addressing codes (#2540).
+
 - Guest 2D point samplers can mirror U and V independently or mirror each axis once before clamping. Both existing guest clamp codes remain unchanged; W remains clamp-only (#2529).
 
 - Guest programs can bind single-level BC1 textures for sampling through the graphics services. The shader resource view must match the texture format; render targets remain RGBA8. An original guest exports identical BC1-derived framebuffer bytes through the reference and native Metal CLI backends (#2507).

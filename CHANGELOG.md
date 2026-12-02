@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Restore bounded DirectStorage factory identity and reference counting; console-specific factory interfaces remain unsupported.
+
 - Restore action-free MSVC FH4 frame handling, bounded FidelityFX loader queries, and a linear XG layout suggestion. Frames requiring actions and unavailable effect providers remain unsupported.
 
 - Restore the default non-returning MSVC terminate path.

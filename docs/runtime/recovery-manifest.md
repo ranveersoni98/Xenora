@@ -64,7 +64,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/crt_streams.rs` | Recovered bounded Fiopen, wide formatting and wide stat. Tests: runtime_file_types wave3, wave4 and wave5. |
 | `crates/loader/src/services/d3d12_xs_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/d3d_root_blob.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/dstorage_identity.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/dstorage_identity.rs` | Recovered factory IUnknown identity and reference counting; console-specific factory, file and queue interfaces remain unsupported. Test: runtime_file_types wave17_storage_factory_identity. |
 | `crates/loader/src/services/environment.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/errors.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/events.rs` | Pending source and contract review; no recovery or verification claim. |

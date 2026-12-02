@@ -2650,3 +2650,52 @@ fn wave24_fidelityfx_public_queries_and_unavailable_provider() {
     assert_eq!(g.call("ffxDispatch", &[ctx, d]), 6);
     assert_eq!(g.call("ffxQuery", &[0, 0]), 6);
 }
+
+
+#[test]
+fn wave17_storage_factory_identity() {
+    const D: &str = "xcrdapi.dll";
+    const P: &str = "xenora_dstorage_identity.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        (D, "DStorageGetFactory"),
+        (P, "StorageQueryInterface"),
+        (P, "StorageAddRef"),
+        (P, "StorageRelease"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let iid = SCRATCH + 0x100;
+    let out = iid + 32;
+    let unsupported = iid + 48;
+    g.memory
+        .write_bytes(iid, &[0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46])
+        .unwrap();
+    g.memory.write_bytes(unsupported, &[0x12; 16]).unwrap();
+    assert_eq!(
+        g.call("DStorageGetFactory", &[unsupported, out]),
+        0x80004002
+    );
+    assert_eq!(g.u64_at(out), 0);
+    assert_eq!(g.call("DStorageGetFactory", &[iid, out]), 0);
+    let f = g.u64_at(out);
+    assert_ne!(f, 0);
+    let table = g.u64_at(f);
+    assert_ne!(g.u64_at(table), 0);
+    assert_ne!(g.u64_at(table + 16), 0);
+    assert_eq!(g.call("DStorageGetFactory", &[iid, out]), 0);
+    assert_eq!(g.u64_at(out), f);
+    assert_eq!(g.call("StorageQueryInterface", &[f, iid, out]), 0);
+    assert_eq!(g.u64_at(out), f);
+    assert_eq!(g.call("StorageAddRef", &[f]), 4);
+    assert_eq!(
+        g.call("StorageQueryInterface", &[f, unsupported, out]),
+        0x80004002
+    );
+    assert_eq!(g.u64_at(out), 0);
+    for expected in (0..4).rev() {
+        assert_eq!(g.call("StorageRelease", &[f]), expected);
+    }
+    assert_eq!(g.call("DStorageGetFactory", &[iid, out]), 0);
+    assert_eq!(g.u64_at(out), f);
+    assert_eq!(g.call("StorageRelease", &[f]), 0);
+    assert_eq!(g.call("DStorageGetFactory", &[iid, 0]), 0x80004003);
+}

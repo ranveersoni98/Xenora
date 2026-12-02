@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Exact comparison of nonempty x87 operands in their raw binary80 encoding.
+//! Exact comparison and examination of raw binary80 x87 operands.
 //! Based on AMD64 APM Vol. 1 §§6.3.3.3, 6.8.3 and Vol. 5 comparison
 //! instruction entries, and Intel SDM Vol. 1 §§4.9, 8.2.2 and Vol. 2A.
 //! The AMD denormal policy also applies to integer-flag comparisons.
@@ -89,7 +89,8 @@ impl Operand {
 
     fn class(&self) -> Class {
         if self.exponent == 0 {
-            // Both ordinary denormals and pseudo-denormals raise #D.
+            // Comparisons raise #D for both ordinary denormals and
+            // pseudo-denormals when no higher-priority condition applies.
             if self.significand == 0 {
                 Class::Number
             } else {
@@ -168,5 +169,64 @@ pub fn compare(kind: CompareKind, left: [u8; 10], right: [u8; 10], control: u16)
     CompareOutcome {
         relation: (raised & !control == 0).then_some(relation),
         raised,
+    }
+}
+
+/// FXAM's seven documented classes, independent of the sign bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExaminationClass {
+    Unsupported,
+    Nan,
+    Normal,
+    Infinity,
+    Zero,
+    Empty,
+    Denormal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Examination {
+    pub class: ExaminationClass,
+    pub negative: bool,
+}
+
+impl Examination {
+    /// Replacement bits for C3, C2, C1 and C0 (Intel table 3-42).
+    pub fn status_bits(self) -> u16 {
+        let class_bits = match self.class {
+            ExaminationClass::Unsupported => 0,
+            ExaminationClass::Nan => 1 << 8,
+            ExaminationClass::Normal => 1 << 10,
+            ExaminationClass::Infinity => (1 << 10) | (1 << 8),
+            ExaminationClass::Zero => 1 << 14,
+            ExaminationClass::Empty => (1 << 14) | (1 << 8),
+            ExaminationClass::Denormal => (1 << 14) | (1 << 10),
+        };
+        class_bits | (u16::from(self.negative) << 9)
+    }
+}
+
+/// FXAM inspects the raw ST(0) payload and its empty tag. C1 is the raw
+/// sign even for an empty register. No operand or stack exception is
+/// raised, including for signaling NaNs and unsupported encodings.
+/// The caller owns the previous pending-exception check and status write.
+pub fn examine(raw: [u8; 10], empty: bool) -> Examination {
+    let operand = Operand::decode(raw);
+    let class = if empty {
+        ExaminationClass::Empty
+    } else {
+        match operand.class() {
+            Class::Unsupported => ExaminationClass::Unsupported,
+            Class::QuietNaN | Class::SignalingNaN => ExaminationClass::Nan,
+            // The general encoding rules treat pseudo-denormals as denormals.
+            Class::Denormal => ExaminationClass::Denormal,
+            Class::Number if operand.is_zero() => ExaminationClass::Zero,
+            Class::Number if operand.exponent == 0x7fff => ExaminationClass::Infinity,
+            Class::Number => ExaminationClass::Normal,
+        }
+    };
+    Examination {
+        class,
+        negative: operand.negative,
     }
 }

@@ -9,8 +9,9 @@
 use super::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::ExitReason;
 use crate::graphics::frame::{
-    AddressMode, BackendKind, BorderColor, Command, FilterMode, Footprint, Format, FrameError,
-    HeapType, PipelineDesc, Program, SamplerDesc, Scissor, TextureDesc, ViewHeapType, Viewport,
+    AddressMode, BackendKind, BorderColor, Command, CompareFunction, CullMode, DepthState,
+    FilterMode, Footprint, Format, FrameError, HeapType, PipelineDesc, Program, SamplerDesc,
+    Scissor, StencilMode, TextureDesc, ViewHeapType, Viewport,
 };
 use crate::graphics::{
     GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceStates,
@@ -25,6 +26,10 @@ const ERROR_OUTOFMEMORY: u32 = 14;
 const ERROR_TIMEOUT: u32 = 1460;
 /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET`.
 const ALLOW_RENDER_TARGET: u32 = 0x1;
+/// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`.
+const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+/// `DXGI_FORMAT_R32_FLOAT`, the format a depth view of `D32_FLOAT` uses.
+const R32_FLOAT: u32 = 41;
 
 /// A service body: the arguments in Win64 order.
 type Body = fn(&mut GraphicsContext, &[u64], &mut GuestMemory) -> Result<(), FrameError>;
@@ -124,7 +129,7 @@ fn create_texture(
 ) -> Result<(), FrameError> {
     let bytes: [u8; 24] = read(memory, a[1])?;
     let flags = word(&bytes, 16);
-    if flags & !ALLOW_RENDER_TARGET != 0 {
+    if flags & !(ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
         return Err(FrameError::Invalid("resource flags"));
     }
     let desc = TextureDesc {
@@ -133,6 +138,7 @@ fn create_texture(
         mip_levels: word(&bytes, 8),
         format: Format::from_dxgi(word(&bytes, 12)).ok_or(FrameError::Invalid("format"))?,
         render_target: flags & ALLOW_RENDER_TARGET != 0,
+        depth_stencil: flags & ALLOW_DEPTH_STENCIL != 0,
     };
     let state = ResourceStates(word(&bytes, 20));
     publish(memory, a[2], |_| {
@@ -271,31 +277,86 @@ fn create_render_target_view(
     graphics.frame_create_render_target_view(handle(a[0]), uint(a[1]), handle(a[2]))
 }
 
-/// Ten `u32`s: program, render-target format, then eight that must be zero.
+fn flag(value: u32) -> Result<bool, FrameError> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(FrameError::Invalid("boolean")),
+    }
+}
+
+/// Ten `u32`s: program, render-target format (0 none), depth-stencil format
+/// (0 none), depth enable, depth write, depth function, cull mode
+/// (`D3D12_CULL_MODE`, 0 none), front counter-clockwise, stencil mode and a
+/// zero.
+fn pipeline_desc(bytes: &[u8; 40]) -> Result<PipelineDesc, FrameError> {
+    let field = |index: usize| word(bytes, index * 4);
+    let program = match field(0) {
+        0 => Program::Color,
+        1 => Program::Textured,
+        2 => Program::Shadowed,
+        _ => return Err(FrameError::Invalid("program")),
+    };
+    let format = |code: u32| match code {
+        0 => Ok(None),
+        code => Format::from_dxgi(code)
+            .map(Some)
+            .ok_or(FrameError::Invalid("target format")),
+    };
+    let color_format = format(field(1))?;
+    let depth = match format(field(2))? {
+        Some(format) => {
+            let test = flag(field(3))?;
+            let compare = match field(5) {
+                0 if !test => CompareFunction::Always,
+                code => CompareFunction::from_d3d12(code)
+                    .ok_or(FrameError::Invalid("depth function"))?,
+            };
+            let stencil = match field(8) {
+                0 => StencilMode::Disabled,
+                1 => StencilMode::Replace,
+                2 => StencilMode::TestEqual,
+                _ => return Err(FrameError::Invalid("stencil mode")),
+            };
+            Some(DepthState {
+                format,
+                test,
+                write: flag(field(4))?,
+                compare,
+                stencil,
+            })
+        }
+        None if [3, 4, 5, 8].iter().all(|&index| field(index) == 0) => None,
+        None => return Err(FrameError::Invalid("depth state without a depth format")),
+    };
+    let cull = match field(6) {
+        0 | 1 => CullMode::None,
+        2 => CullMode::Front,
+        3 => CullMode::Back,
+        _ => return Err(FrameError::Invalid("cull mode")),
+    };
+    if field(9) != 0 {
+        return Err(FrameError::Invalid("reserved pipeline field"));
+    }
+    let desc = PipelineDesc {
+        program,
+        color_format,
+        depth,
+        cull,
+        front_counter_clockwise: flag(field(7))?,
+    };
+    desc.validate()?;
+    Ok(desc)
+}
+
 fn create_pipeline(
     graphics: &mut GraphicsContext,
     a: &[u64],
     memory: &mut GuestMemory,
 ) -> Result<(), FrameError> {
-    let bytes: [u8; 40] = read(memory, a[1])?;
-    let program = match word(&bytes, 0) {
-        0 => Program::Color,
-        1 => Program::Textured,
-        _ => return Err(FrameError::Invalid("program")),
-    };
-    let color_format =
-        Format::from_dxgi(word(&bytes, 4)).ok_or(FrameError::Invalid("render-target format"))?;
-    if bytes[8..].iter().any(|&byte| byte != 0) {
-        return Err(FrameError::Invalid("unsupported pipeline state"));
-    }
+    let desc = pipeline_desc(&read(memory, a[1])?)?;
     publish(memory, a[2], |_| {
-        graphics.frame_create_pipeline(
-            handle(a[0]),
-            PipelineDesc {
-                program,
-                color_format,
-            },
-        )
+        graphics.frame_create_pipeline(handle(a[0]), desc)
     })
 }
 
@@ -422,7 +483,12 @@ fn create_shader_resource_view(
     memory: &mut GuestMemory,
 ) -> Result<(), FrameError> {
     let bytes: [u8; 12] = read(memory, a[3])?;
-    let format = Format::from_dxgi(word(&bytes, 0)).ok_or(FrameError::Invalid("format"))?;
+    let format = match word(&bytes, 0) {
+        R32_FLOAT => Format::D32Float,
+        code => Format::from_dxgi(code)
+            .filter(|format| !format.is_depth())
+            .ok_or(FrameError::Invalid("format"))?,
+    };
     graphics.frame_create_shader_resource_view(
         handle(a[0]),
         uint(a[1]),
@@ -542,17 +608,20 @@ fn copy_texture_to_buffer(
     graphics.frame_record(handle(a[0]), Command::CopyTextureToBuffer(footprint))
 }
 
-/// `(list, rtvHeap, rtvSlot, dsvHeap, dsvSlot)`; there is no depth view yet.
+/// `(list, rtvHeap, rtvSlot, dsvHeap, dsvSlot)`; a zero heap binds no target
+/// of that kind.
 fn set_render_targets(
     graphics: &mut GraphicsContext,
     a: &[u64],
     _memory: &mut GuestMemory,
 ) -> Result<(), FrameError> {
-    if a[3] != 0 {
-        return Err(FrameError::Invalid("depth-stencil view"));
-    }
-    let target = graphics.frame_render_target(handle(a[1]), uint(a[2]))?;
-    graphics.frame_record(handle(a[0]), Command::SetRenderTarget { target })
+    let color = (a[1] != 0)
+        .then(|| graphics.frame_render_target(handle(a[1]), uint(a[2])))
+        .transpose()?;
+    let depth = (a[3] != 0)
+        .then(|| graphics.frame_depth_target(handle(a[3]), uint(a[4])))
+        .transpose()?;
+    graphics.frame_record(handle(a[0]), Command::SetRenderTargets { color, depth })
 }
 
 fn clear_render_target(
@@ -564,6 +633,45 @@ fn clear_render_target(
     let bytes: [u8; 16] = read(memory, a[3])?;
     let color = std::array::from_fn(|index| float(&bytes, index * 4));
     graphics.frame_record(handle(a[0]), Command::ClearRenderTarget { target, color })
+}
+
+/// `(list, dsvHeap, dsvSlot, flags, depthBits, stencil)`; the flags are
+/// `D3D12_CLEAR_FLAGS`.
+fn clear_depth_stencil(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    _memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    let target = graphics.frame_depth_target(handle(a[1]), uint(a[2]))?;
+    let flags = uint(a[3]);
+    if flags == 0 || flags > 3 || a[5] as u32 > 255 {
+        return Err(FrameError::Invalid("clear flags or stencil"));
+    }
+    graphics.frame_record(
+        handle(a[0]),
+        Command::ClearDepthStencil {
+            target,
+            depth: (flags & 1 != 0).then(|| f32::from_bits(uint(a[4]))),
+            stencil: (flags & 2 != 0).then(|| a[5] as u8),
+        },
+    )
+}
+
+fn create_depth_stencil_view(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    _memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    graphics.frame_create_depth_stencil_view(handle(a[0]), uint(a[1]), handle(a[2]))
+}
+
+fn set_stencil_reference(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    _memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    let reference = u8::try_from(uint(a[1])).map_err(|_| FrameError::Invalid("stencil"))?;
+    graphics.frame_record(handle(a[0]), Command::SetStencilReference(reference))
 }
 
 /// `D3D12_VIEWPORT`: six floats.
@@ -642,12 +750,10 @@ fn set_vertex_buffer(
     a: &[u64],
     _memory: &mut GuestMemory,
 ) -> Result<(), FrameError> {
-    if uint(a[1]) != 0 {
-        return Err(FrameError::Invalid("input slot"));
-    }
     graphics.frame_record(
         handle(a[0]),
         Command::SetVertexBuffer {
+            input: uint(a[1]),
             resource: handle(a[2]),
             offset: a[3],
             len: a[4],
@@ -717,7 +823,7 @@ fn execute(
 }
 
 /// Every export with its argument count.
-const EXPORTS: [(&str, usize, Body); 38] = [
+const EXPORTS: [(&str, usize, Body); 41] = [
     ("XenoraFrameCreateBuffer", 4, create_buffer),
     ("XenoraFrameCreateTexture2D", 3, create_texture),
     ("XenoraFrameMap", 2, map_resource),
@@ -737,6 +843,13 @@ const EXPORTS: [(&str, usize, Body); 38] = [
         3,
         create_render_target_view,
     ),
+    (
+        "XenoraFrameCreateDepthStencilView",
+        3,
+        create_depth_stencil_view,
+    ),
+    ("XenoraFrameClearDepthStencilView", 6, clear_depth_stencil),
+    ("XenoraFrameSetStencilRef", 2, set_stencil_reference),
     ("XenoraFrameCreatePipelineState", 3, create_pipeline),
     ("XenoraFrameDestroyPipelineState", 1, destroy_pipeline),
     ("XenoraFrameCreateCommandList", 2, create_command_list),

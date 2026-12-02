@@ -17,8 +17,9 @@ use xenora_isa::{
     BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP, FLAT_LOAD_DWORD, FLAT_LOAD_DWORDX4,
     FLAT_STORE_DWORD, FLAT_STORE_DWORDX4, GLOBAL_LOAD_DWORD, GLOBAL_LOAD_DWORDX4,
     GLOBAL_STORE_DWORD, GLOBAL_STORE_DWORDX4, S_WAITCNT_VSCNT, SCRATCH_LOAD_DWORD,
-    SCRATCH_LOAD_DWORDX2, SCRATCH_LOAD_DWORDX4, SCRATCH_STORE_DWORD, SCRATCH_STORE_DWORDX2,
-    SCRATCH_STORE_DWORDX4, V_INTERP_P1_F32, V_INTERP_P2_F32, V_MOV_B32, VCC_LO,
+    SCRATCH_LOAD_DWORDX2, SCRATCH_LOAD_DWORDX3, SCRATCH_LOAD_DWORDX4, SCRATCH_STORE_DWORD,
+    SCRATCH_STORE_DWORDX2, SCRATCH_STORE_DWORDX3, SCRATCH_STORE_DWORDX4, V_INTERP_P1_F32,
+    V_INTERP_P2_F32, V_MOV_B32, VCC_LO,
 };
 
 use xenora_isa::meta::{EncodingFamily, SRC_DPP8, SRC_DPP8_FI, SRC_DPP16};
@@ -401,9 +402,11 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     for (opcode, load, dwords) in [
         (SCRATCH_LOAD_DWORD, true, 1_u8),
         (SCRATCH_LOAD_DWORDX2, true, 2),
+        (SCRATCH_LOAD_DWORDX3, true, 3),
         (SCRATCH_LOAD_DWORDX4, true, 4),
         (SCRATCH_STORE_DWORD, false, 1),
         (SCRATCH_STORE_DWORDX2, false, 2),
+        (SCRATCH_STORE_DWORDX3, false, 3),
         (SCRATCH_STORE_DWORDX4, false, 4),
     ] {
         if opcode.matches(first) {
@@ -412,18 +415,22 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             let mnemonic = match (load, dwords) {
                 (true, 1) => "scratch_load_dword",
                 (true, 2) => "scratch_load_dwordx2",
+                (true, 3) => "scratch_load_dwordx3",
                 (true, _) => "scratch_load_dwordx4",
                 (false, 1) => "scratch_store_dword",
                 (false, 2) => "scratch_store_dwordx2",
+                (false, 3) => "scratch_store_dwordx3",
                 (false, _) => "scratch_store_dwordx4",
             };
             let (data, addr) = scratch_operands(first, second, mnemonic, load, dwords)?;
             let instruction = match (load, dwords) {
                 (true, 1) => Instruction::ScratchLoadDword { data, addr },
                 (true, 2) => Instruction::ScratchLoadDwordx2 { data, addr },
+                (true, 3) => Instruction::ScratchLoadDwordx3 { data, addr },
                 (true, _) => Instruction::ScratchLoadDwordx4 { data, addr },
                 (false, 1) => Instruction::ScratchStoreDword { data, addr },
                 (false, 2) => Instruction::ScratchStoreDwordx2 { data, addr },
+                (false, 3) => Instruction::ScratchStoreDwordx3 { data, addr },
                 (false, _) => Instruction::ScratchStoreDwordx4 { data, addr },
             };
             return Ok((instruction, len));
@@ -2091,7 +2098,7 @@ fn vop3_ldexp_f16(
     ))
 }
 
-const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 36] = [
+const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 38] = [
     ("BUFFER_LOAD_UBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_SBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_USHORT", EncodingFamily::Mubuf),
@@ -2110,9 +2117,11 @@ const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 36] = [
     ("GLOBAL_STORE_DWORDX4", EncodingFamily::Global),
     ("SCRATCH_LOAD_DWORD", EncodingFamily::Scratch),
     ("SCRATCH_LOAD_DWORDX2", EncodingFamily::Scratch),
+    ("SCRATCH_LOAD_DWORDX3", EncodingFamily::Scratch),
     ("SCRATCH_LOAD_DWORDX4", EncodingFamily::Scratch),
     ("SCRATCH_STORE_DWORD", EncodingFamily::Scratch),
     ("SCRATCH_STORE_DWORDX2", EncodingFamily::Scratch),
+    ("SCRATCH_STORE_DWORDX3", EncodingFamily::Scratch),
     ("SCRATCH_STORE_DWORDX4", EncodingFamily::Scratch),
     ("EXP", EncodingFamily::Exp),
     ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),

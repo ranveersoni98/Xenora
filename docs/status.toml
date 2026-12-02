@@ -5606,6 +5606,18 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "scratch_load_dwordx3"
+encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, three consecutive dwords, 64-byte zero-initialized per-thread allocation, whole-access out-of-range zero results"
+representation = "8 B"
+lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "scratch_load_dwordx4"
 encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, four consecutive dwords, 64-byte zero-initialized per-thread allocation, whole-access out-of-range zero results"
 representation = "8 B"
@@ -5632,6 +5644,18 @@ llvm = "three-way passed"
 [[instruction]]
 form = "scratch_store_dwordx2"
 encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, two consecutive dwords, 64-byte zero-initialized per-thread allocation, whole-access out-of-range store ignore"
+representation = "8 B"
+lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "scratch_store_dwordx3"
+encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, three consecutive dwords, 64-byte zero-initialized per-thread allocation, whole-access out-of-range store ignore"
 representation = "8 B"
 lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
 reference = "implemented"

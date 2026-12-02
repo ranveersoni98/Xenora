@@ -4295,9 +4295,11 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     | Instruction::GlobalStoreDwordx4 { .. }
                     | Instruction::ScratchLoadDword { .. }
                     | Instruction::ScratchLoadDwordx2 { .. }
+                    | Instruction::ScratchLoadDwordx3 { .. }
                     | Instruction::ScratchLoadDwordx4 { .. }
                     | Instruction::ScratchStoreDword { .. }
                     | Instruction::ScratchStoreDwordx2 { .. }
+                    | Instruction::ScratchStoreDwordx3 { .. }
                     | Instruction::ScratchStoreDwordx4 { .. }
             )
         {
@@ -4495,10 +4497,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             }
             Instruction::ScratchLoadDword { data, addr }
             | Instruction::ScratchLoadDwordx2 { data, addr }
+            | Instruction::ScratchLoadDwordx3 { data, addr }
             | Instruction::ScratchLoadDwordx4 { data, addr } => {
                 let dwords = match instruction.instruction {
                     Instruction::ScratchLoadDword { .. } => 1_u8,
                     Instruction::ScratchLoadDwordx2 { .. } => 2,
+                    Instruction::ScratchLoadDwordx3 { .. } => 3,
                     _ => 4,
                 };
                 if data == 0 || pending_load.is_some() {
@@ -4541,10 +4545,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             }
             Instruction::ScratchStoreDword { data, addr }
             | Instruction::ScratchStoreDwordx2 { data, addr }
+            | Instruction::ScratchStoreDwordx3 { data, addr }
             | Instruction::ScratchStoreDwordx4 { data, addr } => {
                 let dwords = match instruction.instruction {
                     Instruction::ScratchStoreDword { .. } => 1_u8,
                     Instruction::ScratchStoreDwordx2 { .. } => 2,
+                    Instruction::ScratchStoreDwordx3 { .. } => 3,
                     _ => 4,
                 };
                 if pending_load.is_some() {

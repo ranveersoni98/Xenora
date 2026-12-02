@@ -16,6 +16,19 @@ __declspec(dllexport) u32 XenoraDepBase(void) {
     return 100;
 }
 
+/* The consumer arms this probe pair before the root unload: slot receives
+   this module's position in the shared detach ordering counter. */
+static u32 *dep_probe_slot;
+static u32 *dep_probe_counter;
+
+__declspec(dllexport) void XenoraDepArm(u32 *slot, u32 *counter) {
+    dep_probe_slot = slot;
+    dep_probe_counter = counter;
+    if (slot != (u32 *)0) {
+        *slot = 0;
+    }
+}
+
 __declspec(allocate(".data")) static unsigned char dep_tls_template[8] = {
     8, 7, 6, 5, 4, 3, 2, 1,
 };
@@ -58,6 +71,11 @@ int DllMain(void *module, u32 reason, void *reserved) {
     if (reason == 1) {
         /* TLS process-attach callbacks must run before DllMain. */
         XenoraDepInit = XenoraDepTls == 11 ? 13 : 0xBAD;
+    } else if (reason == 0) {
+        if (dep_probe_slot != (u32 *)0 && dep_probe_counter != (u32 *)0) {
+            *dep_probe_counter += 1;
+            *dep_probe_slot = *dep_probe_counter;
+        }
     }
     return 1;
 }

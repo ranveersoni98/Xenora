@@ -39,6 +39,8 @@ class ServiceRecord:
     tests: list[str] = field(default_factory=list)
     before: str = ""
     provider: str = ""
+    callback: bool = False
+    module_service: bool = False
 
     @property
     def key(self) -> str:
@@ -64,7 +66,7 @@ class RuntimeInventory:
 
 
 _SERVICE_HEAD = re.compile(
-    r"^service\s+(\S+)\s+(\S+)\((.*)\)\s*->\s*(\S+)\s*$"
+    r"^(service|callback|module_service)\s+(\S+)\s+(\S+)\((.*)\)\s*->\s*(\S+)\s*$"
 )
 _DATA_HEAD = re.compile(r"^data\s+(\S+)\s+(\S+)\s*$")
 
@@ -91,6 +93,24 @@ def _validate_before(value: str, signature: str) -> None:
         raise ValueError(f"unknown before hook {value!r}")
 
 
+def _validate_callback_parameters(params: str) -> None:
+    # The typed generator's callback path carries only integer arguments,
+    # pointers and handles; it has no XMM state or typed out adapters.
+    if not params.strip():
+        return
+    names: set[str] = set()
+    for parameter in params.split(","):
+        name, separator, kind = parameter.partition(":")
+        name, kind = name.strip(), kind.strip()
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(f"invalid callback task parameter {parameter!r}")
+        if name in names:
+            raise ValueError(f"duplicate callback task parameter {name!r}")
+        names.add(name)
+        if kind not in {"u32", "i32", "u64", "bool32", "handle", "ptr"}:
+            raise ValueError(f"a callback task does not carry {kind!r}")
+
+
 def parse_services_text(text: str) -> list[ServiceRecord]:
     services: list[ServiceRecord] = []
     current: ServiceRecord | None = None
@@ -99,17 +119,21 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("service "):
+        if line.startswith(("service ", "callback ", "module_service ")):
             match = _SERVICE_HEAD.match(line)
             if not match:
                 raise ValueError(f"bad service header: {line}")
-            library, symbol, params, result = match.groups()
+            kind, library, symbol, params, result = match.groups()
+            if kind == "callback":
+                _validate_callback_parameters(params)
             current = ServiceRecord(
                 library=library,
                 symbol=symbol,
                 signature=f"({params}) -> {result}",
                 handler="",
                 status="",
+                callback=kind == "callback",
+                module_service=kind == "module_service",
             )
             services.append(current)
             seen_fields.clear()
@@ -147,6 +171,8 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
                 raise ValueError("only a data export may declare a provider")
             current.provider = value
         elif key == "before":
+            if current.callback:
+                raise ValueError("a callback task has no before hook")
             _validate_before(value, current.signature)
             current.before = value
         elif key == "status":
@@ -198,6 +224,8 @@ def build_runtime_inventory(root: Path) -> RuntimeInventory:
         "Independently verified remains empty until an acceptance process records it; not inferred.",
         "docs/runtime/services.md counts are generated; this tool re-parses services.txt.",
         "A before field records a catalogue pre-handler hook; the Rust generator owns hook validation.",
+        "The callback flag records a callback-task service declared by the catalogue.",
+        "The module_service flag records a service carrying its own import registry context.",
     ]
     return RuntimeInventory(
         service_count=len(services),

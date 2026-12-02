@@ -5225,7 +5225,11 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         if dst > 105 {
             return Err(fail("unsupported SOP1 destination"));
         }
-        let (src, len) = scalar_source(code, offset, first as u8)?;
+        let selector = first as u8;
+        if matches!(selector, 106 | 107) {
+            return Err(fail("VCC is outside the unary integer source domain"));
+        }
+        let (src, len) = scalar_source(code, offset, selector)?;
         return Ok((Insn::SUnary(sop1_op, dst, src), len));
     }
     // The twelve SAVEEXEC and WREXEC forms share the SOP1 encoding. Guide

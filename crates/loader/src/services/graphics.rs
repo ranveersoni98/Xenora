@@ -23,10 +23,11 @@ use super::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::ExitReason;
 use crate::graphics::{
     CommandListType, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType, GraphicsBackendId,
-    GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceDesc, ResourceDimension,
-    ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc, ShaderResourceViewDesc,
-    ShaderVisibility, SrvDimension,
+    D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType,
+    GraphicsBackendId, GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceDesc,
+    ResourceDimension, ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc,
+    ShaderResourceViewDesc, ShaderVisibility, SrvDimension,
 };
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
@@ -231,6 +232,7 @@ fn guest_address_mode(value: u32) -> Option<u32> {
         SAMPLER_ADDRESS_CLAMP | D3D12_TEXTURE_ADDRESS_MODE_CLAMP => {
             Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
         }
+        D3D12_TEXTURE_ADDRESS_MODE_MIRROR | D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => Some(value),
         _ => None,
     }
 }
@@ -561,7 +563,11 @@ fn xenora_create_render_target(
     Ok(ok())
 }
 
-/// Create an `R8G8B8A8_UNORM` two-dimensional texture whose pixels are the
+fn guest_sampled_texture_format(format: u32) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_BC1_UNORM)
+}
+
+/// Create a sampled RGBA8 or BC1 texture whose tightly packed data are the
 /// guest bytes at `guestAddr`. A `guestAddr` of zero creates a texture with
 /// no guest backing.
 fn xenora_create_texture2d(
@@ -575,7 +581,7 @@ fn xenora_create_texture2d(
     let format = args.get(3, memory).map_err(ExitReason::MemoryFault)? as u32;
     let guest_addr = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
     let out = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-    if out == 0 || !writable_out(memory, out) || format != DXGI_FORMAT_R8G8B8A8_UNORM {
+    if out == 0 || !writable_out(memory, out) || !guest_sampled_texture_format(format) {
         return Ok(invalid_arg());
     }
     let mut graphics = lock_graphics(state)?;
@@ -588,7 +594,7 @@ fn xenora_create_texture2d(
                 handle,
                 width,
                 height,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
+                format,
                 ResourceStates::COMMON,
                 (guest_addr != 0).then_some(guest_addr),
             )
@@ -659,7 +665,7 @@ fn xenora_create_shader_resource_view(
     let slot = args.get(2, memory).map_err(ExitReason::MemoryFault)? as u32;
     let resource = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
     let format = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-    if format != DXGI_FORMAT_R8G8B8A8_UNORM {
+    if !guest_sampled_texture_format(format) {
         return Ok(invalid_arg());
     }
     let Some((heap_handle, heap_info)) = named_heap(state, heap, memory) else {
@@ -714,13 +720,90 @@ fn xenora_create_sampler(
     if filter != D3D12_FILTER_MIN_MAG_MIP_POINT {
         return Ok(invalid_arg());
     }
-    let (Some(address_u), Some(address_v), Some(address_w)) = (
+    let (Some(address_u), Some(address_v), Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)) = (
         guest_address_mode(address_u),
         guest_address_mode(address_v),
         guest_address_mode(address_w),
     ) else {
         return Ok(invalid_arg());
     };
+    let desc = SamplerDesc {
+        filter,
+        address_u,
+        address_v,
+        address_w: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        mip_lod_bias: 0.0,
+        min_lod: 0.0,
+        max_lod: f32::MAX,
+        // The guest ABI passes the sampler fields as separate arguments and
+        // carries no border colour. None of the accepted modes uses one.
+        border_color: [0.0; 4],
+    };
+    write_guest_sampler(state, memory, device, heap, slot, desc)
+}
+
+/// Synthetic descriptor entry point. Unlike the legacy scalar arguments,
+/// address fields use D3D12 values directly (1 means WRAP, not CLAMP).
+fn xenora_create_sampler_from_desc(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let device = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let heap = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
+    let slot = args.get(2, memory).map_err(ExitReason::MemoryFault)? as u32;
+    let address = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
+    let mut bytes = [0u8; 52];
+    if address == 0 || !address.is_multiple_of(4) || memory.read_bytes(address, &mut bytes).is_err()
+    {
+        return Ok(invalid_arg());
+    }
+    // D3D12_SAMPLER_DESC is thirteen little-endian DWORDs in the Win64 ABI.
+    let words: [u32; 13] =
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+    let [
+        filter,
+        address_u,
+        address_v,
+        address_w,
+        bias,
+        anisotropy,
+        comparison,
+        r,
+        g,
+        b,
+        a,
+        min,
+        max,
+    ] = words;
+    if address_w != D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+        || anisotropy != 1
+        || comparison != 1
+        || !f32::from_bits(max).is_finite()
+    {
+        return Ok(invalid_arg());
+    }
+    let desc = SamplerDesc {
+        filter,
+        address_u,
+        address_v,
+        address_w,
+        mip_lod_bias: f32::from_bits(bias),
+        min_lod: f32::from_bits(min),
+        max_lod: f32::from_bits(max),
+        border_color: [r, g, b, a].map(f32::from_bits),
+    };
+    write_guest_sampler(state, memory, device, heap, slot, desc)
+}
+
+fn write_guest_sampler(
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
+    device: u64,
+    heap: u64,
+    slot: u32,
+    desc: SamplerDesc,
+) -> Result<u64, ExitReason> {
     let Some((heap_handle, heap_info)) = named_heap(state, heap, memory) else {
         return Ok(invalid_arg());
     };
@@ -730,19 +813,6 @@ fn xenora_create_sampler(
     {
         return Ok(invalid_arg());
     }
-    let desc = SamplerDesc {
-        filter,
-        address_u,
-        address_v,
-        address_w,
-        mip_lod_bias: 0.0,
-        min_lod: 0.0,
-        max_lod: f32::MAX,
-        // The guest ABI passes the sampler fields as separate arguments and
-        // carries no border colour, and the address modes it accepts are
-        // clamp only, so D3D12 ignores the border colour here.
-        border_color: [0.0; 4],
-    };
     let mut graphics = lock_graphics(state)?;
     let dest = match graphics
         .cpu_descriptor_handle_for_heap_start(heap_handle)
@@ -1375,6 +1445,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         xenora_create_shader_resource_view
     );
     export!("XenoraCreateSampler", xenora_create_sampler);
+    export!(
+        "XenoraCreateSamplerFromDesc",
+        xenora_create_sampler_from_desc
+    );
     export!("XenoraCreateRootSignature", xenora_create_root_signature);
     export!("XenoraSetDescriptorHeaps", xenora_set_descriptor_heaps);
     export!(
@@ -2175,6 +2249,163 @@ mod tests {
                 .expect("service call succeeds"),
             E_INVALIDARG_HRESULT
         );
+    }
+
+    #[test]
+    fn guest_sampler_descriptor_checks_fields_pointer_and_heap() {
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let out = HANDLE_SLOT + 80;
+        let args = Win64Args {
+            rcx: device,
+            rdx: u64::from(HEAP_TYPE_SAMPLER),
+            r8: 1,
+            r9: out,
+            rsp: 0,
+        };
+        assert_eq!(
+            xenora_create_descriptor_heap(&state, &args, &mut memory).unwrap(),
+            ok()
+        );
+        let heap = memory.read_u64(out).unwrap();
+        let args = Win64Args {
+            rcx: device,
+            rdx: heap,
+            r8: 0,
+            r9: TEXTURE_ADDRESS,
+            rsp: 0,
+        };
+        let valid = [0u32, 1, 4, 3, 0, 1, 1, 0, 0, 0, 0, 0, 1.0f32.to_bits()];
+        for (field, value) in [
+            (0, 0x15),
+            (1, 0),
+            (2, 6),
+            (3, 2),
+            (4, 1.0f32.to_bits()),
+            (5, 2),
+            (6, 2),
+            (7, 0.5f32.to_bits()),
+            (11, 1.0f32.to_bits()),
+            (12, f32::NAN.to_bits()),
+            (12, f32::INFINITY.to_bits()),
+            (12, (-1.0f32).to_bits()),
+        ] {
+            let mut words = valid;
+            words[field] = value;
+            memory
+                .write_bytes(
+                    TEXTURE_ADDRESS,
+                    &words
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            assert_eq!(
+                xenora_create_sampler_from_desc(&state, &args, &mut memory).unwrap(),
+                invalid_arg(),
+                "field {field}"
+            );
+        }
+        memory
+            .write_bytes(
+                TEXTURE_ADDRESS,
+                &valid
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        assert_eq!(
+            xenora_create_sampler_from_desc(&state, &args, &mut memory).unwrap(),
+            ok()
+        );
+        for pointer in [
+            0,
+            TEXTURE_ADDRESS + 1,
+            UNMAPPED_ADDRESS,
+            TEXTURE_ADDRESS + 0x1000 - 48,
+        ] {
+            let bad = Win64Args {
+                r9: pointer,
+                ..args
+            };
+            assert_eq!(
+                xenora_create_sampler_from_desc(&state, &bad, &mut memory).unwrap(),
+                invalid_arg()
+            );
+        }
+        let bad_slot = Win64Args { r8: 1, ..args };
+        assert_eq!(
+            xenora_create_sampler_from_desc(&state, &bad_slot, &mut memory).unwrap(),
+            invalid_arg()
+        );
+    }
+
+    #[test]
+    fn guest_point_sampler_keeps_legacy_clamp_and_rejects_unsupported_axes() {
+        assert_eq!(
+            guest_address_mode(1),
+            Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
+        );
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let out = HANDLE_SLOT + 80;
+        let heap_args = Win64Args {
+            rcx: device,
+            rdx: u64::from(HEAP_TYPE_SAMPLER),
+            r8: 1,
+            r9: out,
+            rsp: 0,
+        };
+        assert_eq!(
+            xenora_create_descriptor_heap(&state, &heap_args, &mut memory).unwrap(),
+            ok()
+        );
+        let heap = memory.read_u64(out).unwrap();
+        for (filter, modes, expected) in [
+            (0, [2, 5, 3], ok()),
+            (0, [5, 2, 1], ok()),
+            (0, [1, 1, 1], ok()),
+            (0, [2, 5, 2], invalid_arg()),
+            (0, [2, 5, 5], invalid_arg()),
+            (0, [4, 3, 3], invalid_arg()),
+            (0, [3, 99, 3], invalid_arg()),
+            (1, [2, 5, 3], invalid_arg()),
+        ] {
+            let args = call_args(&mut memory, device, heap, 0, filter, &modes);
+            assert_eq!(
+                xenora_create_sampler(&state, &args, &mut memory).unwrap(),
+                expected,
+                "{filter} {modes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_guest_texture_format_or_bc1_extent_preserves_the_output_handle() {
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let out = HANDLE_SLOT + 64;
+        for (width, height, format) in [(3, 4, 71), (4, 5, 71), (68, 4, 71), (4, 4, 72)] {
+            memory.write_u64(out, 0xface).unwrap();
+            let args = call_args(
+                &mut memory,
+                device,
+                width,
+                height,
+                format,
+                &[TEXTURE_ADDRESS, out],
+            );
+            assert_eq!(
+                xenora_create_texture2d(&state, &args, &mut memory).unwrap(),
+                E_INVALIDARG_HRESULT
+            );
+            assert_eq!(memory.read_u64(out).unwrap(), 0xface);
+        }
     }
 
     #[test]

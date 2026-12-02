@@ -3494,3 +3494,18 @@ with API and GPU validation enabled. The headless command checked 350 exact
 RGBA8 pixels over ten 7-by-5 frames. The native AppKit command submitted three
 CAMetalLayer frames at an 80-by-60 initial content rectangle. A forced GPU
 command fault and physical display output were not exercised.
+
+
+## Host GameInput-style input snapshots (`xenora_gameinput`)
+
+`GameInputHost` is a host-only deterministic input model with explicit synthetic
+keyboard, mouse and gamepad devices, bounded printable display names, monotonic
+connection IDs and lifecycle metadata. Producers publish immutable microsecond-
+timestamped state snapshots; per-device timestamps cannot regress and payload
+kinds must match device kinds. Reading queries expose current, next, previous
+and at-or-before-time lookup over bounded retained history. Device lifecycle
+callbacks are registered by token, independently queue at most 256 events and
+are invoked only outside the input-state lock by explicit dispatch. At most 16
+devices, 64 callbacks and 1,024 retained readings exist. COM, vtables, guest
+registration, physical HID capture, XInput shaping/rumble, aggregate devices,
+keyboard-layout translation and commercial-title behavior remain unsupported.

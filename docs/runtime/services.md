@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1099 |
+| Services with a declared ABI | 1101 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1084 |
-| Unique handler implementations | 1008 |
-| Implemented | 266 |
+| Generated adapters | 1086 |
+| Unique handler implementations | 1010 |
+| Implemented | 268 |
 | Partial | 826 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1099 |
+| Conformance-tested through guest dispatch | 1101 |
 | API-set aliases (not services) | 951 |
 | Independently accepted | 0 |
 
@@ -1090,6 +1090,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `iphlpapi.dll!GetAdaptersAddresses` | `(family: u32, flags: u32, reserved: ptr, output: ptr, size: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter with IPv4/IPv6 loopback unicast addresses and optional IPv4 prefix records but no DNS records or external routes |
 | `iphlpapi.dll!ConvertInterfaceIndexToLuid` | `(index: u32, luid: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null output or ERROR_FILE_NOT_FOUND for an interface outside Xenora's loopback machine |
 | `iphlpapi.dll!ConvertInterfaceLuidToGuid` | `(luid: ptr, guid: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null input/output or ERROR_FILE_NOT_FOUND for unknown LUIDs |
+| `iphlpapi.dll!ConvertInterfaceLuidToIndex` | `(luid: ptr, index: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null pointers or an unknown LUID; failed conversion writes index zero |
+| `iphlpapi.dll!ConvertInterfaceGuidToLuid` | `(guid: ptr, luid: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null pointers or an unknown GUID; failed conversion writes LUID zero |
 | `iphlpapi.dll!GetExtendedUdpTable` | `(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32` | partial | ERROR_INVALID_PARAMETER outside IPv4 UDP_TABLE_OWNER_PID input or ERROR_NOT_SUPPORTED on allocation failure; rows expose loopback sockets owned by this process |
 | `iphlpapi.dll!FreeMibTable` | `(table: ptr) -> void` | implemented | never for Xenora MIB allocations; foreign non-null memory faults because ownership cannot be honored |
 | `iphlpapi.dll!GetIpAddrTable` | `(table: ptr, size: ptr, sorted: u32) -> u32` | implemented | ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized loopback row size |

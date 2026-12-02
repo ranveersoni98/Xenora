@@ -2607,7 +2607,8 @@ pub(crate) mod handlers {
 
     // Controlled networking and IP Helper services.
     pub(crate) use super::network::{
-        convert_interface_index_to_luid, convert_interface_luid_to_guid, free_addr_info_w,
+        convert_interface_guid_to_luid, convert_interface_index_to_luid,
+        convert_interface_luid_to_guid, convert_interface_luid_to_index, free_addr_info_w,
         free_mib_table, get_adapters_addresses, get_addr_info_w, get_extended_udp_table,
         get_ip_addr_table, get_name_info_w, rtl_ipv4_address_to_string_w,
         rtl_ipv4_string_to_address_ex_w, rtl_ipv6_address_to_string_w,

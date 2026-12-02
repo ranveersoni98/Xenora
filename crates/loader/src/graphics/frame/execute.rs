@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use xenora_frame::{
-    BufferSlice, Draw, Elements, FrameBackend, MAX_DRAW_ELEMENTS, MAX_PASS_DRAWS,
-    MAX_VERTEX_STRIDE, MIN_VERTEX_STRIDE, Op, Program, Readback, Region, SamplerDesc,
-    TextureBinding, TextureDesc, VertexStream, validate_op,
+    BufferSlice, Draw, Elements, FrameBackend, MAX_DRAW_ELEMENTS, MAX_DRAW_INSTANCES,
+    MAX_PASS_DRAWS, MAX_VERTEX_STRIDE, MIN_VERTEX_STRIDE, Op, PipelineDesc, Program, Readback,
+    Region, SamplerDesc, StencilMode, TextureBinding, TextureDesc, VertexStream, validate_op,
 };
 
 use super::{
@@ -29,7 +29,8 @@ const SYNCHRONOUS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes one plan may snapshot from guest memory.
 const MAX_PLAN_BYTES: usize = 256 << 20;
 
-const WRITE_STATES: u32 = ResourceStates::RENDER_TARGET.0 | ResourceStates::COPY_DEST.0;
+const WRITE_STATES: u32 =
+    ResourceStates::RENDER_TARGET.0 | ResourceStates::COPY_DEST.0 | ResourceStates::DEPTH_WRITE.0;
 const BUFFER_READ_STATES: u32 = ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0
     | ResourceStates::INDEX_BUFFER.0
     | ResourceStates::NON_PIXEL_SHADER_RESOURCE.0
@@ -56,11 +57,16 @@ pub(super) fn check_texture_state(
     desc: TextureDesc,
     state: ResourceStates,
 ) -> Result<(), FrameError> {
-    let mut writes = ResourceStates::COPY_DEST.0;
-    if desc.render_target {
-        writes |= ResourceStates::RENDER_TARGET.0;
-    }
-    if valid_state(state, TEXTURE_READ_STATES, writes) {
+    let mut reads = TEXTURE_READ_STATES;
+    let writes = if desc.depth_stencil {
+        reads |= ResourceStates::DEPTH_READ.0;
+        ResourceStates::DEPTH_WRITE.0
+    } else if desc.render_target {
+        ResourceStates::COPY_DEST.0 | ResourceStates::RENDER_TARGET.0
+    } else {
+        ResourceStates::COPY_DEST.0
+    };
+    if valid_state(state, reads, writes) {
         Ok(())
     } else {
         Err(FrameError::Invalid("texture state"))
@@ -110,6 +116,14 @@ fn check_footprint(
         buffer.len,
     ) {
         return Err(FrameError::Invalid("texture footprint range"));
+    }
+    Ok(())
+}
+
+/// Depth textures are written only by passes and clears.
+fn check_upload_target(state: &FrameState, footprint: Footprint) -> Result<(), FrameError> {
+    if state.texture(footprint.texture)?.1.depth_stencil {
+        return Err(FrameError::Invalid("copy into a depth texture"));
     }
     Ok(())
 }
@@ -174,6 +188,7 @@ pub(super) fn check_recorded(
             }
         }
         Command::CopyBufferToTexture(footprint) => {
+            check_upload_target(state, footprint)?;
             check_footprint(state, footprint, footprint_level(state, footprint)?)?;
             if state.buffer(footprint.buffer)?.heap == HeapType::Readback {
                 return Err(FrameError::Invalid("texture upload from a readback buffer"));
@@ -186,6 +201,7 @@ pub(super) fn check_recorded(
             width,
             height,
         } => {
+            check_upload_target(state, footprint)?;
             check_footprint(
                 state,
                 footprint,
@@ -201,17 +217,44 @@ pub(super) fn check_recorded(
                 return Err(FrameError::Invalid("texture copies read back only"));
             }
         }
-        Command::SetRenderTarget { target } | Command::ClearRenderTarget { target, .. } => {
-            let (_, desc) = state.texture(target)?;
-            if !desc.render_target {
+        Command::SetRenderTargets { color, depth } => {
+            if color.is_none() && depth.is_none() {
+                return Err(FrameError::Invalid("no target"));
+            }
+            if let Some(target) = color
+                && !state.texture(target)?.1.render_target
+            {
                 return Err(FrameError::Invalid("texture is not a render target"));
             }
-            if let Command::ClearRenderTarget { color, .. } = command
-                && color.iter().any(|value| !value.is_finite())
+            if let Some(target) = depth
+                && !state.texture(target)?.1.depth_stencil
             {
+                return Err(FrameError::Invalid("texture is not a depth-stencil target"));
+            }
+        }
+        Command::ClearRenderTarget { target, color } => {
+            if !state.texture(target)?.1.render_target {
+                return Err(FrameError::Invalid("texture is not a render target"));
+            }
+            if color.iter().any(|value| !value.is_finite()) {
                 return Err(FrameError::Invalid("clear colour"));
             }
         }
+        Command::ClearDepthStencil {
+            target,
+            depth,
+            stencil,
+        } => {
+            let desc = state.texture(target)?.1;
+            if !desc.depth_stencil
+                || (depth.is_none() && stencil.is_none())
+                || (stencil.is_some() && !desc.format.has_stencil())
+                || depth.is_some_and(|value| !(0.0..=1.0).contains(&value))
+            {
+                return Err(FrameError::Invalid("depth-stencil clear"));
+            }
+        }
+        Command::SetStencilReference(_) => {}
         Command::SetViewport(viewport) => viewport.validate()?,
         Command::SetScissor(rect) => {
             if rect.right < rect.left || rect.bottom < rect.top {
@@ -239,9 +282,14 @@ pub(super) fn check_recorded(
                 }
             }
         }
-        Command::SetShaderResource { register, .. } | Command::SetSampler { register, .. } => {
+        Command::SetShaderResource { register, .. } => {
+            if register > 1 {
+                return Err(FrameError::Invalid("texture register"));
+            }
+        }
+        Command::SetSampler { register, .. } => {
             if register != 0 {
-                return Err(FrameError::Invalid("shader register"));
+                return Err(FrameError::Invalid("sampler register"));
             }
         }
         Command::SetConstantBuffer { parameter, .. } => {
@@ -250,12 +298,14 @@ pub(super) fn check_recorded(
             }
         }
         Command::SetVertexBuffer {
+            input,
             resource,
             offset,
             len,
             stride,
         } => {
-            if !(MIN_VERTEX_STRIDE..=MAX_VERTEX_STRIDE).contains(&stride)
+            if input > 1
+                || !(MIN_VERTEX_STRIDE..=MAX_VERTEX_STRIDE).contains(&stride)
                 || !stride.is_multiple_of(4)
                 || !offset.is_multiple_of(4)
                 || len == 0
@@ -282,20 +332,18 @@ pub(super) fn check_recorded(
         Command::Draw {
             vertex_count: count,
             instance_count,
-            start_instance,
             ..
         }
         | Command::DrawIndexed {
             index_count: count,
             instance_count,
-            start_instance,
             ..
         } => {
             if count > MAX_DRAW_ELEMENTS {
                 return Err(FrameError::Invalid("elements in a draw"));
             }
-            if instance_count > 1 || start_instance != 0 {
-                return Err(FrameError::Invalid("instanced draws"));
+            if instance_count > MAX_DRAW_INSTANCES {
+                return Err(FrameError::Invalid("instances in a draw"));
             }
         }
     }
@@ -328,16 +376,19 @@ struct Plan {
 /// Bindings in force while a list is planned.
 #[derive(Default)]
 struct Bindings {
-    target: Option<GraphicsHandle>,
+    color: Option<GraphicsHandle>,
+    depth: Option<GraphicsHandle>,
+    stencil_reference: u8,
     viewport: Option<xenora_frame::Viewport>,
     scissor: Option<xenora_frame::Scissor>,
     pipeline: Option<GraphicsHandle>,
     heap: Option<GraphicsHandle>,
     sampler_heap: Option<GraphicsHandle>,
     constants: [Option<u32>; 2],
-    texture: Option<u32>,
+    textures: [Option<u32>; 2],
     sampler: Option<u32>,
     vertices: Option<(GraphicsHandle, u64, u64, u32)>,
+    instances: Option<(GraphicsHandle, u64, u64, u32)>,
     indices: Option<(GraphicsHandle, u64, u64, IndexFormat)>,
 }
 
@@ -455,22 +506,33 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Append a draw; consecutive draws into one target share a pass.
-    fn push_draw(&mut self, target: u64, draw: Draw) -> Result<(), FrameError> {
+    /// Append a draw; consecutive draws into the same targets share a pass.
+    fn push_draw(
+        &mut self,
+        targets: (Option<u64>, Option<u64>),
+        draw: Draw,
+    ) -> Result<(), FrameError> {
         let single = Op::RenderPass {
-            color: target,
+            color: targets.0,
+            depth: targets.1,
             draws: vec![draw],
         };
         self.validate(&single)?;
         self.plan.stats.draws += 1;
-        if let Some(Op::RenderPass { color, draws }) = self.plan.ops.last_mut()
-            && *color == target
+        if let Some(Op::RenderPass {
+            color,
+            depth,
+            draws,
+        }) = self.plan.ops.last_mut()
+            && (*color, *depth) == targets
             && draws.len() < MAX_PASS_DRAWS
-            && let Op::RenderPass {
+        {
+            if let Op::RenderPass {
                 draws: mut next, ..
             } = single
-        {
-            draws.append(&mut next);
+            {
+                draws.append(&mut next);
+            }
             return Ok(());
         }
         self.plan.stats.passes += 1;
@@ -558,43 +620,45 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// The texture and sampler of a sampling program, from the bound heaps.
-    fn sampled(
-        &mut self,
+    /// The view the bound heap holds for texture register `register`, in the
+    /// pixel-shader resource state.
+    fn shader_resource(
+        &self,
         bindings: &Bindings,
-    ) -> Result<(TextureBinding, SamplerDesc), FrameError> {
+        register: usize,
+    ) -> Result<TextureBinding, FrameError> {
         let views = bindings
             .heap
             .ok_or(FrameError::Invalid("no descriptor heap is bound"))?;
-        let samplers = bindings
-            .sampler_heap
-            .ok_or(FrameError::Invalid("no sampler heap is bound"))?;
-        let texture = bindings
-            .texture
+        let slot = bindings.textures[register]
             .ok_or(FrameError::Invalid("no shader resource is bound"))?;
-        let sampler = bindings
-            .sampler
-            .ok_or(FrameError::Invalid("no sampler is bound"))?;
         let View::ShaderResource {
             resource,
             first_level,
             levels,
-        } = self.state.view(views, texture)?
+        } = self.state.view(views, slot)?
         else {
             return Err(FrameError::Invalid("not a shader resource view"));
         };
-        let View::Sampler(sampler) = self.state.view(samplers, sampler)? else {
-            return Err(FrameError::Invalid("not a sampler"));
-        };
         self.require_read(resource, ResourceStates::PIXEL_SHADER_RESOURCE)?;
-        Ok((
-            TextureBinding {
-                id: resource.to_u64(),
-                first_level,
-                levels,
-            },
-            sampler,
-        ))
+        Ok(TextureBinding {
+            id: resource.to_u64(),
+            first_level,
+            levels,
+        })
+    }
+
+    fn sampler(&self, bindings: &Bindings) -> Result<SamplerDesc, FrameError> {
+        let samplers = bindings
+            .sampler_heap
+            .ok_or(FrameError::Invalid("no sampler heap is bound"))?;
+        let slot = bindings
+            .sampler
+            .ok_or(FrameError::Invalid("no sampler is bound"))?;
+        match self.state.view(samplers, slot)? {
+            View::Sampler(sampler) => Ok(sampler),
+            _ => Err(FrameError::Invalid("not a sampler")),
+        }
     }
 
     fn constants(
@@ -620,30 +684,33 @@ impl Planner<'_> {
         }
     }
 
+    /// The elements of a draw command with its instance count and first
+    /// instance.
     fn elements(
         &mut self,
         bindings: &Bindings,
         command: &Command,
-    ) -> Result<(Elements, u32), FrameError> {
+    ) -> Result<(Elements, u32, u32), FrameError> {
         match *command {
             Command::Draw {
                 vertex_count,
                 instance_count,
                 start_vertex,
-                ..
+                start_instance,
             } => Ok((
                 Elements::Range {
                     first: start_vertex,
                     count: vertex_count,
                 },
                 instance_count,
+                start_instance,
             )),
             Command::DrawIndexed {
                 index_count,
                 instance_count,
                 start_index,
                 base_vertex,
-                ..
+                start_instance,
             } => {
                 let (resource, offset, len, format) = bindings
                     .indices
@@ -678,44 +745,89 @@ impl Planner<'_> {
                         base_vertex,
                     },
                     instance_count,
+                    start_instance,
                 ))
             }
             _ => Err(FrameError::Invalid("not a draw")),
         }
     }
 
+    fn stream(
+        &mut self,
+        bound: (GraphicsHandle, u64, u64, u32),
+    ) -> Result<VertexStream, FrameError> {
+        let (resource, offset, len, stride) = bound;
+        self.require_read(resource, ResourceStates::VERTEX_AND_CONSTANT_BUFFER)?;
+        Ok(VertexStream {
+            data: self.buffer_range(resource, offset, len)?,
+            stride,
+        })
+    }
+
+    /// The targets a draw with `pipeline` writes, checked for their states.
+    fn targets(
+        &self,
+        bindings: &Bindings,
+        pipeline: PipelineDesc,
+    ) -> Result<(Option<u64>, Option<u64>), FrameError> {
+        if bindings.color.is_some() != pipeline.color_format.is_some()
+            || bindings.depth.is_some() != pipeline.depth.is_some()
+        {
+            return Err(FrameError::Invalid(
+                "the bound targets differ from the pipeline's",
+            ));
+        }
+        if let Some(target) = bindings.color {
+            self.require_write(target, ResourceStates::RENDER_TARGET)?;
+        }
+        if let (Some(target), Some(state)) = (bindings.depth, pipeline.depth) {
+            if state.write || state.stencil == StencilMode::Replace {
+                self.require_write(target, ResourceStates::DEPTH_WRITE)?;
+            } else if self.resource_state(target)? != ResourceStates::DEPTH_WRITE {
+                self.require_read(target, ResourceStates::DEPTH_READ)?;
+            }
+        }
+        Ok((
+            bindings.color.map(GraphicsHandle::to_u64),
+            bindings.depth.map(GraphicsHandle::to_u64),
+        ))
+    }
+
     fn draw(&mut self, bindings: &Bindings, command: &Command) -> Result<(), FrameError> {
-        let (elements, instances) = self.elements(bindings, command)?;
+        let (elements, instance_count, start_instance) = self.elements(bindings, command)?;
         // Fewer than one triangle, or no instance, draws nothing.
-        if elements.count() < 3 || instances == 0 {
+        if elements.count() < 3 || instance_count == 0 {
             return Ok(());
         }
-        let target = bindings
-            .target
-            .ok_or(FrameError::Invalid("no render target is bound"))?;
-        self.require_write(target, ResourceStates::RENDER_TARGET)?;
-        let viewport = bindings
-            .viewport
-            .ok_or(FrameError::Invalid("no viewport is set"))?;
         let pipeline = bindings
             .pipeline
             .and_then(|handle| self.state.pipelines.get(&handle))
             .ok_or(FrameError::Invalid("no pipeline state is set"))?
             .desc;
-        let (resource, offset, len, stride) = bindings
+        let targets = self.targets(bindings, pipeline)?;
+        let viewport = bindings
+            .viewport
+            .ok_or(FrameError::Invalid("no viewport is set"))?;
+        let bound = bindings
             .vertices
             .ok_or(FrameError::Invalid("no vertex buffer is bound"))?;
-        self.require_read(resource, ResourceStates::VERTEX_AND_CONSTANT_BUFFER)?;
-        let vertices = VertexStream {
-            data: self.buffer_range(resource, offset, len)?,
-            stride,
-        };
-        let (texture, sampler) = match pipeline.program {
-            Program::Color => (None, None),
-            Program::Textured => {
-                let (texture, sampler) = self.sampled(bindings)?;
-                (Some(texture), Some(sampler))
-            }
+        let vertices = self.stream(bound)?;
+        let instances = bindings
+            .instances
+            .map(|bound| self.stream(bound))
+            .transpose()?;
+        let (texture, sampler, occluders) = match pipeline.program {
+            Program::Color => (None, None, None),
+            Program::Textured => (
+                Some(self.shader_resource(bindings, 0)?),
+                Some(self.sampler(bindings)?),
+                None,
+            ),
+            Program::Shadowed => (
+                Some(self.shader_resource(bindings, 0)?),
+                Some(self.sampler(bindings)?),
+                Some(self.shader_resource(bindings, 1)?),
+            ),
         };
         let draw = Draw {
             pipeline,
@@ -727,8 +839,13 @@ impl Planner<'_> {
             pixel_constants: self.constants(bindings, 1)?,
             texture,
             sampler,
+            occluders,
+            instances,
+            instance_count,
+            start_instance,
+            stencil_reference: bindings.stencil_reference,
         };
-        self.push_draw(target.to_u64(), draw)
+        self.push_draw(targets, draw)
     }
 
     fn command(&mut self, bindings: &mut Bindings, command: &Command) -> Result<(), FrameError> {
@@ -766,7 +883,23 @@ impl Planner<'_> {
                 height,
             } => self.upload_texture(footprint, copy_region(footprint, x, y, width, height))?,
             Command::CopyTextureToBuffer(footprint) => self.read_texture(footprint)?,
-            Command::SetRenderTarget { target } => bindings.target = Some(target),
+            Command::SetRenderTargets { color, depth } => {
+                bindings.color = color;
+                bindings.depth = depth;
+            }
+            Command::ClearDepthStencil {
+                target,
+                depth,
+                stencil,
+            } => {
+                self.require_write(target, ResourceStates::DEPTH_WRITE)?;
+                self.push(Op::ClearDepthStencil {
+                    id: target.to_u64(),
+                    depth,
+                    stencil,
+                })?;
+            }
+            Command::SetStencilReference(reference) => bindings.stencil_reference = reference,
             Command::ClearRenderTarget { target, color } => {
                 self.require_write(target, ResourceStates::RENDER_TARGET)?;
                 self.push(Op::ClearColor {
@@ -785,17 +918,27 @@ impl Planner<'_> {
                 bindings.heap = Some(views);
                 bindings.sampler_heap = samplers;
             }
-            Command::SetShaderResource { slot, .. } => bindings.texture = Some(slot),
+            Command::SetShaderResource { register, slot } => {
+                bindings.textures[register as usize] = Some(slot);
+            }
             Command::SetSampler { slot, .. } => bindings.sampler = Some(slot),
             Command::SetConstantBuffer { parameter, slot } => {
                 bindings.constants[parameter as usize] = Some(slot);
             }
             Command::SetVertexBuffer {
+                input,
                 resource,
                 offset,
                 len,
                 stride,
-            } => bindings.vertices = Some((resource, offset, len, stride)),
+            } => {
+                let bound = Some((resource, offset, len, stride));
+                if input == 0 {
+                    bindings.vertices = bound;
+                } else {
+                    bindings.instances = bound;
+                }
+            }
             Command::SetIndexBuffer {
                 resource,
                 offset,

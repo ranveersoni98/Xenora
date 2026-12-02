@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::cpu::{CpuState, Register};
-use crate::graphics::frame::{AddressMode, BorderColor, FilterMode};
+use crate::graphics::frame::{AddressMode, BorderColor, CompareFunction, CullMode, FilterMode};
 use crate::import_table::ImportName;
 use crate::memory::MemoryPermissions;
 use crate::services::MockClock;
@@ -318,6 +318,45 @@ fn d3d12_sampler_descriptions_map_to_filters_and_address_modes() {
         sampler_words(0, [4, 1], [0.5; 4], [0.0, 1.0]),
         sampler_words(0, [1, 1], [0.0; 4], [2.0, 1.0]),
         sampler_words(0, [1, 1], [0.0; 4], [0.0, f32::NAN]),
+    ] {
+        assert!(parse(words).is_err(), "{words:?}");
+    }
+}
+
+#[test]
+fn pipeline_descriptions_map_to_targets_depth_and_culling() {
+    let parse = |words: [u32; 10]| {
+        let mut bytes = [0u8; 40];
+        for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *chunk = word.to_le_bytes();
+        }
+        pipeline_desc(&bytes)
+    };
+    let shadow = parse([0, 0, 40, 1, 1, 2, 3, 0, 0, 0]).expect("depth only");
+    assert_eq!((shadow.color_format, shadow.cull), (None, CullMode::Back));
+    let stencil = parse([2, 87, 45, 1, 0, 4, 1, 1, 2, 0]).expect("stencil");
+    let state = stencil.depth.expect("depth");
+    assert_eq!(
+        (state.compare, state.stencil, state.write),
+        (CompareFunction::LessEqual, StencilMode::TestEqual, false)
+    );
+    assert!(stencil.front_counter_clockwise);
+    for words in [
+        // Depth state without a depth format.
+        [0, 28, 0, 1, 0, 0, 0, 0, 0, 0],
+        // Depth write without the test.
+        [0, 28, 40, 0, 1, 0, 0, 0, 0, 0],
+        // Stencil without a stencil plane.
+        [0, 28, 40, 1, 1, 2, 0, 0, 1, 0],
+        // A depth format as the colour target.
+        [0, 40, 0, 0, 0, 0, 0, 0, 0, 0],
+        // A textured program without a colour target.
+        [1, 0, 40, 1, 1, 2, 0, 0, 0, 0],
+        // Unknown comparison, cull mode, boolean and reserved values.
+        [0, 28, 40, 1, 1, 9, 0, 0, 0, 0],
+        [0, 28, 0, 0, 0, 0, 4, 0, 0, 0],
+        [0, 28, 0, 0, 0, 0, 0, 2, 0, 0],
+        [0, 28, 0, 0, 0, 0, 0, 0, 0, 1],
     ] {
         assert!(parse(words).is_err(), "{words:?}");
     }

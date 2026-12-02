@@ -13341,6 +13341,26 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "GetBestInterface"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetBestInterfaceEx"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetExtendedUdpTable"
     },
     {
@@ -27847,7 +27867,7 @@
   "summary": {
     "aliases": 1194,
     "api_set_aliases": 977,
-    "canonical_services": 1571,
+    "canonical_services": 1573,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 364,
@@ -27855,11 +27875,11 @@
     "libraries": 39,
     "manual_services": 444,
     "ordinal_aliases": 35,
-    "partial": 1200,
+    "partial": 1202,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1127,
-    "typed_services": 1127,
+    "typed_registry_entries": 1129,
+    "typed_services": 1129,
     "wanted_imports": null,
     "wanted_missing": null
   },

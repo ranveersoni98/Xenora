@@ -25,6 +25,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
+    ("iphlpapi.dll", "GetBestInterface"),
+    ("iphlpapi.dll", "GetBestInterfaceEx"),
     ("iphlpapi.dll", "GetIfTable"),
     ("iphlpapi.dll", "GetIfEntry"),
     ("ntdll.dll", "RtlIpv4AddressToStringA"),
@@ -591,6 +593,36 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         vec![127, 0, 0, 1]
     );
     assert_eq!(g.u16_at(OUT + 0x80 + 26), 1, "MIB_IPADDR_PRIMARY row type");
+
+    // Best-interface selection is honest about Xenora's loopback-only route machine.
+    let loopback_ipaddr = u32::from_le_bytes([127, 0, 0, 1]);
+    assert_eq!(
+        g.call(
+            "GetBestInterface",
+            &[u64::from(loopback_ipaddr), OUT + 0x90]
+        ),
+        0
+    );
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    assert_eq!(g.call("GetBestInterface", &[0x0808_0808, OUT + 0x90]), 1168);
+    let mut best_sa = [0u8; 28];
+    best_sa[..2].copy_from_slice(&2u16.to_le_bytes());
+    best_sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    g.memory.write_bytes(OUT + 0x700, &best_sa).unwrap();
+    assert_eq!(g.call("GetBestInterfaceEx", &[OUT + 0x700, OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    best_sa[..2].copy_from_slice(&23u16.to_le_bytes());
+    best_sa[4..8].copy_from_slice(&[0; 4]);
+    best_sa[8..24].copy_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+    g.memory.write_bytes(OUT + 0x700, &best_sa).unwrap();
+    assert_eq!(g.call("GetBestInterfaceEx", &[OUT + 0x700, OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    best_sa[8..24].copy_from_slice(&[0; 16]);
+    g.memory.write_bytes(OUT + 0x700, &best_sa).unwrap();
+    assert_eq!(
+        g.call("GetBestInterfaceEx", &[OUT + 0x700, OUT + 0x90]),
+        1168
+    );
 
     // MIB-II interface table and entry expose the same single software loopback.
     let if_table = OUT + 0x300;

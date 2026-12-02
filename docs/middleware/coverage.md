@@ -41,7 +41,7 @@ Xbox hardware agreement or game compatibility.
 | Native video playback foundation | Implemented, partial | `docs/video-playback.md` documents AVFoundation-backed single-track decode, lifecycle state, serialized seek/reader replacement, timestamps and terminal cleanup, with local generated H.264 evidence. |
 | Metal texture video upload | Partial foundation | A bounded copy-based upload path exists for decoded 32-bit BGRA buffers into shader-read Metal textures. Zero-copy import, presentation, color conversion and real-time scheduling remain unsupported. |
 | Bink or console video ABI | Unsupported | No Bink decoder, RAD Game Tools integration, console-specific video ABI, DRM handling or game video compatibility exists. |
-| Audio/video synchronization | Unsupported | No synchronized presentation pipeline exists. XAudio2 work is tracked separately and is not evidence of media playback. |
+| Audio/video synchronization | Implemented, very narrow host primitive | `xenora-media` provides an original bounded timestamp synchronization core: exact integer conversion from an audio sample clock, bounded decoded-frame queues, hold/present/drop decisions, pause/resume, seek reset, EOF and looping. It has no guest Media Foundation ABI, container parser, decoder, AVFoundation integration, real-time guarantee or compatibility claim. See `docs/runtime/media-sync.md`. |
 
 ## Input
 

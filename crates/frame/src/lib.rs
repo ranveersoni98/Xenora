@@ -16,8 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod reference;
+mod sampling;
 
 pub use reference::SoftwareBackend;
+pub use xenora_texture::{AddressMode, BorderColor, FilterMode, SamplerDesc};
 
 /// Largest render-target width.
 pub const MAX_RENDER_WIDTH: u32 = 1920;
@@ -71,26 +73,30 @@ impl Format {
     }
 }
 
-/// A single-level, single-slice two-dimensional texture.
+/// A single-slice two-dimensional texture with a mip chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureDesc {
-    /// Width in texels.
+    /// Width of level 0 in texels.
     pub width: u32,
-    /// Height in texels.
+    /// Height of level 0 in texels.
     pub height: u32,
+    /// Levels, from 1 to the full chain down to one texel.
+    pub mip_levels: u32,
     /// Texel format.
     pub format: Format,
-    /// Whether the texture may be bound as a render target.
+    /// Whether level 0 may be bound as a render target.
     pub render_target: bool,
 }
 
 impl TextureDesc {
-    /// Check the extent against the pipeline limits. A render target is also
-    /// bounded by [`MAX_RENDER_WIDTH`] and [`MAX_RENDER_HEIGHT`].
+    /// Check the extent and the level count against the pipeline limits. A
+    /// render target is also bounded by [`MAX_RENDER_WIDTH`] and
+    /// [`MAX_RENDER_HEIGHT`].
     ///
     /// # Errors
     ///
-    /// Returns [`FrameError::Invalid`] for an empty or oversized extent.
+    /// Returns [`FrameError::Invalid`] for an empty or oversized extent, or a
+    /// level count outside the chain of that extent.
     pub fn validate(&self) -> Result<(), FrameError> {
         let (max_width, max_height) = if self.render_target {
             (MAX_RENDER_WIDTH, MAX_RENDER_HEIGHT)
@@ -101,18 +107,94 @@ impl TextureDesc {
         {
             return Err(FrameError::Invalid("texture extent"));
         }
+        if self.mip_levels == 0 || self.mip_levels > Self::full_chain(self.width, self.height) {
+            return Err(FrameError::Invalid("mip levels"));
+        }
         Ok(())
     }
 
-    /// Bytes of one tightly packed row.
-    pub const fn row_bytes(&self) -> usize {
-        self.width as usize * self.format.bytes_per_texel()
+    /// Levels of the full mip chain of an extent.
+    pub const fn full_chain(width: u32, height: u32) -> u32 {
+        let larger = if width > height { width } else { height };
+        u32::BITS - larger.leading_zeros()
     }
 
-    /// Bytes of the tightly packed texture.
-    pub const fn byte_len(&self) -> usize {
-        self.row_bytes() * self.height as usize
+    /// Width and height of `level`; each halves, rounding down, to at least
+    /// one texel.
+    pub fn level_extent(&self, level: u32) -> (u32, u32) {
+        let halve = |size: u32| size.checked_shr(level).unwrap_or(0).max(1);
+        (halve(self.width), halve(self.height))
     }
+
+    /// Bytes of one tightly packed row of `level`.
+    pub fn row_bytes(&self, level: u32) -> usize {
+        self.level_extent(level).0 as usize * self.format.bytes_per_texel()
+    }
+
+    /// Bytes of the tightly packed `level`.
+    pub fn level_bytes(&self, level: u32) -> usize {
+        self.row_bytes(level) * self.level_extent(level).1 as usize
+    }
+
+    /// Bytes of every level together.
+    pub fn byte_len(&self) -> usize {
+        (0..self.mip_levels)
+            .map(|level| self.level_bytes(level))
+            .sum()
+    }
+}
+
+/// A rectangle of texels in one mip level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    /// Mip level.
+    pub level: u32,
+    /// First column.
+    pub x: u32,
+    /// First row.
+    pub y: u32,
+    /// Columns.
+    pub width: u32,
+    /// Rows.
+    pub height: u32,
+}
+
+impl Region {
+    /// The whole of `level` of a texture.
+    pub fn whole(desc: &TextureDesc, level: u32) -> Self {
+        let (width, height) = desc.level_extent(level);
+        Self {
+            level,
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    /// Whether the rectangle is non-empty and inside its level of `desc`.
+    pub fn fits(&self, desc: &TextureDesc) -> bool {
+        if self.level >= desc.mip_levels {
+            return false;
+        }
+        let (width, height) = desc.level_extent(self.level);
+        let inside = |start: u32, length: u32, limit: u32| {
+            length > 0 && start.checked_add(length).is_some_and(|end| end <= limit)
+        };
+        inside(self.x, self.width, width) && inside(self.y, self.height, height)
+    }
+}
+
+/// The levels of a texture a draw samples, as a shader resource view names
+/// them. Level 0 of the view is `first_level` of the texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureBinding {
+    /// Texture.
+    pub id: u64,
+    /// Most detailed level.
+    pub first_level: u32,
+    /// Levels in the view.
+    pub levels: u32,
 }
 
 /// The viewport of a draw, as in `D3D12_VIEWPORT`.
@@ -287,12 +369,18 @@ impl Elements {
 /// Every program reads a vertex stream of `{float4 position, float4
 /// attribute}` records and two constant buffers. Vertex constants (b0): four
 /// `float4` rows of a matrix at byte 0. Pixel constants (b1): `float4 tint`
-/// at byte 0. The clip-space position is `float4(dot(row0, p), dot(row1, p),
-/// dot(row2, p), dot(row3, p))` for the vertex position `p`.
+/// at byte 0 and `float4 sampling` at byte 16. The clip-space position is
+/// `float4(dot(row0, p), dot(row1, p), dot(row2, p), dot(row3, p))` for the
+/// vertex position `p`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Program {
     /// The pixel is the interpolated attribute multiplied by the tint.
     Color,
+    /// The pixel is texture t0 sampled with sampler s0 at the attribute's
+    /// `xy`, multiplied by the tint. A non-negative `sampling.x` is an
+    /// explicit level of detail (`SampleLevel`); a negative one selects the
+    /// implicit level from the screen-space derivatives (`Sample`).
+    Textured,
 }
 
 /// Everything a backend compiles into one pipeline state.
@@ -321,19 +409,25 @@ pub struct Draw {
     pub vertex_constants: BufferSlice,
     /// Pixel constant buffer (b1).
     pub pixel_constants: BufferSlice,
+    /// Texture t0, for the programs that sample one.
+    pub texture: Option<TextureBinding>,
+    /// Sampler s0, for the programs that sample.
+    pub sampler: Option<SamplerDesc>,
 }
 
 /// One step of a submission. Ops execute in order.
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// Replace the whole contents of a texture with tightly packed rows.
+    /// Replace a rectangle of one level with tightly packed rows.
     UploadTexture {
         /// Texture.
         id: u64,
+        /// Rectangle.
+        region: Region,
         /// Texels.
         bytes: Arc<Vec<u8>>,
     },
-    /// Fill a render target with one colour.
+    /// Fill level 0 of a render target with one colour.
     ClearColor {
         /// Texture.
         id: u64,
@@ -347,11 +441,13 @@ pub enum Op {
         /// Draws in order.
         draws: Vec<Draw>,
     },
-    /// Copy the whole contents of a texture out, tightly packed. Each such op
+    /// Copy a whole level of a texture out, tightly packed. Each such op
     /// appends one entry to the submission's results.
     ReadTexture {
         /// Texture.
         id: u64,
+        /// Mip level.
+        level: u32,
     },
 }
 
@@ -454,8 +550,14 @@ pub fn validate_op(
 ) -> Result<(), FrameError> {
     let named = |id| texture(id).ok_or(FrameError::Invalid("unknown texture"));
     match op {
-        Op::UploadTexture { id, bytes } => {
-            if bytes.len() != named(*id)?.byte_len() {
+        Op::UploadTexture { id, region, bytes } => {
+            let desc = named(*id)?;
+            if !region.fits(&desc) {
+                return Err(FrameError::OutOfRange("texture upload region"));
+            }
+            let length =
+                region.width as usize * region.height as usize * desc.format.bytes_per_texel();
+            if bytes.len() != length {
                 return Err(FrameError::OutOfRange("texture upload length"));
             }
         }
@@ -477,10 +579,22 @@ pub fn validate_op(
             }
             for draw in draws {
                 validate_draw(draw, target)?;
+                if let Some(binding) = draw.texture {
+                    if binding.id == *color {
+                        return Err(FrameError::Invalid("sampling the render target"));
+                    }
+                    let desc = named(binding.id)?;
+                    let end = binding.first_level.checked_add(binding.levels);
+                    if binding.levels == 0 || end.is_none_or(|end| end > desc.mip_levels) {
+                        return Err(FrameError::OutOfRange("shader resource view levels"));
+                    }
+                }
             }
         }
-        Op::ReadTexture { id } => {
-            named(*id)?;
+        Op::ReadTexture { id, level } => {
+            if *level >= named(*id)?.mip_levels {
+                return Err(FrameError::OutOfRange("texture readback level"));
+            }
         }
     }
     Ok(())
@@ -489,6 +603,18 @@ pub fn validate_op(
 fn validate_draw(draw: &Draw, target: TextureDesc) -> Result<(), FrameError> {
     if draw.pipeline.color_format != target.format {
         return Err(FrameError::Invalid("pipeline format differs from target"));
+    }
+    let samples = match draw.pipeline.program {
+        Program::Color => false,
+        Program::Textured => true,
+    };
+    if draw.texture.is_some() != samples || draw.sampler.is_some() != samples {
+        return Err(FrameError::Invalid("texture and sampler of the program"));
+    }
+    if let Some(sampler) = draw.sampler
+        && (sampler.validate().is_err() || sampler.explicit_mip.is_some())
+    {
+        return Err(FrameError::Invalid("sampler"));
     }
     draw.viewport.validate()?;
     if let Some(rect) = draw.scissor

@@ -12,9 +12,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use super::sampling::{self, Level};
 use super::{
     BackendKind, Draw, FrameBackend, FrameError, MAX_REFERENCE_FRAGMENTS, Op, PipelineCacheStats,
-    PipelineDesc, Program, Readback, Submission, TextureDesc, validate_op,
+    PipelineDesc, Program, Readback, Region, Submission, TextureBinding, TextureDesc, validate_op,
 };
 
 /// Subpixel positions per pixel.
@@ -27,7 +28,8 @@ const MIN_W: f32 = 1.0e-6;
 
 struct Texture {
     desc: TextureDesc,
-    data: Vec<u8>,
+    /// Tightly packed texels of each level.
+    levels: Vec<Vec<u8>>,
 }
 
 /// The reference implementation of [`FrameBackend`].
@@ -66,8 +68,10 @@ impl FrameBackend for SoftwareBackend {
         if self.textures.contains_key(&id) {
             return Err(FrameError::Invalid("texture identity already used"));
         }
-        let data = vec![0; desc.byte_len()];
-        self.textures.insert(id, Texture { desc, data });
+        let levels = (0..desc.mip_levels)
+            .map(|level| vec![0; desc.level_bytes(level)])
+            .collect();
+        self.textures.insert(id, Texture { desc, levels });
         Ok(())
     }
 
@@ -83,28 +87,37 @@ impl FrameBackend for SoftwareBackend {
         let mut results: Vec<Readback> = Vec::new();
         for op in ops {
             match op {
-                Op::UploadTexture { id, bytes } => {
-                    self.texture_mut(*id)?.data.copy_from_slice(bytes);
+                Op::UploadTexture { id, region, bytes } => {
+                    upload(self.texture_mut(*id)?, *region, bytes);
                 }
                 Op::ClearColor { id, color } => {
                     let texture = self.texture_mut(*id)?;
                     let texel = encode_color(*color);
-                    for out in texture.data.chunks_exact_mut(texel.len()) {
-                        out.copy_from_slice(&texel);
-                    }
+                    let (texels, _) = texture.levels[0].as_chunks_mut::<4>();
+                    texels.fill(texel);
                 }
                 Op::RenderPass { color, draws } => {
-                    for draw in draws {
+                    // Validation forbids sampling the target, so it can be
+                    // taken out while the draws read other textures.
+                    let mut target = self
+                        .textures
+                        .remove(color)
+                        .ok_or(FrameError::Invalid("unknown texture"))?;
+                    let drawn = draws.iter().try_for_each(|draw| {
                         if self.pipelines.insert(draw.pipeline) {
                             self.cache.misses += 1;
                         } else {
                             self.cache.hits += 1;
                         }
-                        draw_triangles(self.texture_mut(*color)?, draw)?;
-                    }
+                        let view = draw.texture.map(|binding| self.view(binding)).transpose()?;
+                        draw_triangles(&mut target, draw, view.as_deref())
+                    });
+                    self.textures.insert(*color, target);
+                    drawn?;
                 }
-                Op::ReadTexture { id } => {
-                    results.push(Box::new(self.texture_mut(*id)?.data.clone()));
+                Op::ReadTexture { id, level } => {
+                    let texture = self.texture_mut(*id)?;
+                    results.push(Box::new(texture.levels[*level as usize].clone()));
                 }
             }
         }
@@ -122,6 +135,44 @@ impl SoftwareBackend {
             .get_mut(&id)
             .ok_or(FrameError::Invalid("unknown texture"))
     }
+
+    /// The levels a binding names.
+    fn view(&self, binding: TextureBinding) -> Result<Vec<Level<'_>>, FrameError> {
+        let texture = self
+            .textures
+            .get(&binding.id)
+            .ok_or(FrameError::Invalid("unknown texture"))?;
+        (binding.first_level..binding.first_level + binding.levels)
+            .map(|level| {
+                let (width, height) = texture.desc.level_extent(level);
+                let texels = texture
+                    .levels
+                    .get(level as usize)
+                    .ok_or(FrameError::OutOfRange("shader resource view levels"))?;
+                Ok(Level {
+                    width,
+                    height,
+                    texels,
+                })
+            })
+            .collect()
+    }
+}
+
+fn upload(texture: &mut Texture, region: Region, bytes: &[u8]) {
+    let texel = texture.desc.format.bytes_per_texel();
+    let pitch = texture.desc.row_bytes(region.level);
+    let row = region.width as usize * texel;
+    let level = &mut texture.levels[region.level as usize];
+    for (y, source) in bytes.chunks_exact(row).enumerate() {
+        let at = (region.y as usize + y) * pitch + region.x as usize * texel;
+        level[at..at + row].copy_from_slice(source);
+    }
+}
+
+fn decode_rgba8(level: &Level<'_>, x: usize, y: usize) -> [f32; 4] {
+    let at = (y * level.width as usize + x) * 4;
+    std::array::from_fn(|i| f32::from(level.texels[at + i]) / 255.0)
 }
 
 /// Bound the host time of one submission before anything executes. Every
@@ -191,11 +242,43 @@ fn shade_vertex(draw: &Draw, vertex: u64) -> Result<Vertex, FrameError> {
     Ok(Vertex { clip, attribute })
 }
 
-fn shade_pixel(draw: &Draw, attribute: [f32; 4]) -> [f32; 4] {
-    let tint = float4(draw.pixel_constants.as_slice(), 0);
-    match draw.pipeline.program {
-        Program::Color => std::array::from_fn(|i| attribute[i] * tint[i]),
-    }
+/// Shade a pixel whose attribute is `attribute`; `quad` returns the attribute
+/// at the pixel's 2 by 2 quad: its first pixel, one right and one down.
+fn shade_pixel(
+    draw: &Draw,
+    view: Option<&[Level<'_>]>,
+    attribute: [f32; 4],
+    quad: impl Fn() -> [[f32; 4]; 3],
+) -> [f32; 4] {
+    let constants = draw.pixel_constants.as_slice();
+    let tint = float4(constants, 0);
+    let color = match (draw.pipeline.program, view, draw.sampler) {
+        (Program::Color, _, _) => attribute,
+        (Program::Textured, Some(levels), Some(sampler)) => {
+            let explicit = float4(constants, 16)[0];
+            let lod = if explicit >= 0.0 {
+                explicit
+            } else {
+                let [first, across, down] = quad();
+                sampling::implicit_lod(
+                    &levels[0],
+                    [across[0] - first[0], across[1] - first[1]],
+                    [down[0] - first[0], down[1] - first[1]],
+                )
+            };
+            sampling::sample(
+                levels,
+                decode_rgba8,
+                &sampler,
+                attribute[0],
+                attribute[1],
+                lod,
+            )
+        }
+        // Validation requires a view and a sampler for this program.
+        (Program::Textured, _, _) => [0.0; 4],
+    };
+    std::array::from_fn(|i| color[i] * tint[i])
 }
 
 /// The signed distance of a vertex to each clip plane; inside is
@@ -261,7 +344,11 @@ fn project(draw: &Draw, vertex: &Vertex) -> Screen {
     }
 }
 
-fn draw_triangles(target: &mut Texture, draw: &Draw) -> Result<(), FrameError> {
+fn draw_triangles(
+    target: &mut Texture,
+    draw: &Draw,
+    view: Option<&[Level<'_>]>,
+) -> Result<(), FrameError> {
     let triangles = draw.elements.count() / 3;
     for triangle in 0..triangles {
         let mut shaded = [Vertex {
@@ -286,6 +373,7 @@ fn draw_triangles(target: &mut Texture, draw: &Draw) -> Result<(), FrameError> {
             rasterize(
                 target,
                 draw,
+                view,
                 [
                     project(draw, &polygon[0]),
                     project(draw, &polygon[corner - 1]),
@@ -325,7 +413,12 @@ fn centre_range(start: f32, length: f32) -> (i64, i64) {
     (low, high)
 }
 
-fn rasterize(target: &mut Texture, draw: &Draw, mut corners: [Screen; 3]) {
+fn rasterize(
+    target: &mut Texture,
+    draw: &Draw,
+    view: Option<&[Level<'_>]>,
+    mut corners: [Screen; 3],
+) {
     let mut area = edge(&corners[0], &corners[1], corners[2].x, corners[2].y);
     if area == 0 {
         return;
@@ -356,7 +449,19 @@ fn rasterize(target: &mut Texture, draw: &Draw, mut corners: [Screen; 3]) {
     let bias = |a: &Screen, b: &Screen| i128::from(!is_top_left(a, b));
     let (bias_a, bias_b, bias_c) = (bias(&b, &c), bias(&c, &a), bias(&a, &b));
     let texel = draw.pipeline.color_format.bytes_per_texel();
-    let row = target.desc.row_bytes();
+    let row = target.desc.row_bytes(0);
+    // The attribute at the centre of a pixel, covered or not.
+    let attribute_at = |x: i64, y: i64| {
+        let centre_x = x * SUBPIXEL + SUBPIXEL / 2;
+        let centre_y = y * SUBPIXEL + SUBPIXEL / 2;
+        let barycentric = [
+            edge(&b, &c, centre_x, centre_y),
+            edge(&c, &a, centre_x, centre_y),
+            edge(&a, &b, centre_x, centre_y),
+        ]
+        .map(|weight| (weight as f64 / area as f64) as f32);
+        interpolate(&corners, barycentric)
+    };
     for y in y0..y1 {
         let centre_y = y * SUBPIXEL + SUBPIXEL / 2;
         for x in x0..x1 {
@@ -367,12 +472,17 @@ fn rasterize(target: &mut Texture, draw: &Draw, mut corners: [Screen; 3]) {
             if weight_a < bias_a || weight_b < bias_b || weight_c < bias_c {
                 continue;
             }
-            let barycentric =
-                [weight_a, weight_b, weight_c].map(|weight| (weight as f64 / area as f64) as f32);
-            let attribute = interpolate(&corners, barycentric);
-            let color = encode_color(shade_pixel(draw, attribute));
+            let quad = || {
+                let (left, top) = (x & !1, y & !1);
+                [
+                    attribute_at(left, top),
+                    attribute_at(left + 1, top),
+                    attribute_at(left, top + 1),
+                ]
+            };
+            let color = encode_color(shade_pixel(draw, view, attribute_at(x, y), quad));
             let at = y as usize * row + x as usize * texel;
-            target.data[at..at + texel].copy_from_slice(&color);
+            target.levels[0][at..at + texel].copy_from_slice(&color);
         }
     }
 }

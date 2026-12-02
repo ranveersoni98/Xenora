@@ -29391,6 +29391,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "XenoraFrameCopyBufferToTextureRegion"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "XenoraFrameCopyTextureToBuffer"
     },
     {
@@ -29452,6 +29462,26 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XenoraFrameCreateRenderTargetView"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraFrameCreateSampler"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraFrameCreateShaderResourceView"
     },
     {
       "data_import": false,
@@ -29602,6 +29632,26 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XenoraFrameSetGraphicsConstantBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraFrameSetGraphicsSampler"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraFrameSetGraphicsShaderResource"
     },
     {
       "data_import": false,
@@ -32847,13 +32897,13 @@
   "summary": {
     "aliases": 1209,
     "api_set_aliases": 990,
-    "canonical_services": 2056,
+    "canonical_services": 2061,
     "data_import_services": 23,
     "duplicate_registrations": 0,
-    "implemented": 411,
+    "implemented": 416,
     "implicit_status_services": 19,
     "libraries": 68,
-    "manual_services": 907,
+    "manual_services": 912,
     "ordinal_aliases": 36,
     "partial": 1566,
     "structural_consistency_findings": 6,

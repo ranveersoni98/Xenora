@@ -293,6 +293,9 @@ dependencies = [
 [[package]]
 name = "xenora-frame"
 version = "0.1.0"
+dependencies = [
+ "xenora-texture",
+]
 
 [[package]]
 name = "xenora-gameinput"

@@ -356,6 +356,52 @@ fn translated_mrt0_to_mrt2_pixel_shader() {
 }
 
 #[test]
+fn translated_depth_export_pixel_shader() {
+    use xenora_metal::{
+        ConstantBufferBinding, DepthCompare, DepthState, GraphicsColorFormat, GraphicsColorTarget,
+        GraphicsPass, GraphicsPassDraw,
+    };
+
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-constant-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-depth-ps.bin"),
+    )
+    .expect("compile depth graphics fixture");
+    let mut colors = Vec::new();
+    for value in [0.0f32; 12] {
+        colors.extend_from_slice(&value.to_le_bytes());
+    }
+    let output = context()
+        .render_graphics_pass(&GraphicsPass {
+            source: &compiled.msl,
+            entries: ENTRIES,
+            width: 4,
+            height: 4,
+            color_targets: &[GraphicsColorTarget {
+                format: GraphicsColorFormat::Rgba8Unorm,
+                clear: [0.0, 0.0, 0.0, 1.0],
+            }],
+            clear_depth: Some(0.0),
+            draws: &[GraphicsPassDraw {
+                positions: POSITIONS,
+                depth: DepthState {
+                    compare: DepthCompare::Always,
+                    write: true,
+                },
+            }],
+            vertex_constants: &[ConstantBufferBinding {
+                slot: 1,
+                bytes: &colors,
+            }],
+            fragment_constants: &[],
+        })
+        .expect("draw translated depth export shader");
+    assert_eq!(output.colors[0], [255, 0, 0, 255].repeat(16));
+    assert_eq!(output.depth.expect("depth readback"), [1.0f32; 16]);
+}
+
+#[test]
 fn translated_multivarying_pixel_shader() {
     let compiled = compile_graphics(
         Architecture::Gfx1030,

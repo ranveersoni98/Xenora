@@ -336,4 +336,4 @@ sources = ["crates/save/src/lib.rs", "crates/save/tests/save.rs", "docs/runtime/
 retrieved = "2026-12-02"
 architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
 test = "cargo test --locked -p xenora-save"
-uncertainty = "Thirteen original host-side tests use synthetic data and temporary local directories. No Windows reference comparison, Xbox hardware, guest ABI, cloud synchronization, commercial title or independent acceptance is claimed."
+uncertainty = "Fourteen original host-side tests use synthetic data and temporary local directories. No Windows reference comparison, Xbox hardware, guest ABI, cloud synchronization, commercial title or independent acceptance is claimed."

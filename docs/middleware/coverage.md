@@ -45,7 +45,7 @@ Xbox hardware agreement or game compatibility.
 
 | Area | Current status | Evidence and limits |
 | --- | --- | --- |
-| Host save provider/container/blob model | Implemented, partial | `xenora-save` provides original safe-Rust local persistence, strict documented container-name validation, deferred container publication, atomic multi-blob update replacement, blob enumeration and reads, payload quota accounting, corruption fail-closed behavior, lifecycle expiry and serialized concurrent commits. Thirteen integration tests pass locally on Apple Silicon. |
+| Host save provider/container/blob model | Implemented, partial | `xenora-save` provides original safe-Rust local persistence, strict documented container-name validation, deferred container publication, atomic multi-blob update replacement, blob enumeration and reads, payload quota accounting, corruption fail-closed behavior, lifecycle expiry and serialized concurrent commits. Fourteen integration tests pass locally on Apple Silicon. |
 | Guest XGameSave or Connected Storage ABI | Unsupported | No runtime registration, guest COM/ABI adapters, Xbox Live identity, cloud synchronization or authentic console save format exists. The host implementation uses an original snapshot format and additional Xenora bounds. |
 | Package virtualization and user profiles | Unsupported | No multi-package VFS mount layer or `XUser` local profile contract exists in this slice. |
 

@@ -395,3 +395,17 @@ fn symlinked_storage_components_are_rejected() {
         SaveError::InvalidContainerName
     );
 }
+
+#[test]
+fn ten_thousand_container_handle_churn_cycles_keep_deletion_consistent() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = provider.create_container("slot").unwrap();
+    container.create_update().unwrap().submit().unwrap();
+    container.close();
+    for _ in 0..10_000 {
+        provider.create_container("slot").unwrap().close();
+    }
+    provider.delete_container("slot").unwrap();
+    assert!(provider.enumerate_containers().unwrap().is_empty());
+}

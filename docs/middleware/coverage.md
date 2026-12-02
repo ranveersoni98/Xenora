@@ -43,6 +43,14 @@ Xbox hardware agreement or game compatibility.
 | Bink or console video ABI | Unsupported | No Bink decoder, RAD Game Tools integration, console-specific video ABI, DRM handling or game video compatibility exists. |
 | Audio/video synchronization | Unsupported | No synchronized presentation pipeline exists. XAudio2 work is tracked separately and is not evidence of media playback. |
 
+## Input
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Host GameInput-style input model | Implemented, host-only partial | `docs/runtime/gameinput-host.md` documents deterministic synthetic keyboard/mouse/gamepad devices, immutable timestamped snapshots, bounded history, lifecycle callback dispatch and churn/concurrency tests. It is not a COM or guest ABI surface and does not capture physical HID. |
+| Loader GameInput v0 surface | Implemented, very narrow empty-device boundary | The runtime service inventory describes the separate loader-side ordinal/factory and empty device set. Real devices, host interception and input readings remain unsupported there. |
+| XInput shaping, rumble and physical controller bridge | Unsupported in this slice | Existing input work is tracked separately. No deadzone, motor, impulse-trigger, macOS HID or commercial-title compatibility is claimed here. |
+
 ## Licensing and clean-room boundaries
 
 - Use only public documentation, public SDK text with verified file-level licenses,

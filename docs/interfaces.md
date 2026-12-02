@@ -23,6 +23,8 @@ The native backend exposes `NativeCompute::new()` and `run_words(source, entry, 
 
 Compute fixtures using FLAT or GLOBAL memory forms address a synthetic flat space through the 64-bit per-lane VGPR pair. The high word selects an aperture: zero is the dispatch input, one is the output. The output aperture holds `4 * grid` words, zero-initialized before dispatch; input reads past the input words return zero. The low word must be a compile-time lane-affine byte offset proven aligned to the access width, in range for every dispatch size, and lane-disjoint for stores; anything else is rejected at compile time. Both CPU references fault explicitly on aperture, alignment, range and overlap violations, the Metal lowering carries the same bounds, v0 is the immutable dispatch lane index in these programs, and FLAT forms cannot be mixed with MUBUF or sampled-texture contracts in one program.
 
+Compute fixtures may also use bounded SCRATCH dword forms: `SCRATCH_LOAD_DWORD`, `_DWORDX2`, `_DWORDX3` and `_DWORDX4` plus the matching stores. The supported encoding uses a VGPR private-memory byte offset, null SADDR, zero immediate offset, no LDS route and clear cache-control bits. Xenora models a 64-byte zero-initialized private allocation per work-item with a Metal `thread` byte array. Because scratch is private, cross-lane aliasing and the hardware's physical swizzle are unobservable in this bounded model. Dword/x2/x3/x4 accesses are byte-addressed, so the misaligned accesses AMD permits are implemented exactly. An access is in range only when its whole dword/x2/x3/x4 footprint lies inside the 64-byte allocation; otherwise the whole store is ignored and the whole load returns zero under Xenora's explicit bounded memory-error contract. A scratch load must not precede completion of an outstanding vector-memory store, and a scratch store must not precede completion of an outstanding vector-memory load; programs use the existing `s_waitcnt_vscnt null, 0` and `s_waitcnt vmcnt(0)` forms. Byte, short, D16, SGPR-offset, nonzero-immediate, LDS-return, cache-control and wave64 forms remain unsupported. Xbox scratch base/register initialization and hardware memory layout are not claimed.
+
 ## Synthetic guest experiment
 
 The retired X1–X4 prototype loaded fixed-base PE32+ fixtures, interpreted a
@@ -2424,11 +2426,17 @@ are outside this interface.
 ### Translated offscreen stages
 
 `compile_graphics` decodes two original gfx1030 byte streams and links
-one vertex position export, an optional four-component parameter export,
-and one pixel color export. Buffer 0 supplies positions to vertex vector
-registers 0–3 and buffer 1 supplies colors to registers 4–7. The pixel
-stage can consume parameter zero through matching, adjacent interpolation
-phase pairs. This maps to center-perspective interpolation in Metal.
+one vertex position export, up to eight independent four-component parameter
+exports PARAM0-7, and one through four contiguous pixel color exports MRT0-3.
+Buffer 0 supplies positions to
+vertex vector registers 0–3 and buffer 1 supplies colors to registers 4–7.
+The pixel stage can consume exactly the exported parameter slots attr0-7
+through matching, adjacent interpolation phase pairs; unused or unexported
+slots are rejected at link time. Every bounded MRT export carries VM; DONE
+must be set only on the final pixel export in program order, matching AMD
+RDNA 2 ISA guide Table 56. Color exports map to contiguous Metal
+`[[color(0)]]` through `[[color(3)]]` fields. Parameter interpolation maps to
+center-perspective interpolation in Metal.
 The vertex stage supports a bounded set of 32-bit floating-point add and
 multiply forms. Both stages support the VOP1 unary operations whose semantics
 the compute path implements (the bitwise complement, bit reverse, bit scans,
@@ -2447,7 +2455,9 @@ ABI also supports register and finite literal moves. Non-default selection, clam
 negate fields, binary32 arithmetic in the pixel stage and unsupported stage
 instructions or export combinations fail explicitly. The
 Xbox graphics ABI, hardware-specific floating-point modes, image instructions,
-and additional varyings remain unsupported.
+more than eight varyings, MRT4-7, compressed exports, depth/mask exports,
+other export targets and non-centered/non-perspective interpolation remain
+unsupported.
 
 ## Graphics draw and blend contracts
 
@@ -2466,6 +2476,15 @@ independently from the public Metal blend equations.
 `NativeCompute::render_depth` draws up to 16 triangles in order with an
 optional `Depth32Float` attachment, a chosen clear depth and a per-draw depth
 compare function. Colour and the stored depth are both read back.
+
+`NativeCompute::render_rgba8_mrt` executes the same trusted translated
+vertex/pixel MSL ABI as `render_rgba8`, but enables one through four contiguous
+RGBA8 color attachments and returns each tightly packed readback in attachment
+order. The caller chooses the attachment count; reflection-based validation of
+that count against the shader is not yet implemented. Unwritten enabled
+attachments keep their clear color. Formats other than RGBA8, sparse target
+sets, independent clear colors, blending state and depth remain outside this
+translated-shader convenience API.
 
 `NativeCompute::render_graphics_pass` is the bounded native primitive prepared
 for the guest constant-buffer and multi-target ABI. Trusted MSL may read up to
@@ -2651,6 +2670,49 @@ A typed store requires `s_waitcnt_vscnt null, 0` before dependent typed reads
 or termination; the compiler emits a texture-memory barrier at that point.
 Other image formats, dimensions, NSA and cache/modifier bits remain
 unsupported.
+
+### Translated bounded LOD-bias samples
+
+`NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D
+`IMAGE_SAMPLE_B` form. Its address tuple is `(bias, u, v)`. The compiler accepts
+it only for statically wave-uniform coordinates, where the derivative LOD is
+zero in Xenora's bounded compute contract and the instruction bias becomes the
+explicit Metal mip level. The bias must be finite, integral and in the validated
+mip range; the sampler remains the existing point-filtered clamp sampler with
+zero sampler LOD bias. Non-uniform coordinates, fractional bias and general
+implicit derivative LOD computation are unsupported rather than emulated.
+
+### Translated explicit-derivative samples
+
+`NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D
+`IMAGE_SAMPLE_D` form. Its six-word address tuple is `(dudx, dvdx, dudy, dvdy,
+u, v)`, following AMD's public `_D` derivative-register order. AMD's public
+text does not define the exact hardware LOD arithmetic, so Xenora uses an
+explicit bounded contract: each derivative component is scaled by the matching
+base-level width or height, the largest absolute binary32 component must be a
+positive exact power of two, negative powers clamp to mip zero, and nonnegative
+powers must name an existing mip. Zero, non-finite, fractional-power and
+out-of-range derivative footprints are refused through the existing sample-fault
+word. Generated MSL samples with `level(mip)` after the same bit-level check;
+it does not claim arbitrary hardware derivative rounding. Other dimensions,
+formats, NSA, packed forms, cache modifiers and comparison variants remain
+unsupported.
+
+### Translated single-component gathers
+
+`NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D
+`IMAGE_GATHER4` form. Its address tuple is `(u, v)`, the texture is mip zero
+and DMASK must select exactly one R/G/B/A channel. Unlike ordinary samples,
+the instruction always writes four consecutive destination VGPRs. Because the
+public RDNA 2 text does not specify the order of the four returned texels,
+Xenora explicitly defines its translation contract as the Apple Metal gather
+order `(-,+)`, `(+,+)`, `(+,-)`, `(-,-)` with half-texel unnormalized deltas.
+That contract is documented as Metal-compatible bounded behavior, not as
+independently verified AMD or Xbox hardware ordering. Generated MSL uses
+`texture2d::gather`, checks finite coordinates through the existing sample
+fault word, and preserves destinations in inactive EXEC lanes. Multi-bit DMASK,
+other formats or dimensions, explicit-LOD gather variants, NSA, packed forms
+and cache/modifier bits are unsupported.
 
 ### Translated resource-information queries
 
@@ -3443,3 +3505,18 @@ with API and GPU validation enabled. The headless command checked 350 exact
 RGBA8 pixels over ten 7-by-5 frames. The native AppKit command submitted three
 CAMetalLayer frames at an 80-by-60 initial content rectangle. A forced GPU
 command fault and physical display output were not exercised.
+
+
+## Host GameInput-style input snapshots (`xenora_gameinput`)
+
+`GameInputHost` is a host-only deterministic input model with explicit synthetic
+keyboard, mouse and gamepad devices, bounded printable display names, monotonic
+connection IDs and lifecycle metadata. Producers publish immutable microsecond-
+timestamped state snapshots; per-device timestamps cannot regress and payload
+kinds must match device kinds. Reading queries expose current, next, previous
+and at-or-before-time lookup over bounded retained history. Device lifecycle
+callbacks are registered by token, independently queue at most 256 events and
+are invoked only outside the input-state lock by explicit dispatch. At most 16
+devices, 64 callbacks and 1,024 retained readings exist. COM, vtables, guest
+registration, physical HID capture, XInput shaping/rumble, aggregate devices,
+keyboard-layout translation and commercial-title behavior remain unsupported.

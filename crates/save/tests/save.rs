@@ -324,7 +324,7 @@ fn concurrent_reads_and_serialized_commits_are_race_free() {
 }
 
 #[test]
-fn malformed_snapshot_bytes_never_panic() {
+fn malformed_snapshot_bytes_are_rejected_without_panicking() {
     let root = TempRoot::new();
     let provider = provider(&root);
     let container = provider.create_container("slot").unwrap();
@@ -334,15 +334,27 @@ fn malformed_snapshot_bytes_never_panic() {
     let path = snapshot_file(&root);
     let original = std::fs::read(&path).unwrap();
 
-    for index in (0..original.len()).step_by(7) {
+    for index in 0..original.len() {
         let mut bad = original.clone();
         bad[index] ^= 0x80;
         std::fs::write(&path, &bad).unwrap();
-        let _ = container.read_blob("payload");
+        assert!(
+            matches!(
+                container.read_blob("payload"),
+                Err(SaveError::CorruptContainer(_))
+            ),
+            "single-bit corruption at byte {index} was accepted"
+        );
     }
-    for len in 0..original.len().min(48) {
+    for len in 0..original.len() {
         std::fs::write(&path, &original[..len]).unwrap();
-        let _ = container.read_blob("payload");
+        assert!(
+            matches!(
+                container.read_blob("payload"),
+                Err(SaveError::CorruptContainer(_))
+            ),
+            "truncated length {len} was accepted"
+        );
     }
     std::fs::write(&path, &original).unwrap();
     assert_eq!(container.read_blob("payload").unwrap(), b"abcdef");

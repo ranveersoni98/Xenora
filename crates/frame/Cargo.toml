@@ -1,0 +1,12 @@
+[package]
+name = "xenora-frame"
+description = "Backend-independent frame description and software reference renderer for Xenora's synthetic guest frame pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

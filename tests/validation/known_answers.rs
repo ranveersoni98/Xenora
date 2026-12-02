@@ -549,6 +549,7 @@ mod review {
         include_bytes!("../../fixtures/rdna2/image-sample-l-lod0.bin");
     const IMAGE_SAMPLE_L_LOD1: &[u8] =
         include_bytes!("../../fixtures/rdna2/image-sample-l-lod1.bin");
+    const IMAGE_SAMPLE_B: &[u8] = include_bytes!("../../fixtures/rdna2/image-sample-b.bin");
 
     /// The 20 per-lane (u, v) cases. Every value has a zero low 16-bit half so
     /// the fixture can pack both into one word (see `packed`).
@@ -1071,10 +1072,7 @@ mod review {
             crate::independent_ref::execute(&code, &input),
         ] {
             let error = result.expect_err("destination v[253:256] is outside the register file");
-            assert!(
-                error.contains("register span"),
-                "{error}"
-            );
+            assert!(error.contains("register span"), "{error}");
         }
     }
 
@@ -1108,6 +1106,41 @@ mod review {
                 } if actual == explicit
             )));
         }
+    }
+
+    /// Bounded IMAGE_SAMPLE_B: wave-uniform u=0.25/v=0.75 make the derivative
+    /// LOD zero, and the leading address word is the instruction bias 1.0.
+    /// Every lane therefore samples mip 1 texel (0, 1), whose byte is
+    /// 0x50 + channel in the synthetic texture.
+    fn image_sample_b_expected(component: usize, lanes: usize) -> Vec<u32> {
+        vec![(f32::from(0x50 + component as u8) / 255.0).to_bits(); lanes]
+    }
+
+    #[test]
+    fn image_sample_b_matches_on_compiler_and_both_interpreters() {
+        let input = image_sample_input();
+        for (vgpr, component) in [(5, 0), (6, 1), (7, 2), (8, 3)] {
+            let code = store_destination(IMAGE_SAMPLE_B, vgpr);
+            let expected = image_sample_b_expected(component, input.len());
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_sample_b_fixture_carries_the_expected_mimg_form() {
+        let program = xenora_ref::decode(IMAGE_SAMPLE_B).expect("decode biased sample fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageSample {
+                dst: 5,
+                coord: 1,
+                resource: 8,
+                sampler: 16,
+                dmask: 0xf,
+                explicit_lod: true,
+                biased: true,
+            }
+        )));
     }
 
     #[test]
@@ -1160,6 +1193,7 @@ mod review {
                     sampler: 16,
                     dmask: actual,
                     explicit_lod: actual_lod,
+                    ..
                 } if actual == dmask && actual_lod == explicit
             )));
         }

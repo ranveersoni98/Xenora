@@ -195,6 +195,34 @@ dimensions, NSA encodings, packed forms and cache/modifier variants remain
 unsupported and are refused. Mixing typed images with `IMAGE_SAMPLE*` in one
 compute fixture remains refused.
 
+## Bounded LOD-bias sampling
+
+`IMAGE_SAMPLE_B` is implemented only inside a deliberately narrower compute
+contract than the full hardware operation. The encoding is the same non-NSA
+linear RGBA8 unorm 2D T#/S# scope as `IMAGE_SAMPLE_L`, with DMASK 1-15. Its
+three-word non-NSA address tuple is `(bias, u, v)`: the leading word is the
+instruction LOD bias and the following two words are the normalized coordinates.
+
+The full instruction adds that bias to the texture unit's implicit derivative
+LOD. Xenora's bounded compute contract accepts the operation only when the
+compiler can prove the coordinate values wave-uniform. In that domain the
+screen-space derivative LOD is zero, so the instruction bias is the effective
+level. The CPU interpreters independently enforce the same uniform-coordinate
+contract at run time. Non-uniform coordinate data, fractional or out-of-range
+bias, non-finite data and nonzero sampler LOD bias remain outside the verified
+domain; invalid numeric levels are refused through the same sample-fault word
+as `IMAGE_SAMPLE_L`. Because public RDNA 2 material does not define fractional
+mip rounding for this path, the bias must be an exact integer level in the
+bounded contract.
+
+The generated MSL uses `tex0.sample(..., level(bias))` after the same numeric
+domain checks as an explicit-LOD sample. This is not a claim that arbitrary
+implicit-LOD compute execution or non-uniform derivative behavior is supported.
+The assembled fixture uses wave-uniform u=0.25/v=0.75 and bias 1.0, observes
+all four channels of mip 1 texel (0, 1), and passes compiler,
+production-reference, second-interpreter, LLVM encoding and native Apple M1 Max
+Metal comparison.
+
 ## Resource-information queries
 
 `IMAGE_GET_RESINFO` is implemented for the same linear RGBA8 unorm 2D T#

@@ -543,3 +543,53 @@ fn status_reuse_output_budget_and_staging_bounds_are_enforced() {
         Err(StorageError::StatusBusy)
     );
 }
+
+#[test]
+fn ten_thousand_queue_create_close_cycles_leave_factory_reusable() {
+    let mut factory = StorageFactory::new();
+    for index in 0..10_000usize {
+        let priority = match index % 4 {
+            0 => Priority::Realtime,
+            1 => Priority::High,
+            2 => Priority::Normal,
+            _ => Priority::Low,
+        };
+        let id = factory
+            .create_queue(queue(priority, 1, SourceType::Memory))
+            .unwrap();
+        let info = factory.query_queue(id).unwrap();
+        assert_eq!(
+            (info.priority, info.staged, info.submitted),
+            (priority, 0, 0)
+        );
+        factory.close_queue(id).unwrap();
+        assert_eq!(factory.query_queue(id), Err(StorageError::UnknownQueue));
+    }
+    let reusable = factory
+        .create_queue(queue(Priority::Normal, 1, SourceType::Memory))
+        .unwrap();
+    factory.close_queue(reusable).unwrap();
+    assert_eq!(factory.pending_source_bytes(), 0);
+    assert_eq!(factory.pending_output_bytes(), 0);
+}
+
+#[test]
+fn ten_thousand_memory_request_cycles_leave_no_pending_budget() {
+    let mut factory = StorageFactory::new();
+    let queue = factory
+        .create_queue(queue(Priority::High, 1, SourceType::Memory))
+        .unwrap();
+    for index in 0..10_000u64 {
+        let byte = (index % 251) as u8;
+        factory
+            .enqueue_request(queue, plain_memory(&[byte], index))
+            .unwrap();
+        factory.submit(queue).unwrap();
+        let (tag, result) = take_request(factory.process_next());
+        assert_eq!(tag, index);
+        assert_eq!(result.unwrap(), [byte]);
+    }
+    assert_eq!(factory.pending_source_bytes(), 0);
+    assert_eq!(factory.pending_output_bytes(), 0);
+    factory.close_queue(queue).unwrap();
+}

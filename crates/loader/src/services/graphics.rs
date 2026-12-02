@@ -23,10 +23,10 @@ use super::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::ExitReason;
 use crate::graphics::{
     CommandListType, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType, GraphicsBackendId,
-    GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceDesc, ResourceDimension,
-    ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc, ShaderResourceViewDesc,
-    ShaderVisibility, SrvDimension,
+    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType,
+    GraphicsBackendId, GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceDesc,
+    ResourceDimension, ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc,
+    ShaderResourceViewDesc, ShaderVisibility, SrvDimension,
 };
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
@@ -561,7 +561,11 @@ fn xenora_create_render_target(
     Ok(ok())
 }
 
-/// Create an `R8G8B8A8_UNORM` two-dimensional texture whose pixels are the
+fn guest_sampled_texture_format(format: u32) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_BC1_UNORM)
+}
+
+/// Create a sampled RGBA8 or BC1 texture whose tightly packed data are the
 /// guest bytes at `guestAddr`. A `guestAddr` of zero creates a texture with
 /// no guest backing.
 fn xenora_create_texture2d(
@@ -575,7 +579,7 @@ fn xenora_create_texture2d(
     let format = args.get(3, memory).map_err(ExitReason::MemoryFault)? as u32;
     let guest_addr = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
     let out = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
-    if out == 0 || !writable_out(memory, out) || format != DXGI_FORMAT_R8G8B8A8_UNORM {
+    if out == 0 || !writable_out(memory, out) || !guest_sampled_texture_format(format) {
         return Ok(invalid_arg());
     }
     let mut graphics = lock_graphics(state)?;
@@ -588,7 +592,7 @@ fn xenora_create_texture2d(
                 handle,
                 width,
                 height,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
+                format,
                 ResourceStates::COMMON,
                 (guest_addr != 0).then_some(guest_addr),
             )
@@ -659,7 +663,7 @@ fn xenora_create_shader_resource_view(
     let slot = args.get(2, memory).map_err(ExitReason::MemoryFault)? as u32;
     let resource = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
     let format = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-    if format != DXGI_FORMAT_R8G8B8A8_UNORM {
+    if !guest_sampled_texture_format(format) {
         return Ok(invalid_arg());
     }
     let Some((heap_handle, heap_info)) = named_heap(state, heap, memory) else {
@@ -2175,6 +2179,30 @@ mod tests {
                 .expect("service call succeeds"),
             E_INVALIDARG_HRESULT
         );
+    }
+
+    #[test]
+    fn invalid_guest_texture_format_or_bc1_extent_preserves_the_output_handle() {
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let out = HANDLE_SLOT + 64;
+        for (width, height, format) in [(3, 4, 71), (4, 5, 71), (68, 4, 71), (4, 4, 72)] {
+            memory.write_u64(out, 0xface).unwrap();
+            let args = call_args(
+                &mut memory,
+                device,
+                width,
+                height,
+                format,
+                &[TEXTURE_ADDRESS, out],
+            );
+            assert_eq!(
+                xenora_create_texture2d(&state, &args, &mut memory).unwrap(),
+                E_INVALIDARG_HRESULT
+            );
+            assert_eq!(memory.read_u64(out).unwrap(), 0xface);
+        }
     }
 
     #[test]

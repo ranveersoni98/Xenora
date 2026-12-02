@@ -262,8 +262,19 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     wide(&mut g, TEXT, "2001:::1");
     assert_eq!(
         g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
+        0
+    );
+    assert_eq!(
+        g.u64_at(OUT + 0x20),
+        TEXT + 12,
+        "terminates at the third colon"
+    );
+    wide(&mut g, TEXT, "not-ipv6");
+    assert_eq!(
+        g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
         0xC000_000D
     );
+    assert_eq!(g.u64_at(OUT + 0x20), TEXT);
     wide(&mut g, TEXT, "[fe80::1%7]:443");
     assert_eq!(
         g.call(
@@ -331,6 +342,12 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     let end6a = g.call("RtlIpv6AddressToStringA", &[OUT + 0x30, ansi + 0x40]);
     assert_eq!(end6a, ansi + 0x40 + 22);
     assert_eq!(read_narrow(&g, ansi + 0x40), "2001:db8::ff00:42:8329");
+    narrow(&mut g, ansi, "2001:::1");
+    assert_eq!(
+        g.call("RtlIpv6StringToAddressA", &[ansi, OUT + 0x20, OUT + 0x30]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x20), ansi + 6);
     narrow(&mut g, ansi, "[fe80::1%7]:443");
     assert_eq!(
         g.call(

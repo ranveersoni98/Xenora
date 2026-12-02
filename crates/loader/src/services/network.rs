@@ -347,6 +347,16 @@ fn narrow_units(bytes: &[u8]) -> Vec<u16> {
     bytes.iter().map(|byte| u16::from(*byte)).collect()
 }
 
+fn parse_ipv6_prefix(units: &[u16]) -> Option<([u8; 16], usize)> {
+    let mut best = None;
+    for len in 1..=units.len() {
+        if let Some(bytes) = parse_ipv6_exact(&units[..len]) {
+            best = Some((bytes, len));
+        }
+    }
+    best
+}
+
 /// RtlIpv6AddressToStringW writes compressed IPv6 text and answers the terminator.
 pub(crate) fn rtl_ipv6_address_to_string_w(
     context: &mut ServiceContext<'_>,
@@ -427,11 +437,12 @@ pub(crate) fn rtl_ipv6_string_to_address_w(
         return Ok(STATUS_INVALID_PARAMETER);
     }
     let units = read_wide(context.memory, input, 46)?;
-    let end = input + 2 * units.len() as u64;
-    context.memory.write_u64(terminator, end).map_err(fault)?;
-    let Some(bytes) = parse_ipv6_exact(&units) else {
+    let Some((bytes, consumed)) = parse_ipv6_prefix(&units) else {
+        context.memory.write_u64(terminator, input).map_err(fault)?;
         return Ok(STATUS_INVALID_PARAMETER);
     };
+    let end = input + 2 * consumed as u64;
+    context.memory.write_u64(terminator, end).map_err(fault)?;
     context.memory.write_bytes(address, &bytes).map_err(fault)?;
     Ok(STATUS_SUCCESS)
 }
@@ -588,12 +599,13 @@ pub(crate) fn rtl_ipv6_string_to_address_a(
         return Ok(STATUS_INVALID_PARAMETER);
     }
     let bytes = read_narrow(context.memory, input, 46)?;
-    let end = input + bytes.len() as u64;
-    context.memory.write_u64(terminator, end).map_err(fault)?;
     let units = narrow_units(&bytes);
-    let Some(address_bytes) = parse_ipv6_exact(&units) else {
+    let Some((address_bytes, consumed)) = parse_ipv6_prefix(&units) else {
+        context.memory.write_u64(terminator, input).map_err(fault)?;
         return Ok(STATUS_INVALID_PARAMETER);
     };
+    let end = input + consumed as u64;
+    context.memory.write_u64(terminator, end).map_err(fault)?;
     context
         .memory
         .write_bytes(address, &address_bytes)

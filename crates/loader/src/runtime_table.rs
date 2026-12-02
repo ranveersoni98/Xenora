@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1136] = [
+pub static SERVICES: [ServiceMetadata; 1147] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -136,7 +136,7 @@ pub static SERVICES: [ServiceMetadata; 1136] = [
         parameters: &[Parameter { name: "read_end", kind: "ptr" }, Parameter { name: "write_end", kind: "ptr" }, Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "size", kind: "u32" }],
         result: "bool32",
         status: ServiceStatus::Implemented,
-        aliases: &[],
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
         failure: "ERROR_NOT_SUPPORTED for security attributes, ERROR_INVALID_PARAMETER for a null output, ERROR_NOACCESS for memory it cannot write",
         reference: "namedpipeapi.h CreatePipe",
         tests: &["osfhandle_interop_wraps_a_kernel_pipe"],
@@ -6060,7 +6060,7 @@ pub static SERVICES: [ServiceMetadata; 1136] = [
         parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "buffer_size", kind: "u64" }, Parameter { name: "copied_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }, Parameter { name: "left_out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
         failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented",
         reference: "namedpipeapi.h PeekNamedPipe",
         tests: &["runtime_pipes::peek_reports_without_taking"],
@@ -8642,12 +8642,12 @@ pub static SERVICES: [ServiceMetadata; 1136] = [
     ServiceMetadata {
         library: "xgameruntime.dll",
         symbol: "XTaskQueueGetCurrentProcessTaskQueue",
-        parameters: &[],
-        result: "ptr",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "bool32",
         status: ServiceStatus::Implemented,
         aliases: &[],
-        failure: "never; zero when nothing was set, as a null pointer answers there",
-        reference: "Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — the machine-wide slot blockless XAsync operations fall back to",
+        failure: "false if no process queue is available or the output is invalid",
+        reference: "Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — duplicates the current process queue into the output",
         tests: &["runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented"],
     },
     ServiceMetadata {
@@ -8657,7 +8657,7 @@ pub static SERVICES: [ServiceMetadata; 1136] = [
         result: "void",
         status: ServiceStatus::Implemented,
         aliases: &[],
-        failure: "never; the handle is stored as given and a dead one simply fails the operations that later resolve through it",
+        failure: "void; invalid handles and exhausted handle capacity leave the previous queue unchanged",
         reference: "Microsoft GameCore XTaskQueueSetCurrentProcessTaskQueue — void on Windows and validated by nothing",
         tests: &["runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented"],
     },
@@ -10361,11 +10361,33 @@ pub static SERVICES: [ServiceMetadata; 1136] = [
         symbol: "CreateNamedPipeA",
         parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "open_mode", kind: "u64" }, Parameter { name: "pipe_mode", kind: "u64" }, Parameter { name: "instances", kind: "u64" }, Parameter { name: "out_buffer", kind: "u64" }, Parameter { name: "in_buffer", kind: "u64" }, Parameter { name: "timeout", kind: "u64" }, Parameter { name: "security", kind: "ptr" }],
         result: "u64",
-        status: ServiceStatus::Stub,
-        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
-        failure: "with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
+        failure: "with the invalid handle value and ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for unknown access, mode or instance counts, ERROR_ACCESS_DENIED for a duplicate first instance, and ERROR_NOT_SUPPORTED for duplex access or a second instance",
         reference: "namedpipeapi.h CreateNamedPipeA",
-        tests: &["runtime_snapshot::cross_process_machinery_is_honestly_unsupported"],
+        tests: &["runtime_pipes::named_pipe_server_instance_and_modes"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WaitNamedPipeW",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "timeout", kind: "u32" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for a null name and ERROR_FILE_NOT_FOUND when no server instance exists; a synchronous machine cannot wait for a future instance",
+        reference: "namedpipeapi.h WaitNamedPipeW",
+        tests: &["runtime_pipes::named_pipe_server_instance_and_modes"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetNamedPipeHandleState",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "mode", kind: "ptr" }, Parameter { name: "max_collection", kind: "ptr" }, Parameter { name: "collect_timeout", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a pipe, ERROR_INVALID_PARAMETER for unknown mode bits, and ERROR_NOT_SUPPORTED for client-only collection parameters",
+        reference: "namedpipeapi.h SetNamedPipeHandleState",
+        tests: &["runtime_pipes::named_pipe_server_instance_and_modes"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -11095,6 +11117,105 @@ pub static SERVICES: [ServiceMetadata; 1136] = [
         failure: "0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name; unreadable guest names can fault",
         reference: "libloaderapi.h GetProcAddress",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "i32" }, Parameter { name: "protection", kind: "i32" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "null on open failure; unsupported sharing or modes stop the guest",
+        reference: "Microsoft STL file streams and CRT file opening",
+        tests: &["runtime_file_types::wave5_msvc_file_open"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "flags", kind: "i32" }, Parameter { name: "protection", kind: "i32" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "null on open failure; unsupported sharing or modes stop the guest",
+        reference: "Microsoft STL file streams and CRT file opening",
+        tests: &["runtime_file_types::wave5_msvc_file_open"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "__stdio_common_vfwprintf",
+        parameters: &[Parameter { name: "options", kind: "u64" }, Parameter { name: "stream", kind: "ptr" }, Parameter { name: "format", kind: "ptr" }, Parameter { name: "locale", kind: "ptr" }, Parameter { name: "arguments", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-stdio-l1-1-0.dll"],
+        failure: "-1 on invalid parameters or stream errors; unsupported formatting stops the guest",
+        reference: "Microsoft CRT vfwprintf and wide formatted output",
+        tests: &["runtime_file_types::wave4_wide_stream_formatting"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "__stdio_common_vsnwprintf_s",
+        parameters: &[Parameter { name: "options", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "maximum", kind: "u64" }, Parameter { name: "format", kind: "ptr" }, Parameter { name: "locale", kind: "ptr" }, Parameter { name: "arguments", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-stdio-l1-1-0.dll"],
+        failure: "-1 on truncation or invalid parameters",
+        reference: "Microsoft Learn, _vsnwprintf_s",
+        tests: &["runtime_file_types::wave3_secure_wide_formatting"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "__stdio_common_vswprintf_s",
+        parameters: &[Parameter { name: "options", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "format", kind: "ptr" }, Parameter { name: "locale", kind: "ptr" }, Parameter { name: "arguments", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-stdio-l1-1-0.dll"],
+        failure: "-1 on invalid parameters or insufficient capacity",
+        reference: "Microsoft Learn, vswprintf_s",
+        tests: &["runtime_file_types::wave3_secure_wide_formatting"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "__stdio_common_vswscanf",
+        parameters: &[Parameter { name: "options", kind: "u64" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "count", kind: "u64" }, Parameter { name: "format", kind: "ptr" }, Parameter { name: "locale", kind: "ptr" }, Parameter { name: "arguments", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-stdio-l1-1-0.dll"],
+        failure: "EOF on invalid input; unsupported conversions stop the guest",
+        reference: "Microsoft CRT vswscanf and scanf format specification",
+        tests: &["runtime_file_types::wave4_wide_numeric_scan"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_wstat64",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-filesystem-l1-1-0.dll"],
+        failure: "-1 with errno EINVAL or ENOENT",
+        reference: "Microsoft CRT stat functions; mingw-w64 struct _stat64",
+        tests: &["runtime_file_types::wave4_stat64_layout"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "when unsupported callbacks or invalid storage prevent destruction",
+        reference: "Microsoft STL ios_base lifecycle",
+        tests: &["runtime_file_types::recovered_ios_base_dtor_binding"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z",
+        parameters: &[Parameter { name: "ios", kind: "ptr" }, Parameter { name: "bits", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault unmapped or overflowing object storage answers",
+        reference: "ios ctor-dtor state",
+        tests: &["runtime_file_types::recovered_wide_ios_setstate_preserves_existing_bits"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -19442,9 +19563,10 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     });
     let s = state.clone();
     registry.register_with_status("xgameruntime.dll", "XTaskQueueGetCurrentProcessTaskQueue", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let _ = args;
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::xtask_queue_get_current_process(&mut context)?;
+        let result: bool = handlers::xtask_queue_get_current_process(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -19932,6 +20054,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_user_name_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "OpenFixturePlatform", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -19939,6 +20062,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::open_fixture_platform(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "CloseFixturePlatform", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -19946,6 +20071,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::close_fixture_platform(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixtureApplicationId", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -19953,6 +20080,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_application_id(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "SetFixtureSetting", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -19962,6 +20091,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::set_fixture_setting(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixtureSetting", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -19971,6 +20102,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_setting(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixturePlatformCapabilities", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -19978,6 +20111,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_platform_capabilities(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixtureSaveQuota", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -19986,6 +20121,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_save_quota(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "WriteFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -19996,6 +20133,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::write_fixture_save(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixtureSaveSize", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20004,6 +20143,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_save_size(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "ReadFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20014,6 +20155,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::read_fixture_save(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "DeleteFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20022,6 +20165,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::delete_fixture_save(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "CreateFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -20029,6 +20174,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::create_fixture_profile(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "SelectFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20037,6 +20184,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::select_fixture_profile(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetSelectedFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -20044,6 +20193,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_selected_fixture_profile(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "PollFixtureProfileChange", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20052,6 +20203,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::poll_fixture_profile_change(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "EncodePointer", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20796,7 +20948,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "CreateNamedPipeA", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "CreateNamedPipeA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -20808,6 +20960,26 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a7 = call.u64(7)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::create_named_pipe_a(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WaitNamedPipeW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::wait_named_pipe_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetNamedPipeHandleState", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::set_named_pipe_handle_state(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -21355,6 +21527,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u32 = handlers::pthread_mutex_destroy(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "SubmitFixtureTask", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -21364,6 +21537,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::submit_fixture_task(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "CancelFixtureTask", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -21372,6 +21547,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::cancel_fixture_task(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "DispatchFixtureWork", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -21379,6 +21556,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::dispatch_fixture_work(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "DispatchFixtureBackground", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -21386,6 +21565,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::dispatch_fixture_background(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "DispatchFixtureCompletion", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -21394,6 +21575,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::dispatch_fixture_completion(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
     let module_context = crate::services::modules::ModuleServiceContext::new(registry);
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetModuleHandleA", ServiceStatus::Partial, move |args, cpu, memory| {
@@ -21498,6 +21680,104 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_proc_address(&mut context, &module_context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.i32(1)?;
+        let a2 = call.i32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fiopen_narrow(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.i32(1)?;
+        let a2 = call.i32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::fiopen_wide(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "__stdio_common_vfwprintf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::vfwprintf(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "__stdio_common_vsnwprintf_s", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::vsnwprintf_s(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "__stdio_common_vswprintf_s", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::vswprintf_s(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "__stdio_common_vswscanf", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::vswscanf(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_wstat64", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::_wstat64(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_base_dtor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::basic_ios_setstate(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -22750,6 +23030,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(0)
     });
     for service in &SERVICES {
+        if registry.is_image_provider(service.library) { continue; }
         for alias in service.aliases {
             if let Err(error) = registry.try_alias(alias, service.library, service.symbol) {
                 panic!("{error}");

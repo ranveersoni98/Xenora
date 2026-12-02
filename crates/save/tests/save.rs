@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use xenora_save::{DEFAULT_QUOTA_BYTES, MAX_BLOB_BYTES, MAX_UPDATE_BYTES, SaveError, SaveProvider};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "xenora-save-test-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn snapshot_file(root: &TempRoot) -> PathBuf {
+    let mut stack = vec![root.0.join("containers")];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "container.xnsv")
+            {
+                return path;
+            }
+        }
+    }
+    panic!("snapshot file not found")
+}
+
+fn provider(root: &TempRoot) -> SaveProvider {
+    SaveProvider::open_with_default_quota(&root.0).unwrap()
+}
+
+#[test]
+fn validates_publicly_documented_container_names() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    for name in ["a", "Save_slot_1", "path/to/save-1.2", "A/B_C/xyz-9.8"] {
+        provider.create_container(name).unwrap();
+    }
+    for name in [
+        "",
+        "trailing.",
+        "double..period",
+        "missing/",
+        "bad?char",
+        "bad\\char",
+        "bad:char",
+        "bad.path/inside",
+        "nonascii/é",
+    ] {
+        assert_eq!(
+            provider.create_container(name).err().unwrap(),
+            SaveError::InvalidContainerName,
+            "{name}"
+        );
+    }
+    let long = "a".repeat(257);
+    assert_eq!(
+        provider.create_container(&long).err().unwrap(),
+        SaveError::InvalidContainerName
+    );
+}
+
+#[test]
+fn creation_is_not_enumerated_until_first_update() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = provider.create_container("slot").unwrap();
+    assert!(provider.enumerate_containers().unwrap().is_empty());
+    assert_eq!(container.info().unwrap_err(), SaveError::ContainerNotFound);
+
+    container.create_update().unwrap().submit().unwrap();
+    let info = container.info().unwrap();
+    assert_eq!(info.name, "slot");
+    assert_eq!(info.blob_count, 0);
+    assert_eq!(info.total_size, 0);
+    assert!(!info.needs_sync);
+    assert_eq!(provider.enumerate_containers().unwrap().len(), 1);
+}
+
+#[test]
+fn atomic_update_persists_enumerates_and_reopens() {
+    let root = TempRoot::new();
+    {
+        let provider = provider(&root);
+        let container = provider.create_container("campaign/save-1").unwrap();
+        let mut update = container.create_update().unwrap();
+        update.write_blob("progress", b"chapter-2").unwrap();
+        update.write_blob("settings", [1, 2, 3, 4]).unwrap();
+        update.submit().unwrap();
+        assert_eq!(container.read_blob("progress").unwrap(), b"chapter-2");
+        assert_eq!(provider.quota().unwrap().used, 13);
+    }
+
+    let reopened = provider(&root);
+    let container = reopened.create_container("campaign/save-1").unwrap();
+    assert_eq!(container.read_blob("settings").unwrap(), [1, 2, 3, 4]);
+    let blobs = container.enumerate_blobs().unwrap();
+    assert_eq!(blobs[0].name, "progress");
+    assert_eq!(blobs[1].name, "settings");
+    let info = container.info().unwrap();
+    assert_eq!(info.total_size, 13);
+    assert_eq!(info.generation, 1);
+    assert_eq!(reopened.quota().unwrap().limit, DEFAULT_QUOTA_BYTES);
+}
+
+#[test]
+fn failed_validation_leaves_the_prior_snapshot_unchanged() {
+    let root = TempRoot::new();
+    let provider = SaveProvider::open(&root.0, 100).unwrap();
+    let container = provider.create_container("slot").unwrap();
+    let mut first = container.create_update().unwrap();
+    first.write_blob("keep", [7u8; 60]).unwrap();
+    first.submit().unwrap();
+    assert_eq!(provider.quota().unwrap().used, 60);
+
+    let mut duplicate = container.create_update().unwrap();
+    duplicate.write_blob("a", b"1").unwrap();
+    assert_eq!(
+        duplicate.write_blob("a", b"2").unwrap_err(),
+        SaveError::DuplicateBlobAction
+    );
+
+    let mut quota = container.create_update().unwrap();
+    quota.write_blob("new", [9u8; 50]).unwrap();
+    assert_eq!(quota.submit().unwrap_err(), SaveError::QuotaExceeded);
+    assert_eq!(container.read_blob("keep").unwrap(), [7u8; 60]);
+    assert_eq!(
+        container.read_blob("new").unwrap_err(),
+        SaveError::BlobNotFound
+    );
+    assert_eq!(provider.quota().unwrap().used, 60);
+
+    let mut mixed = container.create_update().unwrap();
+    mixed.write_blob("changed", b"must rollback").unwrap();
+    mixed.delete_blob("absent").unwrap();
+    assert_eq!(mixed.submit().unwrap_err(), SaveError::BlobNotFound);
+    assert_eq!(container.read_blob("keep").unwrap(), [7u8; 60]);
+    assert_eq!(
+        container.read_blob("changed").unwrap_err(),
+        SaveError::BlobNotFound
+    );
+}
+
+#[test]
+fn blob_and_update_size_bounds_are_enforced_before_commit() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = provider.create_container("slot").unwrap();
+    let mut update = container.create_update().unwrap();
+    assert_eq!(
+        update
+            .write_blob("too-big", vec![0u8; MAX_BLOB_BYTES + 1])
+            .unwrap_err(),
+        SaveError::BlobTooLarge
+    );
+
+    let half_plus = MAX_UPDATE_BYTES / 2 + 1;
+    update.write_blob("first", vec![1u8; half_plus]).unwrap();
+    assert_eq!(
+        update
+            .write_blob("second", vec![2u8; half_plus])
+            .unwrap_err(),
+        SaveError::UpdateTooLarge
+    );
+    update.close();
+    assert_eq!(container.info().unwrap_err(), SaveError::ContainerNotFound);
+
+    let mut exact = container.create_update().unwrap();
+    exact
+        .write_blob("exact", vec![3u8; MAX_UPDATE_BYTES])
+        .unwrap();
+    exact.submit().unwrap();
+    assert_eq!(
+        container.read_blob("exact").unwrap().len(),
+        MAX_UPDATE_BYTES
+    );
+}
+
+#[test]
+fn corrupt_snapshots_fail_closed_and_are_not_overwritten() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = provider.create_container("slot").unwrap();
+    let mut update = container.create_update().unwrap();
+    update.write_blob("payload", b"correct").unwrap();
+    update.submit().unwrap();
+
+    let path = snapshot_file(&root);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+
+    assert!(matches!(
+        container.read_blob("payload"),
+        Err(SaveError::CorruptContainer(_))
+    ));
+    let mut update = container.create_update().unwrap();
+    update.write_blob("other", b"must-not-commit").unwrap();
+    assert!(matches!(
+        update.submit(),
+        Err(SaveError::CorruptContainer(_))
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn handles_expire_and_deletion_rejects_open_containers() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = provider.create_container("slot").unwrap();
+    container.create_update().unwrap().submit().unwrap();
+    assert_eq!(
+        provider.delete_container("slot").unwrap_err(),
+        SaveError::ContainerInUse
+    );
+
+    let update = container.create_update().unwrap();
+    container.close();
+    assert_eq!(container.info().unwrap_err(), SaveError::HandleExpired);
+    drop(update);
+    provider.delete_container("slot").unwrap();
+    assert!(
+        provider
+            .enumerate_containers()
+            .unwrap()
+            .iter()
+            .all(|x| x.name != "slot")
+    );
+
+    provider.close();
+    assert_eq!(provider.quota().unwrap_err(), SaveError::HandleExpired);
+}
+
+#[test]
+fn dropped_update_releases_its_container_reference() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = provider.create_container("slot").unwrap();
+    container.create_update().unwrap().submit().unwrap();
+    let update = container.create_update().unwrap();
+    container.close();
+    drop(update);
+    provider.delete_container("slot").unwrap();
+}
+
+#[test]
+fn nested_container_names_delete_independently() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    for name in ["a", "a/b"] {
+        let container = provider.create_container(name).unwrap();
+        let mut update = container.create_update().unwrap();
+        update.write_blob("name", name.as_bytes()).unwrap();
+        update.submit().unwrap();
+        container.close();
+    }
+    provider.delete_container("a").unwrap();
+    let nested = provider.create_container("a/b").unwrap();
+    assert_eq!(nested.read_blob("name").unwrap(), b"a/b");
+    assert!(
+        provider
+            .enumerate_containers()
+            .unwrap()
+            .iter()
+            .all(|x| x.name != "a")
+    );
+}
+
+#[test]
+fn concurrent_reads_and_serialized_commits_are_race_free() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = Arc::new(provider.create_container("slot").unwrap());
+    container.create_update().unwrap().submit().unwrap();
+
+    let mut threads = Vec::new();
+    for thread in 0..4u8 {
+        let container = Arc::clone(&container);
+        threads.push(std::thread::spawn(move || {
+            for iteration in 0..10u8 {
+                let value = thread * 10 + iteration;
+                let mut update = container.create_update().unwrap();
+                update.write_blob("shared", [value]).unwrap();
+                let unique = format!("thread-{thread}-iteration-{iteration}");
+                update.write_blob(&unique, [value]).unwrap();
+                update.submit().unwrap();
+                let read = container.read_blob("shared").unwrap();
+                assert_eq!(read.len(), 1);
+                assert!(container.info().unwrap().generation >= 1);
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let final_value = container.read_blob("shared").unwrap();
+    assert_eq!(final_value.len(), 1);
+    assert_eq!(container.info().unwrap().generation, 41);
+    assert_eq!(container.enumerate_blobs().unwrap().len(), 41);
+    for thread in 0..4u8 {
+        for iteration in 0..10u8 {
+            let value = thread * 10 + iteration;
+            let unique = format!("thread-{thread}-iteration-{iteration}");
+            assert_eq!(container.read_blob(&unique).unwrap(), [value]);
+        }
+    }
+}
+
+#[test]
+fn malformed_snapshot_bytes_are_rejected_without_panicking() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = provider.create_container("slot").unwrap();
+    let mut update = container.create_update().unwrap();
+    update.write_blob("payload", b"abcdef").unwrap();
+    update.submit().unwrap();
+    let path = snapshot_file(&root);
+    let original = std::fs::read(&path).unwrap();
+
+    for index in 0..original.len() {
+        let mut bad = original.clone();
+        bad[index] ^= 0x80;
+        std::fs::write(&path, &bad).unwrap();
+        assert!(
+            matches!(
+                container.read_blob("payload"),
+                Err(SaveError::CorruptContainer(_))
+            ),
+            "single-bit corruption at byte {index} was accepted"
+        );
+    }
+    for len in 0..original.len() {
+        std::fs::write(&path, &original[..len]).unwrap();
+        assert!(
+            matches!(
+                container.read_blob("payload"),
+                Err(SaveError::CorruptContainer(_))
+            ),
+            "truncated length {len} was accepted"
+        );
+    }
+    std::fs::write(&path, &original).unwrap();
+    assert_eq!(container.read_blob("payload").unwrap(), b"abcdef");
+}
+
+#[test]
+fn empty_path_segments_have_distinct_persistent_names() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    for (name, value) in [
+        ("/leading", &b"left"[..]),
+        ("a//empty-segment", &b"right"[..]),
+    ] {
+        let container = provider.create_container(name).unwrap();
+        let mut update = container.create_update().unwrap();
+        update.write_blob("payload", value).unwrap();
+        update.submit().unwrap();
+        container.close();
+    }
+    for (name, value) in [
+        ("/leading", &b"left"[..]),
+        ("a//empty-segment", &b"right"[..]),
+    ] {
+        let container = provider.create_container(name).unwrap();
+        assert_eq!(container.read_blob("payload").unwrap(), value);
+    }
+    let names: Vec<_> = provider
+        .enumerate_containers()
+        .unwrap()
+        .into_iter()
+        .map(|info| info.name)
+        .collect();
+    assert_eq!(names, ["/leading", "a//empty-segment"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_storage_components_are_rejected() {
+    let root = TempRoot::new();
+    let outside = root.0.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.0.join("containers")).unwrap();
+    let provider = provider(&root);
+    assert_eq!(
+        provider.create_container("slot").err().unwrap(),
+        SaveError::InvalidContainerName
+    );
+    assert_eq!(
+        provider.enumerate_containers().err().unwrap(),
+        SaveError::InvalidContainerName
+    );
+}
+
+#[test]
+fn ten_thousand_container_handle_churn_cycles_keep_deletion_consistent() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = provider.create_container("slot").unwrap();
+    container.create_update().unwrap().submit().unwrap();
+    container.close();
+    for _ in 0..10_000 {
+        provider.create_container("slot").unwrap().close();
+    }
+    provider.delete_container("slot").unwrap();
+    assert!(provider.enumerate_containers().unwrap().is_empty());
+}

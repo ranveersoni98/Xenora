@@ -25,6 +25,43 @@ use std::time::Instant;
 
 const MAX_BLOCK_INSTRUCTIONS: usize = 16;
 
+// A native code cache is separate from guest XMem and is not a process RSS cap.
+const JIT_MIB: usize = 1024 * 1024;
+
+fn hosted_jit_capacity(ram: Option<u64>, override_mib: Option<&str>) -> usize {
+    // One 256th of physical memory, bounded to 8-128 MiB by default.
+    let default = ram
+        .map(|bytes| (bytes / 256 / JIT_MIB as u64).clamp(8, 128) as usize)
+        .unwrap_or(16);
+    let mib = override_mib
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=256).contains(value))
+        .unwrap_or(default);
+    mib * JIT_MIB
+}
+
+#[cfg(target_os = "macos")]
+fn hosted_ram_bytes() -> Option<u64> {
+    let mut bytes = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: read-only sysctl, valid output and length buffers.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0 && len == std::mem::size_of::<u64>() && bytes != 0).then_some(bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hosted_ram_bytes() -> Option<u64> {
+    None
+}
+
 /// Registered guest host-service handler function.
 pub type HostServiceFn =
     Box<dyn Fn(&mut CpuState, &mut GuestMemory) -> Result<(), ExitReason> + Send + Sync>;
@@ -375,8 +412,16 @@ impl LinkArena {
                         body_word: 0,
                     },
                     slots: [
-                        LinkSlot { target: 0, rip: 0, branch_site: None },
-                        LinkSlot { target: 0, rip: 0, branch_site: None },
+                        LinkSlot {
+                            target: 0,
+                            rip: 0,
+                            branch_site: None,
+                        },
+                        LinkSlot {
+                            target: 0,
+                            rip: 0,
+                            branch_site: None,
+                        },
                     ],
                     native_branch_publication: false,
                     branch_words: [None; 2],
@@ -537,6 +582,8 @@ impl CachedBlock {
 /// keeps its lookup and byte check.
 pub struct DbtEngine {
     jit: JitMemory,
+    recycle_jit_on_exhaustion: bool,
+    jit_recycles: u64,
     block_cache: HashMap<u64, CachedBlock>,
     limited_block_cache: HashMap<(u64, usize), CachedBlock>,
     assembler: Arm64Assembler,
@@ -585,6 +632,8 @@ impl DbtEngine {
     pub fn new(capacity: usize) -> Result<Self, JitError> {
         Ok(Self {
             jit: JitMemory::new(capacity)?,
+            recycle_jit_on_exhaustion: false,
+            jit_recycles: 0,
             block_cache: HashMap::new(),
             limited_block_cache: HashMap::new(),
             assembler: Arm64Assembler::new(),
@@ -610,6 +659,57 @@ impl DbtEngine {
             cache_identity: None,
             last_persistent_cache_error: None,
         })
+    }
+
+    /// Hosted PE execution uses a bounded cache that can be recycled at dispatcher boundaries.
+    pub(crate) fn new_hosted() -> Result<Self, JitError> {
+        let override_mib = std::env::var("XENORA_JIT_CACHE_MIB").ok();
+        let capacity = hosted_jit_capacity(hosted_ram_bytes(), override_mib.as_deref());
+        let mut engine = Self::new(capacity)?;
+        engine.set_jit_recycling(true);
+        if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+            eprintln!(
+                "[jit-cache] capacity_bytes={} recycling=enabled",
+                engine.jit.capacity()
+            );
+        }
+        Ok(engine)
+    }
+
+    /// Opt in to one bounded retry after native-code cache exhaustion.
+    pub fn set_jit_recycling(&mut self, enabled: bool) {
+        self.recycle_jit_on_exhaustion = enabled;
+    }
+
+    pub fn jit_recycles(&self) -> u64 {
+        self.jit_recycles
+    }
+
+    /// No native block may be on the stack, and the dispatcher must discard
+    /// its pending LinkSlot pointer before calling this method. Old native
+    /// code and every host pointer embedded in it become unreachable together.
+    fn recycle_jit(&mut self) {
+        let used = self.jit.used();
+        self.advance_epoch();
+        self.block_cache.clear();
+        self.limited_block_cache.clear();
+        self.assembler.clear();
+        self.fault_guard_scratch.clear();
+        self.links = LinkArena::default();
+        self.decoded_blocks.clear();
+        self.code_pages = CodePages::default();
+        self.code_start = u64::MAX;
+        self.code_end = 0;
+        self.jit.clear();
+        self.jit_recycles = self.jit_recycles.saturating_add(1);
+        if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+            eprintln!(
+                "[jit-cache] recycled={} previous_used_bytes={} capacity_bytes={}",
+                self.jit_recycles,
+                used,
+                self.jit.capacity()
+            );
+        }
     }
 
     /// Experimental native branch publication for static successors.
@@ -928,7 +1028,8 @@ impl DbtEngine {
             } else {
                 MAX_BLOCK_INSTRUCTIONS
             };
-            let mut block = self.get_or_compile_block(cpu.rip, memory, block_limit);
+            let mut attempted_limit = block_limit;
+            let mut block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
             // A decode failure can belong to a later instruction in the block.
             // Execute the current instruction alone so earlier effects retire
             // and an earlier data fault takes precedence over speculative fetch.
@@ -940,13 +1041,29 @@ impl DbtEngine {
                         | ExitReason::GeneralProtection)
                 )
             {
-                block = self.get_or_compile_block(cpu.rip, memory, 1);
+                attempted_limit = 1;
+                block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
             }
+            if self.recycle_jit_on_exhaustion
+                && matches!(block, Err(ExitReason::JitCacheExhausted))
+                && self.jit.used() != 0
+            {
+                missed_slot = std::ptr::null_mut();
+                self.recycle_jit();
+                block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
+            }
+
             let selected = match block {
                 Ok(selected) => selected,
                 Err(reason) => {
                     // A fetch or decode fault of a guest instruction may be
                     // caught by the guest's own exception handlers.
+                    if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
+                        eprintln!(
+                            "[guest-fault] phase=decode reason={reason:?} rip={:#x}",
+                            cpu.rip
+                        );
+                    }
                     let dispatched = crate::exceptions::dispatch_fault(reason, true, cpu, memory);
                     self.advance_epoch();
                     missed_slot = std::ptr::null_mut();
@@ -999,6 +1116,7 @@ impl DbtEngine {
                 helper_instructions: 0,
                 guest_memory_calls: 0,
                 profile_helpers: self.profiling,
+                vector_scratch: [0; 2],
             };
 
             self.metrics.dbt_dispatches += 1;
@@ -1031,6 +1149,12 @@ impl DbtEngine {
             if let Some(exit) = ctx.exit_reason {
                 // A guest instruction's fault may be caught by the guest's
                 // own exception handlers; RIP is at that instruction.
+                if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
+                    eprintln!(
+                        "[guest-fault] phase=execute reason={exit:?} rip={:#x}",
+                        cpu.rip
+                    );
+                }
                 let exit = match crate::exceptions::dispatch_fault(exit, false, cpu, memory) {
                     Ok(()) => continue,
                     Err(stop) => stop,
@@ -1069,7 +1193,7 @@ impl DbtEngine {
             }
             let target = std::ptr::addr_of!((*selected.links).target) as u64;
             if (*slot).target != target {
-                if let Some(site) = (&mut (*slot).branch_site).as_mut() {
+                if let Some(site) = (*slot).branch_site.as_mut() {
                     // The dispatcher exclusively owns this engine and no
                     // translated code is executing. Publish before changing
                     // the data target, so its epoch and direct branch always
@@ -1283,7 +1407,8 @@ impl DbtEngine {
         // selected only when less than a full block of budget is left. Every
         // full block can be a target, whatever its own last instruction.
         let links = if block_limit == MAX_BLOCK_INSTRUCTIONS {
-            self.links.allocate(start_rip, self.native_branch_publication)
+            self.links
+                .allocate(start_rip, self.native_branch_publication)
         } else {
             std::ptr::null_mut()
         };
@@ -1313,7 +1438,8 @@ impl DbtEngine {
             let records = unsafe { &mut *links };
             let block = match records.branch_words {
                 [Some(first), Some(second)] => {
-                    let (block, [a, b]) = self.jit
+                    let (block, [a, b]) = self
+                        .jit
                         .emit_linkable_block(asm.instructions(), [first, second])
                         .map_err(|_| ExitReason::JitCacheExhausted)?;
                     records.slots[0].branch_site = Some(a);
@@ -1321,14 +1447,16 @@ impl DbtEngine {
                     block
                 }
                 [Some(word), None] => {
-                    let (block, [site]) = self.jit
+                    let (block, [site]) = self
+                        .jit
                         .emit_linkable_block(asm.instructions(), [word])
                         .map_err(|_| ExitReason::JitCacheExhausted)?;
                     records.slots[0].branch_site = Some(site);
                     block
                 }
                 [None, None] => {
-                    let (block, []) = self.jit
+                    let (block, []) = self
+                        .jit
                         .emit_linkable_block::<0>(asm.instructions(), [])
                         .map_err(|_| ExitReason::JitCacheExhausted)?;
                     block
@@ -1337,9 +1465,13 @@ impl DbtEngine {
             };
             records.target.native_block = Some(block);
             records.target.body_word = body;
-            self.jit.entry_ptr(block).map_err(|_| ExitReason::JitCacheExhausted)?
+            self.jit
+                .entry_ptr(block)
+                .map_err(|_| ExitReason::JitCacheExhausted)?
         } else {
-            self.jit.emit_block(asm.instructions()).map_err(|_| ExitReason::JitCacheExhausted)?
+            self.jit
+                .emit_block(asm.instructions())
+                .map_err(|_| ExitReason::JitCacheExhausted)?
         };
         if let Some(started) = publish_started {
             self.profile.jit_publish_ns += started.elapsed().as_nanos();
@@ -1686,8 +1818,35 @@ fn xmm_offset(index: u8) -> u32 {
     std::mem::offset_of!(CpuState, xmm) as u32 + u32::from(index) * 16
 }
 
+fn ymm_high_offset(index: u8) -> u32 {
+    std::mem::offset_of!(CpuState, ymm_high) as u32 + u32::from(index) * 16
+}
+
 fn reg_offset(index: u8) -> u32 {
     u32::from(index) * 8
+}
+
+/// Whether a VEX vector form is lowered to NEON: the full-width moves, and the
+/// lane-wise operations whose legacy SSE form already has an exact NEON rule.
+/// A 256-bit form is two independent 128-bit halves, low from XMM and high from
+/// the YMM upper half; a 128-bit form clears the destination's upper half
+/// (Intel SDM Vol. 1, 14.1.3). A memory operand must be the whole vector.
+fn vex_vector_native(insn: &Insn) -> bool {
+    let Some(vex) = insn.vex else {
+        return false;
+    };
+    if insn.memory().is_some() && insn.rm_size != vex.length {
+        return false;
+    }
+    match (insn.op, insn.encoding) {
+        (Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu, Encoding::XmmRm | Encoding::RmXmm) => {
+            vex.source.is_none()
+        }
+        (op, Encoding::XmmRm) => {
+            vex.source.is_some() && lane_binary_rule(op).is_some_and(|rule| rule.neon.is_some())
+        }
+        _ => false,
+    }
 }
 
 /// Whether the DBT runs an instruction at all. It dispatches guest services only
@@ -1716,8 +1875,12 @@ fn crc32_native_available() -> bool {
 pub fn is_native(insn: &Insn) -> bool {
     // Locked read-modify-writes stay on the shared semantics, the one place
     // atomicity has to be provided once guest threads run concurrently. So do
-    // VEX-encoded forms other than the scalar BMI2 operations lowered below;
-    // their operation may be one that is otherwise lowered.
+    // VEX-encoded forms other than the vector forms `vex_vector_native` accepts
+    // and the scalar BMI2 operations lowered below; their operation may be one
+    // that is otherwise lowered.
+    if !insn.lock && vex_vector_native(insn) {
+        return true;
+    }
     if insn.lock
         || (insn.vex.is_some()
             && !matches!(
@@ -2442,7 +2605,134 @@ impl Emitter<'_> {
         self.asm.str_uoff_64(high, X19, xmm_offset(index) + 8);
     }
 
+    /// Clear bits 255:128 of a guest YMM register.
+    fn clear_upper(&mut self, index: u8) {
+        self.asm.str_uoff_64(XZR, X19, ymm_high_offset(index));
+        self.asm.str_uoff_64(XZR, X19, ymm_high_offset(index) + 8);
+    }
+
+    /// Call a 256-bit memory helper on the operand's effective address; the
+    /// value moves through [`BlockContext::vector_scratch`].
+    fn wide_memory(&mut self, insn: &Insn, operand: &MemOperand, unaligned: u64, aligned: u64) {
+        self.effective_address(operand, true);
+        let unaligned_form = FORMS[usize::from(insn.form)].unaligned;
+        self.call_helper(if unaligned_form { unaligned } else { aligned });
+    }
+
+    /// Read the ModRM source of a VEX form into V1 (low) and, at 256 bits, V3
+    /// (high). Nothing architectural is written, so a fault here is precise.
+    fn load_vex_source(&mut self, insn: &Insn, wide: bool, completed: usize) {
+        match insn.rm {
+            Some(RmOperand::Mem(operand)) if wide => {
+                self.wide_memory(
+                    insn,
+                    &operand,
+                    read_u256_helper as *const () as u64,
+                    read_aligned_u256_helper as *const () as u64,
+                );
+                self.guard(insn, completed);
+                self.asm.ldr_q_uoff(1, X20, BLOCK_CTX_VECTOR_SCRATCH_OFFSET);
+                self.asm
+                    .ldr_q_uoff(3, X20, BLOCK_CTX_VECTOR_SCRATCH_OFFSET + 16);
+            }
+            Some(RmOperand::Mem(operand)) => {
+                self.load_wide(insn, &operand, completed);
+                self.asm.fmov_d_from_x(1, X0);
+                self.asm.ins_d1_from_x(1, X1);
+            }
+            Some(RmOperand::Reg(source)) => {
+                self.asm.ldr_q_uoff(1, X19, xmm_offset(source.index));
+                if wide {
+                    self.asm.ldr_q_uoff(3, X19, ymm_high_offset(source.index));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Lower the VEX forms [`vex_vector_native`] accepts. All sources are read
+    /// before any destination is written, so a destination that is also a
+    /// source, or a faulting memory operand, behaves as in the shared semantics.
+    fn vex_vector(&mut self, insn: &Insn, completed: usize) {
+        let Some(vex) = insn.vex else {
+            return;
+        };
+        let wide = vex.length == 32;
+        let reg = insn.reg.index;
+        match (insn.op, insn.encoding, insn.rm) {
+            // Stores: VMOVAPS/VMOVUPS/VMOVDQA/VMOVDQU with a memory destination.
+            (_, Encoding::RmXmm, Some(RmOperand::Mem(operand))) => {
+                if wide {
+                    self.asm.ldr_q_uoff(0, X19, xmm_offset(reg));
+                    self.asm.str_q_uoff(0, X20, BLOCK_CTX_VECTOR_SCRATCH_OFFSET);
+                    self.asm.ldr_q_uoff(0, X19, ymm_high_offset(reg));
+                    self.asm
+                        .str_q_uoff(0, X20, BLOCK_CTX_VECTOR_SCRATCH_OFFSET + 16);
+                    self.wide_memory(
+                        insn,
+                        &operand,
+                        write_u256_helper as *const () as u64,
+                        write_aligned_u256_helper as *const () as u64,
+                    );
+                    self.guard(insn, completed);
+                } else {
+                    self.vector_store(insn, completed);
+                }
+            }
+            // Register-to-register store form: the ModRM register is written.
+            (_, Encoding::RmXmm, Some(RmOperand::Reg(target))) => {
+                self.asm.ldr_q_uoff(0, X19, xmm_offset(reg));
+                if wide {
+                    self.asm.ldr_q_uoff(2, X19, ymm_high_offset(reg));
+                }
+                self.asm.str_q_uoff(0, X19, xmm_offset(target.index));
+                if wide {
+                    self.asm.str_q_uoff(2, X19, ymm_high_offset(target.index));
+                } else {
+                    self.clear_upper(target.index);
+                }
+            }
+            // Loads and register moves.
+            (Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu, _, _) => {
+                self.load_vex_source(insn, wide, completed);
+                self.asm.str_q_uoff(1, X19, xmm_offset(reg));
+                if wide {
+                    self.asm.str_q_uoff(3, X19, ymm_high_offset(reg));
+                } else {
+                    self.clear_upper(reg);
+                }
+            }
+            // Lane-wise operations: destination = op(VEX.vvvv, ModRM source).
+            (op, _, _) => {
+                let (Some((base, swapped)), Some(first)) = (neon_operation(op), vex.source) else {
+                    return;
+                };
+                self.load_vex_source(insn, wide, completed);
+                let asm = &mut *self.asm;
+                asm.ldr_q_uoff(0, X19, xmm_offset(first));
+                if wide {
+                    asm.ldr_q_uoff(2, X19, ymm_high_offset(first));
+                }
+                // BIC is `Vn & !Vm`; VPANDN is `!first & source`.
+                let (n, m) = if swapped { (1, 0) } else { (0, 1) };
+                asm.neon3(base, 0, n, m);
+                if wide {
+                    asm.neon3(base, 2, n + 2, m + 2);
+                }
+                asm.str_q_uoff(0, X19, xmm_offset(reg));
+                if wide {
+                    asm.str_q_uoff(2, X19, ymm_high_offset(reg));
+                } else {
+                    self.clear_upper(reg);
+                }
+            }
+        }
+    }
+
     fn vector(&mut self, insn: &Insn, completed: usize, live: u8) {
+        if insn.vex.is_some() {
+            return self.vex_vector(insn, completed);
+        }
         let reg = insn.reg.index;
         match (insn.op, insn.encoding) {
             (Op::Ptest, _) => self.ptest(insn, completed, live),
@@ -3394,7 +3684,17 @@ struct BlockContext {
     guest_memory_calls: u64,
     /// Whether helper calls are counted for the profile.
     profile_helpers: bool,
+    /// The 32 bytes a 256-bit VEX memory operand moves through: a load helper
+    /// fills it and translated code reads it after the fault guard; translated
+    /// code fills it before a store helper writes it. One helper call checks
+    /// and transfers the whole operand, so a fault leaves no half written.
+    vector_scratch: [u128; 2],
 }
+
+const BLOCK_CTX_VECTOR_SCRATCH_OFFSET: u32 =
+    std::mem::offset_of!(BlockContext, vector_scratch) as u32;
+// LDR/STR (SIMD, unsigned offset) scale a Q register's offset by 16.
+const _: () = assert!(BLOCK_CTX_VECTOR_SCRATCH_OFFSET.is_multiple_of(16));
 
 const BLOCK_CTX_FAULTED_OFFSET: u32 = 8;
 const _: () = assert!(std::mem::offset_of!(BlockContext, faulted) == 8);
@@ -3554,6 +3854,57 @@ extern "C" fn write_aligned_u128_helper(ctx: *mut BlockContext, addr: u64, value
         return;
     }
     write_u128_helper(ctx, addr, value);
+}
+
+/// Read 32 bytes at any alignment into [`BlockContext::vector_scratch`]. The
+/// whole operand is checked and read by one access, as the shared semantics
+/// read it, so a fault names the same first bad byte and nothing is written.
+extern "C" fn read_u256_helper(ctx: *mut BlockContext, addr: u64) {
+    note_guest_memory_call(ctx);
+    if !check_guest_address(ctx, addr, 32) {
+        return;
+    }
+    let memory = unsafe { &*(*ctx).memory_ptr };
+    let mut bytes = [0; 32];
+    if let Err(error) = memory.read_bytes(addr, &mut bytes) {
+        fault(ctx, ExitReason::MemoryFault(error));
+        return;
+    }
+    let (halves, _) = bytes.as_chunks::<16>();
+    unsafe { (*ctx).vector_scratch = [halves[0], halves[1]].map(u128::from_le_bytes) };
+}
+
+extern "C" fn read_aligned_u256_helper(ctx: *mut BlockContext, addr: u64) {
+    if !addr.is_multiple_of(32) {
+        fault(ctx, ExitReason::GeneralProtection);
+        return;
+    }
+    read_u256_helper(ctx, addr);
+}
+
+/// Write [`BlockContext::vector_scratch`] as 32 bytes at any alignment.
+extern "C" fn write_u256_helper(ctx: *mut BlockContext, addr: u64) {
+    note_guest_memory_call(ctx);
+    if !check_guest_address(ctx, addr, 32) {
+        return;
+    }
+    note_store(ctx, addr, 32);
+    let [low, high] = unsafe { (*ctx).vector_scratch };
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(&low.to_le_bytes());
+    bytes[16..].copy_from_slice(&high.to_le_bytes());
+    let memory = unsafe { &mut *(*ctx).memory_ptr };
+    if let Err(error) = memory.write_bytes(addr, &bytes) {
+        fault(ctx, ExitReason::MemoryFault(error));
+    }
+}
+
+extern "C" fn write_aligned_u256_helper(ctx: *mut BlockContext, addr: u64) {
+    if !addr.is_multiple_of(32) {
+        fault(ctx, ExitReason::GeneralProtection);
+        return;
+    }
+    write_u256_helper(ctx, addr);
 }
 
 /// Execute one decoded instruction through the shared semantics.
@@ -4557,6 +4908,103 @@ mod tests {
         );
         assert_eq!(cpu.get(Register::Rsp), 0x3078);
         assert_eq!(memory.read_u64(0x3078).unwrap(), ENTRY + 12);
+    }
+
+    #[test]
+    fn wave55_hosted_capacity_is_bounded_and_configurable() {
+        assert_eq!(hosted_jit_capacity(Some(8u64 << 30), None), 32 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(16u64 << 30), None), 64 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(24u64 << 30), None), 96 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(64u64 << 30), None), 128 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(1), None), 8 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(None, None), 16 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(None, Some("1")), JIT_MIB);
+        assert_eq!(hosted_jit_capacity(None, Some("256")), 256 * JIT_MIB);
+        for invalid in ["0", "257", "garbage", "-1"] {
+            assert_eq!(hosted_jit_capacity(None, Some(invalid)), 16 * JIT_MIB);
+        }
+    }
+
+    #[test]
+    fn wave55_recycle_discards_link_targets_and_recompiles() {
+        let code = counted_loop(200);
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let first = engine.run(&mut cpu, &mut memory, 10_000);
+        assert_eq!(first.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 600);
+        assert!(engine.link_metrics.links_followed > 0);
+        engine.recycle_jit();
+        assert!(engine.block_cache.is_empty());
+        assert!(engine.limited_block_cache.is_empty());
+        assert!(engine.decoded_blocks.is_empty());
+        assert!(engine.links.chunks.is_empty());
+        assert!(engine.code_pages.runs.is_empty());
+        assert_eq!(engine.jit.used(), 0);
+        let mut fresh = CpuState::new(ENTRY, 0);
+        let second = engine.run(&mut fresh, &mut memory, 10_000);
+        assert_eq!(second.exit_reason, ExitReason::Halt);
+        assert_eq!(second.final_state, first.final_state);
+        assert_eq!(second.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn wave55_recycles_small_cache_without_losing_guest_state() {
+        const BLOCKS: usize = 128;
+        const ADDS: usize = 16;
+        let block_len = ADDS * 4 + 5;
+        let mut code = vec![0u8; BLOCKS * block_len];
+        for block in 0..BLOCKS {
+            let start = block * block_len;
+            for add in 0..ADDS {
+                let at = start + add * 4;
+                code[at..at + 4].copy_from_slice(&[0x48, 0x83, 0xC0, 0x01]);
+            }
+            let at = start + ADDS * 4;
+            if block + 1 == BLOCKS {
+                code[at] = 0xF4;
+            } else {
+                let next = (block + 1) * block_len;
+                let rel = next as i32 - (at + 5) as i32;
+                code[at] = 0xE9;
+                code[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
+            }
+        }
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut engine = DbtEngine::new(16 * 1024).unwrap();
+        engine.set_jit_recycling(true);
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut memory, BLOCKS * ADDS * 2);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), (BLOCKS * ADDS) as u64);
+        assert!(engine.jit_recycles() > 0);
+        assert!(engine.jit.used() <= engine.jit.capacity());
+    }
+
+    #[test]
+    fn wave90_native_branch_recycling_preserves_guest_state() {
+        let code = counted_loop(200);
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        engine.native_branch_publication = true;
+        let first = engine.run(&mut cpu, &mut memory, 10_000);
+        assert_eq!(first.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 600);
+        assert!(engine.link_metrics.links_followed > 0);
+        assert!(engine.native_branch_publications() > 0);
+        engine.recycle_jit();
+        assert!(engine.block_cache.is_empty());
+        assert!(engine.limited_block_cache.is_empty());
+        assert!(engine.decoded_blocks.is_empty());
+        assert!(engine.links.chunks.is_empty());
+        assert!(engine.code_pages.runs.is_empty());
+        assert_eq!(engine.jit.used(), 0);
+        let mut fresh = CpuState::new(ENTRY, 0);
+        let second = engine.run(&mut fresh, &mut memory, 10_000);
+        assert_eq!(second.exit_reason, ExitReason::Halt);
+        assert_eq!(second.final_state, first.final_state);
+        assert_eq!(second.instructions_executed, first.instructions_executed);
     }
 
     #[test]
@@ -6262,15 +6710,17 @@ mod tests {
         assert!(engine.link_metrics.links_followed > 0);
         memory.write_bytes(ENTRY, &[0xF4]).unwrap();
         let actual = engine.run(&mut link_cpu(), &mut memory, 256);
-        assert_eq!(outcome(actual, &memory), interpreted(&[0xF4, 0xFE], rwx, 256));
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&[0xF4, 0xFE], rwx, 256)
+        );
         assert!(engine.link_metrics.targets_retired > 0);
     }
 
     // XOR EAX,1; JNZ taken; ADD EBX,2; JMP entry;
     // taken: ADD EBX,3; JMP entry. Both successors execute repeatedly.
     const WAVE89B_CONDITIONAL: [u8; 15] = [
-        0x83, 0xF0, 1, 0x75, 5, 0x83, 0xC3, 2, 0xEB, 0xF6,
-        0x83, 0xC3, 3, 0xEB, 0xF1,
+        0x83, 0xF0, 1, 0x75, 5, 0x83, 0xC3, 2, 0xEB, 0xF6, 0x83, 0xC3, 3, 0xEB, 0xF1,
     ];
 
     fn wave89b_published_words(engine: &DbtEngine) -> [u32; 2] {
@@ -6294,6 +6744,7 @@ mod tests {
     // Each sample verifies the full guest outcome outside the timed interval.
     #[test]
     #[ignore = "manual correctness-gated native branch publication benchmark"]
+    #[allow(clippy::needless_range_loop)] // one sample index feeds both mode arrays
     fn wave89c_native_publication_benchmark() {
         const BUDGET: usize = 300_000;
         const SAMPLES: usize = 9;
@@ -6311,18 +6762,28 @@ mod tests {
                 DbtEngine::new(1024 * 1024).unwrap(),
                 DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap(),
             ];
-            let mut memories = [link_memory(code, permissions), link_memory(code, permissions)];
+            let mut memories = [
+                link_memory(code, permissions),
+                link_memory(code, permissions),
+            ];
             for mode in 0..2 {
                 for _ in 0..2 {
                     let result = engines[mode].run(&mut link_cpu(), &mut memories[mode], BUDGET);
-                    assert_eq!(outcome(result, &memories[mode]), expected, "{name} warmup mode {mode}");
+                    assert_eq!(
+                        outcome(result, &memories[mode]),
+                        expected,
+                        "{name} warmup mode {mode}"
+                    );
                 }
                 assert!(engines[mode].link_metrics.links_followed > 0);
             }
             assert_eq!(engines[0].native_branch_publications(), 0);
             assert!(engines[1].native_branch_publications() > 0);
             let before = [engines[0].metrics, engines[1].metrics];
-            let followed_before = [engines[0].link_metrics.links_followed, engines[1].link_metrics.links_followed];
+            let followed_before = [
+                engines[0].link_metrics.links_followed,
+                engines[1].link_metrics.links_followed,
+            ];
             let mut samples = [[0u128; SAMPLES]; 2];
             for sample in 0..SAMPLES {
                 // Alternate order to reduce systematic warmup and thermal bias.
@@ -6331,22 +6792,38 @@ mod tests {
                     let started = Instant::now();
                     let result = engines[mode].run(&mut cpu, &mut memories[mode], BUDGET);
                     samples[mode][sample] = started.elapsed().as_nanos();
-                    assert_eq!(outcome(result, &memories[mode]), expected, "{name} sample {sample} mode {mode}");
+                    assert_eq!(
+                        outcome(result, &memories[mode]),
+                        expected,
+                        "{name} sample {sample} mode {mode}"
+                    );
                 }
             }
             for mode in 0..2 {
                 samples[mode].sort_unstable();
                 let median = samples[mode][SAMPLES / 2];
                 let metrics = engines[mode].metrics;
-                assert_eq!(metrics.blocks_compiled, before[mode].blocks_compiled, "{name} mode {mode} was not warm");
-                println!("WAVE89C case={name} mode={} steps={} samples={} min_ns={} median_ns={} max_ns={} dispatches={} followed={} publications={}",
+                assert_eq!(
+                    metrics.blocks_compiled, before[mode].blocks_compiled,
+                    "{name} mode {mode} was not warm"
+                );
+                println!(
+                    "WAVE89C case={name} mode={} steps={} samples={} min_ns={} median_ns={} max_ns={} dispatches={} followed={} publications={}",
                     if mode == 0 { "indirect" } else { "native" },
-                    expected.instructions_executed, SAMPLES, samples[mode][0], median,
-                    samples[mode][SAMPLES - 1], metrics.dbt_dispatches - before[mode].dbt_dispatches,
+                    expected.instructions_executed,
+                    SAMPLES,
+                    samples[mode][0],
+                    median,
+                    samples[mode][SAMPLES - 1],
+                    metrics.dbt_dispatches - before[mode].dbt_dispatches,
                     engines[mode].link_metrics.links_followed - followed_before[mode],
-                    engines[mode].native_branch_publications());
+                    engines[mode].native_branch_publications()
+                );
             }
-            println!("WAVE89C case={name} speedup={:.4}x", samples[0][SAMPLES / 2] as f64 / samples[1][SAMPLES / 2].max(1) as f64);
+            println!(
+                "WAVE89C case={name} speedup={:.4}x",
+                samples[0][SAMPLES / 2] as f64 / samples[1][SAMPLES / 2].max(1) as f64
+            );
         }
     }
 
@@ -6361,12 +6838,19 @@ mod tests {
         let _ = wave89b_published_words(&engine);
         for budget in 0..=80 {
             let actual = engine.run(&mut link_cpu(), &mut memory, budget);
-            assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, budget), "budget {budget}");
+            assert_eq!(
+                outcome(actual, &memory),
+                interpreted(&code, permissions, budget),
+                "budget {budget}"
+            );
         }
         let before = engine.link_metrics.links_followed;
         engine.set_block_linking(false);
         let actual = engine.run(&mut link_cpu(), &mut memory, 256);
-        assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, 256));
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&code, permissions, 256)
+        );
         assert_eq!(engine.link_metrics.links_followed, before);
     }
 
@@ -6377,17 +6861,23 @@ mod tests {
         let mut engine = DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap();
         let mut memory = link_memory(&code, permissions);
         let actual = engine.run(&mut link_cpu(), &mut memory, 256);
-        assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, 256));
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&code, permissions, 256)
+        );
         let mut previous = wave89b_published_words(&engine);
         // The taken edge is slot zero; the fallthrough edge is slot one.
         for (offset, value, slot) in [(12usize, 9u8, 0usize), (7, 5, 1)] {
             code[offset] = value;
             memory.write_bytes(ENTRY + offset as u64, &[value]).unwrap();
             let actual = engine.run(&mut link_cpu(), &mut memory, 256);
-            assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, 256));
+            assert_eq!(
+                outcome(actual, &memory),
+                interpreted(&code, permissions, 256)
+            );
             let current = wave89b_published_words(&engine);
             assert_ne!(current[slot], previous[slot]);
-            assert_eq!(current[1-slot], previous[1-slot]);
+            assert_eq!(current[1 - slot], previous[1 - slot]);
             previous = current;
         }
         assert!(engine.link_metrics.targets_retired >= 2);

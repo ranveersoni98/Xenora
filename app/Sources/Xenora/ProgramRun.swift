@@ -340,11 +340,11 @@ enum ProgramRunner {
         let stdout = captured.stdout
         var stderr = captured.stderr
         let status = captured.status
-        let guestStatus = StartupReport.consumeFinalRecord(from: &stderr, exitStatus: status)
-        let session = reportStartup
-            ? SessionCompatibilityReport.consumeFinalRecord(from: &stderr, exitStatus: status,
-                                                             guestExitStatus: guestStatus)
-            : nil
+        let startup = StartupReport.consumeFinalRecord(from: &stderr, exitStatus: status)
+        let guestStatus = startup?.outcome.guestStatus
+        let session = reportStartup ? startup.flatMap {
+            SessionCompatibilityReport.consumeFinalRecord(from: &stderr, startup: $0)
+        } : nil
         return ProgramRunResult(
             exitStatus: status, guestExitStatus: guestStatus, standardOutput: stdout.text, standardError: stderr.text,
             truncated: stdout.truncated || stderr.truncated,
@@ -446,7 +446,7 @@ enum ProgramRunner {
     }
 }
 
-private struct StartupReport: Decodable {
+struct StartupReport: Decodable {
     // The runner bounds the diagnostic socket to 2 KiB before JSON encoding.
     // Allow room for JSON escaping as well as the fixed report fields.
     static let tailLimit = 16 * 1024
@@ -477,7 +477,7 @@ private struct StartupReport: Decodable {
     let `protocol`: String
     let outcome: Outcome
 
-    static func consumeFinalRecord(from output: inout CapturedOutput, exitStatus: Int32?) -> UInt32? {
+    static func consumeFinalRecord(from output: inout CapturedOutput, exitStatus: Int32?) -> StartupReport? {
         let tail = output.tail
         // The supervisor appends a leading LF and one final LF. Require both
         // so earlier messages and incomplete or overlong reports stay visible.
@@ -489,7 +489,7 @@ private struct StartupReport: Decodable {
         guard let report = try? decoder.decode(Self.self, from: Data(line.dropFirst(prefix.count))),
               let exitStatus, report.matches(exitStatus: exitStatus) else { return nil }
         output.removeSuffix(byteCount: tail.distance(from: separator, to: tail.endIndex))
-        return report.outcome.guestStatus
+        return report
     }
 
     private func matches(exitStatus: Int32) -> Bool {
@@ -555,25 +555,27 @@ struct ProgramArgument: Identifiable {
 
 /// Owns one worker slot and publishes results for the current selection.
 @MainActor
-final class ProgramRunModel: ObservableObject {
+@Observable
+final class ProgramRunModel {
     typealias Worker = @Sendable (
         URL, Bool, [String], URL?, ProgramGuestFileExport?, [URL], AuthoredPESessionBackend, [GuestEnvironmentEntry]
     ) async -> ProgramRunResult
+    typealias FinishHandler = @MainActor (URL, ProgramRunResult) -> Void
 
-    static let shared = ProgramRunModel()
-    @Published private(set) var running = false
-    @Published private(set) var result: ProgramRunResult?
-    @Published private(set) var fileName: String?
-    @Published var arguments: [ProgramArgument] = []
-    @Published var guestEnvironment: [GuestEnvironmentEntry] = []
-    @Published var standardInput: URL?
-    @Published var guestFilePath = ""
-    @Published var guestFileDestination: URL?
-    @Published var graphicsBackend: AuthoredPESessionBackend = .reference
-    @Published private(set) var companionDLLs: [URL] = []
-    @Published private(set) var companionSelectionError: String?
+    private(set) var running = false
+    private(set) var result: ProgramRunResult?
+    private(set) var fileName: String?
+    var arguments: [ProgramArgument] = []
+    var guestEnvironment: [GuestEnvironmentEntry] = []
+    var standardInput: URL?
+    var guestFilePath = ""
+    var guestFileDestination: URL?
+    var graphicsBackend: AuthoredPESessionBackend = .reference
+    private(set) var companionDLLs: [URL] = []
+    private(set) var companionSelectionError: String?
     private let worker: Worker
-    private(set) var latestRequest: UInt64 = 0
+    private let onFinish: FinishHandler
+    @ObservationIgnored private(set) var latestRequest: UInt64 = 0
 
     init(worker: @escaping Worker = { url, trace, arguments, standardInput, guestFileExport, companionDLLs, backend, guestEnvironment in
         await Task.detached {
@@ -581,8 +583,9 @@ final class ProgramRunModel: ObservableObject {
                               guestFileExport: guestFileExport, companionDLLs: companionDLLs,
                               graphicsBackend: backend, guestEnvironment: guestEnvironment)
         }.value
-    }) {
+    }, onFinish: @escaping FinishHandler = { _, _ in }) {
         self.worker = worker
+        self.onFinish = onFinish
     }
 
     var workerArguments: [String] { arguments.map(\.value) }
@@ -652,6 +655,7 @@ final class ProgramRunModel: ObservableObject {
             if request == latestRequest {
                 result = outcome
             }
+            onFinish(url, outcome)
             running = false
         }
     }
@@ -671,12 +675,12 @@ final class ProgramRunModel: ObservableObject {
 
 /// Whether the Metal HUD is shown. Off by default; remembered between launches.
 @MainActor
-final class HudSettings: ObservableObject {
+@Observable
+final class HudSettings {
     static let key = "MetalHUDEnabled"
-    static let shared = HudSettings()
     private let defaults: UserDefaults
 
-    @Published var enabled: Bool {
+    var enabled: Bool {
         didSet { defaults.set(enabled, forKey: Self.key) }
     }
 
@@ -725,8 +729,8 @@ struct ProgramRunView: View {
     }
 
     let url: URL?
-    @ObservedObject var model: ProgramRunModel
-    @ObservedObject var hud: HudSettings
+    @Bindable var model: ProgramRunModel
+    let hud: HudSettings
     @FocusState private var argumentFocus: ArgumentFocus?
     @State private var standardInputImportError: String?
 
@@ -784,6 +788,7 @@ struct ProgramRunView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            ProgramRunDiagnosticExportView(result: model.result)
             Text("Runs go through the bundled xenora runner with its own process, 15-second deadline and step limit. Most executables stop at an unresolved import or unsupported instruction; running one is not a claim that it is supported.")
                 .font(.callout)
                 .foregroundStyle(.secondary)

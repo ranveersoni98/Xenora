@@ -28881,6 +28881,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "XenoraCreateSamplerFromDesc"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "XenoraCreateShaderResourceView"
     },
     {
@@ -32157,13 +32167,13 @@
   "summary": {
     "aliases": 1209,
     "api_set_aliases": 990,
-    "canonical_services": 1987,
+    "canonical_services": 1988,
     "data_import_services": 23,
     "duplicate_registrations": 0,
-    "implemented": 362,
+    "implemented": 363,
     "implicit_status_services": 19,
     "libraries": 68,
-    "manual_services": 859,
+    "manual_services": 860,
     "ordinal_aliases": 36,
     "partial": 1546,
     "structural_consistency_findings": 6,

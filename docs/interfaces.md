@@ -2729,10 +2729,21 @@ DMASK, NSA and cache/modifier bits are unsupported.
 
 ### Guest texture binding (descriptor tables)
 
+`XenoraCreateTexture2D` and `XenoraCreateShaderResourceView` accept RGBA8
+(`R8G8B8A8_UNORM`, 28) and BC1 (`BC1_UNORM`, 71). The view must match the
+resource format. Guest BC1 textures have one mip and one layer; both dimensions
+must be multiples of four, at most 64. Each 4×4 block uses eight bytes, in
+row-major block order without padding. Native BC1 drawing requires a device
+with BC texture support; render targets remain RGBA8.
+
 `GraphicsContext` supports sampling one texture in the pixel stage through a
 D3D12-shaped binding. Its host API supports the sampler modes described below.
-The guest `XenoraCreateSampler` export accepts only point filtering with clamp
-addressing and has no border-colour argument. Draws accumulate into the bound render
+The guest `XenoraCreateSampler` export accepts point filtering with clamp, mirror or
+mirror-once on U and V; W must be clamp. The legacy guest code `1` still means
+clamp, not wrap. The export has no border-colour argument. Its descriptor-based
+counterpart, `XenoraCreateSamplerFromDesc`, uses the public Win64 `D3D12_SAMPLER_DESC`
+layout and native address codes, including wrap and border on U/V. See the
+[guest service reference](runtime/guest-graphics.md) for the accepted fields. Draws accumulate into the bound render
 target: a draw contributes only the pixels its triangle covers, so earlier
 draws remain visible until the next `SetRenderTargets` clears the target. This
 applies to flat and textured draws. A draw samples only if a root signature

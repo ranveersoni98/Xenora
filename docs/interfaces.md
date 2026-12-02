@@ -2825,7 +2825,7 @@ bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` ar
 the translated `image_sample_lz` pixel stage. The shared hosted Metal adapter
 installs that renderer for both the CLI and XTRE: it uploads RGBA8 levels with
 `NativeCompute::render_rgba8_sampled` and BC1 levels with
-`NativeCompute::render_rgba8_sampled_bc1`, using the host command context's point-sampler address modes (clamp, wrap, mirror, border or mirror-once). The software reference has no
+`NativeCompute::render_rgba8_sampled_bc1`, using the host command context's point-sampler address modes (clamp, wrap, mirror, border or mirror-once). Both textured entry points create their render pipeline with Metal binding reflection. Before encoding, used vertex bindings must stay inside the fixed positions/colors buffer contract and used fragment bindings must stay inside texture/sampler slot zero when a texture is bound; an unbound sampled texture or any other resource is rejected explicitly. This validates the translated shader against the backend binding contract, but it does not yet reflectively compare arbitrary guest root-signature layouts. The software reference has no
 clipping or depth test. A pixel is covered when its centre lies inside or on
 an edge of the triangle. The texture coordinate is interpolated affinely, so
 `w = 1` is required, and point sampled with the sampler's address mode applied

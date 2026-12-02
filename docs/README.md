@@ -55,6 +55,7 @@ retired prototype's fixture and coverage record is in
 - [x86-64 instruction registry](cpu/instruction-registry.md) — Shared decoder, generated tables, semantics, native lowering and how to add a verified instruction form.
 - [Static CPU-coverage triage](diagnostics/import-audit/cpu-coverage.md) — Reproduce the frozen PE-byte blocker summary, distinguish first-in-traversal from lowest RVA, and hand observed groups to the right owners.
 - [Runtime service registry](runtime/registry.md), [typed service coverage](runtime/services.md) and the [live inventory](runtime/inventory.md) — Import resolution, typed Win64 adapters, manual registrations, aliases and status metadata.
+- [Historical runtime recovery manifest](runtime/recovery-manifest.md) — File-by-file recovery status and remaining review boundaries.
 - [PE32+ resource inspection](runtime/pe-resources.md) — Checked executable and DLL resource directory indexing, string and version data, identity-only manifests and original fixture readback.
 - [Static import audit](diagnostics/import-audit/README.md), [gap triage](diagnostics/import-audit/gap-triage.md) and [frozen gap classification](diagnostics/import-audit/frozen-gap-classification.md) — Interpretation of the ignored PE-byte census, its evidence boundary, artifact validation, non-runtime follow-up triage and the current disposition of the frozen unresolved import set.
 - [XTRE startup slice](runtime/xtre.md) — Validated application configuration, isolated sessions, scoped synthetic storage, opt-in reference or native Metal graphics startup, bounded persistent authored sessions, ordered milestones, first-failure diagnostics and the original executable acceptance fixtures.
@@ -67,6 +68,8 @@ retired prototype's fixture and coverage record is in
 - [Packaged scene fixture](../fixtures/pe/package-scene/README.md) — Relocate a guest DLL, render two reference frames and export the guest file through the CLI.
 - [Guest audio runtime](runtime/xaudio2.md) — XAudio2 voices and deferred commands, PCM and ADPCM decoding, audio routing, guest callback scheduling, the native CoreAudio sink and the WASAPI render boundary.
 - [Guest CPU research](research/cpu-boundary.md) — Public specifications and unresolved console requirements.
+- [Runtime DLL process shutdown fixture](../fixtures/pe/runtime-process-detach/README.md) — Ordered termination notifications, shared and pinned dependencies, worker initiation and abrupt self-termination.
+- [Integrated PE loader fixture](../fixtures/pe/integrated-loader/README.md) — Original C++ executable and DLLs exercising delay imports, static TLS, worker notifications, resource views, repeated loads and process shutdown on both CPU engines.
 - [Synthetic import fixtures](../tests/compat_fixtures/README.md) — Reproducible PE32+ builds and expected service behavior.
 
 ## Native media and middleware

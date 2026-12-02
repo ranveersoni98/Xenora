@@ -312,3 +312,80 @@ retrieved = "2026-12-01"
 architecture = "Apple M1 Max, macOS 27.2.1, native ARM64"
 test = "cargo test --locked -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored (actual device access)"
 uncertainty = "One local default output device and a silent PCM test waveform. Ring consumption and successful owner cleanup were observed; physical waveform and other device behavior were not measured."
+
+
+[[claim]]
+id = "CLAIM-GAMEINPUT-PUBLIC-CONCEPTS"
+class = "B"
+claim = "Public Microsoft GameInput documentation and sample code expose concepts including a GameInputCreate entry point, device objects, timestamped readings, reading navigation and callback registration, without establishing that Xenora's host-only Rust model is ABI-compatible."
+sources = [
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput",
+    "https://github.com/microsoft/Xbox-GDK-Samples/blob/main/Samples/System/GameInputInterfacing/Main.cpp",
+]
+retrieved = "2026-12-05"
+architecture = "Public Microsoft documentation and public sample source text"
+test = "Read the public documentation landing material and public GameInput interfacing sample concepts. No proprietary SDK headers, console files or implementation source were used."
+uncertainty = "The public material reviewed here does not establish complete ABI layout, exact object threading rules, physical-device behavior or console-specific compatibility. Xenora implements only explicit synthetic host-model semantics."
+
+[[claim]]
+id = "CLAIM-GAMEINPUT-HOST-MODEL-M1"
+class = "A"
+claim = "The original xenora-gameinput host implementation connected synthetic keyboard, mouse and gamepad devices, published exact timestamped immutable snapshots, answered current/next/previous/temporal queries, enforced payload/timestamp/device bounds, dispatched FIFO lifecycle callbacks outside the state lock, made callback backpressure atomic, preserved all concurrent per-device readings and completed 10,000 device/reading churn cycles."
+sources = ["crates/gameinput/src/lib.rs", "crates/gameinput/tests/gameinput.rs", "docs/runtime/gameinput-host.md"]
+retrieved = "2026-12-05"
+architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
+test = "cargo test --offline -j 4 -p xenora-gameinput"
+uncertainty = "Eight original host-side tests use synthetic devices and timestamps only. No COM ABI, Windows reference comparison, Xbox hardware, physical HID device, XInput behavior, guest registration or commercial-title compatibility is claimed."
+
+[[claim]]
+id = "CLAIM-DSTORAGE-PUBLIC-SEMANTICS"
+class = "B"
+claim = "Public DirectStorage documentation describes prioritized capacity-bounded queues, staged requests with optional half-capacity automatic submission, cancellation-tag masks, signal/status/error records, memory destinations and a 16-byte alignment rule for compressed file offsets in the console-facing documentation."
+sources = [
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-enqueuerequest",
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-submit",
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-cancelrequestswithtag",
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-enqueuestatus",
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-retrieveerrorrecord",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/features/console/storage/directstorage/directstorage-overview",
+]
+retrieved = "2026-12-02"
+architecture = "Public Win32 DirectStorage documentation and public GDK DirectStorage overview"
+test = "Read the referenced public API pages and overview; no SDK header, console interface or hardware was accessed."
+uncertainty = "The pages do not establish Xbox COM interface identifiers, vtable ordering or real-title behavior. Xenora implements a documented host model rather than ABI compatibility."
+
+[[claim]]
+id = "CLAIM-DSTORAGE-HOST-M1"
+class = "A"
+claim = "The original host DirectStorage-style queues and LZ4 frame decoder passed focused positive, negative, cancellation, status, budget, file-range, multi-megabyte and independent reference-vector tests locally on Apple silicon."
+sources = [
+    "crates/streaming/src/dstorage.rs",
+    "crates/streaming/src/lz4frame.rs",
+    "crates/streaming/tests/dstorage.rs",
+    "crates/streaming/tests/lz4frame.rs",
+    "docs/runtime/directstorage.md",
+]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64, Rust 1.100.0"
+test = "cargo test --locked -p xenora-streaming --test dstorage && cargo test --locked -p xenora-streaming --test lz4frame"
+uncertainty = "Local synthetic host evidence only. No guest program, COM ABI, Xbox console, GPU destination, commercial title or GDeflate stream was exercised."
+
+[[claim]]
+id = "CLAIM-GDEFLATE-PUBLIC-FORMAT"
+class = "B"
+claim = "The implemented container and bitstream semantics are derived only from RFC 1951, expired public IETF draft draft-uralsky-gdeflate-00, and Microsoft's public DirectStorage/GDeflate documentation."
+sources = ["https://www.ietf.org/archive/id/draft-uralsky-gdeflate-00.txt", "https://www.ietf.org/rfc/rfc1951.txt", "https://github.com/microsoft/DirectStorage/tree/main/GDeflate"]
+retrieved = "2026-12-02"
+architecture = "format documentation; no host dependency"
+test = "manual source inspection against crates/streaming/src/gdeflate.rs"
+uncertainty = "The public draft is expired and not a standards-track RFC. Container details are sample-container behavior rather than a complete console ABI specification."
+
+[[claim]]
+id = "CLAIM-GDEFLATE-M1-VECTORS"
+class = "A"
+claim = "Original bounded scalar Rust decoding exactly reproduced independently authored plaintext for stored, static-Huffman, dynamic-Huffman, multi-tile, long-distance DEFLATE64 and 4 MiB vectors compressed with the public reference compressor."
+sources = ["crates/streaming/src/gdeflate.rs", "crates/streaming/tests/gdeflate.rs", "crates/streaming/tests/gdeflate-vectors"]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64, Rust 1.100.0"
+test = "cargo test --locked -p xenora-streaming --test gdeflate"
+uncertainty = "Reference vectors used microsoft/DirectStorage commit 1a68f632f0c88cb69d393b02343d0f5bddc932a7 with NVIDIA libdeflate commit 8ba9502fb30d2bf728592d121f0d402e40c8cb05, generated out-of-tree. No Xbox hardware, commercial asset, GPU decoder or independent reviewer acceptance is claimed."

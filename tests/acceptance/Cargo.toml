@@ -1,6 +1,6 @@
 [package]
 name = "xenora-acceptance"
-description = "Vertical acceptance workloads, evidence records and runners for Xenora milestones V1 to V8"
+description = "Vertical acceptance workloads, evidence records and runners for Xenora milestones V1 to V9"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -19,6 +19,7 @@ libc = "0.2"
 sha2 = "0.10"
 xenora = { path = "../../crates/cli" }
 xenora-loader = { path = "../../crates/loader" }
+xenora-ref = { path = "../../crates/ref" }
 xenora-shader = { path = "../../crates/shader" }
 xenora-xtre = { path = "../../crates/xtre" }
 

@@ -39,3 +39,5 @@ Both parts are pure 32-bit arithmetic and are evaluated unconditionally; each VG
 ## Evidence
 
 `tests/validation/tests/runtime_branch.rs` derives each expected word from the guide and runs both outcomes of every compare on the CPU reference and on native Metal. Nothing was compared with AMD or Xbox hardware. Loops and divergent control flow are not supported.
+
+The four checked-in SOPC fixtures (`scalar-compare`, `sopc-bit-tests-b32`, `sopc-bit-tests-b64`, `sopc-wide-compare`) also run as one headless acceptance case, `tests/acceptance/tests/v9_sopc_fixtures.rs`. Its expected words come from the fixtures' own assembly comments: `scalar-compare` stores `input ^ 0x00000d5b`, and the three bit-test and wide-compare fixtures store all ones. The production reference reproduces them without a GPU, and the compiled MSL reproduces them on native Metal with API and shader validation (Apple M1 Max). All 18 SOPC status rows are `fixture verified`; independent review remains pending (#2514).

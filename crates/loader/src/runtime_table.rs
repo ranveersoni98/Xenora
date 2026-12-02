@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1018] = [
+pub static SERVICES: [ServiceMetadata; 1092] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11217,6 +11217,820 @@ pub static SERVICES: [ServiceMetadata; 1018] = [
         reference: "ios ctor-dtor state",
         tests: &["runtime_file_types::recovered_wide_ios_setstate_preserves_existing_bits"],
     },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsCreateString",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "length", kind: "u32" }, Parameter { name: "string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output, E_POINTER for a null source with nonzero length, E_OUTOFMEMORY when guest allocation fails, or MEM_E_INVALID_SIZE for an oversized request",
+        reference: "winstring.h WindowsCreateString",
+        tests: &["runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory", "runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsCreateStringReference",
+        parameters: &[Parameter { name: "source", kind: "ptr" }, Parameter { name: "length", kind: "u32" }, Parameter { name: "header", kind: "ptr" }, Parameter { name: "string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for null header or output or a missing terminator, E_POINTER for invalid input memory, or E_OUTOFMEMORY when bookkeeping cannot be created",
+        reference: "winstring.h WindowsCreateStringReference",
+        tests: &["runtime_winrt_strings::winrt_fast_pass_strings_reference_memory_and_duplicates_copy_it"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsDeleteString",
+        parameters: &[Parameter { name: "string", kind: "handle" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "never; null, empty, unknown and fast-pass strings are documented no-ops",
+        reference: "winstring.h WindowsDeleteString",
+        tests: &["runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsDuplicateString",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output or unknown non-null string, or E_OUTOFMEMORY when copying a fast-pass string fails",
+        reference: "winstring.h WindowsDuplicateString",
+        tests: &["runtime_winrt_strings::winrt_fast_pass_strings_reference_memory_and_duplicates_copy_it", "runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsGetStringLen",
+        parameters: &[Parameter { name: "string", kind: "handle" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "never for a valid string; invalid handles are outside the documented contract and answer zero in this bounded implementation",
+        reference: "winstring.h WindowsGetStringLen",
+        tests: &["runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsGetStringRawBuffer",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "length", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "never for a valid string; invalid handles are outside the documented contract and answer null in this bounded implementation",
+        reference: "winstring.h WindowsGetStringRawBuffer",
+        tests: &["runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsIsStringEmpty",
+        parameters: &[Parameter { name: "string", kind: "handle" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "never for a valid string",
+        reference: "winstring.h WindowsIsStringEmpty",
+        tests: &["runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsCompareStringOrdinal",
+        parameters: &[Parameter { name: "first", kind: "handle" }, Parameter { name: "second", kind: "handle" }, Parameter { name: "result", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null result or unknown non-null string",
+        reference: "winstring.h WindowsCompareStringOrdinal",
+        tests: &["runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units", "runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsConcatString",
+        parameters: &[Parameter { name: "first", kind: "handle" }, Parameter { name: "second", kind: "handle" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output or length overflow, or E_OUTOFMEMORY when allocation fails",
+        reference: "winstring.h WindowsConcatString",
+        tests: &["runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsPreallocateStringBuffer",
+        parameters: &[Parameter { name: "length", kind: "u32" }, Parameter { name: "characters", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_POINTER for null outputs, MEM_E_INVALID_SIZE for oversized requests, or E_OUTOFMEMORY when allocation fails; zero-length buffer promotion details remain bounded",
+        reference: "winstring.h WindowsPreallocateStringBuffer",
+        tests: &["runtime_winrt_strings::winrt_string_buffers_promote_validate_and_delete_deterministically", "runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsPromoteStringBuffer",
+        parameters: &[Parameter { name: "buffer", kind: "handle" }, Parameter { name: "string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_POINTER for a null output or E_INVALIDARG for an unknown buffer or overwritten terminator; zero-length buffer promotion details remain bounded",
+        reference: "winstring.h WindowsPromoteStringBuffer",
+        tests: &["runtime_winrt_strings::winrt_string_buffers_promote_validate_and_delete_deterministically"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsDeleteStringBuffer",
+        parameters: &[Parameter { name: "buffer", kind: "handle" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for an unknown non-null or already promoted buffer; null is a no-op",
+        reference: "winstring.h WindowsDeleteStringBuffer",
+        tests: &["runtime_winrt_strings::winrt_string_buffers_promote_validate_and_delete_deterministically"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsTrimStringStart",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "trim_string", kind: "handle" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output, empty trim set, or unknown non-null string, or E_OUTOFMEMORY when allocation fails",
+        reference: "winstring.h WindowsTrimStringStart",
+        tests: &["runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units", "runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsTrimStringEnd",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "trim_string", kind: "handle" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output, empty trim set, or unknown non-null string, or E_OUTOFMEMORY when allocation fails",
+        reference: "winstring.h WindowsTrimStringEnd",
+        tests: &["runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsStringHasEmbeddedNull",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "has_embedded_null", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output or unknown non-null string",
+        reference: "winstring.h WindowsStringHasEmbeddedNull",
+        tests: &["runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptCreateHash",
+        parameters: &[Parameter { name: "algorithm", kind: "handle" }, Parameter { name: "hash", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "object_length", kind: "u32" }, Parameter { name: "secret", kind: "ptr" }, Parameter { name: "secret_length", kind: "u32" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets (MAC algorithms are not yet registered) or unknown flags; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table",
+        reference: "bcrypt.h BCryptCreateHash",
+        tests: &["runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules", "runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptHashData",
+        parameters: &[Parameter { name: "hash", kind: "handle" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "input_length", kind: "u32" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for unknown flags, a null non-empty input or unreadable input; STATUS_INVALID_HANDLE for a foreign, destroyed or finished non-reusable hash",
+        reference: "bcrypt.h BCryptHashData",
+        tests: &["runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules", "runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptFinishHash",
+        parameters: &[Parameter { name: "hash", kind: "handle" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "output_length", kind: "u32" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable output, or any size other than the fixed digest length; STATUS_INVALID_HANDLE for a foreign, destroyed or finished non-reusable hash",
+        reference: "bcrypt.h BCryptFinishHash",
+        tests: &["runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules", "runtime_bcrypt_hash::bcrypt_md5_sha1_and_reusable_sha256_known_answers"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptDestroyHash",
+        parameters: &[Parameter { name: "hash", kind: "handle" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_HANDLE for a foreign or already destroyed hash",
+        reference: "bcrypt.h BCryptDestroyHash",
+        tests: &["runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules", "runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptGetProperty",
+        parameters: &[Parameter { name: "object", kind: "handle" }, Parameter { name: "property", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "output_length", kind: "u32" }, Parameter { name: "result_length", kind: "ptr" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "STATUS_INVALID_HANDLE for a foreign object, STATUS_INVALID_PARAMETER for malformed strings or outputs, STATUS_BUFFER_TOO_SMALL for a short output, and STATUS_NOT_SUPPORTED for properties outside AlgorithmName, HashDigestLength, HashBlockLength and ObjectLength",
+        reference: "bcrypt.h BCryptGetProperty",
+        tests: &["runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules", "runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoGetApartmentType",
+        parameters: &[Parameter { name: "apartment_type", kind: "ptr" }, Parameter { name: "qualifier", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "E_INVALIDARG for null outputs or CO_E_NOTINITIALIZED before COM initialization",
+        reference: "combaseapi.h CoGetApartmentType",
+        tests: &["runtime_com_extensions::com_apartment_type_and_mta_cookies_follow_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoIncrementMTAUsage",
+        parameters: &[Parameter { name: "cookie", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "E_POINTER for a null cookie output; Xenora models process-local MTA lifetime but does not create host worker threads",
+        reference: "combaseapi.h CoIncrementMTAUsage",
+        tests: &["runtime_com_extensions::com_apartment_type_and_mta_cookies_follow_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoDecrementMTAUsage",
+        parameters: &[Parameter { name: "cookie", kind: "handle" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a foreign or already consumed cookie",
+        reference: "combaseapi.h CoDecrementMTAUsage",
+        tests: &["runtime_com_extensions::com_apartment_type_and_mta_cookies_follow_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoWaitForMultipleHandles",
+        parameters: &[Parameter { name: "flags", kind: "u32" }, Parameter { name: "timeout", kind: "u32" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "handles", kind: "ptr" }, Parameter { name: "index", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_INVALIDARG for malformed inputs, RPC_E_NO_SYNC for a zero count, RPC_S_CALLPENDING on timeout; APC alertability and mutex abandonment are not modelled",
+        reference: "combaseapi.h CoWaitForMultipleHandles",
+        tests: &["runtime_com_extensions::com_wait_for_multiple_handles_reports_signaled_index_and_timeout"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CreateStreamOnHGlobal",
+        parameters: &[Parameter { name: "global", kind: "handle" }, Parameter { name: "delete_on_release", kind: "bool32" }, Parameter { name: "stream", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "E_POINTER for a null output, E_INVALIDARG for memory not owned by the process heap, or E_OUTOFMEMORY; CopyTo, locking and Clone explicitly fail as unsupported",
+        reference: "combaseapi.h CreateStreamOnHGlobal",
+        tests: &["runtime_com_extensions::memory_stream_vtable_read_write_seek_stat_and_cleanup", "runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoCreateFreeThreadedMarshaler",
+        parameters: &[Parameter { name: "outer", kind: "ptr" }, Parameter { name: "marshaler", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "E_POINTER for a null output or E_OUTOFMEMORY; aggregation delegation is stored but cross-apartment proxy semantics are not modelled",
+        reference: "combaseapi.h CoCreateFreeThreadedMarshaler",
+        tests: &["runtime_com_extensions::free_threaded_marshaler_has_guest_vtable_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoMarshalInterface",
+        parameters: &[Parameter { name: "stream", kind: "ptr" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "destination", kind: "u32" }, Parameter { name: "reserved", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "CO_E_NOTINITIALIZED before COM initialization, E_INVALIDARG or E_NOINTERFACE for invalid inputs, CO_E_NOT_SUPPORTED outside MSHCTX_INPROC/MSHLFLAGS_NORMAL or for objects Xenora did not create",
+        reference: "combaseapi.h CoMarshalInterface",
+        tests: &["runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoGetInterfaceAndReleaseStream",
+        parameters: &[Parameter { name: "stream", kind: "ptr" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "E_INVALIDARG for malformed data and releases the stream even on failure; only Xenora in-proc marshal records are supported",
+        reference: "combaseapi.h CoGetInterfaceAndReleaseStream",
+        tests: &["runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoReleaseMarshalData",
+        parameters: &[Parameter { name: "stream", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "E_INVALIDARG for malformed or foreign marshal data; only Xenora in-proc marshal records are supported",
+        reference: "combaseapi.h CoReleaseMarshalData",
+        tests: &["runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoGetAgileReference",
+        parameters: &[Parameter { name: "options", kind: "u32" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "agile_reference", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-1.dll"],
+        failure: "E_POINTER for a null output, E_INVALIDARG for bad options or foreign objects, E_NOINTERFACE for an unsupported interface; INoMarshal and platform proxy behavior are not modelled",
+        reference: "combaseapi.h RoGetAgileReference",
+        tests: &["runtime_com_extensions::agile_reference_resolves_host_objects_with_reference_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoInitialize",
+        parameters: &[Parameter { name: "model", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "E_INVALIDARG for an unknown RO_INIT_TYPE or RPC_E_CHANGED_MODE for the opposite model",
+        reference: "roapi.h RoInitialize",
+        tests: &["runtime_winrt_activation::winrt_activation_registers_buffer_class_and_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoUninitialize",
+        parameters: &[],
+        result: "void",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never; unmatched calls are ignored as documented for balanced-use infrastructure",
+        reference: "roapi.h RoUninitialize",
+        tests: &["runtime_winrt_activation::winrt_activation_registers_buffer_class_and_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoActivateInstance",
+        parameters: &[Parameter { name: "class", kind: "handle" }, Parameter { name: "instance", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Windows.Storage.Streams.Buffer registration, E_NOTIMPL because Buffer has no zero-argument constructor, or E_OUTOFMEMORY",
+        reference: "roapi.h RoActivateInstance",
+        tests: &["runtime_winrt_activation::winrt_activation_registers_buffer_class_and_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoGetActivationFactory",
+        parameters: &[Parameter { name: "class", kind: "handle" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "factory", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Buffer registration, or E_NOINTERFACE outside the interfaces implemented by the agile factory object",
+        reference: "roapi.h RoGetActivationFactory",
+        tests: &["runtime_winrt_activation::buffer_factory_views_and_byte_access_share_object_lifetime"],
+    },
+    ServiceMetadata {
+        library: "wintypes.dll",
+        symbol: "RoGetBufferMarshaler",
+        parameters: &[Parameter { name: "marshaler", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_POINTER for a null output or E_OUTOFMEMORY; the returned object's IMarshal methods explicitly report unsupported wire marshaling",
+        reference: "robuffer.h RoGetBufferMarshaler",
+        tests: &["runtime_winrt_activation::buffer_marshaler_is_a_real_owned_object_with_explicit_unsupported_methods"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "GetRestrictedErrorInfo",
+        parameters: &[Parameter { name: "error_info", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "E_POINTER for null output; S_FALSE when no system restricted error exists on the thread",
+        reference: "roerrorapi.h GetRestrictedErrorInfo",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "SetRestrictedErrorInfo",
+        parameters: &[Parameter { name: "error_info", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "E_INVALIDARG for foreign objects or RO_E_UNSUPPORTED_ERROR for non-system implementations",
+        reference: "roerrorapi.h SetRestrictedErrorInfo",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoOriginateError",
+        parameters: &[Parameter { name: "error", kind: "i32" }, Parameter { name: "message", kind: "handle" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "FALSE for success HRESULTs, null or empty messages, or unreadable invalid strings",
+        reference: "roerrorapi.h RoOriginateError",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoOriginateErrorW",
+        parameters: &[Parameter { name: "error", kind: "i32" }, Parameter { name: "max_chars", kind: "u32" }, Parameter { name: "message", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "FALSE for success HRESULTs or empty messages; input is bounded to 512 UTF-16 units",
+        reference: "roerrorapi.h RoOriginateErrorW",
+        tests: &["runtime_winrt_activation::originate_error_w_bounds_and_truncates_messages"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoTransformError",
+        parameters: &[Parameter { name: "old_error", kind: "i32" }, Parameter { name: "new_error", kind: "i32" }, Parameter { name: "message", kind: "handle" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "FALSE when errors are identical or both success codes",
+        reference: "roerrorapi.h RoTransformError",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "IsErrorPropagationEnabled",
+        parameters: &[],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never",
+        reference: "roerrorapi.h IsErrorPropagationEnabled",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoGetMatchingRestrictedErrorInfo",
+        parameters: &[Parameter { name: "error", kind: "i32" }, Parameter { name: "error_info", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_POINTER for null output or S_FALSE without a matching current-thread error; cross-thread logical-context lookup is not modelled",
+        reference: "roerrorapi.h RoGetMatchingRestrictedErrorInfo",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "RoReportFailedDelegate",
+        parameters: &[Parameter { name: "delegate", kind: "ptr" }, Parameter { name: "error_info", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_INVALIDARG for foreign error objects or RO_E_UNSUPPORTED_ERROR for non-system implementations; Xenora has no global error handler to invoke",
+        reference: "roerrorapi.h RoReportFailedDelegate",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysAllocString",
+        parameters: &[Parameter { name: "input", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null for null input, empty input, oversized input, or allocation failure",
+        reference: "oleauto.h SysAllocString",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysAllocStringLen",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "length", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null only for oversized input or allocation failure; null input allocates an uninitialized payload of the requested length",
+        reference: "oleauto.h SysAllocStringLen",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysAllocStringByteLen",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "length", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null for zero length, oversized input, unreadable non-null input, or allocation failure; null input allocates an uninitialized payload of the requested byte length",
+        reference: "oleauto.h SysAllocStringByteLen",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysFreeString",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never for null or owned strings; foreign non-null memory faults because ownership cannot be honored",
+        reference: "oleauto.h SysFreeString",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysStringLen",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never for null or owned strings; foreign pointers answer zero outside the documented ownership contract",
+        reference: "oleauto.h SysStringLen",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysStringByteLen",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never for null or owned strings; foreign pointers answer zero outside the documented ownership contract",
+        reference: "oleauto.h SysStringByteLen",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysReAllocStringLen",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "length", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "E_INVALIDARG for a null BSTR handle pointer or MEM_E_INVALID_SIZE when replacement allocation fails; foreign owned memory faults",
+        reference: "oleauto.h SysReAllocStringLen",
+        tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantCopyInd",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_INVALIDARG for null or invalid by-reference input, DISP_E_BADVARTYPE for unsupported arrays/interface values, or E_OUTOFMEMORY; scalar and BSTR indirection is dereferenced recursively",
+        reference: "oleauto.h VariantCopyInd",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "ws2_32.dll",
+        symbol: "GetAddrInfoW",
+        parameters: &[Parameter { name: "node", kind: "ptr" }, Parameter { name: "service", kind: "ptr" }, Parameter { name: "hints", kind: "ptr" }, Parameter { name: "result", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4 and localhost are resolved in Xenora's loopback-only network",
+        reference: "ws2tcpip.h GetAddrInfoW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ws2_32.dll",
+        symbol: "FreeAddrInfoW",
+        parameters: &[Parameter { name: "address", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never for allocations returned by GetAddrInfoW; foreign non-null memory faults because ownership cannot be honored",
+        reference: "ws2tcpip.h FreeAddrInfoW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ws2_32.dll",
+        symbol: "GetNameInfoW",
+        parameters: &[Parameter { name: "sockaddr", kind: "ptr" }, Parameter { name: "sockaddr_len", kind: "u32" }, Parameter { name: "host", kind: "ptr" }, Parameter { name: "host_len", kind: "u32" }, Parameter { name: "service", kind: "ptr" }, Parameter { name: "service_len", kind: "u32" }, Parameter { name: "flags", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent",
+        reference: "ws2tcpip.h GetNameInfoW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetAdaptersAddresses",
+        parameters: &[Parameter { name: "family", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "reserved", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter without address-list records or external routes",
+        reference: "iphlpapi.h GetAdaptersAddresses",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceIndexToLuid",
+        parameters: &[Parameter { name: "index", kind: "u32" }, Parameter { name: "luid", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or ERROR_FILE_NOT_FOUND for an interface outside Xenora's loopback machine",
+        reference: "iphlpapi.h ConvertInterfaceIndexToLuid",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceLuidToGuid",
+        parameters: &[Parameter { name: "luid", kind: "ptr" }, Parameter { name: "guid", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null input/output or ERROR_FILE_NOT_FOUND for unknown LUIDs",
+        reference: "iphlpapi.h ConvertInterfaceLuidToGuid",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetExtendedUdpTable",
+        parameters: &[Parameter { name: "table", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }, Parameter { name: "order", kind: "u32" }, Parameter { name: "family", kind: "u32" }, Parameter { name: "table_class", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER outside IPv4 UDP_TABLE_OWNER_PID input or ERROR_NOT_SUPPORTED on allocation failure; rows expose loopback sockets owned by this process",
+        reference: "iphlpapi.h GetExtendedUdpTable",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "FreeMibTable",
+        parameters: &[Parameter { name: "table", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never for Xenora MIB allocations; foreign non-null memory faults because ownership cannot be honored",
+        reference: "iphlpapi.h FreeMibTable",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetIpAddrTable",
+        parameters: &[Parameter { name: "table", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }, Parameter { name: "sorted", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized loopback row size",
+        reference: "iphlpapi.h GetIpAddrTable",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv4AddressToStringW",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null for null input or output",
+        reference: "ip2string.h RtlIpv4AddressToStringW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv4StringToAddressExW",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "strict", kind: "u32" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "port", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed input",
+        reference: "ip2string.h RtlIpv4StringToAddressExW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EventRegister",
+        parameters: &[Parameter { name: "provider_id", kind: "ptr" }, Parameter { name: "callback", kind: "ptr" }, Parameter { name: "context_value", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null or zero provider identity; ETW controller callbacks and sessions are not modelled",
+        reference: "evntprov.h EventRegister",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EventUnregister",
+        parameters: &[Parameter { name: "handle", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_HANDLE for foreign or already-unregistered providers",
+        reference: "evntprov.h EventUnregister",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EventWriteTransfer",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "descriptor", kind: "ptr" }, Parameter { name: "activity", kind: "ptr" }, Parameter { name: "related", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "data", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validated events are discarded because Xenora has no ETW session/listener model",
+        reference: "evntprov.h EventWriteTransfer",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EventActivityIdControl",
+        parameters: &[Parameter { name: "control", kind: "u32" }, Parameter { name: "activity", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or an unknown documented control code",
+        reference: "evntprov.h EventActivityIdControl",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EventSetInformation",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "information_class", kind: "u32" }, Parameter { name: "information", kind: "ptr" }, Parameter { name: "length", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, or ERROR_NOT_SUPPORTED because session information mutation is not modelled",
+        reference: "evntprov.h EventSetInformation",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "rpcrt4.dll",
+        symbol: "UuidCreate",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never for writable output; the UUID is locally generated and has RFC-compatible version/variant bits",
+        reference: "rpcdce.h UuidCreate",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysAddRefString",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_INVALIDARG for null and faults foreign memory; Xenora BSTRs are immutable owner-tracked allocations so reference increment is a documented no-op boundary",
+        reference: "oleauto.h SysAddRefString",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysReAllocString",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "E_INVALIDARG for null text pointer or allocation failure",
+        reference: "oleauto.h SysReAllocString",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantInit",
+        parameters: &[Parameter { name: "variant", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never for writable memory; null memory faults as an invalid raw output pointer",
+        reference: "oleauto.h VariantInit",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantClear",
+        parameters: &[Parameter { name: "variant", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_INVALIDARG for null input or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms whose ownership Xenora cannot prove",
+        reference: "oleauto.h VariantClear",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantCopy",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms; scalar payloads are copied bitwise, BSTRs deeply, and Xenora interfaces by reference count",
+        reference: "oleauto.h VariantCopy",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SysReleaseString",
+        parameters: &[Parameter { name: "text", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never for null or owned strings; foreign non-null memory faults because ownership cannot be honored",
+        reference: "oleauto.h SysReleaseString",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -20360,6 +21174,705 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::basic_ios_setstate(&mut context, a0, a1)?;
         Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsCreateString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_create_string(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsCreateStringReference", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_create_string_reference(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsDeleteString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_delete_string(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsDuplicateString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_duplicate_string(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsGetStringLen", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::windows_get_string_len(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsGetStringRawBuffer", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::windows_get_string_raw_buffer(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsIsStringEmpty", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::windows_is_string_empty(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsCompareStringOrdinal", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_compare_string_ordinal(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsConcatString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_concat_string(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsPreallocateStringBuffer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_preallocate_string_buffer(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsPromoteStringBuffer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_promote_string_buffer(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsDeleteStringBuffer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_delete_string_buffer(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsTrimStringStart", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_trim_string_start(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsTrimStringEnd", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_trim_string_end(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsStringHasEmbeddedNull", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_string_has_embedded_null(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptCreateHash", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u32(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_create_hash(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptHashData", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_hash_data(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptFinishHash", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_finish_hash(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptDestroyHash", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_destroy_hash(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptGetProperty", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_get_property(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoGetApartmentType", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_get_apartment_type(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoIncrementMTAUsage", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_increment_mta_usage(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoDecrementMTAUsage", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_decrement_mta_usage(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoWaitForMultipleHandles", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_wait_for_multiple_handles(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CreateStreamOnHGlobal", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.bool32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::create_stream_on_hglobal(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoCreateFreeThreadedMarshaler", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_create_free_threaded_marshaler(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoMarshalInterface", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u32(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_marshal_interface(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoGetInterfaceAndReleaseStream", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_get_interface_and_release_stream(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoReleaseMarshalData", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_release_marshal_data(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoGetAgileReference", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::ro_get_agile_reference(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoInitialize", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::ro_initialize(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoUninitialize", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::ro_uninitialize(&mut context)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoActivateInstance", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::ro_activate_instance(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoGetActivationFactory", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::ro_get_activation_factory(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("wintypes.dll", "RoGetBufferMarshaler", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::ro_get_buffer_marshaler(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "GetRestrictedErrorInfo", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::get_restricted_error_info(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "SetRestrictedErrorInfo", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::set_restricted_error_info(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoOriginateError", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.i32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::ro_originate_error(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoOriginateErrorW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.i32(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::ro_originate_error_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoTransformError", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.i32(0)?;
+        let a1 = call.i32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::ro_transform_error(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "IsErrorPropagationEnabled", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::is_error_propagation_enabled(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoGetMatchingRestrictedErrorInfo", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.i32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::ro_get_matching_restricted_error_info(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "RoReportFailedDelegate", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::ro_report_failed_delegate(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysAllocString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sys_alloc_string(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysAllocStringLen", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sys_alloc_string_len(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysAllocStringByteLen", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sys_alloc_string_byte_len(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysFreeString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::sys_free_string(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysStringLen", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::sys_string_len(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysStringByteLen", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::sys_string_byte_len(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysReAllocStringLen", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::sys_realloc_string_len(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantCopyInd", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_copy_ind(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ws2_32.dll", "GetAddrInfoW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_addr_info_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ws2_32.dll", "FreeAddrInfoW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::free_addr_info_w(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("ws2_32.dll", "GetNameInfoW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u32(5)?;
+        let a6 = call.u32(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_name_info_w(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetAdaptersAddresses", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_adapters_addresses(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceIndexToLuid", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_index_to_luid(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceLuidToGuid", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_luid_to_guid(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetExtendedUdpTable", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u32(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_extended_udp_table(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "FreeMibTable", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::free_mib_table(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetIpAddrTable", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_ip_addr_table(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv4AddressToStringW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rtl_ipv4_address_to_string_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv4StringToAddressExW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv4_string_to_address_ex_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventRegister", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_register(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventUnregister", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_unregister(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventWriteTransfer", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_write_transfer(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventActivityIdControl", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_activity_id_control(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventSetInformation", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_set_information(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("rpcrt4.dll", "UuidCreate", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::uuid_create(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysAddRefString", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::sys_add_ref_string(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysReAllocString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::sys_realloc_string(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantInit", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::variant_init(&mut context, a0)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantClear", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_clear(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantCopy", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_copy(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysReleaseString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::sys_release_string(&mut context, a0)?;
+        Ok(0)
     });
     for service in &SERVICES {
         if registry.is_image_provider(service.library) { continue; }

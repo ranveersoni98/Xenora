@@ -808,6 +808,17 @@ pub enum Instruction {
         /// Data mask selecting R, G, B and A components.
         dmask: u8,
     },
+    /// MIMG image_get_resinfo 2D resource dimension query at an integer mip.
+    ImageGetResInfo {
+        /// First destination VGPR of four integer results: width, height, depth and mip count.
+        dst: u8,
+        /// Integer mip-level VGPR.
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask; the bounded form accepts only 0xf.
+        dmask: u8,
+    },
     /// MIMG image_sample_lz 2D RGBA8 texture sample with level of detail zero.
     ImageSampleLz {
         /// First destination VGPR of the DMASK-selected components.
@@ -985,6 +996,7 @@ impl Instruction {
             Self::ImageLoadMip { .. } => "image_load_mip",
             Self::ImageStore { .. } => "image_store",
             Self::ImageStoreMip { .. } => "image_store_mip",
+            Self::ImageGetResInfo { .. } => "image_get_resinfo",
             Self::ImageSampleLz { .. } => "image_sample_lz",
             Self::ImageSampleL { .. } => "image_sample_l",
             Self::EndProgram => "s_endpgm",
@@ -1620,6 +1632,19 @@ impl fmt::Display for Instruction {
                 write!(
                     formatter,
                     " {source}, v[{coord}:{last_coord}], s[{resource}:{last_res}] dmask:0x{dmask:x} dim:SQ_RSRC_IMG_2D unorm"
+                )
+            }
+            Self::ImageGetResInfo {
+                dst,
+                coord,
+                resource,
+                dmask,
+            } => {
+                let last = usize::from(dst) + 3;
+                let last_res = resource + 7;
+                write!(
+                    formatter,
+                    " v[{dst}:{last}], v{coord}, s[{resource}:{last_res}] dmask:0x{dmask:x} dim:SQ_RSRC_IMG_2D unorm"
                 )
             }
             Self::ImageSampleLz {

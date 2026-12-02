@@ -683,6 +683,7 @@ mod review {
     const IMAGE_STORE: &[u8] = include_bytes!("../../fixtures/rdna2/image-store.bin");
     const IMAGE_STORE_MIP: &[u8] = include_bytes!("../../fixtures/rdna2/image-store-mip.bin");
     const IMAGE_STORE_DMASK5: &[u8] = include_bytes!("../../fixtures/rdna2/image-store-dmask5.bin");
+    const IMAGE_GET_RESINFO: &[u8] = include_bytes!("../../fixtures/rdna2/image-get-resinfo.bin");
 
     fn packed_i16x2(x: i32, y: i32) -> u32 {
         u32::from(x as u16) | (u32::from(y as u16) << 16)
@@ -982,6 +983,114 @@ mod review {
             "{independent}"
         );
         assert!(compile(Architecture::Gfx1030, IMAGE_STORE).is_ok());
+    }
+
+    /// Synthetic resource-information input: an 8x8/two-level RGBA8 T# at
+    /// words 0-7, controlled integer mip selectors for the first lanes and
+    /// zero padding/texture backing for the rest. Zero is a valid mip zero
+    /// selector, so uncontrolled lanes query the base level.
+    fn image_get_resinfo_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001, // T# base-address field 1 -> byte offset 0x100
+            0xC380_0000, // min lod 0, format 56, width-1 7 high bits
+            0x8001_C001, // width-1 7 low bits, height-1 7, resource level set
+            0x9001_0fac, // dst_sel RGBA, base 0, last 1, type 9 (2D)
+            0,
+            0,
+            0,
+            0,
+        ];
+        input.resize(144, 0);
+        let mips = [0, 1, 2, 0, 1, u32::MAX, 0, 1, 3, 0, 1, 0, 2, 1, 0, 1];
+        for (lane, mip) in mips.into_iter().enumerate() {
+            input[8 + lane] = mip;
+        }
+        input
+    }
+
+    /// Independently derive one resource-information result. The public RDNA 2
+    /// text fixes the destination order as VGPRs 3-0 =
+    /// {num_mip_levels, depth, height, width}; the component index here is the
+    /// forward slot order width, height, depth, mip count. Xenora's bounded
+    /// contract writes all four zero for an out-of-range mip selector.
+    fn image_get_resinfo_expected(input: &[u32], component: usize) -> Vec<u32> {
+        (0..input.len())
+            .map(|lane| {
+                let mip = input.get(8 + lane).copied().unwrap_or(0);
+                if mip >= 2 {
+                    return 0;
+                }
+                match component {
+                    0 => 8 >> mip,
+                    1 => 8 >> mip,
+                    2 => 1,
+                    3 => 2,
+                    _ => unreachable!(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_get_resinfo_matches_on_compiler_and_both_interpreters() {
+        let input = image_get_resinfo_input();
+        for (vgpr, component) in [(5, 0), (6, 1), (7, 2), (8, 3)] {
+            let code = store_destination(IMAGE_GET_RESINFO, vgpr);
+            let expected = image_get_resinfo_expected(&input, component);
+            verify(&code, &input, Some(&expected));
+        }
+        let width = image_get_resinfo_expected(&input, 0);
+        let height = image_get_resinfo_expected(&input, 1);
+        let depth = image_get_resinfo_expected(&input, 2);
+        let mip_count = image_get_resinfo_expected(&input, 3);
+        assert_eq!((width[0], height[0], depth[0], mip_count[0]), (8, 8, 1, 2));
+        assert_eq!((width[1], height[1], depth[1], mip_count[1]), (4, 4, 1, 2));
+        assert_eq!(
+            (width[2], height[2], depth[2], mip_count[2]),
+            (0, 0, 0, 0),
+            "mip 2 is outside the two-level resource"
+        );
+        assert_eq!(
+            (width[5], height[5], depth[5], mip_count[5]),
+            (0, 0, 0, 0),
+            "u32::MAX is outside the mip range"
+        );
+    }
+
+    #[test]
+    fn image_get_resinfo_rejects_a_destination_span_past_v255() {
+        let input = image_get_resinfo_input();
+        let mut code = IMAGE_GET_RESINFO.to_vec();
+        assert_eq!(
+            &code[0x44..0x4c],
+            &[0x08, 0x1f, 0x38, 0xf0, 0x01, 0x05, 0x02, 0x00]
+        );
+        code[0x49] = 253;
+        for result in [
+            xenora_ref::execute(&code, &input).map_err(|error| error.to_string()),
+            crate::independent_ref::execute(&code, &input),
+        ] {
+            let error = result.expect_err("destination v[253:256] is outside the register file");
+            assert!(
+                error.contains("register span"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_get_resinfo_fixture_carries_the_expected_mimg_form() {
+        let program =
+            xenora_ref::decode(IMAGE_GET_RESINFO).expect("decode resource-information fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageGetResInfo {
+                dst: 5,
+                coord: 1,
+                resource: 8,
+                dmask: 0xf,
+            }
+        )));
     }
 
     #[test]

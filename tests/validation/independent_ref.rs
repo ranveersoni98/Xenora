@@ -267,6 +267,14 @@ enum Insn {
         dmask: u8,
         explicit_mip: bool,
     },
+    /// MIMG 2D resource-information query writing width, height, depth and
+    /// mip count to four consecutive VGPRs.
+    ImageGetResInfo {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+    },
     /// MIMG 2D image sample into `dst..` with one VGPR per DMASK component;
     /// the LOD is level zero or read from `coord + 2` (`explicit_lod`).
     ImageSample {
@@ -305,7 +313,10 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
         && program.iter().any(|(_, insn)| {
             matches!(
                 insn,
-                Insn::ImageSample { .. } | Insn::ImageLoad { .. } | Insn::ImageStore { .. }
+                Insn::ImageSample { .. }
+                    | Insn::ImageLoad { .. }
+                    | Insn::ImageStore { .. }
+                    | Insn::ImageGetResInfo { .. }
             )
         })
     {
@@ -543,6 +554,10 @@ impl WriteProof {
             }
             Insn::ImageSample { dst, dmask, .. } | Insn::ImageLoad { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
+                return Ok(());
+            }
+            Insn::ImageGetResInfo { dst, .. } => {
+                self.clear(dst, 4);
                 return Ok(());
             }
             Insn::VSwap(dst, src) => {
@@ -1388,6 +1403,24 @@ fn run_wave(
                 }
                 Ok(None)
             }
+            Insn::ImageGetResInfo {
+                dst,
+                coord,
+                resource,
+                dmask,
+            } => {
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                image_get_resinfo(
+                    &mut lanes,
+                    &sgpr,
+                    execution_mask,
+                    (dst, coord, resource, dmask),
+                    offset,
+                )
+                .map(|()| None)
+            }
             Insn::ImageStore {
                 data,
                 coord,
@@ -1597,6 +1630,62 @@ fn image_resource(
         base as usize / 4,
         last_level - base_level + 1,
     ))
+}
+
+/// Execute one resource-information query for the whole wave. The bounded
+/// contract writes zero in every result lane whose mip selector is outside the
+/// descriptor; valid 2D queries have depth one.
+fn image_get_resinfo(
+    lanes: &mut [Lane],
+    sgpr: &[Option<u32>; 128],
+    exec: u32,
+    (dst, coord, resource, dmask): (u8, u8, u8, u8),
+    offset: usize,
+) -> Result<(), String> {
+    if dmask != 0xf {
+        return Err(format!(
+            "{offset:#x}: resource-information query requires dmask:0xf"
+        ));
+    }
+    if dst > 252 {
+        return Err(format!(
+            "{offset:#x}: resource-information destination span exceeds the register file"
+        ));
+    }
+    let (width, height, _base, mips) = image_resource(sgpr, resource, offset)?;
+    let mut writes = Vec::new();
+    for (lane_index, lane) in lanes.iter().enumerate() {
+        if exec & (1 << lane_index) == 0 {
+            continue;
+        }
+        let mip = read_vgpr(lane, coord, offset)?;
+        let valid = mip < mips;
+        let level_width = if valid {
+            (width >> mip).max(1) as u32
+        } else {
+            0
+        };
+        let level_height = if valid {
+            (height >> mip).max(1) as u32
+        } else {
+            0
+        };
+        let values = [
+            level_width,
+            level_height,
+            u32::from(valid),
+            if valid { mips } else { 0 },
+        ];
+        for (component, value) in values.into_iter().enumerate() {
+            writes.push((lane_index, dst + component as u8, value));
+        }
+    }
+    for (lane_index, slot, value) in writes {
+        let lane = &mut lanes[lane_index];
+        check_destination(slot, lane.pending_read, lane.pending_ds, offset)?;
+        lane.vgpr[usize::from(slot)] = Some(value);
+    }
+    Ok(())
 }
 
 /// Independent integer texel fetch. The source words index texels directly:
@@ -4991,12 +5080,13 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
     }
     // MIMG (guide 8.2 and 13.9 Table 100, printed page 277): byte 3 (bits
     // 24-31) carries the ENCODING 0b111100 with the opcode's high bit and SLC
-    // clear. Only the two explicit-LOD sample forms are accepted.
+    // clear. Only the bounded typed-load/store/query and explicit-LOD sample forms are accepted.
     if first >> 24 == 0xf0 {
         let opcode = ((first & 1) << 7) | ((first >> 18) & 0x7f);
         enum MimgKind {
             Load { explicit_mip: bool },
             Store { explicit_mip: bool },
+            ResInfo,
             Sample { explicit_lod: bool },
         }
         let kind = match opcode {
@@ -5008,25 +5098,33 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 explicit_mip: false,
             },
             9 => MimgKind::Store { explicit_mip: true },
+            14 => MimgKind::ResInfo,
             36 => MimgKind::Sample { explicit_lod: true },
             39 => MimgKind::Sample {
                 explicit_lod: false,
             },
             _ => return Err(fail("unsupported MIMG opcode")),
         };
-        let typed = matches!(kind, MimgKind::Load { .. } | MimgKind::Store { .. });
+        let typed = matches!(
+            kind,
+            MimgKind::Load { .. } | MimgKind::Store { .. } | MimgKind::ResInfo
+        );
         // Non-NSA, DIM 2D, DLC/GLC/DA/R128/TFE/LWE and the reserved bit clear,
         // DMASK nonzero. Samples use normalized addresses; typed integer texel
-        // loads require the UNORM encoding bit.
+        // operations require the UNORM encoding bit.
         let expected = if typed { 0x1008 } else { 0x8 };
-        if first & 0x0203_f0fe != expected || (first >> 8) & 0xf == 0 {
+        let dmask_bits = ((first >> 8) & 0xf) as u8;
+        if first & 0x0203_f0fe != expected
+            || dmask_bits == 0
+            || (matches!(kind, MimgKind::ResInfo) && dmask_bits != 0xf)
+        {
             return Err(fail("unsupported MIMG encoding or data mask"));
         }
         let second = word(code, offset + 4).map_err(|_| fail("truncated MIMG"))?;
         if second & 0xfc00_0000 != 0 {
             return Err(fail("unsupported MIMG A16/D16"));
         }
-        let dmask = ((first >> 8) & 0xf) as u8;
+        let dmask = dmask_bits;
         let coord = (second & 0xff) as u8;
         let dst = ((second >> 8) & 0xff) as u8;
         let resource = (((second >> 16) & 0x1f) * 4) as u8;
@@ -5040,6 +5138,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             MimgKind::Load { .. } => 2,
             MimgKind::Store { explicit_mip } if explicit_mip => 3,
             MimgKind::Store { .. } => 2,
+            MimgKind::ResInfo => 1,
             MimgKind::Sample { explicit_lod } if explicit_lod => 3,
             MimgKind::Sample { .. } => 2,
         };
@@ -5061,6 +5160,12 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                     resource,
                     dmask,
                     explicit_mip,
+                },
+                MimgKind::ResInfo => Insn::ImageGetResInfo {
+                    dst,
+                    coord,
+                    resource,
+                    dmask,
                 },
                 MimgKind::Sample { explicit_lod } => Insn::ImageSample {
                     dst,

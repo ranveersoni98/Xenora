@@ -102,6 +102,7 @@ OPERATIONS = {
     "image_load_mip": "ImageLoadMip",
     "image_store": "ImageStore",
     "image_store_mip": "ImageStoreMip",
+    "image_get_resinfo": "ImageGetResInfo",
     "ds_write": "DataShareWrite",
     "ds_write2": "DataShareWrite2",
     "ds_read": "DataShareRead",
@@ -156,7 +157,7 @@ OPERATIONS = {
 # from the MIMG contract (docs/shaders/mimg.md), not from a primitive function.
 IMAGE_OPERATIONS = {
     "image_sample_lz", "image_sample_l", "image_load", "image_load_mip",
-    "image_store", "image_store_mip",
+    "image_store", "image_store_mip", "image_get_resinfo",
 }
 # Unary operations read one source; they need an operand rule of the unary kind.
 UNARY = {
@@ -2205,8 +2206,9 @@ def validate(registry, snapshot):
                 errors.append(f"{label}: {RELATION_KEY} on an image sample operation")
             if form["operation"] not in IMAGE_OPERATIONS:
                 errors.append(f"{label}: image rule requires an image sample operation")
-            if form["signedness"] != "float":
-                errors.append(f"{label}: image sample requires float signedness")
+            expected_signedness = "unsigned" if form["operation"] == "image_get_resinfo" else "float"
+            if form["signedness"] != expected_signedness:
+                errors.append(f"{label}: image operation requires {expected_signedness} signedness")
             # Image samples write no SCC, VCC or EXEC and have no primitive.rs
             # function; behaviour is the MIMG contract, not a shared primitive.
             primitive = ("unchanged", None, False)

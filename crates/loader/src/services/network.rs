@@ -419,13 +419,15 @@ pub(crate) fn get_adapters_addresses(
     output: u64,
     size: u64,
 ) -> Outcome<u32> {
-    if size == 0 || family > 23 {
+    if size == 0 || ![0, 2, 23].contains(&family) {
         return Ok(ERROR_INVALID_PARAMETER);
     }
-    if flags & !0x1ff != 0 {
+    if flags & !0x7ff != 0 {
         return Ok(ERROR_INVALID_PARAMETER);
     }
-    let required = ADAPTER_SIZE + 64;
+    let include_unicast = family != 23 && flags & 1 == 0;
+    let unicast_bytes = if include_unicast { 80 } else { 0 };
+    let required = ADAPTER_SIZE + unicast_bytes + 64;
     if output == 0 || context.memory.read_u32(size).map_err(fault)? < required as u32 {
         context
             .memory
@@ -436,7 +438,22 @@ pub(crate) fn get_adapters_addresses(
     let mut packed = vec![0u8; required];
     packed[0..4].copy_from_slice(&(ADAPTER_SIZE as u32).to_le_bytes());
     packed[4..8].copy_from_slice(&LOOPBACK_INDEX.to_le_bytes());
-    let strings = output + ADAPTER_SIZE as u64;
+    let strings = output + (ADAPTER_SIZE + unicast_bytes) as u64;
+    if include_unicast {
+        let unicast = output + ADAPTER_SIZE as u64;
+        let sockaddr = unicast + 64;
+        packed[24..32].copy_from_slice(&unicast.to_le_bytes());
+        let u = ADAPTER_SIZE;
+        packed[u..u + 4].copy_from_slice(&64u32.to_le_bytes());
+        packed[u + 16..u + 24].copy_from_slice(&sockaddr.to_le_bytes());
+        packed[u + 24..u + 28].copy_from_slice(&16u32.to_le_bytes());
+        packed[u + 40..u + 44].copy_from_slice(&5u32.to_le_bytes()); // NL_DAD_STATE Preferred
+        packed[u + 44..u + 56].copy_from_slice(&u32::MAX.to_le_bytes().repeat(3));
+        packed[u + 56] = 8; // 127.0.0.0/8 loopback prefix
+        let sa = u + 64;
+        packed[sa..sa + 2].copy_from_slice(&2u16.to_le_bytes());
+        packed[sa + 4..sa + 8].copy_from_slice(&[127, 0, 0, 1]);
+    }
     packed[16..24].copy_from_slice(&strings.to_le_bytes());
     packed[64..72].copy_from_slice(&(strings + 24).to_le_bytes());
     packed[72..80].copy_from_slice(&(strings + 24).to_le_bytes());

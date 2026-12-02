@@ -331,6 +331,30 @@ static int filter_nested(void) {
     return 1;
 }
 
+
+static int breakpoint_handled(void) {
+    __try {
+        __asm__ volatile("int3");
+        xenora_note(99);
+    } __except (
+        _exception_code() == 0x80000003UL
+    ) {
+        xenora_note(_exception_code());
+        return 65;
+    }
+    return 1;
+}
+
+static int breakpoint_unhandled(void) {
+    __try {
+        __asm__ volatile("int3");
+        xenora_note(99);
+    } __except (xenora_note(68), 0) {
+        xenora_note(98);
+    }
+    return 1;
+}
+
 void entry(void) {
     ExitProcess(CASE());
 }

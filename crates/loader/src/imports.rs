@@ -43,6 +43,11 @@ impl std::error::Error for ImportError {}
 /// Why a service could not be added to the registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegistryError {
+    /// The module identity was reserved for a provisioned guest image.
+    ImageProviderSelected {
+        module: String,
+        symbol: String,
+    },
     /// The key already names a different service.
     Duplicate {
         module: String,
@@ -62,6 +67,11 @@ pub enum RegistryError {
 impl fmt::Display for RegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (problem, module, symbol) = match self {
+            Self::ImageProviderSelected { module, symbol } => (
+                "is owned by a selected guest image provider",
+                module,
+                symbol,
+            ),
             Self::Duplicate { module, symbol } => ("is already registered", module, symbol),
             Self::UnknownTarget { module, symbol } => ("is not registered", module, symbol),
             Self::InvalidName { module, symbol } => ("is not a valid name", module, symbol),
@@ -399,6 +409,7 @@ pub(crate) struct CallbackFrame {
 
 /// Registry for resolving and binding import symbols to guest trampoline VAs.
 pub struct ImportRegistry {
+    image_providers: std::collections::BTreeSet<String>,
     /// Set by the standard services so a call can end the caller's turn.
     pub(crate) hooks: Option<Arc<crate::services::threads::SchedulerHooks>>,
     // (lower-case module, name) -> service index. Symbol names keep their case.
@@ -432,6 +443,7 @@ impl Default for ImportRegistry {
 impl ImportRegistry {
     pub fn new() -> Self {
         Self {
+            image_providers: Default::default(),
             hooks: None,
             services: HashMap::new(),
             handlers: Vec::new(),
@@ -443,6 +455,39 @@ impl ImportRegistry {
             module_catalog: crate::services::modules::ModuleCatalog::default(),
             diagnostics: ImportDiagnosticLog::default(),
         }
+    }
+
+    /// Construct a registry with explicit guest-image ownership.
+    ///
+    /// Reservations must be chosen before host service registration,
+    /// module catalog construction, or import binding. The caller must
+    /// still admit the actual image into the provisioned module store.
+    pub fn with_image_providers(
+        modules: &[&str],
+    ) -> Result<Self, crate::module_graph::FileNameError> {
+        let mut registry = Self::new();
+
+        for module in modules {
+            crate::module_graph::validate_file_name(module)?;
+            registry.image_providers.insert(module.to_ascii_lowercase());
+        }
+
+        Ok(registry)
+    }
+
+    pub fn is_image_provider(&self, module: &str) -> bool {
+        self.image_providers.contains(&module.to_ascii_lowercase())
+    }
+
+    fn check_provider(&self, module: &str, name: &ImportName) -> Result<(), RegistryError> {
+        if self.is_image_provider(module) {
+            return Err(RegistryError::ImageProviderSelected {
+                module: module.to_owned(),
+                symbol: name.to_string(),
+            });
+        }
+
+        Ok(())
     }
 
     fn record_diagnostic(&self, diagnostic: ImportDiagnostic) {
@@ -575,6 +620,7 @@ impl ImportRegistry {
         handler: ServiceHandler,
     ) -> Result<(), RegistryError> {
         Self::check_key(module, &name)?;
+        self.check_provider(module, &name)?;
         let key = (module.to_ascii_lowercase(), name);
         if self.services.contains_key(&key) {
             return Err(RegistryError::Duplicate {
@@ -792,6 +838,7 @@ impl ImportRegistry {
         key: ImportName,
     ) -> Result<(), RegistryError> {
         Self::check_key(module, &key)?;
+        self.check_provider(module, &key)?;
         let index =
             self.service_index(target, symbol)
                 .ok_or_else(|| RegistryError::UnknownTarget {
@@ -984,6 +1031,23 @@ impl ImportRegistry {
         status: ServiceStatus,
         handler: fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<(), ExitReason>,
     ) {
+        self.register_context_service_with(module, symbol, status, handler);
+    }
+
+    /// Register a context service whose handler captures per-registry state,
+    /// such as the trampoline addresses of helper services.
+    pub(crate) fn register_context_service_with<F>(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        handler: F,
+    ) where
+        F: Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<(), ExitReason>
+            + Send
+            + Sync
+            + 'static,
+    {
         self.register_with_status(module, symbol, status, move |args, cpu, memory| {
             handler(args, cpu, memory).map(|()| 0)
         });
@@ -1150,6 +1214,19 @@ impl ImportRegistry {
             .copied()
             .or_else(|| self.dynamic_trampolines.get(rip))
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
+        if std::env::var_os("XENORA_SERVICE_TRACE").is_some() {
+            let descriptor = &self.handlers[service_idx];
+            eprintln!(
+                "[service-enter] module={} symbol={:?} status={:?}",
+                descriptor.module, descriptor.symbol, descriptor.status,
+            );
+            let result = self.dispatch_service(service_idx, cpu, memory);
+            eprintln!(
+                "[service-leave] result={result:?} rax={:#x}",
+                cpu.get(Register::Rax),
+            );
+            return result;
+        }
         self.dispatch_service(service_idx, cpu, memory)
     }
 
@@ -1593,5 +1670,61 @@ mod tests {
         // The handler did not complete: no return address was consumed and no
         // value was fabricated by the diagnostic layer.
         assert_eq!(cpu.get(Register::Rsp), 0x3000);
+    }
+}
+
+#[cfg(test)]
+mod wave78_provider_tests {
+    use super::*;
+
+    #[test]
+    fn wave78_default_registry_preserves_host_provider() {
+        let mut registry = ImportRegistry::new();
+
+        registry.register("xenora_provider_test.dll", "Probe", |_, _, _| Ok(78));
+
+        assert!(registry.has_binding("xenora_provider_test.dll", "Probe"));
+    }
+
+    #[test]
+    fn wave78_selected_image_rejects_host_registration() {
+        let mut registry =
+            ImportRegistry::with_image_providers(&["xenora_provider_test.dll"]).unwrap();
+
+        let result = registry.try_register(
+            "XENORA_PROVIDER_TEST.DLL",
+            ImportName::Name("Probe".to_owned()),
+            ServiceStatus::Implemented,
+            Box::new(|_, _, _| Ok(78)),
+        );
+
+        assert!(matches!(
+            result,
+            Err(RegistryError::ImageProviderSelected { .. })
+        ));
+
+        assert!(!registry.has_binding("xenora_provider_test.dll", "Probe"));
+
+        assert!(registry.is_image_provider("XENORA_PROVIDER_TEST.DLL"));
+    }
+
+    #[test]
+    fn wave78_alias_cannot_override_image_provider() {
+        let mut registry =
+            ImportRegistry::with_image_providers(&["xenora_provider_test.dll"]).unwrap();
+
+        registry.register("xenora_host_test.dll", "Probe", |_, _, _| Ok(78));
+
+        let result =
+            registry.try_alias("xenora_provider_test.dll", "xenora_host_test.dll", "Probe");
+
+        assert!(matches!(
+            result,
+            Err(RegistryError::ImageProviderSelected { .. })
+        ));
+
+        assert!(registry.has_binding("xenora_host_test.dll", "Probe"));
+
+        assert!(!registry.has_binding("xenora_provider_test.dll", "Probe"));
     }
 }

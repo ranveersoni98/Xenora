@@ -6,6 +6,8 @@
 // host-generated substitute. It offers pause/resume/stop, forwards keyboard,
 // mouse and controller input, shows frame statistics measured from the guest's
 // monotonic presentation time, and reports launcher diagnostics verbatim.
+// Optional MetalFX spatial upscaling enlarges frames for display only; the
+// window always says which scaling path ran and why.
 
 import AppKit
 import SwiftUI
@@ -19,6 +21,10 @@ struct LiveGuestDisplayView: View {
     @State private var backend: AuthoredPESessionBackend = .metal
     @State private var importing = false
     @State private var rendererError: String?
+    @State private var graphics = GraphicsSettingsStore.shared
+    @State private var presentationReport: GuestPresentationReport?
+    @State private var sessionGeneration = 0
+    private let capabilities = GraphicsCapabilities.systemDefault
 
     private var statusColor: Color {
         switch model.phase {
@@ -57,6 +63,14 @@ struct LiveGuestDisplayView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 190)
+                Picker("Upscaling", selection: $graphics.settings.presentationUpscaling) {
+                    ForEach(UpscalingMode.allCases) { mode in
+                        Text(upscalingTitle(mode)).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: 260)
+                .help("Enlarges the guest's frames for display only. The guest still renders at the resolution it chose.")
                 Spacer()
                 if model.isActive {
                     Button("Pause") { model.pause() }
@@ -97,12 +111,17 @@ struct LiveGuestDisplayView: View {
             Color.black
             MetalGuestSurface(
                 frame: model.frame,
+                scaling: graphics.settings.presentationUpscaling,
+                sessionGeneration: sessionGeneration,
                 onButton: { bit, pressed in model.setButton(bit, pressed: pressed) },
                 onPointer: { x, y in model.movePointer(toX: x, y: y) },
                 onRendererError: { message in
                     // The surface reports a Metal setup failure while it is
                     // being created, which is still inside a view update.
                     DispatchQueue.main.async { rendererError = message }
+                },
+                onReport: { report in
+                    if presentationReport != report { presentationReport = report }
                 }
             )
             overlay
@@ -164,6 +183,20 @@ struct LiveGuestDisplayView: View {
     }
 
     private var statistics: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            frameStatistics
+            if let note = scalingNote {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(10)
+    }
+
+    private var frameStatistics: some View {
         HStack(spacing: 20) {
             stat("Frames", "\(model.stats.frames)")
             stat("Guest cadence", model.stats.framesPerSecond > 0
@@ -175,13 +208,49 @@ struct LiveGuestDisplayView: View {
             stat("Transferred", model.stats.totalBytes > 0
                 ? ByteCountFormatter.string(
                     fromByteCount: Int64(model.stats.totalBytes), countStyle: .memory) : "—")
+            stat("Shown", presentationReport.map { "\($0.transport.shown)" } ?? "—")
+            stat("Display latency", presentationReport?.transport.displayLatency
+                .map { String(format: "%.1f ms (p95 %.1f)", $0.medianMilliseconds, $0.p95Milliseconds) } ?? "—")
+            stat("Scaling", presentationReport?.plan?.summary ?? "—")
+            stat("Present GPU", presentationReport?.gpuMilliseconds
+                .map { String(format: "%.2f ms", $0) } ?? "—")
             Spacer()
             Text(model.resourcePolicy.summary)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
-        .padding(10)
+    }
+
+    /// Why the scaling path differs from the request, frames that were not
+    /// shown, and any settings problem.
+    private var scalingNote: String? {
+        var notes = [graphics.loadResult.message, presentationReport?.plan?.note].compactMap { $0 }
+        if let transport = presentationReport?.transport {
+            if transport.superseded > 0 {
+                notes.append("\(transport.superseded) frame(s) were replaced by a newer frame before they could be drawn.")
+            }
+            if transport.rejected > 0 {
+                notes.append("\(transport.rejected) frame(s) were rejected. \(transport.lastRejection ?? "")")
+            }
+            if transport.presentationsNotDisplayed > 0 {
+                notes.append("macOS reported \(transport.presentationsNotDisplayed) presentation(s) as never shown.")
+            }
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: " ")
+    }
+
+    private func upscalingTitle(_ mode: UpscalingMode) -> String {
+        switch mode {
+        case .off:
+            return mode.title
+        case .automatic, .metalFXSpatial:
+            guard let capabilities else { return "\(mode.title) (no Metal device)" }
+            return capabilities.spatialScaling.isAvailable ? mode.title : "\(mode.title) (unavailable)"
+        case .metalFXTemporal:
+            // The presentation stream carries color only.
+            return "\(mode.title) (needs depth and motion; uses Spatial)"
+        }
     }
 
     private func stat(_ label: String, _ value: String) -> some View {
@@ -201,6 +270,7 @@ struct LiveGuestDisplayView: View {
     private func start() {
         guard let executable, executable.isFileURL else { return }
         rendererError = nil
+        sessionGeneration += 1
         model.start(AuthoredPESessionConfiguration(
             executable: AuthoredPESessionImage(url: executable),
             companions: [],

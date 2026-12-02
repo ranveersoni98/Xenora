@@ -16,7 +16,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/exceptions/msvc_class_throw.rs` | Pending: historical implementation depends on removed exception-arena state and needs integration with current EH3. |
 | `crates/loader/src/exceptions/msvc_eh3.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/exceptions/msvc_eh3_metadata.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/exceptions/msvc_eh4.rs` | Pending: historical cleanup requires an EH3 entry point removed by newer EH3 changes; do not overwrite newer exception handling. |
+| `crates/loader/src/exceptions/msvc_eh4.rs` | Partially recovered action-free FH4 parsing and continue-search behavior. Active cleanup and catch handling remain unsupported. Tests: exceptions::msvc_eh4::tests. |
 | `crates/loader/src/graphics.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/imports.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/jit.rs` | Pending source and contract review; no recovery or verification claim. |
@@ -68,7 +68,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/environment.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/errors.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/events.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/ffx_loader_public.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/ffx_loader_public.rs` | Recovered bounded loader queries and explicit no-provider failures. Test: runtime_file_types wave24_fidelityfx_public_queries_and_unavailable_provider. |
 | `crates/loader/src/services/file_mapping.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/files.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/gameinput_v0.rs` | Pending source and contract review; no recovery or verification claim. |
@@ -111,7 +111,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/xaudio2_engine.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/xaudio2_source.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/xaudio2_voice.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/xg_linear.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xg_linear.rs` | Recovered single-sample 1D linear layout suggestion; tiled layouts remain unsupported. Tests: services::xg_linear::tests. |
 | `crates/loader/src/services/xg_linear_computer.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/xnetworking.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/startup.rs` | Pending source and contract review; no recovery or verification claim. |

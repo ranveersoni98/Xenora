@@ -25,6 +25,7 @@ use crate::pe::{MappedImageBacking, ParsedPe};
 mod faults;
 mod msvc_eh3;
 mod msvc_eh3_metadata;
+mod msvc_eh4;
 mod scope;
 
 pub(crate) use faults::dispatch_fault;
@@ -1598,6 +1599,7 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
     registry.register_context_service(KERNEL32, "RtlUnwindEx", ServiceStatus::Partial, unwind_ex);
     scope::register(registry);
     msvc_eh3::register(registry);
+    msvc_eh4::register(registry);
     registry.register_with_status(
         KERNEL32,
         "RtlCaptureContext",

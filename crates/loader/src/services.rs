@@ -39,6 +39,7 @@ mod datetime;
 mod environment;
 mod errors;
 mod events;
+mod ffx_loader_public;
 mod file_mapping;
 mod files;
 pub mod gaming_runtime;
@@ -95,6 +96,7 @@ pub mod xaudio2;
 mod xaudio2_engine;
 mod xaudio2_source;
 mod xaudio2_voice;
+mod xg_linear;
 mod xinput;
 mod xnetworking;
 
@@ -1474,6 +1476,8 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 
     synch::register(registry, &state);
     graphics::register(registry, &state);
+    ffx_loader_public::register(registry);
+    xg_linear::register(registry);
     texture_layout_fixture::register(registry);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);

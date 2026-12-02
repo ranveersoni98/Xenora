@@ -14,7 +14,10 @@
 //! synthetic guest workload. Set `XENORA_DBT_BENCH_LINKING=off` to disable block
 //! links (the default is `on`). Use `paired` to run both link modes each round,
 //! alternating their order. Paired JSON exports append `.off.json` and
-//! `.on.json` to the supplied path. The JSON comparison reports both link modes.
+//! `.on.json` to the supplied path. Use `native` for experimental native branch
+//! publication or `native-paired` to alternate indirect (`on`) and native modes.
+//! The latter exports `.on.json` and `.native.json`. The JSON comparison reports
+//! the linking and publication modes.
 //! Set `XENORA_DBT_BENCH_PROFILE=1` to collect separate, checked cold and warm
 //! timing snapshots with runtime instrumentation outside the measured samples.
 //! Set `XENORA_DBT_BENCH_COMPARE=<baseline.json>,<candidate.json>` to compare
@@ -234,19 +237,24 @@ struct DispatchSample {
     blocks_invalidated: usize,
     dbt_dispatches: usize,
     links_followed: usize,
+    native_branch_publications: usize,
     link_fallbacks: usize,
     service_calls: usize,
     interpreter_fallbacks: usize,
 }
 
 impl DispatchSample {
-    fn between(old: (DbtMetrics, LinkMetrics), new: (DbtMetrics, LinkMetrics)) -> Self {
+    fn between(
+        old: (DbtMetrics, LinkMetrics, usize),
+        new: (DbtMetrics, LinkMetrics, usize),
+    ) -> Self {
         Self {
             cache_hits: new.0.cache_hits - old.0.cache_hits,
             cache_misses: new.0.cache_misses - old.0.cache_misses,
             blocks_invalidated: new.0.blocks_invalidated - old.0.blocks_invalidated,
             dbt_dispatches: new.0.dbt_dispatches - old.0.dbt_dispatches,
             links_followed: new.1.links_followed - old.1.links_followed,
+            native_branch_publications: new.2 - old.2,
             link_fallbacks: new.1.link_fallbacks - old.1.link_fallbacks,
             service_calls: new.0.service_calls - old.0.service_calls,
             interpreter_fallbacks: new.0.interpreter_fallbacks - old.0.interpreter_fallbacks,
@@ -263,11 +271,12 @@ impl DispatchSample {
             .cache_hit_rate()
             .map_or_else(|| "n/a".to_owned(), |v| format!("{:.2}%", 100.0 * v));
         println!(
-            "{label}: dispatcher cache hit rate {rate} ({}/{}), {} native dispatches, {} native links followed, {} link fallbacks, {} invalidations, {} services, {} shared-semantics instructions",
+            "{label}: dispatcher cache hit rate {rate} ({}/{}), {} native dispatches, {} native links followed, {} native branch publications, {} link fallbacks, {} invalidations, {} services, {} shared-semantics instructions",
             self.cache_hits,
             self.cache_hits + self.cache_misses,
             self.dbt_dispatches,
             self.links_followed,
+            self.native_branch_publications,
             self.link_fallbacks,
             self.blocks_invalidated,
             self.service_calls,
@@ -286,6 +295,10 @@ impl DispatchSample {
             ("blocks_invalidated", self.blocks_invalidated.to_string()),
             ("dbt_dispatches", self.dbt_dispatches.to_string()),
             ("links_followed", self.links_followed.to_string()),
+            (
+                "native_branch_publications",
+                self.native_branch_publications.to_string(),
+            ),
             ("link_fallbacks", self.link_fallbacks.to_string()),
             ("service_calls", self.service_calls.to_string()),
             (
@@ -343,8 +356,53 @@ fn profile_json(before: DbtProfileSnapshot, after: DbtProfileSnapshot) -> String
     ])
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkMode {
+    Off,
+    Indirect,
+    Native,
+}
+
+impl LinkMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Indirect => "on",
+            Self::Native => "native",
+        }
+    }
+
+    fn linking(self) -> bool {
+        self != Self::Off
+    }
+
+    fn engine(self) -> DbtEngine {
+        const CAPACITY: usize = 4 * 1024 * 1024;
+        let mut engine = if self == Self::Native {
+            DbtEngine::new_with_native_branch_publication(CAPACITY).unwrap()
+        } else {
+            DbtEngine::new(CAPACITY).unwrap()
+        };
+        engine.set_block_linking(self.linking());
+        engine
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkSelection {
+    Single(LinkMode),
+    OffOn,
+    IndirectNative,
+}
+
+impl LinkSelection {
+    fn paired(self) -> bool {
+        !matches!(self, Self::Single(_))
+    }
+}
+
 struct RunDetails {
-    linking: bool,
+    mode: LinkMode,
     paired: bool,
     cold: DispatchSample,
     warm: DispatchSample,
@@ -354,7 +412,11 @@ struct RunDetails {
 impl RunDetails {
     fn json(&self) -> String {
         json_object(&[
-            ("block_linking", self.linking.to_string()),
+            ("block_linking", self.mode.linking().to_string()),
+            (
+                "native_branch_publication",
+                (self.mode == LinkMode::Native).to_string(),
+            ),
             ("paired_sampling", self.paired.to_string()),
             ("cold", self.cold.json()),
             ("warm", self.warm.json()),
@@ -370,10 +432,9 @@ fn profile_workload(
     workload: &Workload,
     memory: &mut GuestMemory,
     initial_cpu: &CpuState,
-    linking: bool,
+    mode: LinkMode,
 ) -> String {
-    let mut dbt = DbtEngine::new(4 * 1024 * 1024).unwrap();
-    dbt.set_block_linking(linking);
+    let mut dbt = mode.engine();
     dbt.set_profiling(true);
     let initial = dbt.profile();
     prepare(workload, memory);
@@ -381,6 +442,9 @@ fn profile_workload(
     check(result, workload, memory);
     let cold = dbt.profile();
     assert!(cold.translations > 0);
+    if mode == LinkMode::Native && matches!(workload.name, "call-return-loop" | "branch-loop") {
+        assert!(dbt.native_branch_publications() > 0);
+    }
     assert_eq!(dbt.metrics.blocks_invalidated, 0);
     prepare(workload, memory);
     let result = dbt.run(&mut initial_cpu.clone(), memory, BUDGET);
@@ -389,8 +453,11 @@ fn profile_workload(
     assert_eq!(warm.translations, cold.translations);
     assert_eq!(dbt.metrics.blocks_invalidated, 0);
     assert_eq!(dbt.metrics.service_calls, 0);
-    if !linking {
+    if !mode.linking() {
         assert_eq!(dbt.link_metrics.links_followed, 0);
+    }
+    if mode != LinkMode::Native {
+        assert_eq!(dbt.native_branch_publications(), 0);
     }
     json_object(&[
         ("cold", profile_json(initial, cold)),
@@ -1054,6 +1121,24 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
             link_mode(candidate)
         ));
     }
+    let publication = |doc: &Json| match doc.get("dispatch_details.native_branch_publication") {
+        Some(Json::Bool(true)) => "on",
+        Some(Json::Bool(false)) => "off",
+        _ => "unknown",
+    };
+    if baseline
+        .get("dispatch_details.native_branch_publication")
+        .is_some()
+        || candidate
+            .get("dispatch_details.native_branch_publication")
+            .is_some()
+    {
+        lines.push(format!(
+            "Native branch publication: {} -> {}",
+            publication(baseline),
+            publication(candidate)
+        ));
+    }
     let sampling = |doc: &Json| match doc.get("dispatch_details.paired_sampling") {
         Some(Json::Bool(true)) => "paired-alternating",
         Some(Json::Bool(false)) => "single-mode",
@@ -1106,7 +1191,7 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
         }
     }
     if !counters_changed {
-        lines.push("Cold DBT counters are identical".to_owned());
+        lines.push("Cold DBT core counters are identical".to_owned());
     }
     if baseline.get("dispatch_details").is_some() && candidate.get("dispatch_details").is_some() {
         let warm =
@@ -1131,6 +1216,23 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
             let before = warm(baseline, counter)?;
             let after = warm(candidate, counter)?;
             lines.push(format!("Warm DBT {counter}: {before} -> {after}"));
+        }
+    }
+    for (phase, label) in [("cold", "Cold"), ("warm", "Warm")] {
+        let path = format!("dispatch_details.{phase}.native_branch_publications");
+        if baseline.get(&path).is_some() || candidate.get(&path).is_some() {
+            let count = |doc: &Json| -> Result<String, String> {
+                if doc.get(&path).is_some() {
+                    Ok(integer(doc, &path)?.to_string())
+                } else {
+                    Ok("unknown".to_owned())
+                }
+            };
+            lines.push(format!(
+                "{label} DBT native branch publications: {} -> {}",
+                count(baseline)?,
+                count(candidate)?
+            ));
         }
     }
     Ok(lines)
@@ -1171,7 +1273,7 @@ fn bench_dbt_hot_loop(
     workload: &Workload,
     memory: &mut GuestMemory,
     initial_cpu: &CpuState,
-    linking: bool,
+    mode: LinkMode,
     record: bool,
     samples: &mut BenchSamples,
 ) {
@@ -1182,8 +1284,7 @@ fn bench_dbt_hot_loop(
     let interpreter_time = start.elapsed();
     check(result, workload, memory);
 
-    let mut dbt = DbtEngine::new(4 * 1024 * 1024).unwrap();
-    dbt.set_block_linking(linking);
+    let mut dbt = mode.engine();
     prepare(workload, memory);
     let mut cpu = initial_cpu.clone();
     let start = Instant::now();
@@ -1195,7 +1296,7 @@ fn bench_dbt_hot_loop(
     assert_eq!(dbt.metrics.instructions_executed, workload.instructions);
     assert_eq!(dbt.metrics.cache_misses, dbt.metrics.blocks_compiled);
     let metrics = dbt.metrics;
-    let cold_counts = (metrics, dbt.link_metrics);
+    let cold_counts = (metrics, dbt.link_metrics, dbt.native_branch_publications());
 
     prepare(workload, memory);
     let mut cpu = initial_cpu.clone();
@@ -1210,13 +1311,19 @@ fn bench_dbt_hot_loop(
     );
     assert_eq!(dbt.metrics.blocks_invalidated, 0);
     assert_eq!(dbt.metrics.service_calls, 0);
-    if !linking {
+    if !mode.linking() {
         assert_eq!(dbt.link_metrics.links_followed, 0);
+    }
+    if mode != LinkMode::Native {
+        assert_eq!(dbt.native_branch_publications(), 0);
     }
     if matches!(workload.name, "call-return-loop" | "branch-loop") {
         assert_eq!(dbt.metrics.interpreter_fallbacks, 0);
-        if linking {
+        if mode.linking() {
             assert!(dbt.link_metrics.links_followed > cold_counts.1.links_followed);
+        }
+        if mode == LinkMode::Native {
+            assert!(cold_counts.2 > 0);
         }
     }
     assert!(dbt.metrics.cache_hits > metrics.cache_hits);
@@ -1229,18 +1336,29 @@ fn bench_dbt_hot_loop(
         samples.last_metrics = Some((
             metrics,
             DispatchSample::between(Default::default(), cold_counts),
-            DispatchSample::between(cold_counts, (dbt.metrics, dbt.link_metrics)),
+            DispatchSample::between(
+                cold_counts,
+                (
+                    dbt.metrics,
+                    dbt.link_metrics,
+                    dbt.native_branch_publications(),
+                ),
+            ),
         ));
     }
 }
 
 /// Both modes run the complete round before advancing to the next round.
-fn linking_order(linking: Option<bool>, round: usize) -> &'static [bool] {
-    match linking {
-        Some(false) => &[false],
-        Some(true) => &[true],
-        None if round.is_multiple_of(2) => &[false, true],
-        None => &[true, false],
+fn linking_order(selection: LinkSelection, round: usize) -> &'static [LinkMode] {
+    use LinkMode::{Indirect, Native, Off};
+    match selection {
+        LinkSelection::Single(Off) => &[Off],
+        LinkSelection::Single(Indirect) => &[Indirect],
+        LinkSelection::Single(Native) => &[Native],
+        LinkSelection::OffOn if round.is_multiple_of(2) => &[Off, Indirect],
+        LinkSelection::OffOn => &[Indirect, Off],
+        LinkSelection::IndirectNative if round.is_multiple_of(2) => &[Indirect, Native],
+        LinkSelection::IndirectNative => &[Native, Indirect],
     }
 }
 
@@ -1248,33 +1366,33 @@ fn bench_dispatch_chaining(
     workload: &Workload,
     memory: &mut GuestMemory,
     initial_cpu: &CpuState,
-    linking: Option<bool>,
+    selection: LinkSelection,
     warmup_count: usize,
     sample_count: usize,
-) -> [BenchSamples; 2] {
-    let mut samples = std::array::from_fn(|_| BenchSamples::new(sample_count, linking.is_none()));
+) -> [BenchSamples; 3] {
+    let mut samples = std::array::from_fn(|_| BenchSamples::new(sample_count, selection.paired()));
     for (round, record) in std::iter::repeat_n(false, warmup_count)
         .chain(std::iter::repeat_n(true, sample_count))
         .enumerate()
     {
-        for &mode in linking_order(linking, round) {
+        for &mode in linking_order(selection, round) {
             bench_dbt_hot_loop(
                 workload,
                 memory,
                 initial_cpu,
                 mode,
                 record,
-                &mut samples[usize::from(mode)],
+                &mut samples[mode as usize],
             );
         }
     }
     samples
 }
 
-fn export_path(path: &std::ffi::OsStr, paired: bool, linking: bool) -> std::ffi::OsString {
+fn export_path(path: &std::ffi::OsStr, paired: bool, mode: LinkMode) -> std::ffi::OsString {
     let mut path = path.to_os_string();
     if paired {
-        path.push(if linking { ".on.json" } else { ".off.json" });
+        path.push(format!(".{}.json", mode.label()));
     }
     path
 }
@@ -1284,11 +1402,22 @@ fn report_samples(
     workload: &Workload,
     memory: &mut GuestMemory,
     initial_cpu: &CpuState,
-    linking: bool,
+    mode: LinkMode,
     profiling: bool,
     export: Option<(&RunInfo, &std::ffi::OsStr)>,
 ) {
-    println!("Block linking: {}", if linking { "on" } else { "off" });
+    println!(
+        "Block linking: {}",
+        if mode.linking() { "on" } else { "off" }
+    );
+    println!(
+        "Native branch publication: {}",
+        if mode == LinkMode::Native {
+            "on"
+        } else {
+            "off"
+        }
+    );
     let interpreter = summarize(&mut samples.interpreter, workload.instructions);
     let cold = summarize(&mut samples.cold, workload.instructions);
     let warm = summarize(&mut samples.warm, workload.instructions);
@@ -1298,14 +1427,14 @@ fn report_samples(
     let (metrics, cold_counts, warm_counts) = samples.last_metrics.unwrap();
     cold_counts.report("Last cold sample");
     warm_counts.report("Last warm sample");
-    let profile = profiling.then(|| profile_workload(workload, memory, initial_cpu, linking));
+    let profile = profiling.then(|| profile_workload(workload, memory, initial_cpu, mode));
     if let Some(profile) = &profile {
         println!(
             "Separate instrumented pass (translation is within selection; native dispatch includes helpers): {profile}"
         );
     }
     let details = RunDetails {
-        linking,
+        mode,
         paired: samples.paired,
         cold: cold_counts,
         warm: warm_counts,
@@ -1361,11 +1490,13 @@ fn main() {
         }
     };
 
-    let linking = match std::env::var("XENORA_DBT_BENCH_LINKING").as_deref() {
-        Ok("off") => Some(false),
-        Ok("on") | Err(std::env::VarError::NotPresent) => Some(true),
-        Ok("paired") => None,
-        _ => panic!("XENORA_DBT_BENCH_LINKING must be on, off or paired"),
+    let selection = match std::env::var("XENORA_DBT_BENCH_LINKING").as_deref() {
+        Ok("off") => LinkSelection::Single(LinkMode::Off),
+        Ok("on") | Err(std::env::VarError::NotPresent) => LinkSelection::Single(LinkMode::Indirect),
+        Ok("native") => LinkSelection::Single(LinkMode::Native),
+        Ok("paired") => LinkSelection::OffOn,
+        Ok("native-paired") => LinkSelection::IndirectNative,
+        _ => panic!("XENORA_DBT_BENCH_LINKING must be on, off, paired, native or native-paired"),
     };
     let profiling = match std::env::var("XENORA_DBT_BENCH_PROFILE").as_deref() {
         Ok("1") => true,
@@ -1385,7 +1516,7 @@ fn main() {
         &workload,
         &mut loaded.memory,
         &initial_cpu,
-        linking,
+        selection,
         warmup_count,
         sample_count,
     );
@@ -1402,19 +1533,25 @@ fn main() {
         "Percentiles describe this synthetic workload on this host; tail estimates vary with sample count."
     );
     println!("Even sample counts use the midpoint of the two middle values for the median.");
-    if linking.is_none() {
-        println!("Paired block linking comparison (alternating off/on order each round)");
+    match selection {
+        LinkSelection::OffOn => {
+            println!("Paired block linking comparison (alternating off/on order each round)")
+        }
+        LinkSelection::IndirectNative => println!(
+            "Paired branch publication comparison (alternating indirect/native order each round)"
+        ),
+        LinkSelection::Single(_) => {}
     }
     let path = std::env::var_os("XENORA_DBT_BENCH_JSON");
     let info = path
         .as_ref()
         .map(|_| run_info(workload.code.len(), warmup_count));
-    for &mode in linking_order(linking, 0) {
+    for &mode in linking_order(selection, 0) {
         let output = path
             .as_ref()
-            .map(|path| export_path(path, linking.is_none(), mode));
+            .map(|path| export_path(path, selection.paired(), mode));
         report_samples(
-            &mut samples[usize::from(mode)],
+            &mut samples[mode as usize],
             &workload,
             &mut loaded.memory,
             &initial_cpu,
@@ -1429,24 +1566,43 @@ fn main() {
 mod tests {
     #[test]
     fn paired_order_alternates_without_changing_single_modes() {
-        use super::linking_order;
+        use super::{
+            LinkMode::{Indirect, Native, Off},
+            LinkSelection::{IndirectNative, OffOn, Single},
+            linking_order,
+        };
 
-        assert_eq!(linking_order(None, 0), &[false, true]);
-        assert_eq!(linking_order(None, 1), &[true, false]);
-        assert_eq!(linking_order(None, 2), &[false, true]);
-        assert_eq!(linking_order(Some(false), 1), &[false]);
-        assert_eq!(linking_order(Some(true), 1), &[true]);
+        assert_eq!(linking_order(OffOn, 0), &[Off, Indirect]);
+        assert_eq!(linking_order(OffOn, 1), &[Indirect, Off]);
+        assert_eq!(linking_order(OffOn, 2), &[Off, Indirect]);
+        assert_eq!(linking_order(IndirectNative, 0), &[Indirect, Native]);
+        assert_eq!(linking_order(IndirectNative, 1), &[Native, Indirect]);
+        assert_eq!(linking_order(IndirectNative, 2), &[Indirect, Native]);
+        assert_eq!(linking_order(Single(Off), 1), &[Off]);
+        assert_eq!(linking_order(Single(Indirect), 1), &[Indirect]);
+        assert_eq!(linking_order(Single(Native), 1), &[Native]);
     }
 
     #[test]
     fn paired_exports_append_mode_to_supplied_path() {
-        use super::export_path;
+        use super::{
+            LinkMode::{Indirect, Native, Off},
+            export_path,
+        };
         use std::ffi::OsStr;
 
         let path = OsStr::new("results/run.json");
-        assert_eq!(export_path(path, false, true), path);
-        assert_eq!(export_path(path, true, false), "results/run.json.off.json");
-        assert_eq!(export_path(path, true, true), "results/run.json.on.json");
+        assert_eq!(export_path(path, false, Indirect), path);
+        assert_eq!(export_path(path, false, Native), path);
+        assert_eq!(export_path(path, true, Off), "results/run.json.off.json");
+        assert_eq!(
+            export_path(path, true, Indirect),
+            "results/run.json.on.json"
+        );
+        assert_eq!(
+            export_path(path, true, Native),
+            "results/run.json.native.json"
+        );
     }
 
     #[test]
@@ -1846,7 +2002,7 @@ mod tests {
         );
 
         let same = compare_documents(&baseline, &baseline).unwrap();
-        assert_eq!(same.last().unwrap(), "Cold DBT counters are identical");
+        assert_eq!(same.last().unwrap(), "Cold DBT core counters are identical");
     }
 
     #[test]
@@ -1992,6 +2148,7 @@ mod tests {
                 links_followed: 14,
                 ..Default::default()
             },
+            2,
         );
         let after = (
             DbtMetrics {
@@ -2003,24 +2160,29 @@ mod tests {
                 links_followed: 20,
                 ..Default::default()
             },
+            5,
         );
         let sample = DispatchSample::between(before, after);
         assert_eq!(sample.cache_hits, 6);
         assert_eq!(sample.cache_misses, 2);
         assert_eq!(sample.cache_hit_rate(), Some(0.75));
         assert_eq!(sample.links_followed, 6);
+        assert_eq!(sample.native_branch_publications, 3);
         assert_eq!(DispatchSample::default().cache_hit_rate(), None);
     }
 
     #[test]
     fn linking_comparison_labels_explicit_and_legacy_modes() {
-        use super::{DispatchSample, Json, RunDetails, compare_documents, parse_json};
+        use super::{DispatchSample, Json, LinkMode, RunDetails, compare_documents, parse_json};
         let legacy = comparable_document();
-        let with_mode = |linking| {
+        let with_mode = |mode| {
             let details = RunDetails {
-                linking,
+                mode,
                 paired: true,
-                cold: DispatchSample::default(),
+                cold: DispatchSample {
+                    native_branch_publications: if mode == LinkMode::Native { 3 } else { 0 },
+                    ..Default::default()
+                },
                 warm: DispatchSample {
                     cache_hits: 8,
                     ..Default::default()
@@ -2037,8 +2199,9 @@ mod tests {
             ));
             doc
         };
-        let on = with_mode(true);
-        let off = with_mode(false);
+        let on = with_mode(LinkMode::Indirect);
+        let off = with_mode(LinkMode::Off);
+        let native = with_mode(LinkMode::Native);
         assert_eq!(
             on.get("dispatch_details.warm.cache_hits"),
             Some(&Json::Number("8".to_owned()))
@@ -2052,6 +2215,78 @@ mod tests {
             Some(&Json::Bool(true))
         );
         assert_eq!(on.get("dispatch_details.profile"), Some(&Json::Null));
+        assert_eq!(
+            native.get("dispatch_details.block_linking"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            native.get("dispatch_details.native_branch_publication"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            native.get("dispatch_details.cold.native_branch_publications"),
+            Some(&Json::Number("3".to_owned()))
+        );
+        let comparison = compare_documents(&on, &native).unwrap();
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Native branch publication: off -> on")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Cold DBT native branch publications: 0 -> 3")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Warm DBT native branch publications: 0 -> 0")
+        );
+        assert!(
+            compare_documents(&legacy, &native)
+                .unwrap()
+                .iter()
+                .any(|line| line == "Native branch publication: unknown -> on")
+        );
+        // The previous version-1 schema already had dispatch details but
+        // neither the native-publication flag nor its phase counters.
+        let mut previous = on.clone();
+        let Json::Object(fields) = &mut previous else {
+            unreachable!()
+        };
+        let (_, Json::Object(details)) = fields
+            .iter_mut()
+            .find(|(key, _)| key == "dispatch_details")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        details.retain(|(key, _)| key != "native_branch_publication");
+        for phase in ["cold", "warm"] {
+            let (_, Json::Object(counters)) =
+                details.iter_mut().find(|(key, _)| key == phase).unwrap()
+            else {
+                unreachable!()
+            };
+            counters.retain(|(key, _)| key != "native_branch_publications");
+        }
+        let comparison = compare_documents(&previous, &native).unwrap();
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Native branch publication: unknown -> on")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Cold DBT native branch publications: unknown -> 3")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Warm DBT native branch publications: unknown -> 0")
+        );
         let comparison = compare_documents(&off, &on).unwrap();
         assert!(
             comparison

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import Combine
 import Foundation
 
 /// Drives one live authored-PE session for the display window.
@@ -11,7 +10,8 @@ import Foundation
 /// the guest is waiting at that boundary: in-flight frames are therefore bounded
 /// to one by construction, not by dropping pixels.
 @MainActor
-final class LiveGuestSessionModel: ObservableObject {
+@Observable
+final class LiveGuestSessionModel {
     enum Phase: Equatable {
         case idle
         case starting
@@ -26,29 +26,29 @@ final class LiveGuestSessionModel: ObservableObject {
     /// The authored-session contract allows this many inputs per session.
     static let maxFrames = 64
 
-    @Published private(set) var phase = Phase.idle
-    @Published private(set) var frame: LiveGuestFrame?
-    @Published private(set) var stats = LiveGuestSessionStats()
-    @Published private(set) var statusText = ""
-    @Published private(set) var diagnostics = ""
-    @Published private(set) var input = LiveGuestInputState()
-    @Published private(set) var controller: DetectedController?
-    @Published private(set) var resourcePolicy = LiveGuestResourcePolicy.current()
+    private(set) var phase = Phase.idle
+    private(set) var frame: LiveGuestFrame?
+    private(set) var stats = LiveGuestSessionStats()
+    private(set) var statusText = ""
+    private(set) var diagnostics = ""
+    private(set) var input = LiveGuestInputState()
+    private(set) var controller: DetectedController?
+    private(set) var resourcePolicy = LiveGuestResourcePolicy.current()
 
     private let launcher: URL?
     private let shutdownGrace: TimeInterval
-    private var process: LiveGuestProcess?
-    private var controllerWord: UInt32 = 0
-    private var inputsSent: UInt64 = 0
-    private var awaitingFrame = false
-    private var inputDirty = false
-    private var receivedFirstFrame = false
-    private var receivedDone = false
-    private var failure: String?
-    private var controllerTask: Task<Void, Never>?
-    private var cancelled = false
+    @ObservationIgnored private var process: LiveGuestProcess?
+    @ObservationIgnored private var controllerWord: UInt32 = 0
+    @ObservationIgnored private var inputsSent: UInt64 = 0
+    @ObservationIgnored private var awaitingFrame = false
+    @ObservationIgnored private var inputDirty = false
+    @ObservationIgnored private var receivedFirstFrame = false
+    @ObservationIgnored private var receivedDone = false
+    @ObservationIgnored private var failure: String?
+    @ObservationIgnored private var controllerTask: Task<Void, Never>?
+    @ObservationIgnored private var cancelled = false
     /// Distinguishes this launch's events from a finished launch's late events.
-    private var generation: UInt64 = 0
+    @ObservationIgnored private var generation: UInt64 = 0
 
     init(launcher: URL? = LiveGuestSessionModel.launcherURL(), shutdownGrace: TimeInterval = 17) {
         self.launcher = launcher

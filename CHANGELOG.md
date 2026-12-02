@@ -6,13 +6,96 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added bounded gfx1030 scratch byte and short memory forms. `SCRATCH_LOAD_UBYTE`, `_SBYTE`, `_USHORT` and `_SSHORT` plus `SCRATCH_STORE_BYTE` and `_SHORT` use the same null-SADDR, zero-offset private-memory contract as the dword forms. Loads implement documented little-endian zero/sign extension into the destination dword, stores write only the source low byte or halfword, and misaligned/boundary cases keep the whole-access zero/ignore rule. CPU reference, independent-reference, LLVM encoding and native Apple M1 Max Metal validation passed for the assembled fixture. D16, SGPR-offset, nonzero-immediate, LDS-return and cache-control forms remain unsupported; Xbox scratch initialization and hardware layout are not claimed.
+
+- Added bounded gfx1030 scratch private-memory dword operations. `SCRATCH_LOAD_DWORD`, `_DWORDX2`, `_DWORDX3` and `_DWORDX4` plus matching stores decode from null-SADDR, zero-offset, non-LDS encodings; compile to per-thread Metal byte memory; and execute in both CPU references. The 64-byte-per-work-item contract implements byte-addressed misaligned accesses, deterministic whole-access out-of-range zero/ignore behavior, and conservative load/store wait separation. A native Apple M1 Max fixture passed Metal validation for dword, dwordx2, dwordx3 and dwordx4 round-trips. Byte, short, D16, SGPR-offset, nonzero-immediate, LDS-return and Xbox scratch initialization remain unsupported.
+
+- Added bounded multi-render-target pixel exports `EXP MRT0` through `EXP MRT3` to the translated gfx1030 graphics pipeline. The decoder now carries the DONE flag separately for uncompressed VM-marked color exports, the compiler requires contiguous targets and DONE only on the final pixel export in program order, and generated Metal writes contiguous `[[color(0)]]` through `[[color(3)]]` fields. `NativeCompute::render_rgba8_mrt` enables one through four RGBA8 attachments and returns exact per-target readbacks. A three-target fixture passed Apple M1 Max Metal validation with independent red, green and blue outputs. Compressed exports, MRT4-7, depth/mask exports, non-RGBA8 translated targets, sparse target sets and reflection-based target-count validation remain unsupported. Production compute CPU references do not model graphics-stage exports; independent acceptance and Xbox hardware verification are not claimed.
+
+- Expanded the bounded translated gfx1030 graphics pipeline from one vertex varying to independent PARAM0-7 exports and matching attr0-7 `v_interp_p1_f32`/`v_interp_p2_f32` pairs. The decoder accepts uncompressed PARAM0-7 exports, the compiler links exactly the exported/interpolated slots and emits eight independent Metal user varyings, and a two-varying fixture passed Apple M1 Max validation with perspective-correct distinct channel results. Compressed exports, more than eight varyings, other export targets and non-center-perspective interpolation modes remain unsupported. Independent acceptance and Xbox hardware verification are not claimed.
+
+- Add bounded gfx1030 `IMAGE_SAMPLE_D` explicit-derivative sampling. The decoder, shader compiler, both CPU references, LLVM fixture validation and native Apple M1 Max Metal readback implement the six-register `(dudx,dvdx,dudy,dvdy,u,v)` tuple for non-NSA 2D RGBA8 unorm textures. Because public RDNA 2 material does not define exact derivative LOD arithmetic, Xenora explicitly limits the contract to finite derivatives whose maximum scaled footprint is a positive exact power of two, with sub-texel powers clamped to mip zero; fractional, zero, non-finite and out-of-range levels fault. This is validated Metal behavior for Xenora's contract, not a general AMD or Xbox hardware LOD claim.
+
 ### Added
+
+- Add Wave32 Local Data Share reads and writes of two separately addressed
+  64-bit words. Both offset scales and equal-offset behavior passed synthetic
+  tests against the CPU references and native Metal readback on an Apple M1
+  Max. Independent acceptance is pending.
+
+- Add Wave32 Local Data Share reads and writes of 64, 96 and 128 bits. The
+  compiler checks the complete memory span and returns consecutive registers
+  together at the LGKM wait. Three synthetic shaders matched both CPU
+  references and native Metal readback on an Apple M1 Max. Independent
+  acceptance is pending.
+
+- Add four Wave32 Local Data Share dword-pair forms. Strided reads and writes
+  use two independently scaled offsets, and returning exchanges report both
+  previous words from distinct addresses. Six synthetic shaders matched both
+  CPU references and native Metal readback on an Apple M1 Max. Independent
+  acceptance is pending.
+
+- Add five Wave32 Local Data Share dword forms for masked OR, compare and store,
+  and exchange. Synthetic shaders matched both CPU references and native Metal
+  readback on an Apple M1 Max, including a return register that aliases the
+  replacement source. Independent acceptance is pending.
+
+- Add eight Wave32 Local Data Share dword atomics for subtraction, reverse
+  subtraction, and bounded increment and decrement, with and without a register
+  return. The synthetic shaders matched both CPU references and native Metal
+  readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add eight Wave32 Local Data Share dword atomics for signed and unsigned
+  minimum and maximum, with and without a register return. Contended
+  reductions and disjoint returning shaders matched both CPU references and
+  native Metal readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add the six Wave32 Local Data Share dword atomics for AND, OR and XOR
+  with and without a register return. Contended reductions and disjoint
+  returning forms matched both CPU references and native Metal readback on
+  an Apple M1 Max. Independent acceptance is pending.
+
+- Add bounded Wave32 `ds_write_b8` and `ds_write_b16` to update disjoint
+  bytes within Local Data Share. Metal uses relaxed atomic word updates, and
+  the CPU references reject overlapping store bytes in one instruction.
+  Two packed-write shaders matched both CPU references and native Metal
+  readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add four gfx1030 Local Data Share reads for signed and unsigned 8-bit and
+  16-bit values in Wave32 shaders. Xenora checks alignment and bounds before
+  emitting a relaxed atomic Metal word load and extends the extracted result
+  to a 32-bit register. Six synthetic shaders matched both CPU references
+  and native readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Guest programs can bind point samplers from a checked `D3D12_SAMPLER_DESC`, including wrap and the three supported border colours. The older scalar-argument sampler retains its historical addressing codes (#2540).
+
+- Guest 2D point samplers can mirror U and V independently or mirror each axis once before clamping. Both existing guest clamp codes remain unchanged; W remains clamp-only (#2529).
+
+- Guest programs can bind single-level BC1 textures for sampling through the graphics services. The shader resource view must match the texture format; render targets remain RGBA8. An original guest exports identical BC1-derived framebuffer bytes through the reference and native Metal CLI backends (#2507).
+
+- Promote the six checked-in MUBUF multi-word and atomic forms (`buffer_load_dwordx2`/`_x4`, `buffer_store_dwordx2`/`_x4`, `buffer_atomic_add`, `buffer_atomic_cmpswap`), the remaining 17 SOPC forms, 20 VOP3 integer/multiply forms, the six DS forms and the three SMEM forms from local readback to `fixture verified`. New headless acceptance cases derive the expected words by hand from each fixture's assembly and the synthetic buffer or data-share ABI, the compare results stated in the assembly, or an exact replay of the fixture's integer dataflow, reproduce them on the production reference interpreter, and reproduce them on a native Metal device with API and shader validation enabled. `docs/shaders/semantic-coverage.md` adds 52 Metal-verified and reference-verified forms (MUBUF 2 to 8, SOPC 1 to 18, VOP3 1 to 21, DS 0 to 6, SMEM 0 to 3); all five Metal cases are wired into `scripts/test-gpu.sh` (#2511, #2514, #2518, #2521, #2522).
+
+- Add an original host-only GameInput-style input model (`xenora-gameinput`, #2519). Deterministic synthetic keyboard, mouse and gamepad devices publish bounded microsecond-timestamped snapshots with current/next/previous/temporal lookup, atomic callback backpressure and explicit lifecycle expiry. Local tests cover malformed input, bounded history, four-thread publication and 10,000 device/reading churn cycles. COM, guest registration, physical HID capture and XInput remain unsupported.
+
+- The Guest Presentation window now reports how many frames it showed and its display latency: the median and 95th percentile over the last 120 frames, measured from the window receiving a frame to the system reporting it on screen. A note under the statistics says when frames were replaced by newer ones before being drawn, when a malformed frame was rejected and why, and when the system never showed a drawable. Counts restart with each session, and the statistics refresh at most four times a second. The latency excludes guest rendering and pipe transfer. No latency figures are published yet. On a local Apple M1 Max, 14 new CPU and native Metal tests passed with API and GPU validation, none skipped. In `scripts/build-app.sh --test`, 185 app tests passed and 6 opt-in tests were skipped. Independent acceptance is pending (#2448).
+
+- Added a bounded Wave32 `IMAGE_GATHER4` path for non-NSA 2D RGBA8 textures. Decoder, compiler, both CPU interpreters and native Metal support the `(u, v)` address tuple, exactly-one-bit DMASK channel selection and four fixed destination positions at mip zero. Because public AMD documentation does not state the four-texel result order, Xenora explicitly defines and documents the Metal-compatible `(-,+), (+,+), (+,-), (-,-)` ordering as its translation contract rather than claiming AMD hardware verification. The assembled fixture passed compiler/CPU/independent comparison, LLVM encoding coverage and Apple M1 Max Metal validation across every position and R/G/B/A selection. Other formats and dimensions, multi-bit DMASK, explicit-LOD gather variants, NSA, packed forms and cache modifiers remain unsupported. Independent acceptance and Xbox hardware verification are not claimed.
+
+- Added a bounded Wave32 `IMAGE_SAMPLE_B` path for non-NSA 2D RGBA8 textures. Decoder, compiler, both CPU interpreters and native Metal support the `(bias, u, v)` address tuple when coordinates are statically wave-uniform, making the derivative LOD zero in Xenora's explicit compute contract; the integral in-range bias is lowered as the Metal sample level. The assembled bias-one fixture passed compiler/CPU/independent comparison, LLVM three-way encoding coverage and Apple M1 Max Metal validation. General implicit derivative LOD computation, non-uniform coordinates, fractional bias and other formats or dimensions remain unsupported. Independent acceptance and Xbox hardware verification are not claimed.
+
+- Add integer-only x87 register arithmetic (FADD, FSUB, FMUL and FDIV) and narrowing floating-point and signed-integer store models, with exact extended-format rounding, range responses and independent known-answer tests. Guest instruction dispatch and deferred exception delivery remain pending (#2412, #2421).
+
+- Centralize the guest CPUID baseline in a capability model that also derives hypothetical XCR0, XGETBV and processor-feature results. Guest CPUID values remain unchanged; the production system-information service and XGETBV instruction still require coordinated integration (#2425).
+
+- Extend the correctness-gated guest DBT benchmark with explicit native branch-publication and alternating indirect/native modes, additive JSON mode and publication counters, and comparison of equivalent original guest workloads. The experimental mode remains opt-in.
 
 - Added draft production import-table acceptance witnesses for the outstanding advanced Win32 memory lifecycle (#2502). They exercise reserve-only memory, partial commitment, guard consumption, VirtualAlloc2 address requirements, shared and placed views, mapped protection, and synthetic file reopen with 64-bit offsets. The combined-allocation/protection control passes on the reviewed base; the eight remaining ordinary witnesses and the separately executed large sparse-file witness expose missing production behavior. Runtime integration is pending.
 
 - Native fragment draws can sample a live heap-backed RGBA8 texture directly. The draw binds the owning heap’s residency set and rejects a texture or sampler from a different device; no texture re-upload is needed between draws (#2427).
 
 - Add independent known-answer coverage for the MUBUF multi-word and atomic subset in the semantic-review package. `buffer_load_dwordx2`, `buffer_load_dwordx4`, `buffer_store_dwordx2`, `buffer_store_dwordx4`, `buffer_atomic_add` and `buffer_atomic_cmpswap` now have 18 hand-derived cases covering returning and non-returning atomics, compare-equal and compare-unequal swaps, wrapping lane patterns, dropped out-of-image components and out-of-range lanes. The expectations come only from the AMD RDNA 2 ISA guide and the documented synthetic buffer ABI, and each case runs on the compiler, the reference interpreter and the independent semantic-review interpreter. Excluded encodings and incomplete EXEC are refused by all three. CPU-only local evidence; no native Metal run and no Windows or Xbox execution claim (#2478).
+
+- The ARM64 DBT now lowers VEX vector moves (`VMOVAPS`, `VMOVUPS`, `VMOVDQA`, `VMOVDQU`: loads, stores and register moves) and the VEX forms of the 44 lane-wise integer operations that already had an exact NEON rule (`VPADD*`, `VPSUB*`, `VPMULLD`/`VPMULLW`, `VPAND`/`VPANDN`/`VPOR`/`VPXOR`, `VPCMPEQ*`/`VPCMPGT*`, `VPMIN*`/`VPMAX*`, `VPAVGB`/`VPAVGW`) to NEON instead of the shared semantics, at 128 bits (bits 255:128 of the destination cleared) and 256 bits (one NEON operation per 128-bit half). A 32-byte memory operand is one checked access through the block context, read before any register is written, so alignment, non-canonical and permission faults match the interpreter. Shifts, broadcasts, shuffles, inserts/extracts, floating-point and FMA forms still use the shared semantics; no CPUID feature changes. Local verification only (Apple M1 Max): `x86_avx.rs` now requires zero interpreter fallbacks exactly for the native forms (156 fixture forms) against the independent byte-array reference, and a new 256-bit integer loop test runs with zero fallbacks. On a synthetic 256-bit `VPADDD`/`VPMULLD`/`VPXOR` loop of 11,013 guest instructions the warm DBT median fell from 334.7 µs to 25.8 µs, with 2 instead of 6,004 instructions per run on the shared semantics; the four `dbt_bench` workloads are unchanged within noise.
 
 - The Guest Presentation window has an optional Upscaling menu. It can enlarge guest frames with Apple's MetalFX spatial scaler instead of bilinear filtering. The setting is off by default and presentation-only: the guest still renders at the resolution it chose. The window shows which path ran, the reason for any bilinear fallback, and the measured GPU time of each presentation. MetalFX temporal scaling is offered only as a fallback to spatial, because the session supplies no depth or motion vectors. A new capability probe records Apple GPU families, Metal 3 and 4, and MetalFX spatial, temporal, interpolation and denoising support from Apple's own queries. The setting is stored as versioned JSON that never overwrites settings from a newer schema. On a local Apple M1 Max, 48 new CPU and native Metal tests passed with API and GPU validation, none skipped. In `scripts/build-app.sh --test`, 171 app tests passed and 6 opt-in tests were skipped. Preliminary GPU timings from a busy machine are in `docs/app/metalfx-presentation.md`. Independent acceptance is pending (#2448).
 
@@ -21,7 +104,18 @@ exact revision and known limitations.
 - Added bounded Wave32 typed 2D image stores `IMAGE_STORE` and `IMAGE_STORE_MIP` for linear RGBA8 unorm textures. Decoder, compiler, both CPU interpreters and the native Metal backend support non-NSA integer addressing, strict T# validation, DMASK 1-15 source packing and AMD's documented whole-element zero-fill of unselected channels. Xenora defines the otherwise undocumented conversion and refusal contract: finite inputs clamp, scale by 255 and round to nearest-even, while non-finite data and out-of-range coordinates or mips are refused. Completed stores require the typed-store wait before dependent reads; Metal uses read/write textures, a texture-memory barrier, runtime fault reporting and mip readback. Three assembled fixtures passed compiler/CPU/independent comparison and Apple M1 Max Metal validation, including partial-DMASK zero fill and an out-of-range fault. Simultaneous same-texel stores, non-RGBA8 formats, arrays, cubes, 3D resources, NSA, packed forms and cache modifiers remain unsupported. Independent acceptance and Xbox hardware verification are not claimed.
 
 - Added bounded Wave32 typed 2D image reads `IMAGE_LOAD` and `IMAGE_LOAD_MIP` for linear RGBA8 unorm textures. Decoder, compiler, both CPU interpreters and the native Metal backend enforce non-NSA integer addressing, strict T# validation, DMASK channel order and an explicit zero result for out-of-range coordinates or mip levels. The two assembled fixtures passed CPU reference/independent-reference comparison and native Apple M1 Max Metal readback with API and shader validation. Stores, non-RGBA8 formats, arrays, cubes, 3D resources, NSA, packed/subword forms and cache modifiers remain unsupported. Independent acceptance and Xbox hardware verification are not claimed.
+
 - Add a bounded DirectStorage-style host streaming model in `xenora-streaming`: prioritized memory/file queues, automatic half-capacity submission, cancellation tags, fence/event/status markers, first-failure records, aligned compressed file reads, and independent zlib/DEFLATE/LZ4 payload decoding. Add a safe clean-room LZ4 frame decoder with linked/independent blocks and checksum validation, reference `lz4` vectors, exhaustive small-frame truncation and byte-mutation corruption checks, systematic zlib truncation/mutation validation, raw-DEFLATE structural negative tests, a deterministic malformed-frame corpus, multi-megabyte checks and 10,000-cycle queue/request plus compressed-codec churn tests. This is host middleware only: no COM surface, Xbox `IDStorage*X` ABI, GPU destination, GDeflate or guest registration is claimed (#2430).
+
+- Added a bounded clean-room CPU decoder for public tiled GDeflate streams in `xenora-streaming`. The original scalar implementation validates tile tables and exact output sizes, handles 32-lane scheduling, stored/static/dynamic Huffman blocks and DEFLATE64 extensions, and is checked against independently authored plaintext compressed by the public reference compressor. Positive, exhaustive-prefix truncation, deterministic corruption, 10,000-cycle repeated decode, multi-block, multi-tile, long-distance DEFLATE64 and 4 MiB exact-output tests pass locally; guest registration, GPU decompression and DirectStorage integration remain outside this slice (#2432).
+
+- Added bounded host save containers (`xenora-save`, #2442). The original safe-Rust provider/container/blob model validates publicly documented XGameSave container names, defers enumeration until first commit, applies multi-blob writes and deletes atomically through snapshot replacement integrity-checked across header fields and payloads, enforces 16 MiB blob/update payload bounds and a default 256 MiB provider quota, and fails closed on corrupt snapshots. Fourteen local Apple Silicon integration tests cover persistence, quota rollback, exhaustive small-snapshot bit corruption and truncation, lifecycle expiry, deletion, concurrent access and 10,000-cycle handle churn. Guest `XGameSave` registration, Xbox Live identity, cloud synchronization and authentic console formats remain unsupported.
+
+- Added deterministic host local user profiles (`xenora-profile`, #2445). The original safe-Rust fixture model validates bounded synthetic users, assigns session-local IDs, exposes modern/classic gamertag components with exact UTF-8 buffer behavior, reports fixture locale/region metadata, supports duplicate-handle comparison and expiry, and fails explicitly for Xbox Live authentication, UI, tokens and privilege elevation. Nine local Apple Silicon integration tests cover validation, lifecycle, buffer errors, bounded handles, concurrency and 10,000-cycle handle churn. Guest `XUser` registration, real account identity and network services remain unsupported.
+
+- Added a bounded read-only package virtualization layer (`xenora-package-vfs`, #2450). The original safe-Rust mount table maps case-insensitive Windows-style drive paths onto canonical host package directories, rejects traversal, host absolute paths and symlinks, bounds files to 64 MiB, handles to 256 and concurrent read reservations to 128 MiB, and expires handles with the VFS. Nine local Apple Silicon integration tests cover multi-mount reads, casing, malformed paths, oversized sparse files, lifecycle, concurrency, deterministic adversarial path inputs and 10,000-cycle open/close churn. Guest file-service registration, writable storage and authentic Xbox package formats remain unsupported.
+
+- Add an original host-only `xenora-media` audio/video synchronization core. It uses exact integer conversion from a bounded audio sample clock, validates timestamped video frames in a bounded queue, and makes deterministic hold, present, drop, pause, seek, end-of-stream and loop decisions. The safe-Rust crate has no guest Media Foundation ABI, decoder, container parser or AVFoundation integration; local tests cover malformed timestamps, a deterministic adversarial timestamp corpus, zero-duration streams, starvation-bounded concurrency and 10,000 frame-decision cycles (#2452).
 
 - Add a CPU-only C-ABI boundary suite for the native session interface (`crates/ffi/tests/abi_boundary.rs`): null output and input pointers, ABI-version mismatch, unknown, double-destroyed and replaced-generation handles, zero and oversized frame-loop counts, status capacity below the fixture frame, recorded-frame and journal buffer validation, malformed XInput wire shapes and battery evidence, vibration slot bounds, and 256 create/destroy generations. The suite deliberately never starts a frame loop, so it needs no GPU. Also unit-test the diagnostics JSON escaping contract (`FirstFailure`/`json_string`) for quotes, backslashes, control characters and non-ASCII text. Local CPU evidence; no GPU, Windows or Xbox execution claim (#2482).
 
@@ -62,6 +156,8 @@ exact revision and known limitations.
 - Restore bounded narrow and wide MSVC file-stream opening, wide formatted I/O and scanning, and 64-bit wide file status with their runtime bindings.
 
 
+- Expand the typed Windows platform runtime with real HSTRING ownership, lifecycle, substring and replacement operations, bounded guest-callable COM stream/marshal/agile objects with one-shot in-process unmarshaling and the inter-thread marshal stream helper and marshal size upper bound using shared marshal consumption and release-invalidation of consumed marshal records, explicit WinRT Buffer activation, restricted-error objects, CNG MD5/SHA hashing, RFC 2104 HMAC and independent hash-state duplication and one-shot hashing, controlled loopback networking and IP Helper serialization including loopback unicast adapter addresses and reverse LUID/GUID/name/alias interface conversion and RFC 2553 index/name helpers and IPv4 prefix-mask conversion and extended IPv4 port formatting, legacy IPv4 parsing and RFC 5952 IPv6 scope/port formatting, process-local ETW registration/activity IDs and validated binary and string event writes, UUID generation, and OLE Automation BSTR/binary-BSTR/scalar-VARIANT ownership and by-reference variant copying, plus reference-counted Xenora-owned interface variants and bounded scalar variant conversion and second-resolution OLE date conversion and MS-DOS packed date/time conversion. The registered Buffer class exposes the documented parameterized `IBufferFactory::Create` path while zero-argument activation explicitly reports `E_NOTIMPL` because the real class has no default constructor. Factory and buffer objects use distinct interface views with shared COM lifetimes, and buffers implement `IBufferByteAccess` over real backing memory. Independent synthetic integration tests exercise positive, negative, lifetime and cleanup behavior; cross-apartment/wire marshaling, symbolic networking, ETW sessions and arbitrary class activation remain explicit unsupported boundaries. Opt-in WinRT and Automation fixtures now use private import namespaces so their synthetic objects and lifetimes remain isolated from standard services.
+
 - Add an original compiler-linked C++ PE32+ executable and two provisioned DLLs as an integrated loader witness. The TLS-bearing root is loaded by a worker, refuses one attach before retry, resolves delayed named and ordinal exports on first use, tests independent old/new thread storage and notifications, and repeats DLL and data-view release/reload before normal process shutdown. The same guest-observable checks pass on the native ARM64 DBT and interpreted scheduler at quanta 1, 7, 64 and 1024. Local Apple Silicon synthetic evidence; no Windows or Xbox execution claim (#2410).
 
 - Normal synthetic guest process shutdown notifies initialized runtime-loaded DLLs in reverse completion order, including pinned modules and shared providers, before releasing their images, TLS storage and references. Abrupt self-termination releases runtime ownership without detach notifications. The completed Win32 process-shutdown path refuses new owning module loads, signals its caller and preserves the first explicit exit status. Independent source review accepted the bounded Win32 path; callbacks that fault can leave shutdown incomplete (#2384).
@@ -96,11 +192,17 @@ exact revision and known limitations.
 
 - Added an original freestanding C++20 Microsoft x64 FrameHandler4 hierarchy witness (#2351). The pinned public experimental Clang producer built natively for ARM64 emits real PE32+ FH4 metadata with nine function records using FH4, fourteen unwind states, four try blocks, typed reference and catch-all handling. An independent bounded inspector checks the emitted compact tables and exact handler import. The native C++ language-level normal and nested-rethrow traces passed, and the normal PE control returned zero through Xenora on `dd3004b77` and again on the local integration with `e8ba545b2`. The independently generated metadata report again verified nine FH4 records, fourteen unwind rows and four try rows. The hierarchy PE is blocked at the unresolved `vcruntime140.dll!__RTDynamicCast` import before entry. Runtime exception execution remains unverified.
 
+- Connect x87 stack loads, raw extended stores and control/status transfers to checked guest memory. Waiting versus no-wait and deferred exception outcomes, exact transfer widths and fault-atomic stores are tested, including FLDCW's newly unmasked summary and busy bits. Guest instruction dispatch and capability promotion remain pending (#2539).
+
 - Extend the isolated x87 state model with exact binary32/binary64 and signed integer loads, physical stack/tag transitions, 80-bit stores, and masked or unmasked stack and operand exception tests. Guest opcode execution and broader floating-point arithmetic remain pending (#2398).
 
 - Add structured Wave32 execution-mask divergence for gfx1030. `s_and_saveexec_b32`, `s_or_saveexec_b32` and `s_xor_saveexec_b32` combine a lane-derived comparison mask with EXEC, and `s_mov_b32 exec_lo, sD` restores saved masks. The compiler predicates bounded integer writes per lane, gates recomputed compare and carry masks, supports forward run-time EXEC branches, and statically unrolls bounded scalar countdown loops with a lifting budget. Input-dependent backward branches and backward else targets remain controlled refusals even when the actual execution mask is empty, as do runtime-mask memory access and wave-mask recomputation of mutable memory. The known-answer cases cover empty, full and partial masks, carry results, saved run-time mask restore, bounded loops and the new assembled `s_cbranch_execnz` fixture. Local Apple M1 Max readback passed 29 programs with API and shader validation. Independent acceptance is pending (#2254).
 
+- Connect the extended-state codec to checked guest memory for legacy FXSAVE/FXRSTOR and standard XRSTOR, including selected-component reads, preserved software bytes and fault-atomic restore. Twelve integration tests and one software sparse-memory test pass locally; guest instruction dispatch and XSAVE scatter write remain pending (#2523).
+
 - Add an isolated x87/MMX and standard FXSAVE/FXRSTOR/XSAVE/XRSTOR state-image model with physical register aliasing, independent layout and component-mask tests, and transactional invalid-input handling. The guest CPU dispatch and capability bits remain unchanged pending coordinated integration and acceptance (#2383).
+
+- Add the 44 baseline MMX packed-integer compute semantics using the existing vector primitives, with exact 64-bit pack/unpack layout and physical x87/MMX alias transitions. Independent tests cover all operations and memory-width metadata. Guest decoder, moves and capability reporting remain pending (#2553).
 
 - Add three original compiler-emitted SSE2, AVX and AVX2 guest fixtures and exact dual-engine checks, including masked memory and cross-lane permutations. Document the independent AVX2 candidate review, its verified merged corrections, and remaining operand/address/fault gaps. New tests verify XMM/YMM and MXCSR state across engine handoffs and scheduled threads, inventory valid refused instructions, and compare runtime feature discovery with executed guest CPUID/XGETBV. Feature advertising is unchanged pending independent acceptance (#124, #2377).
 
@@ -186,17 +288,37 @@ exact revision and known limitations.
 
 ### Fixed
 
+- The app tests compile again with the macOS 26 SDK that CI uses. The GPU capability test named `MTLGPUFamily.apple11`, which exists only in newer SDKs, so the "Native app build and smoke" job failed to build its tests on every pull request after #2460. The test now spells out that family's raw value from Apple's header. Locally, the old and new lists were type-checked against the macOS 26.5 and 27.2 SDKs: the old list fails on 26.5 with the CI error, and the new one compiles on both. The 6 capability tests passed on an Apple M1 Max with none skipped.
+
+- The Guest Presentation window no longer overwrites a frame texture that submitted GPU work may still be reading. Before this fix, if a frame arrived before the GPU ran the command buffer for the previous one, that command buffer could draw the newer frame's pixels. Frames are now uploaded into a ring of three textures. A texture is reused only after every command buffer that samples it has finished, and when none is free the window draws the previous frame again without blocking. Frames whose size or byte count is malformed are rejected before any copy. A native Metal test reproduces the old behavior with a single texture and passes with the ring. Local Apple M1 Max evidence only.
+
+- Resident Metal compute dispatches exactly the requested number of words. Short grids and partial final groups no longer write past their logical output, even when the backing buffer is larger (#2555).
+
+- Placement heap resource handles identify their owning arena. A handle from another arena can no longer select a live local buffer with the same allocation number. Released handles are still rejected without storing a permanent record for every dropped resource (#2549).
+
+- Restore the workspace formatting and clippy gates on the current `main` after the Rust 1.100 toolchain upgrade. Run `rustfmt` over the drifted files and apply the compiler-suggested `needless_borrow`, `collapsible_if`, `manual_div_ceil`, `chunks_exact_to_as_chunks`, `is_multiple_of` and `useless_vec` corrections. Keep the `process_queue` getter available to the queue tests only, exempt three unwinder/callback helpers whose parameters mirror their ABI shapes from `too_many_arguments`, and restore the missing `#[test]` attributes on three dormant AVX translation tests (they pass once activated). No production behaviour, API or test-expectation change (#2465).
+
+- Correct the AVX2 registry for 256-bit VMOVNTDQA aligned loads and the fixed 128-bit VINSERTI128 memory source. Six new dual-engine known-answer tests cover widths, lane selection and fault behavior. Existing negative expectations and workspace validation remain pending (#2500).
+
+- Explicit paging-file mapping flushes now reconcile only the checked byte span, with zero length extending to the logical view end (#2496). Disjoint snapshot flushes preserve previously reconciled bytes outside each span; private copies stay isolated. A local 16 MiB mapping probe on Apple M1 Max observed the incremental physical footprint of a one-byte flush fall from 16 MiB to 16 KiB. Full-view unmap/spawn reconciliation remains the existing snapshot approximation.
+
 - Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
+
+- Decode the 67H address-size override on ordinary VEX memory operands, including wrapped 32-bit base/index and EIP-relative addresses with FS/GS handling. Nine new dual-engine tests and the existing CPU regressions passed. VSIB gather, implicit VMASKMOVDQU and reserved nonmemory prefix use remain explicit refusals; feature bits are unchanged (#2509).
 
 - Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.
 
 - Restore runtime-support API-set aliases for context capture, function lookup, and virtual unwind.
+
+- Correct the legacy MASKMOVDQU 67H address-size override to use zero-extended EDI instead of full RDI. Three independent dual-engine memory tests and the existing SIMD/AVX/address-size regressions passed. VEX admission and implicit segment overrides remain pending (#2543).
 
 - A runtime DLL that refuses process attachment receives the documented process-detach notification before unload. The failure status remains `ERROR_DLL_INIT_FAILED` after unwind callbacks.
 
 - Temporary heap readback buffers no longer claim a synthetic guest address. A caller may use that address without breaking texture readback; temporary placements still consume the heap’s byte and resource limits (#2423).
 
 - Heap-backed RGBA8 textures now reserve guest addresses for every declared mip level, not just level zero. An overlapping buffer or an address range that wraps in a smaller mip is refused without changing heap accounting; Metal placement padding does not claim guest addresses (#2417).
+
+- The decoder and both reference interpreters for the eleven Wave32 scalar unary integer operations reject VCC_LO and VCC_HI sources at the instruction offset, even when initialized. This restores their documented decoder subset without changing the VCC-based SAVEEXEC path (#2404, #2407).
 
 - Restore the wide MSVC ostream insertion registrations left outside the typed catalog, remove redundant registrations and stale imports from migrated services, and restore missing test annotations and exact LLVM oracle coverage, recognize both LLVM assembly comment styles in fixture metadata, include the checked-in RGB565 fixture in reproducibility checks, teach the QA inventory to read callback-task declarations, update the x86 mask/table tests to cover the admitted encodings, and repair formatting and generated semantic coverage reports affected by parallel catalog merges (#2346).
 
@@ -324,6 +446,8 @@ exact revision and known limitations.
 - Added native Metal framebuffer checks for all 15 texture component masks
   with packed outputs that overlap coordinates at v255, including dependent
   samples on a 2×2 texture that detect stale X or Y coordinates (#2151).
+
+- Wave32 pixel shaders can select a 2D texture mip level per fragment with `image_sample_l`. On a local Apple M1 Max, one synthetic draw sampled three distinct RGBA8 mip levels and preserved sparse channel packing. The native GPU gate now runs the packed-mask and explicit-mip pixel tests, including their device-only cases. On a resident texture, updating one mip changed only the fragment sampling that level. This does not add guest mipmapped resource creation (#2400).
 
 - Wave32 pixel shaders can sample any nonempty subset of RGBA with `image_sample_lz`. The compiler emits one Metal sample per instruction and packs selected channels into consecutive registers. Disassembly also handles valid results ending at v255 without overflowing (#2151).
 
@@ -468,6 +592,8 @@ exact revision and known limitations.
 - MOVBE big-endian memory loads and stores are implemented in both x86-64 execution engines at 16, 32 and 64 bits, including CPUID leaf 1 ECX bit 22 reporting, unprefixed 0F38 decoder-map support and native ARM64 byte-reverse lowering in the DBT; hardware comparison remains absent (#2210).
 
 ### Changed
+
+- The macOS app now keeps its long-lived state in one `AppModel` owned by the app delegate, instead of `shared` singletons and properties of the `App` value. Its models use Swift Observation instead of `ObservableObject`, and the properties that notify views are the same as before. Each section of the main window now observes only its own model, so a frame-loop, fixture or HUD update no longer redraws the whole window. The runtime check now runs once per launch, where it used to create a runtime session whenever SwiftUI recreated the main view. The app target builds without compiler warnings: two deprecated C-string conversions were replaced, and two self-checks no longer change a local variable captured by a sendable closure. `docs/app/architecture.md` records the app's structure, its C and helper-process boundaries, main-thread costs, and what is left for the versioned runtime contract. On a local Apple M1 Max, 10 new tests passed with none skipped. In `scripts/build-app.sh --test`, 195 app tests passed and 6 opt-in tests were skipped. Independent acceptance is pending (#2448).
 
 - Paging-file-backed mappings now reserve backing capacity fallibly, defer initialization of untouched bytes, enforce a machine-wide section budget derived from host RAM, and reconcile views without a full-size temporary copy (#2411). `MapViewOfFile` and `MapViewOfFileEx` also accept 64 KiB-aligned nonzero offsets for private `FILE_MAP_COPY` snapshots. Five new guest-service tests and five backing unit tests passed locally, along with the five existing mapping tests. A 16 MiB native synthetic mapping probe on Apple M1 Max observed a roughly 16 MiB smaller physical-footprint increase at mapping and flush. Shared offset views, placed views, true per-page copy-on-write and persistent files remain outside this production slice.
 

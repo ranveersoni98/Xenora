@@ -18021,7 +18021,27 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?_Random_device@std@@YAIXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?_Setgloballocale@locale@std@@CAXPEAX@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Syserror_map@std@@YAPEBDH@Z"
     },
     {
       "data_import": false,
@@ -18072,6 +18092,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Winerror_map@std@@YAHH@Z"
     },
     {
       "data_import": false,
@@ -18322,6 +18352,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ"
     },
     {
       "data_import": false,
@@ -26887,15 +26927,15 @@
   "summary": {
     "aliases": 1147,
     "api_set_aliases": 930,
-    "canonical_services": 1522,
+    "canonical_services": 1526,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 298,
     "implicit_status_services": 19,
     "libraries": 35,
-    "manual_services": 506,
+    "manual_services": 510,
     "ordinal_aliases": 35,
-    "partial": 1217,
+    "partial": 1221,
     "structural_consistency_findings": 6,
     "stub": 7,
     "typed_registry_entries": 1016,

@@ -89,7 +89,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/msvc_locale.rs` | Partially recovered: category queries, locale copies and bounded ownership; facet construction remains unsupported. Tests: runtime_file_types wave5c, wave10 and wave24; msvc_locale_lifetime. |
 | `crates/loader/src/services/msvc_ostream_insert.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/msvc_rtti.rs` | Restored non-virtual primary single-inheritance RTTI; other forms are refused. Test: runtime_file_types wave14. |
-| `crates/loader/src/services/msvc_stl.rs` | Partially recovered: locale data, codecvt guest virtual dispatch, stream prefix/read/sentry, and seek/tell callbacks. Tests: runtime_file_types wave5b, wave9, wave10 and wave11. |
+| `crates/loader/src/services/msvc_stl.rs` | Partially recovered: locale data, codecvt guest virtual dispatch, stream prefix/read/sentry, seek/tell and wide flush callbacks, random-device and bounded error mapping. Tests: runtime_file_types wave2, wave5b, wave9, wave10 and wave11. |
 | `crates/loader/src/services/msvc_streambuf.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/msvc_yarn.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/platform_fixture.rs` | Pending source and contract review; no recovery or verification claim. |

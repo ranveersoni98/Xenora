@@ -40,6 +40,79 @@ fn count_address(slot: &mut Option<u64>, memory: &mut GuestMemory) -> Result<u64
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    registry.register_with_status(
+        MODULE,
+        "?_Random_device@std@@YAIXZ",
+        ServiceStatus::Partial,
+        |_, _, _| {
+            let mut bytes = [0u8; 4];
+            super::advapi::fill_random(&mut bytes)
+                .map_err(|_| ExitReason::IllegalInstruction(0xFE))?;
+            Ok(u64::from(u32::from_le_bytes(bytes)))
+        },
+    );
+
+    // Supported subset of Windows-to-generic error mappings.
+    registry.register_with_status(
+        MODULE,
+        "?_Winerror_map@std@@YAHH@Z",
+        ServiceStatus::Partial,
+        |args, _, _| {
+            let error = match args.rcx as u32 {
+                0 => 0,
+                2 | 3 => 2,
+                4 => 24,
+                5 => 13,
+                6 => 22,
+                _ => return Err(LIMIT),
+            };
+
+            Ok(error)
+        },
+    );
+
+    // Stable guest pointers for supported generic error messages.
+    // Unknown codes remain outside this partial implementation.
+    let error_strings = Mutex::new(std::collections::BTreeMap::<u32, u64>::new());
+
+    registry.register_with_status(
+        MODULE,
+        "?_Syserror_map@std@@YAPEBDH@Z",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            let code = args.rcx as u32;
+
+            if !matches!(code, 2 | 9 | 12 | 13 | 22 | 24 | 28) {
+                return Err(LIMIT);
+            }
+
+            let mut cache = error_strings.lock().expect("MSVC error strings");
+
+            if let Some(&ptr) = cache.get(&code) {
+                return Ok(ptr);
+            }
+
+            let mut bytes = super::crt_files::error_text(code)
+                .to_ascii_lowercase()
+                .into_bytes();
+
+            bytes.push(0);
+
+            let ptr = memory
+                .map_heap_allocation(PROCESS_HEAP, bytes.len())
+                .map_err(ExitReason::MemoryFault)?;
+
+            memory
+                .write_bytes(ptr, &bytes)
+                .map_err(ExitReason::MemoryFault)?;
+
+            cache.insert(code, ptr);
+
+            Ok(ptr)
+        },
+    );
+
+
     let standard_ostreams = Arc::clone(&state.msvc_standard_ostreams);
 
     // Writable, distinct process-lifetime locale ID cells.
@@ -320,54 +393,60 @@ fn register_ostream_flush(
     state: &Arc<ServicesState>,
     streams: Arc<StandardOstreamSlots>,
 ) {
-    let state = Arc::clone(state);
-    registry.register_callback_task(
-        MODULE,
+    for symbol in [
         OSTREAM_FLUSH,
-        ServiceStatus::Partial,
-        move |args, _, memory, _| {
-            let stream = args.rcx;
-            if let Some(file) = standard_ostream_file(&streams, stream) {
-                flush_standard_ostream(&state, memory, stream, file)?;
-                return Ok(CallbackStart::Return(stream));
-            }
-            let vbtable = memory.read_u64(stream).map_err(ExitReason::MemoryFault)?;
-            let displacement = memory
-                .read_u32(field(vbtable, 4)?)
-                .map_err(ExitReason::MemoryFault)? as i32;
-            let ios = stream
-                .checked_add_signed(i64::from(displacement))
-                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-            let buffer = memory
-                .read_u64(field(ios, 72)?)
-                .map_err(ExitReason::MemoryFault)?;
-            if buffer == 0 {
-                return Ok(CallbackStart::Return(stream));
-            }
-            let tie = memory
-                .read_u64(field(ios, 80)?)
-                .map_err(ExitReason::MemoryFault)?;
-            let flags = memory
-                .read_u32(field(ios, 24)?)
-                .map_err(ExitReason::MemoryFault)?;
-            // Flushing another tied stream and unit-buffered sentry teardown need
-            // additional nested flush/exception semantics; stop explicitly.
-            if (tie != 0 && tie != stream) || flags & 2 != 0 {
-                return Err(LIMIT);
-            }
-            let entry = stream_virtual(memory, buffer, 1)?;
-            Ok(CallbackStart::Call {
-                task: Box::new(FlushTask {
-                    stream,
-                    ios,
-                    buffer,
-                    phase: FlushPhase::Locked,
-                }),
-                entry,
-                args: [buffer, 0, 0, 0],
-            })
-        },
-    );
+        "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ",
+    ] {
+        let state = Arc::clone(state);
+        let streams = Arc::clone(&streams);
+        registry.register_callback_task(
+            MODULE,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, _, memory, _| {
+                let stream = args.rcx;
+                if let Some(file) = standard_ostream_file(&streams, stream) {
+                    flush_standard_ostream(&state, memory, stream, file)?;
+                    return Ok(CallbackStart::Return(stream));
+                }
+                let vbtable = memory.read_u64(stream).map_err(ExitReason::MemoryFault)?;
+                let displacement = memory
+                    .read_u32(field(vbtable, 4)?)
+                    .map_err(ExitReason::MemoryFault)? as i32;
+                let ios = stream
+                    .checked_add_signed(i64::from(displacement))
+                    .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+                let buffer = memory
+                    .read_u64(field(ios, 72)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                if buffer == 0 {
+                    return Ok(CallbackStart::Return(stream));
+                }
+                let tie = memory
+                    .read_u64(field(ios, 80)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let flags = memory
+                    .read_u32(field(ios, 24)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                // Flushing another tied stream and unit-buffered sentry teardown need
+                // additional nested flush/exception semantics; stop explicitly.
+                if (tie != 0 && tie != stream) || flags & 2 != 0 {
+                    return Err(LIMIT);
+                }
+                let entry = stream_virtual(memory, buffer, 1)?;
+                Ok(CallbackStart::Call {
+                    task: Box::new(FlushTask {
+                        stream,
+                        ios,
+                        buffer,
+                        phase: FlushPhase::Locked,
+                    }),
+                    entry,
+                    args: [buffer, 0, 0, 0],
+                })
+            },
+        );
+    }
 }
 
 const OSTREAM_WRITE: &str =

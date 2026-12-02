@@ -22,10 +22,12 @@ pub use rdna2::{
     FLAT_LOAD_DWORD, FLAT_LOAD_DWORDX4, FLAT_STORE_DWORD, FLAT_STORE_DWORDX4, GLOBAL_LOAD_DWORD,
     GLOBAL_LOAD_DWORDX4, GLOBAL_STORE_DWORD, GLOBAL_STORE_DWORDX4, IMAGE_SAMPLE_LZ, S_BRANCH,
     S_CBRANCH_EXECZ, S_CBRANCH_SCC0, S_CBRANCH_VCCZ, S_ENDPGM, S_MOV_B32, S_WAITCNT,
-    S_WAITCNT_VSCNT, V_ADD_F32, V_ADD_NC_U32, V_AND_B32, V_ASHRREV_I32, V_CMP_EQ_I32, V_CMP_EQ_U32,
-    V_CMP_GE_I32, V_CMP_GE_U32, V_CMP_GT_I32, V_CMP_GT_U32, V_CMP_LE_I32, V_CMP_LE_U32,
-    V_CMP_LT_I32, V_CMP_LT_U32, V_CMP_NE_I32, V_CMP_NE_U32, V_INTERP_P1_F32, V_INTERP_P2_F32,
-    V_LSHLREV_B32, V_LSHRREV_B32, V_MOV_B32, V_MUL_F32, V_OR_B32, V_XOR_B32,
+    S_WAITCNT_VSCNT, SCRATCH_LOAD_DWORD, SCRATCH_LOAD_DWORDX2, SCRATCH_LOAD_DWORDX3,
+    SCRATCH_LOAD_DWORDX4, SCRATCH_STORE_DWORD, SCRATCH_STORE_DWORDX2, SCRATCH_STORE_DWORDX3,
+    SCRATCH_STORE_DWORDX4, V_ADD_F32, V_ADD_NC_U32, V_AND_B32, V_ASHRREV_I32, V_CMP_EQ_I32,
+    V_CMP_EQ_U32, V_CMP_GE_I32, V_CMP_GE_U32, V_CMP_GT_I32, V_CMP_GT_U32, V_CMP_LE_I32,
+    V_CMP_LE_U32, V_CMP_LT_I32, V_CMP_LT_U32, V_CMP_NE_I32, V_CMP_NE_U32, V_INTERP_P1_F32,
+    V_INTERP_P2_F32, V_LSHLREV_B32, V_LSHRREV_B32, V_MOV_B32, V_MUL_F32, V_OR_B32, V_XOR_B32,
 };
 
 pub use semantics_gen::{
@@ -342,10 +344,11 @@ pub enum CompareRelation {
 pub enum ExportTarget {
     /// Vertex clip position.
     Position0,
-    /// Vertex parameter slot zero.
-    Parameter0,
-    /// Pixel color attachment zero.
-    RenderTarget0,
+    /// Vertex parameter slot 0-7 in Xenora's bounded multi-varying contract.
+    Parameter(u8),
+    /// Pixel color attachment 0-3 in Xenora's bounded multi-render-target
+    /// contract. VM is required; `done` distinguishes the final pixel export.
+    RenderTarget { index: u8, done: bool },
 }
 
 /// Phase of a pixel parameter interpolation.
@@ -438,6 +441,22 @@ pub enum Instruction {
     FlatStoreDword { data: u8, addr: u8 },
     /// Flat 128-bit write of four consecutive dwords from consecutive VGPRs.
     FlatStoreDwordx4 { data: u8, addr: u8 },
+    /// Scratch 32-bit read at the per-lane 32-bit private-memory offset `addr`.
+    ScratchLoadDword { data: u8, addr: u8 },
+    /// Scratch 64-bit read of two consecutive dwords into consecutive VGPRs.
+    ScratchLoadDwordx2 { data: u8, addr: u8 },
+    /// Scratch 96-bit read of three consecutive dwords into consecutive VGPRs.
+    ScratchLoadDwordx3 { data: u8, addr: u8 },
+    /// Scratch 128-bit read of four consecutive dwords into consecutive VGPRs.
+    ScratchLoadDwordx4 { data: u8, addr: u8 },
+    /// Scratch 32-bit write at the per-lane 32-bit private-memory offset `addr`.
+    ScratchStoreDword { data: u8, addr: u8 },
+    /// Scratch 64-bit write of two consecutive dwords from consecutive VGPRs.
+    ScratchStoreDwordx2 { data: u8, addr: u8 },
+    /// Scratch 96-bit write of three consecutive dwords from consecutive VGPRs.
+    ScratchStoreDwordx3 { data: u8, addr: u8 },
+    /// Scratch 128-bit write of four consecutive dwords from consecutive VGPRs.
+    ScratchStoreDwordx4 { data: u8, addr: u8 },
     /// Global 32-bit read through the per-lane 64-bit address pair `addr`.
     GlobalLoadDword { data: u8, addr: u8 },
     /// Global 128-bit read of four consecutive dwords into consecutive VGPRs.
@@ -855,6 +874,61 @@ pub enum Instruction {
         attribute: u8,
         component: u8,
     },
+    /// MIMG image_load 2D RGBA8 typed texel read at the resource base level.
+    ImageLoad {
+        /// First destination VGPR of the DMASK-selected components.
+        dst: u8,
+        /// Two contiguous integer coordinate VGPRs [coord..coord+1] containing (x, y).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask selecting R, G, B and A components as in image_sample_lz.
+        dmask: u8,
+    },
+    /// MIMG image_load_mip 2D RGBA8 typed texel read at an explicit integer mip.
+    ImageLoadMip {
+        /// First destination VGPR of the DMASK-selected components.
+        dst: u8,
+        /// Three contiguous integer coordinate VGPRs [coord..coord+2] containing (x, y, mip).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask selecting R, G, B and A components as in image_sample_lz.
+        dmask: u8,
+    },
+    /// MIMG image_store 2D RGBA8 typed texel write at the resource base level.
+    ImageStore {
+        /// First source VGPR of the DMASK-selected components.
+        data: u8,
+        /// Two contiguous integer coordinate VGPRs [coord..coord+1] containing (x, y).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask selecting R, G, B and A components.
+        dmask: u8,
+    },
+    /// MIMG image_store_mip 2D RGBA8 typed texel write at an explicit integer mip.
+    ImageStoreMip {
+        /// First source VGPR of the DMASK-selected components.
+        data: u8,
+        /// Three contiguous integer coordinate VGPRs [coord..coord+2] containing (x, y, mip).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask selecting R, G, B and A components.
+        dmask: u8,
+    },
+    /// MIMG image_get_resinfo 2D resource dimension query at an integer mip.
+    ImageGetResInfo {
+        /// First destination VGPR of four integer results: width, height, depth and mip count.
+        dst: u8,
+        /// Integer mip-level VGPR.
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask; the bounded form accepts only 0xf.
+        dmask: u8,
+    },
     /// MIMG image_sample_lz 2D RGBA8 texture sample with level of detail zero.
     ImageSampleLz {
         /// First destination VGPR of the DMASK-selected components.
@@ -883,6 +957,49 @@ pub enum Instruction {
         /// First SGPR of the four-word sampler descriptor s[sampler..sampler+3].
         sampler: u8,
         /// Data mask as for [`Self::ImageSampleLz`].
+        dmask: u8,
+    },
+    /// MIMG image_sample_b 2D RGBA8 texture sample with an LOD bias read from
+    /// the address tuple.
+    ImageSampleB {
+        /// First destination VGPR of the DMASK-selected components.
+        dst: u8,
+        /// Three contiguous address VGPRs [coord..coord+2] containing
+        /// (bias, u, v) in the bounded non-NSA form.
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// First SGPR of the four-word sampler descriptor s[sampler..sampler+3].
+        sampler: u8,
+        /// Data mask as for [`Self::ImageSampleLz`].
+        dmask: u8,
+    },
+    /// MIMG image_sample_d 2D RGBA8 texture sample with explicit derivatives
+    /// read from the address tuple.
+    ImageSampleD {
+        /// First destination VGPR of the DMASK-selected components.
+        dst: u8,
+        /// Six contiguous address VGPRs [coord..coord+5] containing
+        /// (dudx, dvdx, dudy, dvdy, u, v) in the bounded non-NSA form.
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// First SGPR of the four-word sampler descriptor s[sampler..sampler+3].
+        sampler: u8,
+        /// Data mask as for [`Self::ImageSampleLz`].
+        dmask: u8,
+    },
+    /// MIMG image_gather4 2D RGBA8 single-component 2x2 gather.
+    ImageGather4 {
+        /// First destination VGPR of the four gather results.
+        dst: u8,
+        /// Two contiguous coordinate VGPRs [coord..coord+1] containing (u, v).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// First SGPR of the four-word sampler descriptor s[sampler..sampler+3].
+        sampler: u8,
+        /// Exactly one R/G/B/A bit selecting the gathered component.
         dmask: u8,
     },
     /// Terminates the wave and waits for outstanding memory operations.
@@ -968,6 +1085,14 @@ impl Instruction {
             Self::FlatLoadDwordx4 { .. } => "flat_load_dwordx4",
             Self::FlatStoreDword { .. } => "flat_store_dword",
             Self::FlatStoreDwordx4 { .. } => "flat_store_dwordx4",
+            Self::ScratchLoadDword { .. } => "scratch_load_dword",
+            Self::ScratchLoadDwordx2 { .. } => "scratch_load_dwordx2",
+            Self::ScratchLoadDwordx3 { .. } => "scratch_load_dwordx3",
+            Self::ScratchLoadDwordx4 { .. } => "scratch_load_dwordx4",
+            Self::ScratchStoreDword { .. } => "scratch_store_dword",
+            Self::ScratchStoreDwordx2 { .. } => "scratch_store_dwordx2",
+            Self::ScratchStoreDwordx3 { .. } => "scratch_store_dwordx3",
+            Self::ScratchStoreDwordx4 { .. } => "scratch_store_dwordx4",
             Self::GlobalLoadDword { .. } => "global_load_dword",
             Self::GlobalLoadDwordx4 { .. } => "global_load_dwordx4",
             Self::GlobalStoreDword { .. } => "global_store_dword",
@@ -1105,8 +1230,16 @@ impl Instruction {
                 phase: InterpolationPhase::Second,
                 ..
             } => "v_interp_p2_f32_e32",
+            Self::ImageLoad { .. } => "image_load",
+            Self::ImageLoadMip { .. } => "image_load_mip",
+            Self::ImageStore { .. } => "image_store",
+            Self::ImageStoreMip { .. } => "image_store_mip",
+            Self::ImageGetResInfo { .. } => "image_get_resinfo",
             Self::ImageSampleLz { .. } => "image_sample_lz",
             Self::ImageSampleL { .. } => "image_sample_l",
+            Self::ImageSampleB { .. } => "image_sample_b",
+            Self::ImageSampleD { .. } => "image_sample_d",
+            Self::ImageGather4 { .. } => "image_gather4",
             Self::EndProgram => "s_endpgm",
         }
     }
@@ -1435,6 +1568,54 @@ impl fmt::Display for Instruction {
                 Ok(())
             }
             Self::Barrier => Ok(()),
+            Self::ScratchLoadDword { data, addr } => {
+                write!(formatter, " v{data}, v{addr}, off")
+            }
+            Self::ScratchLoadDwordx2 { data, addr } => {
+                write!(
+                    formatter,
+                    " v[{data}:{}], v{addr}, off",
+                    u16::from(data) + 1
+                )
+            }
+            Self::ScratchLoadDwordx3 { data, addr } => {
+                write!(
+                    formatter,
+                    " v[{data}:{}], v{addr}, off",
+                    u16::from(data) + 2
+                )
+            }
+            Self::ScratchLoadDwordx4 { data, addr } => {
+                write!(
+                    formatter,
+                    " v[{data}:{}], v{addr}, off",
+                    u16::from(data) + 3
+                )
+            }
+            Self::ScratchStoreDword { data, addr } => {
+                write!(formatter, " v{addr}, v{data}, off")
+            }
+            Self::ScratchStoreDwordx2 { data, addr } => {
+                write!(
+                    formatter,
+                    " v{addr}, v[{data}:{}], off",
+                    u16::from(data) + 1
+                )
+            }
+            Self::ScratchStoreDwordx3 { data, addr } => {
+                write!(
+                    formatter,
+                    " v{addr}, v[{data}:{}], off",
+                    u16::from(data) + 2
+                )
+            }
+            Self::ScratchStoreDwordx4 { data, addr } => {
+                write!(
+                    formatter,
+                    " v{addr}, v[{data}:{}], off",
+                    u16::from(data) + 3
+                )
+            }
             Self::FlatLoadDword { data, addr } | Self::GlobalLoadDword { data, addr } => {
                 let suffix = if matches!(self, Self::GlobalLoadDword { .. }) {
                     ", off"
@@ -1809,8 +1990,13 @@ impl fmt::Display for Instruction {
             } => {
                 let (name, flags) = match target {
                     ExportTarget::Position0 => ("pos0", " done"),
-                    ExportTarget::Parameter0 => ("param0", ""),
-                    ExportTarget::RenderTarget0 => ("mrt0", " done vm"),
+                    ExportTarget::Parameter(index) => {
+                        return write!(formatter, " param{index}, v{a}, v{b}, v{c}, v{d}");
+                    }
+                    ExportTarget::RenderTarget { index, done } => {
+                        let done = if done { " done" } else { "" };
+                        return write!(formatter, " mrt{index}, v{a}, v{b}, v{c}, v{d}{done} vm");
+                    }
                 };
                 write!(formatter, " {name}, v{a}, v{b}, v{c}, v{d}{flags}")
             }
@@ -1829,6 +2015,79 @@ impl fmt::Display for Instruction {
                     " v{dst}, v{coordinate}, attr{attribute}.{channel}"
                 )
             }
+            Self::ImageLoad {
+                dst,
+                coord,
+                resource,
+                dmask,
+            }
+            | Self::ImageLoadMip {
+                dst,
+                coord,
+                resource,
+                dmask,
+            } => {
+                let components = dmask.count_ones() as usize;
+                let destination = if components == 1 {
+                    format!("v{dst}")
+                } else {
+                    format!("v[{dst}:{}]", usize::from(dst) + components - 1)
+                };
+                let last_coord = coord
+                    + if matches!(self, Self::ImageLoadMip { .. }) {
+                        2
+                    } else {
+                        1
+                    };
+                let last_res = resource + 7;
+                write!(
+                    formatter,
+                    " {destination}, v[{coord}:{last_coord}], s[{resource}:{last_res}] dmask:0x{dmask:x} dim:SQ_RSRC_IMG_2D unorm"
+                )
+            }
+            Self::ImageStore {
+                data,
+                coord,
+                resource,
+                dmask,
+            }
+            | Self::ImageStoreMip {
+                data,
+                coord,
+                resource,
+                dmask,
+            } => {
+                let components = dmask.count_ones() as usize;
+                let source = if components == 1 {
+                    format!("v{data}")
+                } else {
+                    format!("v[{data}:{}]", usize::from(data) + components - 1)
+                };
+                let last_coord = coord
+                    + if matches!(self, Self::ImageStoreMip { .. }) {
+                        2
+                    } else {
+                        1
+                    };
+                let last_res = resource + 7;
+                write!(
+                    formatter,
+                    " {source}, v[{coord}:{last_coord}], s[{resource}:{last_res}] dmask:0x{dmask:x} dim:SQ_RSRC_IMG_2D unorm"
+                )
+            }
+            Self::ImageGetResInfo {
+                dst,
+                coord,
+                resource,
+                dmask,
+            } => {
+                let last = usize::from(dst) + 3;
+                let last_res = resource + 7;
+                write!(
+                    formatter,
+                    " v[{dst}:{last}], v{coord}, s[{resource}:{last_res}] dmask:0x{dmask:x} dim:SQ_RSRC_IMG_2D unorm"
+                )
+            }
             Self::ImageSampleLz {
                 dst,
                 coord,
@@ -1842,15 +2101,44 @@ impl fmt::Display for Instruction {
                 resource,
                 sampler,
                 dmask,
+            }
+            | Self::ImageSampleB {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            }
+            | Self::ImageSampleD {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            }
+            | Self::ImageGather4 {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
             } => {
-                let components = dmask.count_ones() as usize;
+                let gather4 = matches!(self, Self::ImageGather4 { .. });
+                let components = if gather4 {
+                    4
+                } else {
+                    dmask.count_ones() as usize
+                };
                 let destination = if components == 1 {
                     format!("v{dst}")
                 } else {
                     format!("v[{dst}:{}]", usize::from(dst) + components - 1)
                 };
                 let last_coord = coord
-                    + if matches!(self, Self::ImageSampleL { .. }) {
+                    + if matches!(self, Self::ImageSampleD { .. }) {
+                        5
+                    } else if matches!(self, Self::ImageSampleL { .. } | Self::ImageSampleB { .. })
+                    {
                         2
                     } else {
                         1

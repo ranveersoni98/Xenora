@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import Combine
+import Observation
 import CoreGraphics
 import CXenora
 import Foundation
 import GameController
+
+/// A value a check changes after handing a reader closure to the model.
+/// Main-actor closures are `Sendable`, so they must not capture a local `var`
+/// that changes afterwards; they capture this reference instead.
+@MainActor
+private final class MainActorBox<Value> {
+    var value: Value
+    init(_ value: Value) { self.value = value }
+}
 
 private final class StopGate: Sendable {
     private let release = DispatchSemaphore(value: 0)
@@ -511,12 +520,12 @@ private func checkMultiSlotVibration() async -> [String] {
     let secondToken = Token()
     let first = controller(firstToken, "first rumble")
     let second = controller(secondToken, "second rumble")
-    var detected = [first, second]
+    let detected = MainActorBox([first, second])
     var sinks: [RecordingVibrationSink] = []
     let api = ScriptedFrameLoop()
     let model = FrameLoopModel(
         api: api,
-        readControllers: { detected },
+        readControllers: { detected.value },
         vibrationSinkFactory: {
             let sink = RecordingVibrationSink()
             sinks.append(sink)
@@ -539,7 +548,7 @@ private func checkMultiSlotVibration() async -> [String] {
     expect(api.polledVibrationSlots.contains(0) && api.polledVibrationSlots.contains(1),
            "multi-slot vibration did not poll both occupied slots")
 
-    detected = [first]
+    detected.value = [first]
     api.reportVibration(sequence: 4, left: 0, right: 0, connected: false, slot: 1)
     expect(await waitForLoop { sinks[1].commands.count == 2 },
            "slot-one disconnect did not reach its independent output")
@@ -754,12 +763,12 @@ private func checkMultiplayerSlots() -> [String] {
     let first = controller(firstToken, XInputButtonBits.a, battery: firstBattery)
     let second = controller(secondToken, XInputButtonBits.b, supportsHaptics: true)
     let third = controller(thirdToken, XInputButtonBits.x)
-    var detected: [DetectedController] = []
+    let detected = MainActorBox<[DetectedController]>([])
     let api = ScriptedFrameLoop()
-    let model = FrameLoopModel(api: api, readControllers: { detected })
+    let model = FrameLoopModel(api: api, readControllers: { detected.value })
     model.startInteractive()
 
-    detected = [first, second]
+    detected.value = [first, second]
     api.report(XENORA_LOOP_PAUSED, completed: 1, frame: 0, pixel: 0)
     model.pause()
     var xinputs = api.xinputs
@@ -787,7 +796,7 @@ private func checkMultiplayerSlots() -> [String] {
            && batteries[1].battery.state == 0 && batteries[1].battery.level == 0,
            "a controller without battery evidence did not use the canonical absent battery shape")
 
-    detected = [second]
+    detected.value = [second]
     model.pause()
     xinputs = api.xinputs
     expect(xinputs.count == 3 && xinputs.last?.userIndex == 0
@@ -796,7 +805,7 @@ private func checkMultiplayerSlots() -> [String] {
     expect(model.controller == second && model.controllers == [second],
            "the remaining slot-one controller did not become the legacy primary controller")
 
-    detected = [second, third]
+    detected.value = [second, third]
     model.pause()
     xinputs = api.xinputs
     expect(xinputs.count == 4 && xinputs.last?.userIndex == 0
@@ -909,19 +918,19 @@ private func checkControllerErrorRecovery() async -> [String] {
     let inputError = "Failed to send controller input (status 9)."
     let stopError = "Failed to stop frame loop (status 4)."
     let status = Int32(XENORA_INVALID_STATE)
-    var inputErrorPublications = 0
     var failures: [String] = []
-    let observation = model.$errorMessage.sink { message in
-        if message == inputError { inputErrorPublications += 1 }
-    }
-    defer { observation.cancel() }
 
     model.startInteractive()
     api.fail(.sendInput, status)
     model.sendInput(buttons: left)
+    // A repeated rejection must not notify observers of the diagnostic again.
+    let republished = MainActorBox(false)
+    withObservationTracking { _ = model.errorMessage } onChange: {
+        MainActor.assumeIsolated { republished.value = true }
+    }
     api.fail(.sendInput, status)
     model.sendInput(buttons: left)
-    if model.errorMessage != inputError || api.count(.sendInput) != 2 || inputErrorPublications != 1 {
+    if model.errorMessage != inputError || api.count(.sendInput) != 2 || republished.value {
         failures.append("repeated rejection should retry the send without republishing its diagnostic")
     }
     model.sendInput(buttons: release)

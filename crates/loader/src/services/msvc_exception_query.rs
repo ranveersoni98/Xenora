@@ -64,15 +64,14 @@ pub(super) fn register(registry: &mut ImportRegistry) {
             if !idle(memory, cpu.gs_base) {
                 return Err(LIMIT);
             }
-            if let Some(address) = slots.lock().expect("exception slots").get(&cpu.gs_base) {
-                if memory.read_u64(*address).map_err(ExitReason::MemoryFault)? != 0
+            if let Some(address) = slots.lock().expect("exception slots").get(&cpu.gs_base)
+                && (memory.read_u64(*address).map_err(ExitReason::MemoryFault)? != 0
                     || memory
                         .read_u64(*address + 8)
                         .map_err(ExitReason::MemoryFault)?
-                        != 0
-                {
-                    return Err(LIMIT);
-                }
+                        != 0)
+            {
+                return Err(LIMIT);
             }
             Ok(0)
         },

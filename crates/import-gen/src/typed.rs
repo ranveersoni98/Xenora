@@ -467,7 +467,9 @@ pub fn generate_rust(services: &[Service]) -> String {
                 service.symbol,
                 status_variant(&service.status),
             );
-            if fixture_guard { out.push_str("    }\n"); }
+            if fixture_guard {
+                out.push_str("    }\n");
+            }
             continue;
         }
         let count = service.parameters.len();
@@ -510,7 +512,9 @@ pub fn generate_rust(services: &[Service]) -> String {
                     service.library, service.symbol
                 );
             }
-            if fixture_guard { out.push_str("    }\n"); }
+            if fixture_guard {
+                out.push_str("    }\n");
+            }
             continue;
         }
         if service.module_service {
@@ -590,7 +594,9 @@ pub fn generate_rust(services: &[Service]) -> String {
                 service.library, service.symbol
             );
         }
-        if fixture_guard { out.push_str("    }\n"); }
+        if fixture_guard {
+            out.push_str("    }\n");
+        }
     }
     out.push_str("    for service in &SERVICES {\n        if registry.is_image_provider(service.library) { continue; }\n        for alias in service.aliases {\n            if let Err(error) = registry.try_alias(alias, service.library, service.symbol) {\n                panic!(\"{error}\");\n            }\n        }\n    }\n}\n");
     out.replace(

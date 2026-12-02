@@ -6171,6 +6171,44 @@ src = "x"
 register_only = true
 
 [[vex]]
+op = "rsqrtps"
+map = "0f"
+opcode = 0x52
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "rsqrtss"
+map = "0f"
+prefix = "f3"
+opcode = 0x52
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+[[vex]]
+op = "rcpps"
+map = "0f"
+opcode = 0x53
+enc = "xmm_rm"
+length = "any"
+src = "v"
+
+[[vex]]
+op = "rcpss"
+map = "0f"
+prefix = "f3"
+opcode = 0x53
+enc = "xmm_rm"
+length = "any"
+src = "d"
+nds = true
+
+# Wave 56: AVX2 widening (Intel SDM PMOVSX / PMOVZX).
+
+[[vex]]
 op = "sqrtps"
 map = "0f"
 opcode = 0x51

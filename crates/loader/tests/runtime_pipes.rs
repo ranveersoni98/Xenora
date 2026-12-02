@@ -348,8 +348,12 @@ fn named_pipe_server_instance_and_modes() {
         ERROR_FILE_NOT_FOUND
     );
 
-    // A message read mode is accepted; an impossible combination is not.
+    // Byte-type pipes cannot switch to message-read mode.
     guest.memory.write_u32(mode, 2).unwrap();
+    assert_eq!(guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), 50);
+
+    guest.memory.write_u32(mode, 0).unwrap();
     assert_eq!(guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]), 1);
     guest.memory.write_u32(mode, 3).unwrap();
     assert_eq!(guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]), 0);

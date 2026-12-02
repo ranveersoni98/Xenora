@@ -326,7 +326,7 @@ uncertainty = "The public draft is expired and not a standards-track RFC. Contai
 [[claim]]
 id = "CLAIM-GDEFLATE-M1-VECTORS"
 class = "A"
-claim = "Original bounded scalar Rust decoding exactly reproduced independently authored plaintext for stored, static-Huffman, dynamic-Huffman, multi-tile and 4 MiB vectors compressed with the public reference compressor."
+claim = "Original bounded scalar Rust decoding exactly reproduced independently authored plaintext for stored, static-Huffman, dynamic-Huffman, multi-tile, long-distance DEFLATE64 and 4 MiB vectors compressed with the public reference compressor."
 sources = ["crates/streaming/src/gdeflate.rs", "crates/streaming/tests/gdeflate.rs", "crates/streaming/tests/gdeflate-vectors"]
 retrieved = "2026-12-02"
 architecture = "Apple M1 Max, macOS 27.2.1, native ARM64, Rust 1.100.0"

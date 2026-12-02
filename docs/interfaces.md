@@ -2621,6 +2621,50 @@ API implements a bounded subset: no region copies, format reinterpretation,
 multisampling, additional mip or array slices, or guest export for this
 command. A guest-backed source acts as an upload source in this model.
 
+### Translated typed image loads
+
+`NativeCompute::run_words_typed_image` executes a compiled gfx1030 compute
+kernel containing the bounded non-NSA 2D `IMAGE_LOAD` or `IMAGE_LOAD_MIP`
+forms. The input carries the same strictly validated linear RGBA8 unorm T#
+shape as the sampling contract in words 0-7. The backend compares width,
+height and mip count with the bound `MetalRgba8Texture` before dispatch. There
+is no sampler descriptor, sampler binding or sample-domain fault word. The
+kernel reads integer texels with Metal read access; Xenora's explicit bounded
+contract returns zero for an out-of-range coordinate or mip. Other image
+formats, dimensions, store operations, NSA and cache/modifier bits are
+unsupported.
+
+### Translated typed image stores
+
+`NativeCompute::run_words_typed_image_store` executes a compiled gfx1030
+compute kernel containing the bounded non-NSA 2D `IMAGE_STORE` or
+`IMAGE_STORE_MIP` forms. The backend performs the same T# validation as typed
+loads, binds the texture with Metal read/write usage, and provides a zeroed
+fault word at `[[buffer(2)]]`. Generated MSL sets the fault when an active
+lane uses an out-of-range coordinate or mip or non-finite store data; a
+nonzero fault makes the dispatch an error. In-range finite components follow
+Xenora's documented clamp/scale/round-to-nearest-even RGBA8 contract. Partial
+DMASK selects which source VGPRs are read, while unselected channels are
+zero-filled in the whole texel write as the public RDNA 2 text specifies,
+with simultaneous same-texel stores outside the deterministic verified domain.
+A typed store requires `s_waitcnt_vscnt null, 0` before dependent typed reads
+or termination; the compiler emits a texture-memory barrier at that point.
+Other image formats, dimensions, NSA and cache/modifier bits remain
+unsupported.
+
+### Translated resource-information queries
+
+`NativeCompute::run_words_typed_image` also executes a compiled gfx1030
+compute kernel containing the bounded non-NSA 2D `IMAGE_GET_RESINFO` form.
+The backend performs the same T# validation as typed loads. The query uses the
+bound texture's Metal width, height and mip-count metadata; there is no
+sampler or fault word. DMASK is limited to 0xf. For a valid integer mip the
+destination order is width, height, depth and mip count, with depth one in the
+bounded 2D domain. An out-of-range mip deterministically returns four zero
+values under Xenora's explicit bounded contract because public RDNA 2
+documentation does not define that case. Other formats, dimensions, partial
+DMASK, NSA and cache/modifier bits are unsupported.
+
 ### Guest texture binding (descriptor tables)
 
 `GraphicsContext` supports sampling one texture in the pixel stage through a
@@ -3022,6 +3066,17 @@ submits batches and processes one completion at a time, in priority order and
 FIFO order within a queue. Fence and event markers follow earlier requests,
 including failures. Errors retain the first failure and a count until retrieval.
 Host signal waits have a 60-second maximum.
+
+A separate DirectStorage-style host model in the same crate adds memory-only
+`StorageFactory` queues with priorities, capacity and byte budgets, automatic
+half-capacity request submission, cancellation tags, fence/event/status markers
+and first-failure records. It decodes independent zlib, raw DEFLATE, raw LZ4 and
+LZ4-frame payloads. Focused tests include 10,000-cycle queue and request churn
+with post-cycle budget checks. The model is caller-driven and deterministic,
+has no COM or guest registration, no GPU destination and no authentic Xbox
+`IDStorage*X` ABI. Its exact boundary and unsupported contracts are documented
+in
+[DirectStorage-style host streaming](runtime/directstorage.md).
 
 The optional `metal-staging` feature publishes an `UmaSharedBuffer` only upon
 successful CPU decode. The separate `metal-codecs` feature runs exact archive

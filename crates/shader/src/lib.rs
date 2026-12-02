@@ -322,6 +322,22 @@ enum Op {
         value: Value,
         component: u8,
     },
+    /// One component of an MTBUF typed-buffer read. `address` is already the
+    /// record index scaled to dwords. Unlike component-wise MUBUF accesses,
+    /// formatted typed-buffer accesses are all-or-nothing.
+    TypedBufferLoad {
+        address: Value,
+        component: u8,
+        components: u8,
+    },
+    /// One component of an MTBUF typed-buffer write under the same
+    /// all-or-nothing bounds rule as [`Op::TypedBufferLoad`].
+    TypedBufferStore {
+        address: Value,
+        value: Value,
+        component: u8,
+        components: u8,
+    },
     /// Indexed wrapping unsigned add in the output buffer.
     BufferAtomicAdd {
         address: Value,
@@ -631,6 +647,8 @@ impl Op {
             | Self::ImageStoreBarrier => Vec::new(),
             Self::BufferLoad { address, .. } => vec![address],
             Self::BufferStore { address, value, .. } => vec![address, value],
+            Self::TypedBufferLoad { address, .. } => vec![address],
+            Self::TypedBufferStore { address, value, .. } => vec![address, value],
             Self::BufferAtomicAdd { address, value } => vec![address, value],
             Self::BufferAtomicCmpSwap {
                 address,
@@ -800,7 +818,17 @@ impl Op {
                 let word = format!("(ulong({}) + {component}ul)", name(address));
                 format!("{word} < grid ? input[{word}] : 0u")
             }
-            Self::BufferStore { .. }
+            Self::TypedBufferLoad {
+                address,
+                component,
+                components,
+            } => {
+                let base = format!("ulong({})", name(address));
+                let word = format!("({base} + {component}ul)");
+                format!("{base} + {components}ul <= ulong(grid) ? input[{word}] : 0u")
+            }
+            Self::TypedBufferStore { .. }
+            | Self::BufferStore { .. }
             | Self::BufferAtomicAdd { .. }
             | Self::BufferAtomicCmpSwap { .. } => {
                 unreachable!("output memory writes have no pure expression")
@@ -1785,6 +1813,8 @@ fn wave_uniform_values(operations: &[(usize, Op)]) -> Vec<bool> {
             | Op::LaneIndex
             | Op::BufferLoad { .. }
             | Op::BufferStore { .. }
+            | Op::TypedBufferLoad { .. }
+            | Op::TypedBufferStore { .. }
             | Op::BufferAtomicAdd { .. }
             | Op::BufferAtomicCmpSwap { .. }
             | Op::FlatLoad { .. }
@@ -1870,6 +1900,8 @@ pub fn compile_with(
                 | Op::ScalarLoad { .. }
                 | Op::BufferLoad { .. }
                 | Op::BufferStore { .. }
+                | Op::TypedBufferLoad { .. }
+                | Op::TypedBufferStore { .. }
                 | Op::BufferAtomicAdd { .. }
                 | Op::BufferAtomicCmpSwap { .. }
                 | Op::FlatLoad { .. }
@@ -2664,6 +2696,32 @@ pub fn compile_with(
                 (
                     format!("buffer.store.u32 output[{address} + {component}], {value}"),
                     format!("if ({word} < grid) {{ {store} }}"),
+                )
+            }
+            Op::TypedBufferLoad {
+                address, component, ..
+            } => (
+                format!("{dest} = tbuffer.load.u32 input[{address} + {component}]"),
+                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            ),
+            Op::TypedBufferStore {
+                address,
+                value,
+                component,
+                components,
+            } => {
+                let base = format!("ulong({address})");
+                let word = format!("({base} + {component}ul)");
+                let store = if atomics {
+                    format!(
+                        "atomic_store_explicit(&output[{word}], {value}, memory_order_relaxed);"
+                    )
+                } else {
+                    format!("output[{word}] = {value};")
+                };
+                (
+                    format!("tbuffer.store.u32 output[{address} + {component}], {value}"),
+                    format!("if ({base} + {components}ul <= ulong(grid)) {{ {store} }}"),
                 )
             }
             Op::BufferAtomicAdd { address, value } => (
@@ -4084,6 +4142,8 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             instruction.instruction,
             Instruction::BufferLoad { .. }
                 | Instruction::BufferStore { .. }
+                | Instruction::TypedBufferLoad { .. }
+                | Instruction::TypedBufferStore { .. }
                 | Instruction::BufferAtomicAdd { .. }
                 | Instruction::BufferAtomicCmpSwap { .. }
         )
@@ -4152,6 +4212,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 Instruction::BufferAtomicAdd { .. } | Instruction::BufferAtomicCmpSwap { .. } => {
                     true
                 }
+                Instruction::TypedBufferLoad { .. } | Instruction::TypedBufferStore { .. } => true,
                 _ => false,
             })
     {
@@ -4217,6 +4278,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             } =>
             {
                 "unsupported resource or buffer index"
+            }
+            Instruction::TypedBufferLoad { resource, .. } if resource != 0 => {
+                "unsupported typed-buffer resource"
+            }
+            Instruction::TypedBufferStore { resource, .. } if resource != 4 => {
+                "unsupported typed-buffer resource"
             }
             Instruction::BufferAtomicAdd { resource, .. }
             | Instruction::BufferAtomicCmpSwap { resource, .. }
@@ -4480,6 +4547,8 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 instruction.instruction,
                 Instruction::BufferLoad { .. }
                     | Instruction::BufferStore { .. }
+                    | Instruction::TypedBufferLoad { .. }
+                    | Instruction::TypedBufferStore { .. }
                     | Instruction::BufferAtomicAdd { .. }
                     | Instruction::BufferAtomicCmpSwap { .. }
                     | Instruction::DataShareWrite { .. }
@@ -4583,6 +4652,8 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         }
         if let Instruction::BufferLoad { resource, .. }
         | Instruction::BufferStore { resource, .. }
+        | Instruction::TypedBufferLoad { resource, .. }
+        | Instruction::TypedBufferStore { resource, .. }
         | Instruction::BufferAtomicAdd { resource, .. }
         | Instruction::BufferAtomicCmpSwap { resource, .. } = instruction.instruction
         {
@@ -4811,6 +4882,130 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     ));
                     facts.push(KnownBits::UNKNOWN);
                 }
+                store_pending = true;
+                continue;
+            }
+            Instruction::TypedBufferLoad {
+                data, index, width, ..
+            } => {
+                let components = width.components();
+                if data == 0 || pending_load.is_some() {
+                    return Err(error(
+                        "load writes the index register or another vector-memory read is outstanding",
+                    ));
+                }
+                let raw_index = read(index)?;
+                let mut address = raw_index;
+                if components != 1 {
+                    let factor = Value(operations.len());
+                    operations.push((offset, Op::Constant(u32::from(components))));
+                    facts.push(KnownBits::constant(u32::from(components)));
+                    address = Value(operations.len());
+                    operations.push((
+                        offset,
+                        Op::Binary(Binary::Vector(VectorBinary::MulUnsigned), raw_index, factor),
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                }
+                let mut writes = Vec::new();
+                for component in 0..components {
+                    let slot = usize::from(data) + usize::from(component);
+                    if slot == 0
+                        || pending_ds_contains(pending_ds_return, slot)
+                        || pending_load
+                            .as_ref()
+                            .is_some_and(|pending: &Vec<(usize, Value)>| {
+                                pending.iter().any(|(register, _)| *register == slot)
+                            })
+                    {
+                        return Err(error(
+                            "load writes the index register or replaces a pending load",
+                        ));
+                    }
+                    let value = Value(operations.len());
+                    operations.push((
+                        offset,
+                        Op::TypedBufferLoad {
+                            address,
+                            component,
+                            components,
+                        },
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                    writes.push((slot, value));
+                }
+                for (slot, _) in &writes {
+                    registers[*slot] = None;
+                }
+                pending_load = Some(writes);
+                continue;
+            }
+            Instruction::TypedBufferStore {
+                data, index, width, ..
+            } => {
+                let components = width.components();
+                if stored {
+                    return Err(error("only one output store is supported"));
+                }
+                let raw_index = read(index)?;
+                let raw_affine = if index == 0 {
+                    AffineIndex::lane()
+                } else {
+                    affine.get(&raw_index.0).copied().ok_or_else(|| {
+                        error("output store index is not a provably affine lane expression")
+                    })?
+                };
+                let shift = components.trailing_zeros();
+                let base = raw_affine
+                    .scale(shift)
+                    .ok_or_else(|| error("typed output store index overflows affine proof"))?;
+                if !self_disjoint(base, components) {
+                    return Err(error(
+                        "typed output store lanes are not statically disjoint",
+                    ));
+                }
+                let footprint = MemoryFootprint {
+                    base,
+                    width: components,
+                };
+                if atomic_footprints
+                    .iter()
+                    .any(|atomic| footprints_overlap(footprint, *atomic))
+                {
+                    return Err(error(
+                        "output store overlaps an atomic output-memory access",
+                    ));
+                }
+                normal_footprints.push(footprint);
+                let mut address = raw_index;
+                if components != 1 {
+                    let factor = Value(operations.len());
+                    operations.push((offset, Op::Constant(u32::from(components))));
+                    facts.push(KnownBits::constant(u32::from(components)));
+                    address = Value(operations.len());
+                    operations.push((
+                        offset,
+                        Op::Binary(Binary::Vector(VectorBinary::MulUnsigned), raw_index, factor),
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                }
+                let mut values = Vec::new();
+                for component in 0..components {
+                    values.push(read(data + component)?);
+                }
+                for (component, value) in values.into_iter().enumerate() {
+                    operations.push((
+                        offset,
+                        Op::TypedBufferStore {
+                            address,
+                            value,
+                            component: component as u8,
+                            components,
+                        },
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                }
+                stored = true;
                 store_pending = true;
                 continue;
             }
@@ -7287,6 +7482,26 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             address: map(address),
             value: map(value),
             component,
+        },
+        Op::TypedBufferLoad {
+            address,
+            component,
+            components,
+        } => Op::TypedBufferLoad {
+            address: map(address),
+            component,
+            components,
+        },
+        Op::TypedBufferStore {
+            address,
+            value,
+            component,
+            components,
+        } => Op::TypedBufferStore {
+            address: map(address),
+            value: map(value),
+            component,
+            components,
         },
         Op::BufferAtomicAdd { address, value } => Op::BufferAtomicAdd {
             address: map(address),

@@ -47,16 +47,16 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/advapi/bcrypt.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/apu_memory.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/audio_hal_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/bink_allocator.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/bink_allocator.rs` | Pending Bink subsystem integration and callback lifecycle review; historical worker-only registration was excluded. |
 | `crates/loader/src/services/bink_container.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/bink_playback_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/bink_workers.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/bink_workers.rs` | Excluded pending a real worker contract: historical workers only wait for shutdown and cannot process decoding jobs; their success return would overstate support. |
 | `crates/loader/src/services/bvh_fixture_bridge.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/chad_dsp.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/com.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/console.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/crt.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/crt_callbacks.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/crt_callbacks.rs` | Recovered EXE TLS cleanup registration and ordering for _cexit and exit. Tests: runtime_file_types wave12_exe_tls_cleanup_order_and_once_only and recovered_exe_tls_callback_runs_before_normal_exit. Other callback differences remain pending. |
 | `crates/loader/src/services/crt_legacy.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/crt_math.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/crt_probe_strings.rs` | Pending source and contract review; no recovery or verification claim. |

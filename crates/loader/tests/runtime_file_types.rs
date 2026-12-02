@@ -2241,7 +2241,6 @@ fn wave11_stream_position_callbacks() {
     assert_eq!(g.u64_at(result), u64::MAX);
 }
 
-
 #[test]
 fn wave2_random_device_returns_host_entropy() {
     const SYMBOL: &str = "?_Random_device@std@@YAIXZ";
@@ -2258,7 +2257,6 @@ fn wave2_random_device_returns_host_entropy() {
 
     assert!(values.len() > 1);
 }
-
 
 #[test]
 fn wave5b_error_mapping() {
@@ -2289,7 +2287,6 @@ fn wave5b_error_mapping() {
     guest.fails(SYS, &[0x7FFF]);
 }
 
-
 #[test]
 fn wave5b_wide_flush_empty_buffer() {
     const FLUSH: &str = "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ";
@@ -2308,7 +2305,6 @@ fn wave5b_wide_flush_empty_buffer() {
 
     assert_eq!(guest.call(FLUSH, &[stream]), stream);
 }
-
 
 #[test]
 fn wave5c_media_platform_lite_and_clock() {
@@ -2336,7 +2332,6 @@ fn wave5c_media_platform_lite_and_clock() {
     assert_eq!(guest.call("MFShutdown", &[]), 0);
     guest.fails("MFShutdown", &[]);
 }
-
 
 #[test]
 fn wave12_media_attributes_integer_guid_and_lifetime() {
@@ -2404,7 +2399,6 @@ fn wave12_media_attributes_integer_guid_and_lifetime() {
     assert_eq!(g.call("Release", &[b]), 0);
     assert_eq!(g.call("Release", &[a]), 0);
 }
-
 
 #[test]
 fn wave15_pcm_source_reader_and_sample_lifetime() {
@@ -2528,4 +2522,54 @@ fn wave15_pcm_source_reader_and_sample_lifetime() {
     assert_eq!(g.call("ReaderRelease", &[reader]), 0);
     assert_eq!(g.call("SourceRelease", &[src]), 0);
     assert_eq!(g.call("ResolverRelease", &[resolver]), 0);
+}
+
+#[test]
+fn wave12_exe_tls_cleanup_order_and_once_only() {
+    const API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+    const REG: &str = "_register_thread_local_exe_atexit_callback";
+    const IMPORTS: &[(&str, &str)] = &[(API, REG), (API, "atexit"), (API, "_cexit")];
+    let out = SCRATCH + 0x100;
+    // TLS callback records RCX, RDX, R8, then sets an ordering marker.
+    let mut tls = vec![0x48, 0xb8];
+    tls.extend(out.to_le_bytes());
+    tls.extend([
+        0x48, 0x89, 0x08, 0x48, 0x89, 0x50, 8, 0x4c, 0x89, 0x40, 16, 0xc7, 0x40, 24, 1, 0, 0, 0,
+        0xc3,
+    ]);
+    // Ordinary cleanup copies the ordering marker and increments its count.
+    let mut ordinary = vec![0x48, 0xb8];
+    ordinary.extend(out.to_le_bytes());
+    ordinary.extend([0x8b, 0x48, 24, 0x89, 0x48, 28, 0xff, 0x40, 32, 0xc3]);
+    let mut g = Guest::new(IMPORTS, &[tls, ordinary]);
+    g.call(REG, &[support::routine(0)]);
+    assert_eq!(g.call("atexit", &[support::routine(1)]), 0);
+    g.call("_cexit", &[]);
+    assert_eq!(g.u64_at(out), 0);
+    assert_eq!(g.u64_at(out + 8), 0); // DLL_PROCESS_DETACH
+    assert_eq!(g.u64_at(out + 16), 0);
+    assert_eq!(g.u32_at(out + 24), 1);
+    assert_eq!(g.u32_at(out + 28), 1);
+    assert_eq!(g.u32_at(out + 32), 1);
+    g.memory.write_u32(out + 24, 0).unwrap();
+    g.call("_cexit", &[]);
+    assert_eq!(g.u32_at(out + 24), 0);
+    assert_eq!(g.u32_at(out + 32), 1);
+}
+
+#[test]
+fn recovered_exe_tls_callback_runs_before_normal_exit() {
+    const DLL: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+    const REG: &str = "_register_thread_local_exe_atexit_callback";
+    let out = SCRATCH + 0x900;
+    let mut callback = vec![0x48, 0xb8];
+    callback.extend(out.to_le_bytes());
+    callback.extend([0xc7, 0x00, 0x2a, 0, 0, 0, 0xc3]);
+    let mut guest = Guest::new(&[(DLL, REG), (DLL, "exit")], &[callback]);
+    guest.call(REG, &[support::routine(0)]);
+    assert_eq!(
+        guest.run("exit", &[17]).1,
+        xenora_loader::cpu::ExitReason::ProcessExit(17)
+    );
+    assert_eq!(guest.memory.read_u32(out).unwrap(), 42);
 }

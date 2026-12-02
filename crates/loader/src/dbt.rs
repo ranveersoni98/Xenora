@@ -1108,6 +1108,7 @@ impl DbtEngine {
                 helper_instructions: 0,
                 guest_memory_calls: 0,
                 profile_helpers: self.profiling,
+                vector_scratch: [0; 2],
             };
 
             self.metrics.dbt_dispatches += 1;
@@ -1795,8 +1796,35 @@ fn xmm_offset(index: u8) -> u32 {
     std::mem::offset_of!(CpuState, xmm) as u32 + u32::from(index) * 16
 }
 
+fn ymm_high_offset(index: u8) -> u32 {
+    std::mem::offset_of!(CpuState, ymm_high) as u32 + u32::from(index) * 16
+}
+
 fn reg_offset(index: u8) -> u32 {
     u32::from(index) * 8
+}
+
+/// Whether a VEX vector form is lowered to NEON: the full-width moves, and the
+/// lane-wise operations whose legacy SSE form already has an exact NEON rule.
+/// A 256-bit form is two independent 128-bit halves, low from XMM and high from
+/// the YMM upper half; a 128-bit form clears the destination's upper half
+/// (Intel SDM Vol. 1, 14.1.3). A memory operand must be the whole vector.
+fn vex_vector_native(insn: &Insn) -> bool {
+    let Some(vex) = insn.vex else {
+        return false;
+    };
+    if insn.memory().is_some() && insn.rm_size != vex.length {
+        return false;
+    }
+    match (insn.op, insn.encoding) {
+        (Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu, Encoding::XmmRm | Encoding::RmXmm) => {
+            vex.source.is_none()
+        }
+        (op, Encoding::XmmRm) => {
+            vex.source.is_some() && lane_binary_rule(op).is_some_and(|rule| rule.neon.is_some())
+        }
+        _ => false,
+    }
 }
 
 /// Whether the DBT runs an instruction at all. It dispatches guest services only
@@ -1825,8 +1853,12 @@ fn crc32_native_available() -> bool {
 pub fn is_native(insn: &Insn) -> bool {
     // Locked read-modify-writes stay on the shared semantics, the one place
     // atomicity has to be provided once guest threads run concurrently. So do
-    // VEX-encoded forms other than the scalar BMI2 operations lowered below;
-    // their operation may be one that is otherwise lowered.
+    // VEX-encoded forms other than the vector forms `vex_vector_native` accepts
+    // and the scalar BMI2 operations lowered below; their operation may be one
+    // that is otherwise lowered.
+    if !insn.lock && vex_vector_native(insn) {
+        return true;
+    }
     if insn.lock
         || (insn.vex.is_some()
             && !matches!(
@@ -2551,7 +2583,134 @@ impl Emitter<'_> {
         self.asm.str_uoff_64(high, X19, xmm_offset(index) + 8);
     }
 
+    /// Clear bits 255:128 of a guest YMM register.
+    fn clear_upper(&mut self, index: u8) {
+        self.asm.str_uoff_64(XZR, X19, ymm_high_offset(index));
+        self.asm.str_uoff_64(XZR, X19, ymm_high_offset(index) + 8);
+    }
+
+    /// Call a 256-bit memory helper on the operand's effective address; the
+    /// value moves through [`BlockContext::vector_scratch`].
+    fn wide_memory(&mut self, insn: &Insn, operand: &MemOperand, unaligned: u64, aligned: u64) {
+        self.effective_address(operand, true);
+        let unaligned_form = FORMS[usize::from(insn.form)].unaligned;
+        self.call_helper(if unaligned_form { unaligned } else { aligned });
+    }
+
+    /// Read the ModRM source of a VEX form into V1 (low) and, at 256 bits, V3
+    /// (high). Nothing architectural is written, so a fault here is precise.
+    fn load_vex_source(&mut self, insn: &Insn, wide: bool, completed: usize) {
+        match insn.rm {
+            Some(RmOperand::Mem(operand)) if wide => {
+                self.wide_memory(
+                    insn,
+                    &operand,
+                    read_u256_helper as *const () as u64,
+                    read_aligned_u256_helper as *const () as u64,
+                );
+                self.guard(insn, completed);
+                self.asm.ldr_q_uoff(1, X20, BLOCK_CTX_VECTOR_SCRATCH_OFFSET);
+                self.asm
+                    .ldr_q_uoff(3, X20, BLOCK_CTX_VECTOR_SCRATCH_OFFSET + 16);
+            }
+            Some(RmOperand::Mem(operand)) => {
+                self.load_wide(insn, &operand, completed);
+                self.asm.fmov_d_from_x(1, X0);
+                self.asm.ins_d1_from_x(1, X1);
+            }
+            Some(RmOperand::Reg(source)) => {
+                self.asm.ldr_q_uoff(1, X19, xmm_offset(source.index));
+                if wide {
+                    self.asm.ldr_q_uoff(3, X19, ymm_high_offset(source.index));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Lower the VEX forms [`vex_vector_native`] accepts. All sources are read
+    /// before any destination is written, so a destination that is also a
+    /// source, or a faulting memory operand, behaves as in the shared semantics.
+    fn vex_vector(&mut self, insn: &Insn, completed: usize) {
+        let Some(vex) = insn.vex else {
+            return;
+        };
+        let wide = vex.length == 32;
+        let reg = insn.reg.index;
+        match (insn.op, insn.encoding, insn.rm) {
+            // Stores: VMOVAPS/VMOVUPS/VMOVDQA/VMOVDQU with a memory destination.
+            (_, Encoding::RmXmm, Some(RmOperand::Mem(operand))) => {
+                if wide {
+                    self.asm.ldr_q_uoff(0, X19, xmm_offset(reg));
+                    self.asm.str_q_uoff(0, X20, BLOCK_CTX_VECTOR_SCRATCH_OFFSET);
+                    self.asm.ldr_q_uoff(0, X19, ymm_high_offset(reg));
+                    self.asm
+                        .str_q_uoff(0, X20, BLOCK_CTX_VECTOR_SCRATCH_OFFSET + 16);
+                    self.wide_memory(
+                        insn,
+                        &operand,
+                        write_u256_helper as *const () as u64,
+                        write_aligned_u256_helper as *const () as u64,
+                    );
+                    self.guard(insn, completed);
+                } else {
+                    self.vector_store(insn, completed);
+                }
+            }
+            // Register-to-register store form: the ModRM register is written.
+            (_, Encoding::RmXmm, Some(RmOperand::Reg(target))) => {
+                self.asm.ldr_q_uoff(0, X19, xmm_offset(reg));
+                if wide {
+                    self.asm.ldr_q_uoff(2, X19, ymm_high_offset(reg));
+                }
+                self.asm.str_q_uoff(0, X19, xmm_offset(target.index));
+                if wide {
+                    self.asm.str_q_uoff(2, X19, ymm_high_offset(target.index));
+                } else {
+                    self.clear_upper(target.index);
+                }
+            }
+            // Loads and register moves.
+            (Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu, _, _) => {
+                self.load_vex_source(insn, wide, completed);
+                self.asm.str_q_uoff(1, X19, xmm_offset(reg));
+                if wide {
+                    self.asm.str_q_uoff(3, X19, ymm_high_offset(reg));
+                } else {
+                    self.clear_upper(reg);
+                }
+            }
+            // Lane-wise operations: destination = op(VEX.vvvv, ModRM source).
+            (op, _, _) => {
+                let (Some((base, swapped)), Some(first)) = (neon_operation(op), vex.source) else {
+                    return;
+                };
+                self.load_vex_source(insn, wide, completed);
+                let asm = &mut *self.asm;
+                asm.ldr_q_uoff(0, X19, xmm_offset(first));
+                if wide {
+                    asm.ldr_q_uoff(2, X19, ymm_high_offset(first));
+                }
+                // BIC is `Vn & !Vm`; VPANDN is `!first & source`.
+                let (n, m) = if swapped { (1, 0) } else { (0, 1) };
+                asm.neon3(base, 0, n, m);
+                if wide {
+                    asm.neon3(base, 2, n + 2, m + 2);
+                }
+                asm.str_q_uoff(0, X19, xmm_offset(reg));
+                if wide {
+                    asm.str_q_uoff(2, X19, ymm_high_offset(reg));
+                } else {
+                    self.clear_upper(reg);
+                }
+            }
+        }
+    }
+
     fn vector(&mut self, insn: &Insn, completed: usize, live: u8) {
+        if insn.vex.is_some() {
+            return self.vex_vector(insn, completed);
+        }
         let reg = insn.reg.index;
         match (insn.op, insn.encoding) {
             (Op::Ptest, _) => self.ptest(insn, completed, live),
@@ -3503,7 +3662,17 @@ struct BlockContext {
     guest_memory_calls: u64,
     /// Whether helper calls are counted for the profile.
     profile_helpers: bool,
+    /// The 32 bytes a 256-bit VEX memory operand moves through: a load helper
+    /// fills it and translated code reads it after the fault guard; translated
+    /// code fills it before a store helper writes it. One helper call checks
+    /// and transfers the whole operand, so a fault leaves no half written.
+    vector_scratch: [u128; 2],
 }
+
+const BLOCK_CTX_VECTOR_SCRATCH_OFFSET: u32 =
+    std::mem::offset_of!(BlockContext, vector_scratch) as u32;
+// LDR/STR (SIMD, unsigned offset) scale a Q register's offset by 16.
+const _: () = assert!(BLOCK_CTX_VECTOR_SCRATCH_OFFSET.is_multiple_of(16));
 
 const BLOCK_CTX_FAULTED_OFFSET: u32 = 8;
 const _: () = assert!(std::mem::offset_of!(BlockContext, faulted) == 8);
@@ -3663,6 +3832,57 @@ extern "C" fn write_aligned_u128_helper(ctx: *mut BlockContext, addr: u64, value
         return;
     }
     write_u128_helper(ctx, addr, value);
+}
+
+/// Read 32 bytes at any alignment into [`BlockContext::vector_scratch`]. The
+/// whole operand is checked and read by one access, as the shared semantics
+/// read it, so a fault names the same first bad byte and nothing is written.
+extern "C" fn read_u256_helper(ctx: *mut BlockContext, addr: u64) {
+    note_guest_memory_call(ctx);
+    if !check_guest_address(ctx, addr, 32) {
+        return;
+    }
+    let memory = unsafe { &*(*ctx).memory_ptr };
+    let mut bytes = [0; 32];
+    if let Err(error) = memory.read_bytes(addr, &mut bytes) {
+        fault(ctx, ExitReason::MemoryFault(error));
+        return;
+    }
+    let (halves, _) = bytes.as_chunks::<16>();
+    unsafe { (*ctx).vector_scratch = [halves[0], halves[1]].map(u128::from_le_bytes) };
+}
+
+extern "C" fn read_aligned_u256_helper(ctx: *mut BlockContext, addr: u64) {
+    if !addr.is_multiple_of(32) {
+        fault(ctx, ExitReason::GeneralProtection);
+        return;
+    }
+    read_u256_helper(ctx, addr);
+}
+
+/// Write [`BlockContext::vector_scratch`] as 32 bytes at any alignment.
+extern "C" fn write_u256_helper(ctx: *mut BlockContext, addr: u64) {
+    note_guest_memory_call(ctx);
+    if !check_guest_address(ctx, addr, 32) {
+        return;
+    }
+    note_store(ctx, addr, 32);
+    let [low, high] = unsafe { (*ctx).vector_scratch };
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(&low.to_le_bytes());
+    bytes[16..].copy_from_slice(&high.to_le_bytes());
+    let memory = unsafe { &mut *(*ctx).memory_ptr };
+    if let Err(error) = memory.write_bytes(addr, &bytes) {
+        fault(ctx, ExitReason::MemoryFault(error));
+    }
+}
+
+extern "C" fn write_aligned_u256_helper(ctx: *mut BlockContext, addr: u64) {
+    if !addr.is_multiple_of(32) {
+        fault(ctx, ExitReason::GeneralProtection);
+        return;
+    }
+    write_u256_helper(ctx, addr);
 }
 
 /// Execute one decoded instruction through the shared semantics.

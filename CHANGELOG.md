@@ -8,7 +8,7 @@ exact revision and known limitations.
 
 ### Added
 
-- Guest programs can bind single-level BC1 textures for sampling through the graphics services. The shader resource view must match the texture format; render targets remain RGBA8 (#2507).
+- Guest programs can bind single-level BC1 textures for sampling through the graphics services. The shader resource view must match the texture format; render targets remain RGBA8. An original guest exports identical BC1-derived framebuffer bytes through the reference and native Metal CLI backends (#2507).
 
 - Recover the local named-pipe subset: `CreateNamedPipeA` now creates one inbound or outbound server instance instead of reporting every call unsupported, and `WaitNamedPipeW` and `SetNamedPipeHandleState` move from stub to bounded implementations. Names are indexed only in the local `\\.\pipe\<name>` namespace; one server instance per name is modeled, while duplex access, additional instances and client collection parameters return documented errors rather than a false handle. The three services and the existing `CreatePipe`/`PeekNamedPipe` entries now also resolve through `api-ms-win-core-namedpipe-l1-1-0.dll`. Tests: runtime_pipes::named_pipe_server_instance_and_modes.
 

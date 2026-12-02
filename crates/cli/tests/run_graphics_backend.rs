@@ -211,3 +211,48 @@ fn metal_runs_the_existing_two_queue_guest_fence_fixture() {
         "trace graphics backend=metal frames=2 last_draws=1 width=4 height=3",
     );
 }
+
+// Exercise the production hosted adapter, not an integration-test draw callback.
+fn check_exported_bc1_frame(backend: &str) {
+    let scratch = Scratch::new();
+    let images = scratch.0.join("images");
+    let build = Command::new("sh")
+        .arg(root().join("tests/compat_fixtures/build-guest-textured.sh"))
+        .arg(&images)
+        .output()
+        .unwrap();
+    assert_exit(&build, 0);
+    let frame = scratch.0.join("frame.rgba");
+    let run = runner(&images.join("guest-textured-bc1-export-O1.exe"))
+        .args([
+            "--graphics-backend",
+            backend,
+            "--trace",
+            "--max-steps",
+            "1000000",
+            "--wall-seconds",
+            "15",
+            "--export-guest-file",
+            r"C:\bc1-frame.rgba",
+        ])
+        .arg(&frame)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    assert_graphics_trace(
+        &run,
+        &format!("trace graphics backend={backend} frames=1 last_draws=1 width=8 height=8"),
+    );
+    assert_eq!(fs::read(frame).unwrap(), [0, 255, 0, 255].repeat(64));
+}
+
+#[test]
+fn reference_exports_the_guest_bc1_frame() {
+    check_exported_bc1_frame("reference");
+}
+
+#[test]
+#[ignore = "requires native Metal and BC texture support"]
+fn metal_exports_the_guest_bc1_frame() {
+    check_exported_bc1_frame("metal");
+}

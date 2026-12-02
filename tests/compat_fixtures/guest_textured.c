@@ -32,6 +32,7 @@
 // Exit status:
 //   0   every check passed
 //   1..6  the number of the check that failed
+//   7   the CLI variant could not export its guest framebuffer
 //
 // Build with tests/compat_fixtures/build-guest-textured.sh.
 
@@ -39,6 +40,13 @@ typedef unsigned long long u64;
 typedef unsigned int u32;
 
 #define IMPORT __declspec(dllimport)
+
+#ifdef GATE_BC1_EXPORT
+#define GATE_BC1
+IMPORT u64 CreateFileA(const char *, u32, u32, void *, u32, u32, u64);
+IMPORT int WriteFile(u64, const void *, u32, u32 *, void *);
+IMPORT int CloseHandle(u64);
+#endif
 
 // xenora_graphics.dll. Every export returns an HRESULT: 0 is S_OK.
 IMPORT int XenoraCreateDevice(u64 *ppDevice);
@@ -399,6 +407,16 @@ static u32 run(void) {
     guest_textured_result.checks = failed ? failed - 1u : 6u;
     if (failed)
         return failed;
+#ifdef GATE_BC1_EXPORT
+    // Copy the bytes actually read by the guest, not a reference image.
+    u64 file = CreateFileA("C:\\bc1-frame.rgba", 0x40000000u, 0, 0, 2, 0x80, 0);
+    if (file == ~(u64)0)
+        return 7;
+    u32 written = 0;
+    int wrote = WriteFile(file, frame_bytes, FRAME_BYTES, &written, 0);
+    if (!CloseHandle(file) || !wrote || written != FRAME_BYTES)
+        return 7;
+#endif
     return 0;
 }
 

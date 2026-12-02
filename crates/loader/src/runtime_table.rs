@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1109] = [
+pub static SERVICES: [ServiceMetadata; 1111] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11868,6 +11868,28 @@ pub static SERVICES: [ServiceMetadata; 1109] = [
     },
     ServiceMetadata {
         library: "iphlpapi.dll",
+        symbol: "if_indextoname",
+        parameters: &[Parameter { name: "index", kind: "u32" }, Parameter { name: "name", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null for an unknown interface index or null output, with no error detail by contract",
+        reference: "iphlpapi.h if_indextoname",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "if_nametoindex",
+        parameters: &[Parameter { name: "name", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "zero outside Xenora's exact loopback interface name, with no error detail by contract",
+        reference: "iphlpapi.h if_nametoindex",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
         symbol: "ConvertLengthToIpv4Mask",
         parameters: &[Parameter { name: "length", kind: "u32" }, Parameter { name: "mask", kind: "ptr" }],
         result: "u32",
@@ -21873,6 +21895,23 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::convert_interface_name_to_luid_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "if_indextoname", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::if_indextoname(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "if_nametoindex", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::if_nametoindex(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

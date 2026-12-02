@@ -8991,6 +8991,20 @@ service iphlpapi.dll ConvertInterfaceNameToLuidA(name: ptr, luid: ptr) -> u32
     ref iphlpapi.h ConvertInterfaceNameToLuidA
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll if_indextoname(index: u32, name: ptr) -> ptr
+    handler if_indextoname
+    status implemented
+    fails null for an unknown interface index or null output, with no error detail by contract
+    ref iphlpapi.h if_indextoname
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll if_nametoindex(name: ptr) -> u32
+    handler if_nametoindex
+    status implemented
+    fails zero outside Xenora's exact loopback interface name, with no error detail by contract
+    ref iphlpapi.h if_nametoindex
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll ConvertLengthToIpv4Mask(length: u32, mask: ptr) -> u32
     handler convert_length_to_ipv4_mask
     status implemented

@@ -2613,7 +2613,8 @@ pub(crate) mod handlers {
         convert_interface_luid_to_name_a, convert_interface_luid_to_name_w,
         convert_interface_name_to_luid_a, convert_interface_name_to_luid_w, free_addr_info_w,
         free_mib_table, get_adapters_addresses, get_addr_info_w, get_extended_udp_table,
-        get_ip_addr_table, get_name_info_w, rtl_ipv4_address_to_string_w,
+        get_ip_addr_table, get_name_info_w, if_indextoname, if_nametoindex,
+        rtl_ipv4_address_to_string_w,
         rtl_ipv4_string_to_address_ex_w, rtl_ipv6_address_to_string_w,
         rtl_ipv6_string_to_address_ex_w, rtl_ipv6_string_to_address_w,
     };

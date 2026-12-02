@@ -469,6 +469,42 @@ pub(crate) fn convert_interface_name_to_luid_a(
     Ok(ERROR_SUCCESS)
 }
 
+/// if_indextoname writes the RFC 2553 ANSI loopback interface name.
+pub(crate) fn if_indextoname(
+    context: &mut ServiceContext<'_>,
+    index: u32,
+    name: u64,
+) -> Outcome<u64> {
+    if index != LOOPBACK_INDEX || name == 0 {
+        return Ok(0);
+    }
+    let mut bytes = LOOPBACK_NAME.as_bytes().to_vec();
+    bytes.push(0);
+    context.memory.write_bytes(name, &bytes).map_err(fault)?;
+    Ok(name)
+}
+
+/// if_nametoindex resolves the RFC 2553 ANSI loopback interface name.
+pub(crate) fn if_nametoindex(context: &mut ServiceContext<'_>, name: u64) -> Outcome<u32> {
+    if name == 0 {
+        return Ok(0);
+    }
+    let mut bytes = Vec::new();
+    let mut terminated = false;
+    for index in 0..=IF_MAX_STRING_SIZE {
+        let byte = context.memory.read_u8(name + index as u64).map_err(fault)?;
+        if byte == 0 {
+            terminated = true;
+            break;
+        }
+        bytes.push(byte);
+    }
+    if !terminated || bytes != LOOPBACK_NAME.as_bytes() {
+        return Ok(0);
+    }
+    Ok(LOOPBACK_INDEX)
+}
+
 /// ConvertLengthToIpv4Mask converts a prefix length to the API's network-order mask value.
 pub(crate) fn convert_length_to_ipv4_mask(
     context: &mut ServiceContext<'_>,

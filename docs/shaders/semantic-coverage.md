@@ -15,28 +15,28 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 
 | Family | Identified | Encoding-validated | Declared | Decoder-supported | IR | MSL | Reference-verified | Metal-verified | Unsupported operand variants |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| DS | 123 | 6 | 6 | 6 | 6 | 6 | 0 | 0 | 0 |
-| EXP | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| DS | 123 | 53 | 53 | 53 | 53 | 53 | 6 | 6 | 0 |
+| EXP | 1 | 0 | 0 | 1 | 1 | 1 | 0 | 0 | 0 |
 | FLAT | 54 | 4 | 0 | 4 | 4 | 4 | 4 | 4 | 0 |
 | GLOBAL | 57 | 4 | 0 | 4 | 4 | 4 | 4 | 4 | 0 |
-| MIMG | 130 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 0 |
+| MIMG | 130 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 |
 | MTBUF | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| MUBUF | 75 | 14 | 0 | 14 | 14 | 14 | 2 | 2 | 0 |
-| SCRATCH | 22 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| SMEM | 14 | 3 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |
+| MUBUF | 75 | 14 | 0 | 14 | 14 | 14 | 8 | 8 | 0 |
+| SCRATCH | 22 | 8 | 0 | 8 | 8 | 8 | 8 | 8 | 0 |
+| SMEM | 14 | 3 | 0 | 3 | 3 | 3 | 3 | 3 | 0 |
 | SOP1 | 65 | 24 | 24 | 24 | 24 | 24 | 1 | 1 | 11 |
 | SOP2 | 51 | 33 | 33 | 33 | 33 | 33 | 0 | 0 | 12 |
-| SOPC | 18 | 18 | 18 | 18 | 18 | 18 | 1 | 1 | 9 |
+| SOPC | 18 | 18 | 18 | 18 | 18 | 18 | 18 | 18 | 9 |
 | SOPK | 27 | 17 | 16 | 17 | 17 | 17 | 1 | 1 | 5 |
 | SOPP | 36 | 8 | 8 | 8 | 8 | 8 | 4 | 4 | 0 |
-| VINTRP | 3 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| VINTRP | 3 | 0 | 0 | 2 | 2 | 2 | 0 | 0 | 0 |
 | VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 1 | 1 | 12 |
 | VOP2 | 47 | 37 | 37 | 37 | 37 | 37 | 7 | 7 | 12 |
-| VOP3 | 416 | 150 | 150 | 150 | 150 | 150 | 1 | 1 | 21 |
+| VOP3 | 416 | 150 | 150 | 150 | 150 | 150 | 21 | 21 | 21 |
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 0 | 0 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 0 | 0 | 10 |
-| **Total** | 1465 | 436 | 425 | 455 | 452 | 452 | 33 | 33 | 116 |
+| **Total** | 1465 | 494 | 475 | 513 | 513 | 513 | 96 | 96 | 116 |
 
 ## Unsupported operand variants
 
@@ -44,11 +44,21 @@ The table counts distinct variant names per family across registry operand rules
 
 | Family | Operand rule | Unsupported variants |
 | --- | --- | --- |
+| DS | `ds_atomic_dual_return` | None listed |
+| DS | `ds_atomic_pair_return` | None listed |
 | DS | `ds_atomic_return` | None listed |
 | DS | `ds_read` | None listed |
 | DS | `ds_read2` | None listed |
+| DS | `ds_read2_b64` | None listed |
+| DS | `ds_read_b128` | None listed |
+| DS | `ds_read_b64` | None listed |
+| DS | `ds_read_b96` | None listed |
 | DS | `ds_write` | None listed |
 | DS | `ds_write2` | None listed |
+| DS | `ds_write2_b64` | None listed |
+| DS | `ds_write_b128` | None listed |
+| DS | `ds_write_b64` | None listed |
+| DS | `ds_write_b96` | None listed |
 | MIMG | `mimg_2d` | None listed |
 | SOP1 | `sop1_move` | `dst_m0`, `dst_null`, `dst_ttmp`, `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |
 | SOP1 | `sop1_saveexec` | `dst_exec`, `dst_m0`, `dst_null`, `dst_ttmp`, `dst_vcc`, `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |

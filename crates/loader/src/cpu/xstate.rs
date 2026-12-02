@@ -19,6 +19,8 @@
 
 use super::{Mxcsr, X87State};
 
+mod guest_memory;
+
 const X87: u64 = 1;
 const SSE: u64 = 2;
 const AVX: u64 = 4;
@@ -174,12 +176,7 @@ impl ExtendedState {
     ) -> Result<(), XstateError> {
         check_alignment(address, 64)?;
         let selected = selected_features(xcr0, requested)?;
-        let present = read_u64(area, HEADER_OFFSET);
-        // Standard XRSTOR requires XCOMP_BV and the following eight bytes
-        // to be zero. Later reserved header bytes are left uninterpreted.
-        if present & !xcr0 != 0 || area[520..536].iter().any(|&byte| byte != 0) {
-            return Err(XstateError::InvalidHeader);
-        }
+        let present = validate_standard_header(area, xcr0)?;
 
         // Standard XRSTOR restores MXCSR regardless of XSTATE_BV when SSE
         // or AVX is requested, including when XMM/YMM registers initialize.
@@ -294,6 +291,16 @@ fn selected_features(xcr0: u64, requested: u64) -> Result<u64, XstateError> {
         return Err(XstateError::InvalidXcr0);
     }
     Ok(xcr0 & requested)
+}
+
+fn validate_standard_header(area: &[u8], xcr0: u64) -> Result<u64, XstateError> {
+    let present = read_u64(area, HEADER_OFFSET);
+    // Standard XRSTOR requires XCOMP_BV and the following eight bytes
+    // to be zero. Later reserved header bytes are left uninterpreted.
+    if present & !xcr0 != 0 || area[520..536].iter().any(|&byte| byte != 0) {
+        return Err(XstateError::InvalidHeader);
+    }
+    Ok(present)
 }
 
 fn stack_top(status: u16) -> usize {

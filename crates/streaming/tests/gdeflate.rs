@@ -266,3 +266,67 @@ fn multi_megabyte_decode_is_exact() {
         4.0 / elapsed.as_secs_f64()
     );
 }
+
+#[test]
+fn every_short_prefix_is_rejected_without_partial_output() {
+    for vector in [
+        &include_bytes!("gdeflate-vectors/small.gd")[..],
+        &include_bytes!("gdeflate-vectors/random.gd")[..],
+    ] {
+        for len in 0..vector.len() {
+            assert!(
+                decode_gdeflate(&vector[..len]).is_err(),
+                "prefix length {len} of {} bytes unexpectedly succeeded",
+                vector.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn deterministic_single_and_multi_byte_corruption_remains_bounded() {
+    let compressed = include_bytes!("gdeflate-vectors/small.gd");
+    let expected_len = small_plaintext().len();
+    for index in 0..compressed.len() {
+        for mask in [0x01, 0x80, 0xff] {
+            let mut bad = compressed.to_vec();
+            bad[index] ^= mask;
+            if let Ok(output) = decode_gdeflate(&bad) {
+                assert_eq!(
+                    output.len(),
+                    expected_len,
+                    "single-byte case {index}/{mask}"
+                );
+            }
+        }
+    }
+
+    let compressed = include_bytes!("gdeflate-vectors/multi.gd");
+    let expected_len = multi_plaintext().len();
+    let mut seed = 0x243f_6a88u32;
+    for case in 0..2_048 {
+        let mut bad = compressed.to_vec();
+        for _ in 0..4 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let index = (seed as usize) % bad.len();
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            bad[index] ^= (seed >> 24) as u8;
+        }
+        if let Ok(output) = decode_gdeflate(&bad) {
+            assert_eq!(output.len(), expected_len, "multi-byte case {case}");
+        }
+    }
+}
+
+#[test]
+fn ten_thousand_decode_cycles_are_deterministic() {
+    let compressed = include_bytes!("gdeflate-vectors/small.gd");
+    let expected = small_plaintext();
+    for cycle in 0..10_000usize {
+        let output = decode_gdeflate(compressed).unwrap();
+        assert_eq!(output.len(), expected.len(), "cycle {cycle}");
+        if cycle % 1024 == 0 {
+            assert_eq!(output, expected, "cycle {cycle}");
+        }
+    }
+}

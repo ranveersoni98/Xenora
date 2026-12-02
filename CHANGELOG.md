@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Added
 
+- Add integer-only x87 register arithmetic (FADD, FSUB, FMUL and FDIV) and narrowing floating-point and signed-integer store models, with exact extended-format rounding, range responses and independent known-answer tests. Guest instruction dispatch and deferred exception delivery remain pending (#2412, #2421).
+
+- Centralize the guest CPUID baseline in a capability model that also derives hypothetical XCR0, XGETBV and processor-feature results. Guest CPUID values remain unchanged; the production system-information service and XGETBV instruction still require coordinated integration (#2425).
+
 - Recover the local named-pipe subset: `CreateNamedPipeA` now creates one inbound or outbound server instance instead of reporting every call unsupported, and `WaitNamedPipeW` and `SetNamedPipeHandleState` move from stub to bounded implementations. Names are indexed only in the local `\\.\pipe\<name>` namespace; one server instance per name is modeled, while duplex access, additional instances and client collection parameters return documented errors rather than a false handle. The three services and the existing `CreatePipe`/`PeekNamedPipe` entries now also resolve through `api-ms-win-core-namedpipe-l1-1-0.dll`. Tests: runtime_pipes::named_pipe_server_instance_and_modes.
 
 - Recover the graphics and input boundary: `D3D12ConfigureVirtualMemoryX`, `D3D12XboxCreateDevice`, versioned root-signature serialization, seven `XboxBvhBuilder` methods including batched build/rehydrate, `XGCreateTextureComputer` and the GameInput v0 ordinal-1 factory. Device objects, the common root-signature blob subset, the CPU BVH reference builder, linear texture-computer layout and an empty GameInput device set are bounded; GPU execution, console BVH hardware, tiled resource layouts and real input devices remain unsupported. Tests: module units and runtime_file_types wave19/20/32/34/40/42/45.

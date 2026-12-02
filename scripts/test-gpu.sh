@@ -55,6 +55,11 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_mubuf_fixtures --
 cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures -- \
     --ignored --nocapture --test-threads=1
+# Checked-in VOP3 integer and multiply fixtures against the hand-derived fold (#2518).
+cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures -- \
+    --ignored --nocapture --test-threads=1
+
 
 
 cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload --no-run

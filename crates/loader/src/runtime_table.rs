@@ -8642,12 +8642,12 @@ pub static SERVICES: [ServiceMetadata; 1018] = [
     ServiceMetadata {
         library: "xgameruntime.dll",
         symbol: "XTaskQueueGetCurrentProcessTaskQueue",
-        parameters: &[],
-        result: "ptr",
+        parameters: &[Parameter { name: "output", kind: "ptr" }],
+        result: "bool32",
         status: ServiceStatus::Implemented,
         aliases: &[],
-        failure: "never; zero when nothing was set, as a null pointer answers there",
-        reference: "Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — the machine-wide slot blockless XAsync operations fall back to",
+        failure: "false if no process queue is available or the output is invalid",
+        reference: "Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — duplicates the current process queue into the output",
         tests: &["runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented"],
     },
     ServiceMetadata {
@@ -8657,7 +8657,7 @@ pub static SERVICES: [ServiceMetadata; 1018] = [
         result: "void",
         status: ServiceStatus::Implemented,
         aliases: &[],
-        failure: "never; the handle is stored as given and a dead one simply fails the operations that later resolve through it",
+        failure: "void; invalid handles and exhausted handle capacity leave the previous queue unchanged",
         reference: "Microsoft GameCore XTaskQueueSetCurrentProcessTaskQueue — void on Windows and validated by nothing",
         tests: &["runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented"],
     },
@@ -18144,9 +18144,10 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     });
     let s = state.clone();
     registry.register_with_status("xgameruntime.dll", "XTaskQueueGetCurrentProcessTaskQueue", ServiceStatus::Implemented, move |args, cpu, memory| {
-        let _ = args;
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::xtask_queue_get_current_process(&mut context)?;
+        let result: bool = handlers::xtask_queue_get_current_process(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -18634,6 +18635,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_user_name_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "OpenFixturePlatform", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -18641,6 +18643,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::open_fixture_platform(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "CloseFixturePlatform", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -18648,6 +18652,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::close_fixture_platform(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixtureApplicationId", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -18655,6 +18661,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_application_id(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "SetFixtureSetting", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -18664,6 +18672,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::set_fixture_setting(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixtureSetting", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -18673,6 +18683,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_setting(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixturePlatformCapabilities", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -18680,6 +18692,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_platform_capabilities(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixtureSaveQuota", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -18688,6 +18702,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_save_quota(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "WriteFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -18698,6 +18714,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::write_fixture_save(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetFixtureSaveSize", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -18706,6 +18724,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_fixture_save_size(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "ReadFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -18716,6 +18736,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::read_fixture_save(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "DeleteFixtureSave", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -18724,6 +18746,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::delete_fixture_save(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "CreateFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -18731,6 +18755,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::create_fixture_profile(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "SelectFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -18739,6 +18765,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::select_fixture_profile(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "GetSelectedFixtureProfile", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -18746,6 +18774,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::get_selected_fixture_profile(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "PollFixtureProfileChange", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -18754,6 +18784,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::poll_fixture_profile_change(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "EncodePointer", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20077,6 +20108,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u32 = handlers::pthread_mutex_destroy(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "SubmitFixtureTask", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20086,6 +20118,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::submit_fixture_task(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "CancelFixtureTask", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20094,6 +20128,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::cancel_fixture_task(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "DispatchFixtureWork", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -20101,6 +20137,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::dispatch_fixture_work(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "DispatchFixtureBackground", ServiceStatus::Implemented, move |args, cpu, memory| {
         let _ = args;
@@ -20108,6 +20146,8 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::dispatch_fixture_background(&mut context)?;
         Ok(result.place(cpu))
     });
+    }
+    if !registry.is_image_provider("xenora_fixture.dll") {
     let s = state.clone();
     registry.register_with_status("xenora_fixture.dll", "DispatchFixtureCompletion", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
@@ -20116,6 +20156,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let result: u64 = handlers::dispatch_fixture_completion(&mut context, a0)?;
         Ok(result.place(cpu))
     });
+    }
     let module_context = crate::services::modules::ModuleServiceContext::new(registry);
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetModuleHandleA", ServiceStatus::Partial, move |args, cpu, memory| {
@@ -20321,6 +20362,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     for service in &SERVICES {
+        if registry.is_image_provider(service.library) { continue; }
         for alias in service.aliases {
             if let Err(error) = registry.try_alias(alias, service.library, service.symbol) {
                 panic!("{error}");

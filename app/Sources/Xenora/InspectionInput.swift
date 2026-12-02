@@ -9,9 +9,15 @@ enum InspectionInputError: Error, Equatable {
 }
 
 enum InspectionInput {
-    static func read(_ url: URL, limit: Int) throws -> Data {
-        precondition(limit >= 0)
-        return try url.withUnsafeFileSystemRepresentation { path in
+    /// Opens a regular file after validating both the path and the opened
+    /// descriptor, passes the descriptor and its size to `body`, then closes
+    /// it. Nonblocking open prevents a FIFO substituted after the path check
+    /// from stalling admission; regular-file symlinks are followed.
+    static func withRegularFileDescriptor<R>(
+        _ url: URL,
+        body: (Int32, off_t) throws -> R
+    ) throws -> R {
+        try url.withUnsafeFileSystemRepresentation { path in
             guard url.isFileURL, let path else { throw InspectionInputError.notRegular }
             var info = stat()
             guard Darwin.fstatat(AT_FDCWD, path, &info, 0) == 0 else {
@@ -21,8 +27,6 @@ enum InspectionInput {
                 throw InspectionInputError.notRegular
             }
 
-            // Follow regular-file symlinks. Nonblocking open prevents a
-            // FIFO substituted after the path check from stalling admission.
             let descriptor = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
             guard descriptor >= 0 else { throw InspectionInputError.cannotRead(errno) }
             defer { _ = Darwin.close(descriptor) }
@@ -32,8 +36,14 @@ enum InspectionInput {
             guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
                 throw InspectionInputError.notRegular
             }
-            guard info.st_size <= off_t(limit) else { throw InspectionInputError.tooLarge }
+            return try body(descriptor, info.st_size)
+        }
+    }
 
+    static func read(_ url: URL, limit: Int) throws -> Data {
+        precondition(limit >= 0)
+        return try withRegularFileDescriptor(url) { descriptor, size in
+            guard size <= off_t(limit) else { throw InspectionInputError.tooLarge }
             return try readContents(from: descriptor, limit: limit)
         }
     }

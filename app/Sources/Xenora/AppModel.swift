@@ -30,6 +30,8 @@ final class AppModel {
     let fixtures: FrameModel
     let frameLoop: FrameLoopModel
     let audio: AudioVfsPlaybackModel
+    /// The persistent local application library.
+    let library: LibraryModel
 
     init(
         defaults: UserDefaults = .standard,
@@ -38,13 +40,18 @@ final class AppModel {
         inspectionReader: @escaping @Sendable (URL) -> InspectionResult = InspectionModel.run,
         programRun: ProgramRunModel? = nil,
         frameLoop: FrameLoopModel? = nil,
-        audio: AudioVfsPlaybackModel? = nil
+        audio: AudioVfsPlaybackModel? = nil,
+        library: LibraryModel? = nil
     ) {
         self.runtime = runtime ?? RuntimeProbe.run()
         self.capabilities = capabilities
         graphics = GraphicsSettingsStore(defaults: defaults)
         hud = HudSettings(defaults: defaults)
-        let programRun = programRun ?? ProgramRunModel()
+        let library = library ?? LibraryModel()
+        self.library = library
+        let programRun = programRun ?? ProgramRunModel(onFinish: { url, result in
+            library.recordLaunch(for: url, result: result)
+        })
         self.programRun = programRun
         // A new selection replaces the executable a previous run used.
         inspection = InspectionModel(reader: inspectionReader, selectionWillChange: { programRun.clear() })

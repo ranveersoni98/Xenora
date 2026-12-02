@@ -12,6 +12,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "ConvertInterfaceLuidToGuid"),
     ("iphlpapi.dll", "ConvertInterfaceLuidToIndex"),
     ("iphlpapi.dll", "ConvertInterfaceGuidToLuid"),
+    ("iphlpapi.dll", "ConvertLengthToIpv4Mask"),
+    ("iphlpapi.dll", "ConvertIpv4MaskToLength"),
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
@@ -196,6 +198,23 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     assert_eq!(g.call("ConvertInterfaceLuidToIndex", &[0, OUT + 0x90]), 87);
     assert_eq!(g.call("ConvertInterfaceGuidToLuid", &[OUT + 0x68, 0]), 87);
     assert_eq!(g.call("ConvertInterfaceIndexToLuid", &[2, OUT + 0x70]), 2);
+    // IPv4 prefix lengths convert to network-order contiguous masks and back.
+    assert_eq!(g.call("ConvertLengthToIpv4Mask", &[24, OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 0x00ff_ffff);
+    assert_eq!(
+        g.call(
+            "ConvertIpv4MaskToLength",
+            &[u64::from(g.u32_at(OUT + 0x90)), OUT + 0x91]
+        ),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT + 0x91).unwrap(), 24);
+    assert_eq!(g.call("ConvertLengthToIpv4Mask", &[33, OUT + 0x90]), 87);
+    assert_eq!(g.u32_at(OUT + 0x90), u32::MAX);
+    assert_eq!(
+        g.call("ConvertIpv4MaskToLength", &[0x00ff_ff7f, OUT + 0x91]),
+        87
+    );
     // IPv4 table has one loopback row.
     g.memory.write_u32(OUT + 0x78, 4).unwrap();
     assert_eq!(g.call("GetIpAddrTable", &[OUT + 0x80, OUT + 0x78, 0]), 122);

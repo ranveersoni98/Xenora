@@ -2456,7 +2456,7 @@ are outside this interface.
 
 `compile_graphics` decodes two original gfx1030 byte streams and links
 one vertex position export, up to eight independent four-component parameter
-exports PARAM0-7, and one through four contiguous pixel color exports MRT0-3.
+exports PARAM0-7, and one through four contiguous pixel color exports MRT0-3, optionally with one MRTZ depth export whose X component is written to a Depth32Float attachment.
 Buffer 0 supplies positions to
 vertex vector registers 0–3 and buffer 1 supplies colors to registers 4–7.
 The pixel stage can consume exactly the exported parameter slots attr0-7
@@ -2484,7 +2484,7 @@ ABI also supports register and finite literal moves. Non-default selection, clam
 negate fields, binary32 arithmetic in the pixel stage and unsupported stage
 instructions or export combinations fail explicitly. The
 Xbox graphics ABI, hardware-specific floating-point modes, image instructions,
-more than eight varyings, MRT4-7, compressed exports, depth/mask exports,
+more than eight varyings, MRT4-7, compressed exports, stencil/sample-mask exports,
 other export targets and non-centered/non-perspective interpolation remain
 unsupported.
 

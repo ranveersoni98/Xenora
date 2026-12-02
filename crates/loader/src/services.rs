@@ -2615,7 +2615,7 @@ pub(crate) mod handlers {
         convert_interface_name_to_luid_a, convert_interface_name_to_luid_w, free_addr_info_w,
         free_mib_table, get_adapters_addresses, get_addr_info_w, get_extended_udp_table,
         get_adapter_index, get_best_interface, get_best_interface_ex, get_friendly_if_index,
-        get_if_entry, get_if_table, get_ip_addr_table, get_name_info_w, get_number_of_interfaces, if_indextoname,
+        get_if_entry, get_if_table, get_ip_addr_table, get_ip_net_table, get_name_info_w, get_number_of_interfaces, if_indextoname,
         if_nametoindex, initialize_unicast_ip_address_entry,
         rtl_ethernet_address_to_string_a,
         rtl_ethernet_address_to_string_w, rtl_ethernet_string_to_address_a,

@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1137 |
+| Services with a declared ABI | 1138 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1122 |
-| Unique handler implementations | 1046 |
-| Implemented | 294 |
+| Generated adapters | 1123 |
+| Unique handler implementations | 1047 |
+| Implemented | 295 |
 | Partial | 836 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1137 |
+| Conformance-tested through guest dispatch | 1138 |
 | API-set aliases (not services) | 953 |
 | Independently accepted | 0 |
 
@@ -1105,6 +1105,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `iphlpapi.dll!ConvertIpv4MaskToLength` | `(mask: u32, length: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null output or a non-contiguous mask |
 | `iphlpapi.dll!GetExtendedUdpTable` | `(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32` | partial | ERROR_INVALID_PARAMETER outside IPv4 UDP_TABLE_OWNER_PID input or ERROR_NOT_SUPPORTED on allocation failure; rows expose loopback sockets owned by this process |
 | `iphlpapi.dll!FreeMibTable` | `(table: ptr) -> void` | implemented | never for Xenora MIB allocations; foreign non-null memory faults because ownership cannot be honored |
+| `iphlpapi.dll!GetIpNetTable` | `(table: ptr, size: ptr, sort: u32) -> u32` | implemented | ERROR_INVALID_PARAMETER for null size, ERROR_INSUFFICIENT_BUFFER with the four-byte empty-table size, and ERROR_NO_DATA after writing a zero entry count because the loopback-only machine has no ARP neighbors |
 | `iphlpapi.dll!GetIpAddrTable` | `(table: ptr, size: ptr, sorted: u32) -> u32` | implemented | ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized loopback row size |
 | `iphlpapi.dll!InitializeUnicastIpAddressEntry` | `(row: ptr) -> void` | implemented | guest fault on unwritable row memory |
 | `iphlpapi.dll!GetAdapterIndex` | `(name: ptr, index: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for malformed names or null pointers and ERROR_DEV_NOT_EXIST for a well-formed device GUID unknown to Xenora; only the canonical synthetic loopback device name is resolved |

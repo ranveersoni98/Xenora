@@ -9056,6 +9056,13 @@ service iphlpapi.dll FreeMibTable(table: ptr) -> void
     ref iphlpapi.h FreeMibTable
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll GetIpNetTable(table: ptr, size: ptr, sort: u32) -> u32
+    handler get_ip_net_table
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null size, ERROR_INSUFFICIENT_BUFFER with the four-byte empty-table size, and ERROR_NO_DATA after writing a zero entry count because the loopback-only machine has no ARP neighbors
+    ref iphlpapi.h GetIpNetTable
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll GetIpAddrTable(table: ptr, size: ptr, sorted: u32) -> u32
     handler get_ip_addr_table
     status implemented

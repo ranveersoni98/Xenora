@@ -63,9 +63,11 @@ are absent.
 ## CNG hashing
 
 CNG algorithm-provider and hash handles cover MD5, SHA1, SHA256, SHA384 and
-SHA512 through established RustCrypto digest implementations. Hashing supports
-incremental input, object memory supplied by the caller or runtime, reusable
-hash semantics, exact digest/block/object-size properties and independent duplication of live hash state. Tests use
+SHA512 through established RustCrypto digest implementations. Providers opened
+with the documented HMAC flag implement RFC 2104 keyed hashing over the same
+algorithms. Hashing supports incremental input, object memory supplied by the
+caller or runtime, reusable hash semantics, exact digest/block/object-size
+properties and independent duplication of live hash state. Tests use
 independent published known-answer vectors. Symmetric encryption, asymmetric
 keys, secret agreement and CNG persistence are not implemented.
 

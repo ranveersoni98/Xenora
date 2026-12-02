@@ -188,6 +188,7 @@ impl QueueHandles {
         self.queues.contains_key(&handle)
     }
 
+    #[cfg(test)]
     pub(super) fn process_queue(&self) -> u64 {
         self.process_queue
     }
@@ -1027,7 +1028,11 @@ pub fn xtask_queue_get_current_process(
     context: &mut ServiceContext<'_>,
     output: u64,
 ) -> Result<bool, ExitReason> {
-    let mut queues = context.state.gdk_queues.lock().expect("GDK queue handle table");
+    let mut queues = context
+        .state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table");
     Ok(queues.get_process_queue(output, context.memory))
 }
 
@@ -1047,6 +1052,7 @@ pub fn xtask_queue_set_current_process(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn schedule_async_callback(
     state: &ServicesState,
     teb: u64,

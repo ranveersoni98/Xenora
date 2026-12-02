@@ -169,6 +169,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Restore workspace formatting and strict Clippy gate health after the Rust 1.100 toolchain upgrade with behavior-preserving mechanical edits. The repair also re-enables three DBT AVX witness tests whose `#[test]` attributes were lost during parallel wave merges; no runtime API, guest control flow or test expectation is changed (#2465).
+
 - Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
 
 - Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.

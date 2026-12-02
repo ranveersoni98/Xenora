@@ -43,9 +43,15 @@ and `IActivationFactory::ActivateInstance` return `E_NOTIMPL`. Requesting
 `IBufferFactory` yields a parameterized factory whose `Create(capacity)` method
 constructs a real buffer with backing memory, capacity and length behavior.
 Factories and buffers implement the correct WinRT vtable layout with
-IInspectable slots 3-5. Interface-ID arrays use COM task memory. Cross-interface factory QueryInterface views and `IBufferByteAccess` are not yet modelled. Agile objects expose the correct marker IID, and agile references use the distinct documented `IAgileReference` IID.
-`RoGetBufferMarshaler` returns an owned object whose IMarshal methods
-explicitly fail because wire marshaling is outside the current machine model.
+IInspectable slots 3-5. Interface-ID arrays use COM task memory. Factory
+objects expose distinct `IActivationFactory` and `IBufferFactory` interface
+views with a shared object lifetime, stable IUnknown identity and cross-interface
+QueryInterface behavior. Buffers likewise expose a distinct `IBufferByteAccess`
+view whose `Buffer` method returns the backing bytes, including for capacity zero.
+Agile objects expose the correct marker IID, and agile references use the
+distinct documented `IAgileReference` IID. `RoGetBufferMarshaler` returns an
+owned object whose IMarshal methods explicitly fail because wire marshaling is
+outside the current machine model.
 
 Restricted error origination stores bounded UTF-16 diagnostic text per thread.
 `GetRestrictedErrorInfo` transfers and clears it as a real COM object whose

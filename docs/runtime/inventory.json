@@ -25031,6 +25031,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "BufferByteAccessBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "BufferFactoryCreate"
     },
     {
@@ -27277,15 +27287,15 @@
   "summary": {
     "aliases": 1186,
     "api_set_aliases": 969,
-    "canonical_services": 1522,
+    "canonical_services": 1523,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 337,
     "implicit_status_services": 19,
     "libraries": 39,
-    "manual_services": 443,
+    "manual_services": 444,
     "ordinal_aliases": 35,
-    "partial": 1178,
+    "partial": 1179,
     "structural_consistency_findings": 6,
     "stub": 7,
     "typed_registry_entries": 1079,

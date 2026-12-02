@@ -8728,9 +8728,9 @@ service combase.dll RoActivateInstance(class: handle, instance: ptr) -> i32
 service combase.dll RoGetActivationFactory(class: handle, iid: ptr, factory: ptr) -> i32
     handler ro_get_activation_factory
     status partial
-    fails E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Buffer registration, or E_NOINTERFACE outside IActivationFactory/IBufferFactory; cross-interface QueryInterface between factory views is not modelled
+    fails E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Buffer registration, or E_NOINTERFACE outside the interfaces implemented by the agile factory object
     ref roapi.h RoGetActivationFactory
-    test runtime_winrt_activation::winrt_activation_registers_buffer_class_and_lifetime
+    test runtime_winrt_activation::buffer_factory_views_and_byte_access_share_object_lifetime
 
 service wintypes.dll RoGetBufferMarshaler(marshaler: ptr) -> i32
     handler ro_get_buffer_marshaler

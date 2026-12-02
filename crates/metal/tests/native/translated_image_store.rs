@@ -220,15 +220,15 @@ fn translated_image_store_explicit_mip_readback() {
 }
 
 #[test]
-fn translated_image_store_partial_dmask_preserves_channels() {
+fn translated_image_store_partial_dmask_zero_fills_channels() {
     let input = dmask5_input();
     let texture = upload(&input, false);
     for (vgpr, component) in [(12, 0), (13, 1), (14, 2), (15, 3)] {
         let code = store_destination(IMAGE_STORE_DMASK5, vgpr);
         let compiled = compile(Architecture::Gfx1030, &code).expect("compile partial image store");
         assert!(
-            compiled.msl.contains("xenora_store_old"),
-            "{}",
+            !compiled.msl.contains("xenora_store_old"),
+            "partial DMASK must zero-fill, not merge with the old texel: {}",
             compiled.msl
         );
         let wanted = (0..input.len())
@@ -236,15 +236,10 @@ fn translated_image_store_partial_dmask_preserves_channels() {
                 if lane % 32 >= 2 {
                     return 0;
                 }
-                let coord = input[8 + lane];
-                let x = (coord & 0xffff) as usize;
-                let y = (coord >> 16) as usize;
-                let initial = input[64 + y * 8 + x].to_le_bytes();
                 let byte = match component {
                     0 => lane as u8 + 1,
-                    1 => initial[1],
+                    1 | 3 => 0,
                     2 => 64,
-                    3 => initial[3],
                     _ => unreachable!(),
                 };
                 (f32::from(byte) / 255.0).to_bits()
@@ -262,7 +257,9 @@ fn translated_image_store_partial_dmask_preserves_channels() {
         let y = (coord >> 16) as usize;
         let texel = (y * 8 + x) * 4;
         wanted[texel] = lane as u8 + 1;
+        wanted[texel + 1] = 0;
         wanted[texel + 2] = 64;
+        wanted[texel + 3] = 0;
     }
     let actual = texture
         .read_back(context().device(), context().queue(), 0)

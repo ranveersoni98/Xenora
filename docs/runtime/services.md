@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1117 |
+| Services with a declared ABI | 1121 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1102 |
-| Unique handler implementations | 1026 |
-| Implemented | 281 |
+| Generated adapters | 1106 |
+| Unique handler implementations | 1030 |
+| Implemented | 285 |
 | Partial | 829 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1117 |
+| Conformance-tested through guest dispatch | 1121 |
 | API-set aliases (not services) | 953 |
 | Independently accepted | 0 |
 
@@ -1106,9 +1106,13 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `iphlpapi.dll!GetExtendedUdpTable` | `(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32` | partial | ERROR_INVALID_PARAMETER outside IPv4 UDP_TABLE_OWNER_PID input or ERROR_NOT_SUPPORTED on allocation failure; rows expose loopback sockets owned by this process |
 | `iphlpapi.dll!FreeMibTable` | `(table: ptr) -> void` | implemented | never for Xenora MIB allocations; foreign non-null memory faults because ownership cannot be honored |
 | `iphlpapi.dll!GetIpAddrTable` | `(table: ptr, size: ptr, sorted: u32) -> u32` | implemented | ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized loopback row size |
+| `ntdll.dll!RtlIpv4AddressToStringA` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |
+| `ntdll.dll!RtlIpv4AddressToStringExA` | `(address: ptr, port: u32, output: ptr, length: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required byte count including the terminator |
 | `ntdll.dll!RtlIpv4AddressToStringW` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |
 | `ntdll.dll!RtlIpv4AddressToStringExW` | `(address: ptr, port: u32, output: ptr, length: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required character count including the terminator |
+| `ntdll.dll!RtlIpv4StringToAddressA` | `(text: ptr, strict: u32, terminator: ptr, address: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed or out-of-range input; strict mode requires four decimal parts without octal or hexadecimal reinterpretation, while non-strict mode accepts the documented one-to-four-part legacy forms; success reports the first unconverted byte |
 | `ntdll.dll!RtlIpv4StringToAddressW` | `(text: ptr, strict: u32, terminator: ptr, address: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed or out-of-range input; strict mode requires four decimal parts without octal or hexadecimal reinterpretation, while non-strict mode accepts the documented one-to-four-part legacy forms; success reports the first unconverted character |
+| `ntdll.dll!RtlIpv4StringToAddressExA` | `(text: ptr, strict: u32, address: ptr, port: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed or out-of-range input, trailing non-port text or null pointers |
 | `ntdll.dll!RtlIpv4StringToAddressExW` | `(text: ptr, strict: u32, address: ptr, port: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed input |
 | `ntdll.dll!RtlIpv6AddressToStringW` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |
 | `ntdll.dll!RtlIpv6StringToAddressW` | `(text: ptr, terminator: ptr, address: ptr) -> u32` | partial | STATUS_INVALID_PARAMETER for malformed input; scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW |

@@ -84,6 +84,28 @@ fn write_wide(memory: &mut GuestMemory, address: u64, units: &[u16]) -> Outcome<
     memory.write_bytes(address, &bytes).map_err(fault)
 }
 
+fn write_narrow(memory: &mut GuestMemory, address: u64, bytes: &[u8]) -> Outcome<()> {
+    let mut terminated = Vec::with_capacity(bytes.len() + 1);
+    terminated.extend_from_slice(bytes);
+    terminated.push(0);
+    memory.write_bytes(address, &terminated).map_err(fault)
+}
+
+fn read_narrow(memory: &GuestMemory, address: u64, max: usize) -> Outcome<Vec<u8>> {
+    if address == 0 {
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::new();
+    for index in 0..max {
+        let byte = memory.read_u8(address + index as u64).map_err(fault)?;
+        if byte == 0 {
+            return Ok(bytes);
+        }
+        bytes.push(byte);
+    }
+    Err(ExitReason::IllegalInstruction(0xfe))
+}
+
 fn read_wide(memory: &GuestMemory, address: u64, max: usize) -> Outcome<Vec<u16>> {
     if address == 0 {
         return Ok(Vec::new());
@@ -243,6 +265,44 @@ fn write_ipv4_network(memory: &mut GuestMemory, address: u64, network: u32) -> O
     memory
         .write_u32(address, u32::from_le_bytes(network.to_be_bytes()))
         .map_err(fault)
+}
+
+fn parse_ipv4_ex_units(units: &[u16], strict: bool) -> Option<(u32, u16)> {
+    let colon = units.iter().position(|unit| *unit == u16::from(b':'));
+    let address_len = colon.unwrap_or(units.len());
+    let parsed = parse_ipv4_legacy_prefix(units, strict)?;
+    if parsed.terminator != address_len {
+        return None;
+    }
+    let port = if let Some(colon) = colon {
+        let digits = &units[colon + 1..];
+        if digits.is_empty() || digits.len() > 5 || !digits.iter().copied().all(ipv4_digit) {
+            return None;
+        }
+        let mut port = 0u32;
+        for digit in digits {
+            port = port * 10 + u32::from(*digit - u16::from(b'0'));
+        }
+        u16::try_from(port).ok()?
+    } else {
+        0
+    };
+    Some((parsed.network, port))
+}
+
+fn read_ipv4_bytes(memory: &GuestMemory, address: u64) -> Outcome<[u8; 4]> {
+    let raw = memory.read_u32(address).map_err(fault)?;
+    // in_addr stores the four bytes in network order in guest memory; read_u32
+    // exposes them little-endian on x64, so convert through the raw bytes.
+    Ok(raw.to_le_bytes())
+}
+
+fn ipv4_port_text(bytes: [u8; 4], port_host: u16) -> String {
+    let mut text = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+    if port_host != 0 {
+        text.push_str(&format!(":{port_host}"));
+    }
+    text
 }
 
 fn ipv4_units(address: u32) -> Vec<u16> {
@@ -468,13 +528,8 @@ pub(crate) fn rtl_ipv4_address_to_string_ex_w(
     if address == 0 || output == 0 || length == 0 {
         return Ok(STATUS_INVALID_PARAMETER);
     }
-    let raw = context.memory.read_u32(address).map_err(fault)?;
-    let bytes = raw.to_le_bytes();
-    let mut text = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
-    let port_host = u16::from_be(port as u16);
-    if port_host != 0 {
-        text.push_str(&format!(":{port_host}"));
-    }
+    let bytes = read_ipv4_bytes(context.memory, address)?;
+    let text = ipv4_port_text(bytes, u16::from_be(port as u16));
     let units: Vec<_> = text.encode_utf16().collect();
     let required = units.len() as u32 + 1;
     let capacity = context.memory.read_u32(length).map_err(fault)?;
@@ -496,11 +551,8 @@ pub(crate) fn rtl_ipv4_address_to_string_w(
     if address == 0 || output == 0 {
         return Ok(0);
     }
-    let raw = context.memory.read_u32(address).map_err(fault)?;
-    // in_addr stores the four bytes in network order in guest memory; read_u32
-    // exposes them little-endian on x64, so convert through the raw bytes.
-    let bytes = raw.to_le_bytes();
-    let text = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+    let bytes = read_ipv4_bytes(context.memory, address)?;
+    let text = ipv4_port_text(bytes, 0);
     let units: Vec<_> = text.encode_utf16().collect();
     write_wide(context.memory, output, &units)?;
     Ok(output + 2 * units.len() as u64)
@@ -530,6 +582,94 @@ pub(crate) fn rtl_ipv4_string_to_address_w(
     Ok(STATUS_SUCCESS)
 }
 
+/// RtlIpv4AddressToStringA writes ANSI dotted decimal and answers the terminator address.
+pub(crate) fn rtl_ipv4_address_to_string_a(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    if address == 0 || output == 0 {
+        return Ok(0);
+    }
+    let bytes = read_ipv4_bytes(context.memory, address)?;
+    let text = ipv4_port_text(bytes, 0);
+    write_narrow(context.memory, output, text.as_bytes())?;
+    Ok(output + text.len() as u64)
+}
+
+/// RtlIpv4AddressToStringExA formats ANSI dotted IPv4 with an optional network-order port.
+pub(crate) fn rtl_ipv4_address_to_string_ex_a(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    port: u32,
+    output: u64,
+    length: u64,
+) -> Outcome<u32> {
+    if address == 0 || output == 0 || length == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let bytes = read_ipv4_bytes(context.memory, address)?;
+    let text = ipv4_port_text(bytes, u16::from_be(port as u16));
+    let required = text.len() as u32 + 1;
+    let capacity = context.memory.read_u32(length).map_err(fault)?;
+    if capacity < required {
+        context.memory.write_u32(length, required).map_err(fault)?;
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    write_narrow(context.memory, output, text.as_bytes())?;
+    context.memory.write_u32(length, required).map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
+/// RtlIpv4StringToAddressA parses a legacy ANSI IPv4 prefix and reports its terminator.
+pub(crate) fn rtl_ipv4_string_to_address_a(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    strict: u32,
+    terminator: u64,
+    address: u64,
+) -> Outcome<u32> {
+    if text == 0 || terminator == 0 || address == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let bytes = read_narrow(context.memory, text, 64)?;
+    let units: Vec<u16> = bytes.iter().map(|byte| u16::from(*byte)).collect();
+    let Some(parsed) = parse_ipv4_legacy_prefix(&units, strict != 0) else {
+        context.memory.write_u64(terminator, text).map_err(fault)?;
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    context
+        .memory
+        .write_u64(terminator, text + parsed.terminator as u64)
+        .map_err(fault)?;
+    write_ipv4_network(context.memory, address, parsed.network)?;
+    Ok(STATUS_SUCCESS)
+}
+
+/// RtlIpv4StringToAddressExA parses ANSI IPv4 plus an optional port.
+pub(crate) fn rtl_ipv4_string_to_address_ex_a(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    strict: u32,
+    address: u64,
+    port: u64,
+) -> Outcome<u32> {
+    if text == 0 || address == 0 || port == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let bytes = read_narrow(context.memory, text, 64)?;
+    let units: Vec<u16> = bytes.iter().map(|byte| u16::from(*byte)).collect();
+    let Some((network, port_number)) = parse_ipv4_ex_units(&units, strict != 0) else {
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    write_ipv4_network(context.memory, address, network)?;
+    context
+        .memory
+        .write_u16(port, port_number.to_be())
+        .map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
 /// RtlIpv4StringToAddressExW parses dotted IPv4 plus an optional port.
 pub(crate) fn rtl_ipv4_string_to_address_ex_w(
     context: &mut ServiceContext<'_>,
@@ -542,34 +682,10 @@ pub(crate) fn rtl_ipv4_string_to_address_ex_w(
         return Ok(STATUS_INVALID_PARAMETER);
     }
     let units = read_wide(context.memory, text, 64)?;
-    let string = String::from_utf16(&units).map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
-    let (address_text, port_text) = match string.split_once(':') {
-        Some((a, p)) => (a, p),
-        None => (string.as_str(), "0"),
-    };
-    if strict != 0
-        && address_text
-            .split('.')
-            .any(|part| part.len() > 1 && part.starts_with('0'))
-    {
-        return Ok(STATUS_INVALID_PARAMETER);
-    }
-    let all_units: Vec<_> = string.encode_utf16().collect();
-    let Some(parsed) = parse_ipv4_legacy_prefix(&all_units, strict != 0) else {
+    let Some((network, port_number)) = parse_ipv4_ex_units(&units, strict != 0) else {
         return Ok(STATUS_INVALID_PARAMETER);
     };
-    let address_len = address_text.encode_utf16().count();
-    if parsed.terminator != address_len {
-        return Ok(STATUS_INVALID_PARAMETER);
-    }
-    if port_text.is_empty() || port_text.len() > 5 || !port_text.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Ok(STATUS_INVALID_PARAMETER);
-    }
-    let port_number: u16 = port_text
-        .parse()
-        .map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
-    write_ipv4_network(context.memory, address, parsed.network)?;
+    write_ipv4_network(context.memory, address, network)?;
     context
         .memory
         .write_u16(port, port_number.to_be())

@@ -113,6 +113,45 @@ The public APIs are documented by Apple in
 [RequireHardwareAcceleratedVideoDecoder](https://developer.apple.com/documentation/videotoolbox/kvtvideodecoderspecification_requirehardwareacceleratedvideodecoder)
 and [UsingHardwareAcceleratedVideoDecoder](https://developer.apple.com/documentation/videotoolbox/kvtdecompressionpropertykey_usinghardwareacceleratedvideodecoder).
 
+## Native Media Player window
+
+Open **File > Open Native Media Player** in Xenora, then choose a local movie.
+The dedicated window uses `VideoHardwareDecoder` for H.264 and imports each
+published buffer using `VideoTextureCache`. BGRA is the initial format choice.
+NV12 requires selecting video or full range and explicitly selecting the source
+BT.601 or BT.709 matrix before opening the file. The renderer samples the live
+imported planes directly in a Metal fragment shader. No CPU readback, upload or
+intermediate conversion texture is used on the presentation path. The window
+preserves the coded frame aspect ratio with opaque black bars and nearest
+sampling. It does not account for clean aperture or sample aspect ratio; tracks
+with a nonidentity preferred transform are refused.
+
+The player accepts unprotected local H.264 video with a finite positive timeline
+of at most ten minutes and up to 36,000 decoded frames per opening or seek. It
+requires nonnegative, strictly increasing presentation timestamps in decoder
+output order; reordered streams are refused. Opening and seeking decode from
+the beginning to preserve compressed-frame dependencies. Seek previews the
+first frame at or after the target, or the last available frame near the end,
+and remains paused until Play. Restart cues the first frame. Close cancels the
+worker and replacement waits for the previous decoder to close before loading
+another. The current imported owner is retained by the model and the native view
+retains its in-flight frame until Metal command completion. Repeated view updates
+coalesce while the GPU is busy.
+
+Playing uses monotonic host uptime and an absolute media timestamp anchor. Pause
+freezes the anchor and resume excludes the paused interval. A frame more than
+100 ms late is dropped; this is a scheduling policy, not a measured latency.
+Once input reaches its end, the same clock holds the final frame until the video
+timeline ends. The displayed counters record frames submitted to the view and
+late drops by this scheduler. A view may coalesce submitted frames, so these
+counts do not measure drawable presentations, FPS or Xbox performance. The
+hardware indicator is set only after a successful frame and a true live
+VideoToolbox hardware-use property. Error cases stop the playback session.
+
+The existing independent Audio/VFS fixture preview and offline checks remain
+available. This window presents video without synchronized audio; audio clock
+integration is a separate follow-up. There is no guest-media integration.
+
 ## Verification
 
 `app/Tests/XenoraTests/VideoPlaybackTests.swift` generates small H.264 MOV
@@ -148,11 +187,32 @@ Independent maintainer acceptance remains open.
 The verification scope is controlled local integration, not general codec
 compatibility, real-time behavior or console middleware compatibility.
 
+The Native Media Player adds five deterministic clock tests, four native Metal
+presentation tests and three model lifecycle tests. On Apple M1 Max under macOS
+27.2.1, all 12 passed with Metal API and GPU validation enabled. Independent
+known-answer controls cover BGRA orientation and alpha, exact black bars, both
+NV12 ranges and BT.601/709 matrices, separate backing storage, and retained
+ownership after cache flush. Generated H.264 clips exercise pause, seek, restart,
+replacement and close. A weak-owner witness confirms a closed model no longer
+holds its previously published imported owner. The tests do not establish
+physical display timing or absence of every system allocation.
+
+After incorporating the merged MetalFX interpolation revision, the full Swift
+suite completed serially with 280 discovered tests in 49 suites, six explicit
+skips and no failures. Two parallel runs hit timing failures in existing
+session and report tests, with one also timing out in the new media lifecycle
+suite. The serial run kept the same test definitions and Metal validation.
+The bundled lifecycle and Audio/VFS controls and authored PE session smoke
+checks passed. The interactive window screenshot was not captured because the
+native desktop tool timed out. The verification is class A local synthetic evidence.
+Independent maintainer acceptance remains pending.
+
 ## Explicit limitations
 
-This slice does not implement a real-time playback clock, frame dropping policy,
-audio decoding or synchronization, streaming/network input, subtitles, multiple
-video tracks, rotation/transform handling, complete color management,
+The standalone player includes a bounded video clock and frame dropping policy.
+Audio decoding and synchronization, streaming/network input, subtitles, multiple
+video tracks, rotation/transform handling, clean aperture, sample aspect ratio,
+complete color management,
 DRM-protected media, Bink video or any undocumented console ABI. Hardware decode
 support is determined at runtime for a requested H.264 session. Other codec
 formats, reordered-frame presentation and additional hardware configurations are

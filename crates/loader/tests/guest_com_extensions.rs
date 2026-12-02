@@ -49,6 +49,7 @@ fn guest_com_extensions() {
             ("combase.dll", "RoInitialize"),
             ("combase.dll", "WindowsCreateString"),
             ("oleaut32.dll", "VariantCopy"),
+            ("oleaut32.dll", "VariantChangeType"),
         ] {
             assert!(
                 registry
@@ -59,7 +60,6 @@ fn guest_com_extensions() {
         for (module, symbol) in [
             ("xenora_winrt_fixture.dll", "RoInitialize"),
             ("xenora_winrt_fixture.dll", "WindowsCreateString"),
-            ("oleaut32.dll", "VariantChangeType"),
             ("xenora_automation_fixture.dll", "VariantChangeType"),
             ("xenora_automation_fixture.dll", "SafeArrayCreateVector"),
             ("oleaut32.dll", "SafeArrayCreateVector"),

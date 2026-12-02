@@ -8,9 +8,10 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType, MTLLoadAction, MTLOrigin,
+    MTLAutoreleasedRenderPipelineReflection, MTLBinding, MTLBindingType, MTLBlendFactor,
+    MTLBlendOperation, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompareFunction, MTLDepthStencilDescriptor, MTLDepthStencilState,
+    MTLDevice, MTLFunction, MTLIndexType, MTLLoadAction, MTLOrigin, MTLPipelineOption,
     MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet, MTLSamplerState,
     MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
@@ -460,15 +461,27 @@ impl NativeCompute {
                 }
                 .setPixelFormat(PIXEL_FORMAT);
             }
+            let mut reflection: Option<Retained<MTLAutoreleasedRenderPipelineReflection>> = None;
             let pipeline = self
                 .device
-                .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                    &descriptor,
+                    MTLPipelineOption::BindingInfo,
+                    Some(&mut reflection),
+                )
                 .map_err(|error| {
                     MetalError::new(
                         "newRenderPipelineStateWithDescriptor",
                         error.localizedDescription().to_string(),
                     )
                 })?;
+            let reflection = reflection.ok_or_else(|| {
+                MetalError::new(
+                    "newRenderPipelineStateWithDescriptor",
+                    "pipeline reflection was unavailable",
+                )
+            })?;
+            validate_sampled_render_bindings(&reflection, sampled.is_some())?;
             verify_render_validation(&pipeline)?;
 
             // SAFETY: The nonzero dimensions are bounded by MAX_PIXELS, and
@@ -592,6 +605,66 @@ impl NativeCompute {
             Ok((output, gpu_time))
         })
     }
+}
+
+/// Validate the fixed binding contract of the bounded textured render
+/// primitive against the shader reflection emitted by Metal. Vertex buffer 0
+/// is positions and vertex buffer 1 is colors; fragment texture/sampler 0 are
+/// available only when the caller bound them. Any other used resource is
+/// rejected before encoding instead of relying on Metal validation to fault
+/// or silently dropping the mismatch.
+fn validate_sampled_render_bindings(
+    reflection: &MTLAutoreleasedRenderPipelineReflection,
+    sampled: bool,
+) -> Result<(), MetalError> {
+    validate_render_vertex_bindings(&reflection.vertexBindings())?;
+    validate_render_fragment_bindings(&reflection.fragmentBindings(), sampled)
+}
+
+fn validate_render_vertex_bindings(
+    bindings: &objc2_foundation::NSArray<ProtocolObject<dyn MTLBinding>>,
+) -> Result<(), MetalError> {
+    for index in 0..bindings.count() {
+        let binding = bindings.objectAtIndex(index);
+        if !binding.isUsed() {
+            continue;
+        }
+        if binding.r#type() != MTLBindingType::Buffer || binding.index() > 1 {
+            return Err(MetalError::new(
+                "validate render reflection",
+                format!(
+                    "vertex binding {} is outside the position/color buffer contract",
+                    binding.index()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_render_fragment_bindings(
+    bindings: &objc2_foundation::NSArray<ProtocolObject<dyn MTLBinding>>,
+    sampled: bool,
+) -> Result<(), MetalError> {
+    for index in 0..bindings.count() {
+        let binding = bindings.objectAtIndex(index);
+        if !binding.isUsed() {
+            continue;
+        }
+        let slot = binding.index();
+        let supported = match binding.r#type() {
+            MTLBindingType::Texture => sampled && slot == 0,
+            MTLBindingType::Sampler => sampled && slot == 0,
+            _ => false,
+        };
+        if !supported {
+            return Err(MetalError::new(
+                "validate render reflection",
+                format!("fragment binding {slot} is outside the bound texture/sampler contract"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_render_validation(

@@ -259,14 +259,11 @@ XSTATE_BV bit is clear. It validates the standard header and selected MXCSR
 before changing state. Invalid alignment, XCR0, header and MXCSR input leave
 the model and buffers unchanged.
 
-The model is deliberately separate from `CpuState` while decoder, DBT and
-runtime file ownership is coordinated. It has no guest-memory permission or
-partial-write model, no x87 arithmetic or exception delivery, no compacted
-save area, and no instruction decoding. The guest still refuses the instruction
-encodings listed above, and CPUID/XCR0 advertising is unchanged. Guest
-integration must attach the register file to `CpuState`, route FNINIT and the
-save/restore instructions together, enforce memory permissions and fault
-behavior, and independently accept the result before promoting feature bits.
+The original codec was separate from `CpuState`. It has no guest-memory
+permission or partial-write model, no x87 arithmetic or exception delivery,
+no compacted save area, and no instruction decoding. The subsequent checked
+memory and live-state integration is described below. CPUID/XCR0 advertising
+remains unchanged pending independent feature acceptance.
 
 Eight model tests use independent saved-image bytes and architectural fields,
 including nonzero TOP, MMX aliasing, both pointer formats, invalid restores,
@@ -312,11 +309,66 @@ legacy data and a preserved software tail across two pages. Two independent
 public-source reviews found no concrete issue in the implemented adapters.
 This test does not execute Metal or any x86 guest instruction.
 
-Actual guest dispatch and per-thread CPU state wiring remain pending.
-XSAVE guest saving also remains pending because disjoint selected writes
-need a checked scatter operation with sparse allocation preflight to
-preserve the synthetic transactional policy. The byte-area XSAVE codec is
-already tested; no capability bit is promoted by the new adapters.
+XSAVE guest saving remains pending because disjoint selected writes need a
+checked scatter operation with sparse allocation preflight to preserve the
+synthetic transactional policy. The byte-area XSAVE codec is already tested;
+no capability bit is promoted by the adapters.
+
+## Live FXSAVE and FXRSTOR instruction execution
+
+`CpuState` now owns all eight physical 80-bit x87 payloads and the five
+instruction/data pointer, selector and opcode fields. Existing XMM, YMM
+upper-half and MXCSR storage remains authoritative for interpreter and DBT;
+the checked state codec operates on a temporary snapshot. Both engines use
+that snapshot for FXSAVE/FXRSTOR, and a restore commits the extended state
+only after checked memory access and validation. FNINIT resets the x87
+control/status/tag words, pointers, opcode and selectors while preserving
+all physical payloads and SIMD state. Native DBT offsets for the original
+register fields remain unchanged, and the existing helper path is counted
+as a shared semantic instruction.
+
+The new memory-only `0F AE /0` and `/1` forms preserve effective legacy
+REX.W. Without it the save area contains the 32-bit pointer layout; with
+it the area uses 64-bit pointers. Both layouts transfer all sixteen XMM
+registers and leave YMM upper halves unchanged. Legal address-size and
+FS/GS/REX address extensions use the existing memory operand rules. Register
+encodings and LOCK or mandatory 66/F2/F3 prefixes are refused under the
+Intel no-mandatory-prefix policy. Save and restore are no-wait instructions;
+a pending x87 exception does not by itself prevent these transfers.
+
+The checked access contract described above is retained. The Intel-style
+synthetic codec saves the pointer fields even in cases where the AMD Vol. 5
+instruction description allows a narrower pointer update policy. Actual x86
+hardware behavior is unmeasured. Intel hardware also raises #UD if FXSR is
+clear; Xenora deliberately allows direct testing of its implemented FXSAVE
+forms while the conservative CPUID bit is withheld, consistent with its
+existing SIMD subset and its independent-acceptance policy. No feature bit
+is promoted. XSAVE/XRSTOR/XGETBV, remaining x87 guest opcodes, pending #MF
+delivery and the guest Windows CONTEXT serialization of x87 data are separate
+work. Internal CPU snapshots and cooperative thread contexts carry the new
+fields through the existing whole-CpuState copies.
+
+On 2026-12-02, native ARM64 tests at base `80e128c14` executed all four
+LLVM-assembled FXSAVE/FXRSTOR forms using both guest engines. The eight new
+`cpu_fxstate_execution` tests checked independently constructed 512-byte
+images, the nonzero TOP and physical tag/payload mapping, all sixteen XMM
+lanes, no-wait and FNINIT behavior, legal prefix/addressing, reserved MXCSR
+and checked memory faults, native/shared cached execution, and two distinct
+CPU contexts alternating at every instruction boundary. All eight passed.
+Nine focused loader targets, including the existing capability, SIMD state,
+extended state, x87 and integer-form suites, reported 95 passed, zero failed
+and zero ignored. The generated registry check and native LLVM fixture
+freshness check passed, including the four new rows in `fxstate.txt`.
+The native loader unit suite passed 841 tests with zero failures and seven
+ignored, and strict loader Clippy passed. Strict workspace Clippy found two
+`needless_range_loop` diagnostics at lines 33 and 47 of the unchanged
+`tests/acceptance/tests/v9_mubuf_fixtures.rs`. Both diagnostics were reproduced
+in an untouched archive of `80e128c14` using the specific acceptance target.
+The upstream diagnostics were reported on PR #2513. No complete workspace
+pass is claimed for this candidate.
+Two independent primary-source reviews checked the semantics and independent
+literal expected bytes. This is class A local synthetic CPU evidence, not
+native x86 hardware or independent feature admission.
 
 ## Isolated x87 stack and exact conversions
 
@@ -354,6 +406,45 @@ actual guest exception delivery remain separate work. The 14 model tests cover
 literal expected 80-bit encodings, stack and tag wraparound, exception priority, masked and unmasked
 behavior, pending flags, FNCLEX and an Intel-policy raw restored signaling
 NaN. Two independent source reviews checked the candidate before execution.
+
+### Internal x87 register transfers
+
+The stack model also supports FLD ST(i), FST/FSTP ST(i), FXCH, FFREE,
+FDECSTP/FINCSTP, FCHS and FABS. The public logical register type accepts
+only indices zero through seven. Register loads and stores preserve raw
+80-bit payloads and full tags; FLD captures the original source before TOP
+changes and FSTP addresses the destination before the original top is
+marked empty. The transfer policy follows the Intel extended-register
+instruction descriptions. AMD's FST instruction exception table does not
+explicitly exclude unsupported and signaling-NaN operands in the same way,
+so equivalence for those restored raw encodings remains unmeasured.
+
+All modeled operations first check the previous pending exception. Stack
+underflow raises IE and SF and clears C1; overflow raises IE and SF and
+sets C1. An empty FLD source takes priority over an occupied push slot
+according to Intel's general exception order and AMD table 6-19. Masked
+underflow copies or pushes the indefinite value; masked FXCH instead
+replaces each empty operand with indefinite before exchanging the pair,
+including aliased ST(0). Unmasked faults leave stack payloads, tags and
+TOP unchanged while recording the exception. FFREE marks only its logical
+tag empty, TOP rotation changes only TOP and C1, and FCHS/FABS operate on
+the raw sign bit. Undefined flags are preserved by the synthetic policy.
+
+These are data and status semantics only. The eventual guest dispatcher
+owns instruction pointers, actual pending exception delivery and retirement.
+
+On 2026-12-02, native ARM64 tests at `b8a0280e` passed 65 focused cases
+with zero failures or ignored cases. Twelve new independent tests covered
+raw register and tag transfers, wrapped TOP, aliases, all empty exchange
+combinations, masked and unmasked stack faults, pending exceptions,
+rotations and sign changes. Workspace format and strict loader Clippy
+passed. Two independent public-source reviews checked the scope and raw
+transfer policy. The evidence is class A for the local model only.
+
+Public sources (class B): [Intel SDM Vol. 2A individual instructions](https://cdrdv2-public.intel.com/812383/253666-sdm-vol-2a.pdf),
+[Intel Vol. 1 table 8-10 and exception order](https://cdrdv2-public.intel.com/835781/325462-sdm-vol-1-2abcd-3abcd-4.pdf#page=231),
+[AMD APM Vol. 1 tables 6-19 and 6-21](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=371)
+and [AMD APM Vol. 5](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26569.pdf).
 
 ### Checked x87 stack and control transfers
 
@@ -426,6 +517,30 @@ are rejected explicitly. The model follows the AMD interpretation of
 arithmetic pseudo-denormal operands as exponent-one values with the denormal
 exception. It uses exact integer products and quotient remainder bits.
 
+The same integer-only arithmetic model now computes FSQRT and FRNDINT.
+FSQRT keeps the extended exponent range and obeys the three valid precision
+controls and all four rounding modes. The normalized square-root radicand
+fits in 128 bits; an extra guard bit and a sticky remainder distinguish exact
+roots, halfway values at reduced precision and inexact rounding without host
+floating-point arithmetic. FRNDINT rounds to an integral binary80 value with
+rounding control alone, including when PC contains the reserved encoding.
+It preserves signed zero and existing integral values throughout the extended
+range. Operand invalid exceptions take precedence over denormal input, and
+unmasked invalid or denormal exceptions suppress the result. Precision
+exceptions deliver the rounded register result even when unmasked. C1 is
+represented by the magnitude increment from truncation. Guest dispatch owns
+stack updates and deferred exception delivery.
+
+On 2026-12-02, native ARM64 tests at base `32a086c0a` passed 57 focused
+cases across the unary, binary, conversion, stack and state-image suites
+with zero failures or ignored cases. Seven independent unary tests checked
+exact extreme roots, all PC/RC combinations, reduced-precision ties and
+adjacent inputs, exponent carry, signed zero and special operands, exception
+priority and delivery, and signed FRNDINT ties. Workspace format and strict
+loader Clippy passed. Independent Intel and AMD specification review verified
+the rounding and exception contracts. This is class A local model evidence;
+actual guest opcode execution and x86 hardware behavior remain unverified.
+
 The separate `cpu::x87_conversion` module computes binary32 and binary64
 store bits and signed 16/32/64-bit integer store bits, including truncating
 FISTTP. The destination precision controls floating-point rounding,
@@ -440,6 +555,48 @@ exceptions; the guest stack, memory access and deferred delivery remain
 responsibilities of future instruction integration. No host floating-point
 mode is used. The arithmetic and conversion candidates were checked against
 Intel SDM volumes 1 and 2 and AMD's x87 exception tables by independent reviewers.
+
+### Packed x87 decimal conversions
+
+The conversion model also supports FBLD and FBSTP packed decimal values.
+The first nine memory bytes contain eighteen decimal digits, least
+significant nibble first. The tenth byte carries the sign in bit seven;
+FBLD ignores the remaining bits, and a normal FBSTP result clears them.
+FBLD preserves negative zero and exactly converts all valid magnitudes
+through 999999999999999999. Packed inputs with any nondecimal nibble have
+an architecturally undefined result; the bounded model returns
+`UnsupportedCase` without inventing an architectural exception.
+
+FBSTP uses RC only, rounding once to an integral magnitude and checking
+its eighteen-digit range after rounding. Out-of-range or nonfinite
+operands raise invalid, yielding the documented packed indefinite value
+`00 00 00 00 00 00 00 C0 FF FF` when masked and suppressing the result
+when unmasked. Invalid takes priority over precision. An inexact valid
+store delivers the rounded signed result and precision status even when
+PE is unmasked; C1 records a magnitude increment. Signed zero is retained
+when a negative fraction rounds to zero. The instruction-specific exception
+list contains no denormal exception. For raw pseudo-denormal values the
+model applies AMD's effective exponent-one interpretation with that no-DE
+list; actual restored-payload hardware behavior is unmeasured. The earlier
+binary floating-point and integer store policies are unchanged.
+
+The returned ten-byte value is a conversion result. Guest stack overflow,
+underflow, actual memory access, pop, instruction pointers and deferred
+exception delivery belong to the future opcode integration.
+
+On 2026-12-02, native ARM64 tests at `320dd2ed1` passed 57 focused cases
+with zero failures or ignored cases. Seven independent new tests covered
+all digits at every nibble position, all reserved sign-byte patterns,
+signed zeros, malformed input, all PC/RC combinations, precise decimal
+range boundaries, special operands and exception masks. Workspace format
+and strict loader Clippy passed. Two independent primary-source reviews
+checked the conversion contract. The evidence is class A for the local
+model; no actual guest opcode or hardware result is claimed.
+
+Public sources (class B): [Intel SDM Vol. 1 §4.7, fig. 4-9 and table 4-4](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=96),
+[Intel Vol. 2A FBLD/FBSTP descriptions](https://cdrdv2-public.intel.com/812383/253666-sdm-vol-2a.pdf#page=475),
+[AMD APM Vol. 1 §6.3.2.3](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=338)
+and [AMD APM Vol. 5](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26569.pdf).
 
 ## Guest capability policy
 
@@ -462,6 +619,71 @@ Only the baseline is used by guest CPUID, and no feature bit has changed.
 The hypothetical profiles test the policy contract and do not establish
 execution support or independent feature acceptance.
 
+## Isolated x87 comparison semantics
+
+The `x86_float::x87_compare` model compares two nonempty binary80 payloads
+using their sign, exponent and full 64-bit significand. Both signs of zero
+compare equal. Normals, denormals and infinities use exact numerical order,
+independent of the x87 precision and rounding controls. A raw pseudo-denormal
+has effective biased exponent 1 and raises the denormal operand exception;
+unsupported encodings raise invalid operation. Ordered FCOM/FCOMI/FTST and
+quiet FUCOM/FUCOMI semantics distinguish quiet NaNs, signaling NaNs and
+unsupported formats. Invalid operands and quiet-NaN handling take priority
+over denormal operands. An unmasked operand exception suppresses the relation.
+The output provides newly raised exception bits and the replacement bits for
+C3/C2/C0 or ZF/PF/CF when the relation is available.
+
+This model follows AMD's documented denormal handling for both status-word
+and integer-flag comparisons. The specific Intel FCOMI/FUCOMI exception list
+omits the denormal exception while Intel's general x87 operand rules and AMD's
+instruction entries describe it. Actual hardware behavior is unmeasured.
+The caller must handle stack underflow, previous pending exceptions, C1,
+OF/SF/AF for integer-flag comparisons, sticky status updates, pops and
+memory or guest exception delivery. The module is independent of guest
+opcode dispatch and does not change reported CPU capabilities.
+
+Two independent reviews used public primary specifications. One reviewer
+checked the comparator against the exact instruction contracts and the other
+wrote independent literal known answers. On 2026-12-02, the native ARM64
+`cargo test --locked --target aarch64-apple-darwin -p xenora-loader --test cpu_x87_compare`
+run at base `404c9d360` passed all four tests, with zero failures or ignored
+cases. The test covers 22 numerical pairs under five control words, 16
+masked/unmasked denormal pairs, 19 NaN or unsupported encoding pairs with
+exception priority, and all four flag mappings. These are class A local
+synthetic results on Apple Silicon; independent guest integration and x86
+hardware validation are pending.
+
+### FXAM operand examination
+
+The comparison module also models FXAM. It examines the raw ST(0) payload
+and its empty tag, returning the seven documented C3/C2/C0 encodings for
+unsupported, NaN, normal, infinity, zero, empty and denormal. C1 is the raw
+sign bit, including when the tag indicates empty. Empty overrides the
+payload class; nonempty zero/normal/infinity and signaling or quiet NaNs
+follow the binary80 integer-bit and exponent rules. The general encoding
+rules classify pseudo-denormals as denormals. This is specification-derived
+and does not establish hardware behavior for every restored encoding.
+FXAM generates no operand or stack exception. The caller checks a previous
+pending exception and replaces only the four condition bits.
+
+Native ARM64 tests on 2026-12-02 at `320dd2ed1` passed 43 focused cases
+with zero failures or ignored cases, including two new independent FXAM
+groups for all seven classes, both signs, empty precedence and every
+biased exponent with representative integer-bit patterns. Workspace
+format and strict loader Clippy passed. Two independent primary-source
+reviews checked the class and flag contracts. This is class A evidence for
+the local model, while guest execution and hardware behavior remain unverified.
+
+FXAM-specific public sources (class B): [Intel SDM Vol. 2A table 3-42](https://cdrdv2-public.intel.com/812383/253666-sdm-vol-2a.pdf#page=565),
+[Intel Vol. 1 §8.2.2 and table 8-3](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=216),
+and [AMD APM Vol. 1 table 6-15](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=358).
+
+Comparison-specific public sources (class B):
+
+- [AMD64 APM Vol. 1, §§6.3.3.3 and 6.8.3](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=368), comparison priority and exception handling.
+- [AMD64 APM Vol. 5, latest public document](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26569.pdf) and the publicly mirrored AMD publication rev. 3.13 ([FCOMI](https://kib.kiev.ua/x86docs/AMD/AMD64/26569_APM_v5-r3.13.pdf#page=269), [FUCOMI](https://kib.kiev.ua/x86docs/AMD/AMD64/26569_APM_v5-r3.13.pdf#page=351)), instruction-level exception lists.
+- [Intel SDM Vol. 1 §8.2.2](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=220) and [Vol. 2A comparison entries](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=439), raw encoding and condition codes.
+
 Public architectural sources (class B specification evidence):
 
 - [Intel Software Developer's Manual](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html), Volumes 1 and 2 (CPUID, XGETBV, FXSAVE/FXRSTOR, XSAVE/XRSTOR and the individual SIMD/x87/MMX instruction entries).
@@ -472,8 +694,8 @@ Public architectural sources (class B specification evidence):
 
 Intel SDM Vol. 1 Table 9-2 lists 47 original MMX mnemonic names. MOVD,
 MOVQ and EMMS are the move and state-control forms; the remaining 44 are
-packed integer operations. The `x86_mmx::MmxPackedOp` core admits these
-44 compute operations only, covering wrapping and saturating addition and
+packed integer operations. The `x86_mmx::MmxPackedOp::from_op` entry admits these
+44 original compute operations only, covering wrapping and saturating addition and
 subtraction, signed multiply and multiply-add, comparisons, bitwise logic,
 packing, low/high unpacking and uniform shifts. Eight shift names also
 have an unsigned immediate-count form. The memory-source metadata is four
@@ -505,9 +727,54 @@ produces the expected result.
 
 Actual MMX instruction decoding remains absent. The baseline move forms,
 pending #MF and memory dispatch require coordinated CPU/decoder integration.
-The later SSE and SSE2 MMX-register and mixed conversion forms and all
-sixteen SSSE3 MMX forms remain separate work, as do AMD-specific extensions.
-No guest capability bit has been promoted.
+The later packed additions are modeled below. Mixed GPR/XMM moves,
+conversions and AMD-specific extensions remain separate work. No guest
+capability bit has been promoted.
+
+## SSE through SSSE3 packed MMX register extensions
+
+The extension model represents the 28 later packed compute mnemonics with
+MMX register or 64-bit memory sources. Their introducing feature families
+are explicit metadata for future admission. The original MMX-only `from_op`
+contract is unchanged. `MmxPackedOp::from_extension_op` covers the 26
+operations without an immediate control; `MmxImmediateOp` covers the other
+two. All 28 read an eight-byte memory source when the encoding uses memory.
+The feature labels follow Intel. AMD also documents the extended MMX bit
+in extended CPUID leaf `80000001h` EDX bit 22; that alternative discovery
+path is outside the current guest policy.
+
+| Feature | Packed MMX additions |
+| --- | --- |
+| SSE | PAVGB/W, PMAXUB/SW, PMINUB/SW, PMULHUW, PSADBW, PSHUFW |
+| SSE2 | PADDQ, PSUBQ, PMULUDQ |
+| SSSE3 | PABSB/W/D, PALIGNR, PHADDW/D/SW, PHSUBW/D/SW, PMADDUBSW, PMULHRSW, PSHUFB, PSIGNB/W/D |
+
+The implementation reuses the existing integer lane primitives for the
+64-bit results. Horizontal instructions combine adjacent elements of the
+original destination in the low result half and those of the source in the
+high half. PSHUFB uses each mask byte's low three bits as an index and its
+high bit to zero the result, ignoring bits 3–6. PSHUFW uses four independent
+two-bit word selectors from its immediate. PALIGNR joins the old destination
+as the high 64 bits and the source as the low 64 bits, shifts by the unsigned
+byte count and takes the low result; counts of sixteen or more return zero.
+The register adapters use the physical x87 aliases and their checked index
+and tag transitions. No guest decoder, pending exception, guest-memory
+access, mixed-register move/conversion or reported capability is changed.
+
+On 2026-12-02, native ARM64 tests at base `32a086c0a` passed 58 focused
+cases across the extension, baseline MMX, existing vector and extended-state
+suites, with zero failures or ignored. Fourteen new independent tests cover
+all 28 mnemonics, all 256 controls for both immediate instructions and every
+PSHUFB byte control value, arithmetic edge cases, physical MMX alias effects,
+feature classification, memory widths and invalid-index preservation. Native
+workspace formatting and strict loader Clippy also passed. Two independent
+public-spec reviews checked the semantic scope. These are class A
+local synthetic model results; independent guest instruction acceptance and
+native x86 hardware verification remain pending.
+
+Public specifications (class B): [Intel SDM Vol. 1, §§10.4.4, 11.4.2,
+12.6](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf)
+and [Vol. 2B individual packed instruction entries](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-2b-manual.pdf), plus [AMD APM Vol. 5](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26569.pdf#page=15).
 
 ## Reproduce and local evidence
 

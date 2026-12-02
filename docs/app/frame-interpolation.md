@@ -129,13 +129,28 @@ number is the mean absolute difference over the RGB channels (0 to 1 scale);
 lower is closer. Each rendered frame on either side is compared with the same
 reference.
 
-MEASUREMENTS_TABLE
+| Case | Generated MAE | Previous-frame MAE | Current-frame MAE |
+| --- | ---: | ---: | ---: |
+| Moving quad, 256 × 256 render and output | 0.0021 | 0.0150 | 0.0149 |
+| Panning camera, 256 × 256 render and output | 0.0020 | 0.1919 | 0.1959 |
+| Bilinear 128 × 128 → 256 × 256 | 0.0062 | 0.0182 | 0.0176 |
+| MetalFX temporal 128 × 128 → 256 × 256 | 0.0052 | 0.0133 | 0.0139 |
+
+Additional comparisons on the same Mac: reversing the motion vectors raised
+the moving-quad result from 0.0021 to 0.0077. Doubling the motion-vector scale
+to output-pixel units in the bilinear 128 × 128 → 256 × 256 case raised the
+result from 0.0062 to 0.0152, which is why the stage keeps the temporal
+contract's render-pixel units: MetalFX already accounts for the declared input
+and output sizes. Reporting the render jitter and reporting zero jitter both
+gave 0.005246 in the temporal case; the scene did not distinguish them.
 
 The tests assert the comparisons, not these exact numbers:
 
 - a generated frame closer to the midpoint than both rendered frames, at full
   render size, at a reduced render size and after temporal scaling;
-- genuine motion vectors closer than reversed ones.
+- genuine motion vectors closer than reversed ones;
+- the contract's render-pixel motion units closer than double-applied
+  output-pixel units.
 
 MetalFX output may differ on other GPUs and macOS releases, so the numbers are
 a record for this Mac, not limits.
@@ -157,10 +172,18 @@ a record for this Mac, not limits.
     MetalFX temporal scaling from 128 × 128 to 256 × 256;
   - reversed motion vectors doing worse;
   - the first pair returning the newer frame unchanged;
+  - a reported camera cut returning the newer frame instead of blending across
+    the cut;
   - history resets following the tracker, with one interpolator;
   - missing previous color refused before MetalFX is called.
 
-MUTATIONS_TABLE
+Two source mutations were checked by hand:
+
+| Mutation | Tests that fail |
+| --- | --- |
+| Horizontal motion-vector sign reversed in the interpolation stage | `reversedMotionVectorsDoWorse()`. |
+| Rendered frames never held for the refresh after a generated frame | `generatedFramesAlternateWithHeldRenderedFrames()` and `turningInterpolationOffStillShowsTheHeldFrame()`. |
+
 
 The GPU interpolation suite is disabled, not passed, on a Mac without macOS 26
 or a GPU that MetalFX frame interpolation supports. Run it with validation:

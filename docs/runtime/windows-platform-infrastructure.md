@@ -74,7 +74,7 @@ keys, secret agreement and CNG persistence are not implemented.
 
 ## Loopback networking and IP Helper data
 
-IPv4 and IPv6 text conversion parse and format network-order addresses and ports, including documented IPv6 prefix terminators and RFC 5952 mixed notation and extended IPv4 port formatting and IPv6 scope/port forms. Winsock `inet_pton`/`inet_ntop` and the Unicode `InetPtonW`/`InetNtopW` forms support strict IPv4 and IPv6 presentation conversion without requiring Winsock initialization. Legacy classful `inet_addr` decimal, octal, hexadecimal and shortened forms are implemented separately.
+IPv4, IPv6 and EUI-48 dash-notation conversion parse and format network-order addresses and ports, including documented IPv6 prefix terminators and RFC 5952 mixed notation and extended IPv4 port formatting and IPv6 scope/port forms. Winsock `inet_pton`/`inet_ntop` and the Unicode `InetPtonW`/`InetNtopW` forms support strict IPv4 and IPv6 presentation conversion without requiring Winsock initialization. Legacy classful `inet_addr` decimal, octal, hexadecimal and shortened forms are implemented separately.
 `GetAddrInfoW` accepts numeric IPv4 and `localhost` and serializes x64
 `addrinfoW`/socket address memory owned by the returned allocation; symbolic
 DNS and service-name lookup are intentionally absent, while numeric IPv6

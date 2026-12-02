@@ -335,6 +335,150 @@ fn parse_ipv6_exact(units: &[u16]) -> Option<[u8; 16]> {
         .map(|address| address.octets())
 }
 
+fn hex_nibble(nibble: u8) -> u8 {
+    match nibble {
+        0..=9 => b'0' + nibble,
+        _ => b'A' + nibble - 10,
+    }
+}
+
+fn format_eui48(bytes: &[u8; 6]) -> [u8; 17] {
+    let mut text = [0u8; 17];
+    for (index, byte) in bytes.iter().enumerate() {
+        let at = index * 3;
+        text[at] = hex_nibble(byte >> 4);
+        text[at + 1] = hex_nibble(byte & 0xf);
+        if index != 5 {
+            text[at + 2] = b'-';
+        }
+    }
+    text
+}
+
+fn write_ethernet_text(
+    memory: &mut GuestMemory,
+    output: u64,
+    text: &[u8; 17],
+    wide: bool,
+) -> Outcome<()> {
+    if wide {
+        for (index, byte) in text.iter().enumerate() {
+            memory
+                .write_u16(output + 2 * index as u64, u16::from(*byte))
+                .map_err(fault)?;
+        }
+        memory.write_u16(output + 34, 0).map_err(fault)
+    } else {
+        memory.write_bytes(output, text).map_err(fault)?;
+        memory.write_u8(output + 17, 0).map_err(fault)
+    }
+}
+
+/// RtlEthernetAddressToStringA/W format an EUI-48 address in uppercase dash notation.
+fn rtl_ethernet_address_to_string_impl(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+    wide: u32,
+) -> Outcome<u64> {
+    let mut bytes = [0u8; 6];
+    context
+        .memory
+        .read_bytes(address, &mut bytes)
+        .map_err(fault)?;
+    let text = format_eui48(&bytes);
+    write_ethernet_text(context.memory, output, &text, wide != 0)?;
+    Ok(output + if wide != 0 { 34 } else { 17 })
+}
+
+pub(crate) fn rtl_ethernet_address_to_string_a(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    rtl_ethernet_address_to_string_impl(context, address, output, 0)
+}
+
+pub(crate) fn rtl_ethernet_address_to_string_w(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    rtl_ethernet_address_to_string_impl(context, address, output, 1)
+}
+
+fn parse_eui48_units(units: &[u16]) -> Option<[u8; 6]> {
+    if units.len() != 17 {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for index in 0..6 {
+        let at = index * 3;
+        if index != 5 && units[at + 2] != u16::from(b'-') {
+            return None;
+        }
+        let high = char::from_u32(u32::from(units[at]))?.to_digit(16)?;
+        let low = char::from_u32(u32::from(units[at + 1]))?.to_digit(16)?;
+        bytes[index] = ((high << 4) | low) as u8;
+    }
+    Some(bytes)
+}
+
+/// RtlEthernetStringToAddressA/W parse the first complete dash-notation EUI-48 prefix.
+fn rtl_ethernet_string_to_address_impl(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    terminator: u64,
+    address: u64,
+    wide: u32,
+) -> Outcome<u32> {
+    if text == 0 || terminator == 0 || address == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let mut units = Vec::with_capacity(17);
+    for index in 0..17u64 {
+        let unit = if wide != 0 {
+            context.memory.read_u16(text + 2 * index).map_err(fault)?
+        } else {
+            u16::from(context.memory.read_u8(text + index).map_err(fault)?)
+        };
+        if unit == 0 {
+            context.memory.write_u64(terminator, text).map_err(fault)?;
+            return Ok(STATUS_INVALID_PARAMETER);
+        }
+        units.push(unit);
+    }
+    let Some(bytes) = parse_eui48_units(&units) else {
+        context.memory.write_u64(terminator, text).map_err(fault)?;
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    context.memory.write_bytes(address, &bytes).map_err(fault)?;
+    let width = if wide != 0 { 2 } else { 1 };
+    context
+        .memory
+        .write_u64(terminator, text + 17 * width)
+        .map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
+pub(crate) fn rtl_ethernet_string_to_address_a(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    terminator: u64,
+    address: u64,
+) -> Outcome<u32> {
+    rtl_ethernet_string_to_address_impl(context, text, terminator, address, 0)
+}
+
+pub(crate) fn rtl_ethernet_string_to_address_w(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    terminator: u64,
+    address: u64,
+) -> Outcome<u32> {
+    rtl_ethernet_string_to_address_impl(context, text, terminator, address, 1)
+}
+
 fn ipv6_scoped_port_text(bytes: [u8; 16], scope: u32, port: u16) -> String {
     let address_text = format_ipv6_windows(bytes);
     let scope_host = u32::from_be(scope);

@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1132 |
+| Services with a declared ABI | 1136 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1117 |
-| Unique handler implementations | 1041 |
-| Implemented | 289 |
+| Generated adapters | 1121 |
+| Unique handler implementations | 1045 |
+| Implemented | 293 |
 | Partial | 836 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1132 |
+| Conformance-tested through guest dispatch | 1136 |
 | API-set aliases (not services) | 953 |
 | Independently accepted | 0 |
 
@@ -1113,6 +1113,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `iphlpapi.dll!GetBestInterfaceEx` | `(destination: ptr, index: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for null pointers or unsupported address families or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1 or ::1 |
 | `iphlpapi.dll!GetIfTable` | `(table: ptr, size: ptr, sorted: u32) -> u32` | partial | ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized one-row table size; statistics and link speed are zero because Xenora does not track hardware counters |
 | `iphlpapi.dll!GetIfEntry` | `(row: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for a null row or ERROR_FILE_NOT_FOUND for an unknown interface index; statistics and link speed are zero because Xenora does not track hardware counters |
+| `ntdll.dll!RtlEthernetAddressToStringA` | `(address: ptr, output: ptr) -> ptr` | implemented | memory faults on unreadable input or unwritable output |
+| `ntdll.dll!RtlEthernetAddressToStringW` | `(address: ptr, output: ptr) -> ptr` | implemented | memory faults on unreadable input or unwritable output |
+| `ntdll.dll!RtlEthernetStringToAddressA` | `(text: ptr, terminator: ptr, address: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for null pointers or when no complete dash-notation EUI-48 prefix exists; success reports the first byte after the six hyphen-separated pairs |
+| `ntdll.dll!RtlEthernetStringToAddressW` | `(text: ptr, terminator: ptr, address: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for null pointers or when no complete dash-notation EUI-48 prefix exists; success reports the first UTF-16 unit after the six hyphen-separated pairs |
 | `ntdll.dll!RtlIpv4AddressToStringA` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |
 | `ntdll.dll!RtlIpv4AddressToStringExA` | `(address: ptr, port: u32, output: ptr, length: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required byte count including the terminator |
 | `ntdll.dll!RtlIpv4AddressToStringW` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |

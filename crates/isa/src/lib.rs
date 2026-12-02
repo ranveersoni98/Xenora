@@ -849,6 +849,21 @@ pub enum Instruction {
         /// Data mask as for [`Self::ImageSampleLz`].
         dmask: u8,
     },
+    /// MIMG image_sample_b 2D RGBA8 texture sample with an LOD bias read from
+    /// the address tuple.
+    ImageSampleB {
+        /// First destination VGPR of the DMASK-selected components.
+        dst: u8,
+        /// Three contiguous address VGPRs [coord..coord+2] containing
+        /// (bias, u, v) in the bounded non-NSA form.
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// First SGPR of the four-word sampler descriptor s[sampler..sampler+3].
+        sampler: u8,
+        /// Data mask as for [`Self::ImageSampleLz`].
+        dmask: u8,
+    },
     /// Terminates the wave and waits for outstanding memory operations.
     EndProgram,
 }
@@ -999,6 +1014,7 @@ impl Instruction {
             Self::ImageGetResInfo { .. } => "image_get_resinfo",
             Self::ImageSampleLz { .. } => "image_sample_lz",
             Self::ImageSampleL { .. } => "image_sample_l",
+            Self::ImageSampleB { .. } => "image_sample_b",
             Self::EndProgram => "s_endpgm",
         }
     }
@@ -1660,6 +1676,13 @@ impl fmt::Display for Instruction {
                 resource,
                 sampler,
                 dmask,
+            }
+            | Self::ImageSampleB {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
             } => {
                 let components = dmask.count_ones() as usize;
                 let destination = if components == 1 {
@@ -1668,7 +1691,7 @@ impl fmt::Display for Instruction {
                     format!("v[{dst}:{}]", usize::from(dst) + components - 1)
                 };
                 let last_coord = coord
-                    + if matches!(self, Self::ImageSampleL { .. }) {
+                    + if matches!(self, Self::ImageSampleL { .. } | Self::ImageSampleB { .. }) {
                         2
                     } else {
                         1

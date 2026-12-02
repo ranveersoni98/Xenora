@@ -502,6 +502,9 @@ enum Op {
         lod: Value,
         component: u8,
         explicit_lod: bool,
+        /// Whether `lod` is the leading instruction bias of IMAGE_SAMPLE_B and
+        /// the coordinate operands are the following two address words.
+        biased: bool,
         exec: u32,
     },
 }
@@ -1577,6 +1580,55 @@ impl KnownBits {
     }
 }
 
+/// Conservative wave-uniformity proof for values in the lifted operation stream.
+/// A value is uniform only when it is a constant, a wave mask, or pure arithmetic
+/// of other proven-uniform values. Memory, lane identity and lane merges are
+/// intentionally non-uniform even when a particular fixture happens to load the
+/// same bits in every lane.
+fn wave_uniform_values(operations: &[(usize, Op)]) -> Vec<bool> {
+    let mut uniform = Vec::with_capacity(operations.len());
+    for operation in operations.iter().map(|(_, operation)| *operation) {
+        uniform.push(match operation {
+            Op::Constant(_) | Op::LaneMask { .. } | Op::CarryMask { .. } => true,
+            Op::Load(_)
+            | Op::LaneIndex
+            | Op::BufferLoad { .. }
+            | Op::BufferStore { .. }
+            | Op::BufferAtomicAdd { .. }
+            | Op::BufferAtomicCmpSwap { .. }
+            | Op::FlatLoad { .. }
+            | Op::FlatStore { .. }
+            | Op::MergeLanes { .. }
+            | Op::MergeRuntime { .. }
+            | Op::VccArithmetic { .. }
+            | Op::DsRead { .. }
+            | Op::DsAtomicAdd { returns: true, .. } => false,
+            _ => operation.operands().iter().all(|value| uniform[value.0]),
+        });
+    }
+    uniform
+}
+
+/// Reject biased samples unless their coordinates are provably wave-uniform.
+/// That is the bounded domain in which the derivative-computed LOD is zero, so
+/// the leading instruction bias can be lowered as the explicit Metal level.
+fn validate_bounded_sample_operations(operations: &[(usize, Op)]) -> Result<(), CompileError> {
+    let uniform = wave_uniform_values(operations);
+    for (offset, operation) in operations {
+        if let Op::Sample {
+            u, v, biased: true, ..
+        } = operation
+            && (!uniform[u.0] || !uniform[v.0])
+        {
+            return Err(CompileError::Verify {
+                offset: *offset,
+                reason: "biased image sample coordinates are not statically wave-uniform",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Compiles explicitly tagged raw machine code to a synthetic Metal compute kernel.
 ///
 /// Bind disjoint input and output word buffers according to the returned
@@ -1595,6 +1647,7 @@ pub fn compile_with(
 ) -> Result<CompiledShader, CompileError> {
     let decoded = decode_fixture(architecture, bytes)?;
     let mut operations = lift(&decoded, bytes.len())?;
+    validate_bounded_sample_operations(&operations)?;
     if options.fold_constants {
         fold_constant_ops(&mut operations);
     }
@@ -2537,12 +2590,17 @@ pub fn compile_with(
                 lod,
                 component,
                 explicit_lod,
+                biased,
                 exec,
             } => {
                 let channel = ["r", "g", "b", "a"][usize::from(component)];
                 let (form, level, lod_check) = if explicit_lod {
                     (
-                        "sample_l.2d.f32",
+                        if biased {
+                            "sample_b.2d.f32"
+                        } else {
+                            "sample_l.2d.f32"
+                        },
                         format!(", lod {lod}"),
                         format!(
                             " if (!xenora_whole_level({lod}, tex0.get_num_mip_levels())) {{ bad |= {SAMPLE_FAULT_LOD}u; }}"
@@ -3632,6 +3690,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 instruction.instruction,
                 Instruction::ImageSampleLz { .. }
                     | Instruction::ImageSampleL { .. }
+                    | Instruction::ImageSampleB { .. }
                     | Instruction::ImageLoad { .. }
                     | Instruction::ImageLoadMip { .. }
                     | Instruction::ImageGetResInfo { .. }
@@ -4040,6 +4099,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 | Instruction::WaitStore
                 | Instruction::ImageSampleLz { .. }
                 | Instruction::ImageSampleL { .. }
+                | Instruction::ImageSampleB { .. }
                 | Instruction::ImageLoad { .. }
                 | Instruction::ImageLoadMip { .. }
                 | Instruction::ImageGetResInfo { .. }
@@ -5970,6 +6030,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             }
             | Instruction::ImageSampleL {
                 dst, coord, dmask, ..
+            }
+            | Instruction::ImageSampleB {
+                dst, coord, dmask, ..
             } => {
                 let first_slot = usize::from(dst);
                 let end_slot = first_slot + dmask.count_ones() as usize;
@@ -5986,12 +6049,22 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     return Err(error("image sample before the scalar descriptor load wait"));
                 }
                 verify_descriptor_provenance(&descriptor_origin, offset)?;
-                let explicit_lod =
-                    matches!(instruction.instruction, Instruction::ImageSampleL { .. });
-                let u = read(coord)?;
-                let v = read(coord + 1)?;
+                let explicit_lod = matches!(
+                    instruction.instruction,
+                    Instruction::ImageSampleL { .. } | Instruction::ImageSampleB { .. }
+                );
+                let biased = matches!(instruction.instruction, Instruction::ImageSampleB { .. });
+                let (u, v) = if biased {
+                    (read(coord + 1)?, read(coord + 2)?)
+                } else {
+                    (read(coord)?, read(coord + 1)?)
+                };
                 let lod = if explicit_lod {
-                    read(coord + 2)?
+                    if biased {
+                        read(coord)?
+                    } else {
+                        read(coord + 2)?
+                    }
                 } else {
                     let zero = Value(operations.len());
                     facts.push(KnownBits::constant(0.0f32.to_bits()));
@@ -6023,6 +6096,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             lod,
                             component,
                             explicit_lod,
+                            biased,
                             exec,
                         },
                     ));
@@ -6700,6 +6774,7 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             lod,
             component,
             explicit_lod,
+            biased,
             exec,
         } => Op::Sample {
             u: map(u),
@@ -6707,6 +6782,7 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             lod: map(lod),
             component,
             explicit_lod,
+            biased,
             exec,
         },
     }

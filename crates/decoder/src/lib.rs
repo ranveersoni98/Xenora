@@ -498,6 +498,13 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     sampler,
                     dmask,
                 },
+                ImageSampleOp::ImageSampleB => Instruction::ImageSampleB {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
                 ImageSampleOp::ImageLoad => Instruction::ImageLoad {
                     dst,
                     coord,
@@ -1044,11 +1051,13 @@ fn image_sample_operands(
     if u16::from(dst) + components - 1 > 255 {
         return Err(unsupported(mnemonic, "destination span exceeds v255"));
     }
-    // The address tuple is (u, v) for LZ and (u, v, lod) for L.
+    // The address tuple is (u, v) for LZ, (u, v, lod) for L and
+    // (bias, u, v) for B.
     let address_components: u16 = match op {
         ImageSampleOp::ImageGetResInfo => 1,
         ImageSampleOp::ImageSampleLz | ImageSampleOp::ImageLoad | ImageSampleOp::ImageStore => 2,
         ImageSampleOp::ImageSampleL
+        | ImageSampleOp::ImageSampleB
         | ImageSampleOp::ImageLoadMip
         | ImageSampleOp::ImageStoreMip => 3,
     };

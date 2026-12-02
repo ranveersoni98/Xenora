@@ -198,6 +198,9 @@ pub enum Operation {
     /// MIMG `image_sample_l`: sample a 2D texture at an explicit level of
     /// detail read from the address tuple.
     ImageSampleL,
+    /// MIMG `image_sample_b`: sample a 2D texture with an LOD bias read from
+    /// the address tuple.
+    ImageSampleB,
     /// DS indexed dword write.
     DataShareWrite,
     /// DS indexed pair of dword writes.

@@ -13,6 +13,7 @@ const LZ_DMASK5: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample
 const LZ_DMASKF: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-lz-dmaskf.bin");
 const L_LOD0: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-l-lod0.bin");
 const L_LOD1: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-l-lod1.bin");
+const SAMPLE_B: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-b.bin");
 
 /// The 20 per-lane (u, v) cases, in the same order as the CPU-oracle test. Every
 /// value has a zero low 16-bit half so the fixture can pack both into one word.
@@ -225,6 +226,29 @@ fn translated_image_sample_l_lod_matrix() {
     check_fixture(L_LOD1, 0xf, 1, true);
     println!(
         "device={} verified IMAGE_SAMPLE_L at LOD 0 and 1",
+        context().device_name()
+    );
+}
+
+#[test]
+fn translated_image_sample_b_uniform_bias_one() {
+    let input = input();
+    let texture = bound_texture();
+    let sampler = bound_sampler();
+    for (destination, component) in destinations(0xf) {
+        let code = store_destination(SAMPLE_B, destination);
+        let compiled = compile(Architecture::Gfx1030, &code).expect("compile image_sample_b");
+        assert!(compiled.ir.contains("sample_b.2d.f32"), "{}", compiled.ir);
+        let wanted = vec![(f32::from(0x50 + component as u8) / 255.0).to_bits(); input.len()];
+        let oracle = xenora_ref::execute(&code, &input).expect("CPU reference");
+        assert_eq!(oracle, wanted, "CPU destination v{destination}");
+        let actual = context()
+            .run_words_sampled(&compiled.msl, ENTRY_POINT, &input, &texture, &sampler)
+            .expect("compiled and completed native Metal biased-sample dispatch");
+        assert_eq!(actual, wanted, "GPU destination v{destination}");
+    }
+    println!(
+        "device={} verified bounded IMAGE_SAMPLE_B bias 1",
         context().device_name()
     );
 }

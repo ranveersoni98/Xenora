@@ -1321,7 +1321,7 @@ fn refuses_image_sample_after_a_later_descriptor_write() {
 /// The six assembled MIMG image-sample fixtures. Each writes a different DMASK
 /// component or an explicit LOD, so the compiled IR and MSL name the form, the
 /// sampled channels and the level.
-const IMAGE_SAMPLE_FIXTURES: [(&[u8], &str, &str, u32); 6] = [
+const IMAGE_SAMPLE_FIXTURES: [(&[u8], &str, &str, u32); 7] = [
     (
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmask1.bin"),
         "sample_lz.2d.f32",
@@ -1355,6 +1355,12 @@ const IMAGE_SAMPLE_FIXTURES: [(&[u8], &str, &str, u32); 6] = [
     (
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod1.bin"),
         "sample_l.2d.f32",
+        "rgba",
+        0x3f80_0000,
+    ),
+    (
+        include_bytes!("../../../fixtures/rdna2/image-sample-b.bin"),
+        "sample_b.2d.f32",
         "rgba",
         0x3f80_0000,
     ),

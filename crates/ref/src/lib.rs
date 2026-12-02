@@ -332,6 +332,15 @@ pub enum Op {
         dmask: u8,
         explicit_mip: bool,
     },
+    /// MIMG 2D resource-information query writing width, height, depth and
+    /// mip count to four consecutive VGPRs. Out-of-range mip selections read
+    /// zero under Xenora's bounded contract.
+    ImageGetResInfo {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+    },
     /// MIMG 2D typed image store reading one VGPR per DMASK-selected component.
     ImageStore {
         data: u8,
@@ -2682,7 +2691,10 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
         && program.iter().any(|instruction| {
             matches!(
                 instruction.op,
-                Op::ImageSample { .. } | Op::ImageLoad { .. } | Op::ImageStore { .. }
+                Op::ImageSample { .. }
+                    | Op::ImageLoad { .. }
+                    | Op::ImageStore { .. }
+                    | Op::ImageGetResInfo { .. }
             )
         })
     {
@@ -4103,6 +4115,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 enum MimgKind {
                     Load { explicit_mip: bool },
                     Store { explicit_mip: bool },
+                    ResInfo,
                     Sample { explicit_lod: bool },
                 }
                 let kind = match opcode {
@@ -4114,13 +4127,17 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         explicit_mip: false,
                     },
                     9 => MimgKind::Store { explicit_mip: true },
+                    14 => MimgKind::ResInfo,
                     36 => MimgKind::Sample { explicit_lod: true },
                     39 => MimgKind::Sample {
                         explicit_lod: false,
                     },
                     _ => return Err(error(offset, "unsupported MIMG opcode")),
                 };
-                let typed = matches!(kind, MimgKind::Load { .. } | MimgKind::Store { .. });
+                let typed = matches!(
+                    kind,
+                    MimgKind::Load { .. } | MimgKind::Store { .. } | MimgKind::ResInfo
+                );
                 // Bounded scope (guide Table 41, printed page 69): non-NSA, DIM
                 // 2D, DLC/GLC/DA/R128/TFE/LWE clear, a nonzero DMASK, and clear
                 // reserved/A16/D16 bits. Samples require normalized addressing
@@ -4130,6 +4147,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 if *low & 0xfe != 0x08
                     || *flags & 0xf0 != expected_flags
                     || dmask == 0
+                    || (matches!(kind, MimgKind::ResInfo) && dmask != 0xf)
                     || *op_lo & 0x3 != 0
                     || *ssamp & 0xfc != 0
                 {
@@ -4145,6 +4163,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     MimgKind::Load { .. } => 2,
                     MimgKind::Store { explicit_mip } if explicit_mip => 3,
                     MimgKind::Store { .. } => 2,
+                    MimgKind::ResInfo => 1,
                     MimgKind::Sample { explicit_lod } if explicit_lod => 3,
                     MimgKind::Sample { .. } => 2,
                 };
@@ -4168,6 +4187,12 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             resource,
                             dmask,
                             explicit_mip,
+                        },
+                        MimgKind::ResInfo => Op::ImageGetResInfo {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            dmask,
                         },
                         MimgKind::Sample { explicit_lod } => Op::ImageSample {
                             dst: *vdata,
@@ -4535,6 +4560,10 @@ impl OutputProof {
             }
             Op::ImageSample { dst, dmask, .. } | Op::ImageLoad { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
+                return Ok(());
+            }
+            Op::ImageGetResInfo { dst, .. } => {
+                self.clear(dst, 4);
                 return Ok(());
             }
             Op::Swap(dst, src) => {
@@ -6376,6 +6405,56 @@ fn execute_wave(
                 } else {
                     Err(error(offset, "lane did not write its output"))
                 };
+            }
+            Op::ImageGetResInfo {
+                dst,
+                coord,
+                resource,
+                dmask,
+            } => {
+                if dmask != 0xf {
+                    return Err(error(
+                        offset,
+                        "resource-information queries require dmask:0xf in the bounded contract",
+                    ));
+                }
+                if dst > 252 {
+                    return Err(error(
+                        offset,
+                        "resource-information destination span exceeds the register file",
+                    ));
+                }
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let (desc, _base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+
+                // Read every mip source before writing any destination: the
+                // destination range may overlap the coordinate register. An
+                // out-of-range mip is outside the public hardware contract, so
+                // Xenora's bounded query contract deterministically reads zero.
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let mip = read(lane, coord)?;
+                    let valid = mip < desc.mips;
+                    let layout = valid.then(|| desc.mip_layouts[mip as usize]);
+                    let values = [
+                        layout.map_or(0, |layout| layout.width as u32),
+                        layout.map_or(0, |layout| layout.height as u32),
+                        if valid { 1 } else { 0 },
+                        if valid { desc.mips } else { 0 },
+                    ];
+                    for (component, value) in values.into_iter().enumerate() {
+                        writes.push((lane, dst + component as u8, value));
+                    }
+                }
+                for (lane, dst, value) in writes {
+                    if dst == 0 || pending_vmem_contains(&pending_read, dst) {
+                        return Err(error(offset, "write to immutable or pending VGPR"));
+                    }
+                    registers[lane][usize::from(dst)] = Some(value);
+                }
             }
             Op::ImageStore {
                 data,

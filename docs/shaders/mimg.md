@@ -195,6 +195,34 @@ dimensions, NSA encodings, packed forms and cache/modifier variants remain
 unsupported and are refused. Mixing typed images with `IMAGE_SAMPLE*` in one
 compute fixture remains refused.
 
+## Resource-information queries
+
+`IMAGE_GET_RESINFO` is implemented for the same linear RGBA8 unorm 2D T#
+scope, without a sampler. The encoding is non-NSA, DIM 2D, `unorm` set,
+A16/D16/TFE/LWE/R128/DA and cache flags clear. The address tuple is the single
+integer mip VGPR. The bounded decoder accepts only DMASK 0xf because the
+public RDNA 2 text does not define partial-result behavior for this query.
+
+For a valid mip, the four consecutive destination VGPRs are the level width,
+level height, depth and number of mip levels. That forward order follows the
+public guide's reverse VGPR notation: VGPRs 3-0 receive
+`{num_mip_levels, depth, height, width}`. In the bounded 2D scope depth is
+one. The public text does not define the result for a mip outside the
+descriptor, so Xenora makes the bounded contract explicit: every one of the
+four results is zero for that lane. Inactive EXEC lanes preserve their
+destinations. A malformed descriptor remains a whole-dispatch refusal.
+
+The generated MSL binds the texture as `texture2d<float, access::read>` and
+uses `tex0.get_width(mip)`, `tex0.get_height(mip)` and
+`tex0.get_num_mip_levels()` only after an explicit mip-range test. It binds no
+sampler or fault word. The backend reuses
+`NativeCompute::run_words_typed_image`, which validates the input T# against
+the bound texture width, height and mip count. One assembled fixture covers
+mip 0, mip 1, several out-of-range selectors and every destination VGPR; CPU
+production-reference, second-interpreter and native Apple M1 Max Metal results
+match. Non-RGBA8 formats, arrays, cubes, 3D images, NSA, packed forms and
+partial DMASK remain unsupported and are refused.
+
 ## Evidence
 
 Local unit tests cover the descriptor refusals and the sampling arithmetic.
@@ -207,5 +235,5 @@ partially active sample keeps the prior destination value in the lanes the EXEC
 mask excludes. The fixtures are assembled with `llvm-mc` and compared with its
 disassembly, which also checks the single-component destination text. Local
 native sampling verification is on Apple M4 with Metal API and shader validation.
-Typed-store native verification is on Apple M1 Max with the same validation
+Typed-store and resource-information native verification is on Apple M1 Max with the same validation
 layers. Independent acceptance is pending.

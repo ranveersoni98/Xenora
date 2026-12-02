@@ -40,6 +40,8 @@ mod texture_sampling;
 mod timeline;
 #[path = "native/translated_bc1.rs"]
 mod translated_bc1;
+#[path = "native/translated_image_get_resinfo.rs"]
+mod translated_image_get_resinfo;
 #[path = "native/translated_image_load.rs"]
 mod translated_image_load;
 #[path = "native/translated_image_store.rs"]

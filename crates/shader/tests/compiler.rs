@@ -1535,6 +1535,8 @@ fn programs_without_samples_bind_no_fault_word() {
 /// linear RGBA8 resource and a zero out-of-range result.
 const IMAGE_LOAD_FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/image-load.bin");
 const IMAGE_LOAD_MIP_FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/image-load-mip.bin");
+const IMAGE_GET_RESINFO_FIXTURE: &[u8] =
+    include_bytes!("../../../fixtures/rdna2/image-get-resinfo.bin");
 
 #[test]
 fn typed_image_loads_compile_to_bounded_texture_reads() {
@@ -1575,6 +1577,47 @@ fn typed_image_loads_compile_to_bounded_texture_reads() {
             compiled.msl
         );
     }
+}
+
+#[test]
+fn image_get_resinfo_compiles_to_bounded_texture_dimension_queries() {
+    let compiled = compile(Architecture::Gfx1030, IMAGE_GET_RESINFO_FIXTURE)
+        .expect("compile resource-information fixture");
+    assert!(
+        compiled.ir.contains("image_get_resinfo.2d.u32"),
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled
+            .msl
+            .contains("texture2d<float, access::read> tex0 [[texture(0)]]"),
+        "resource queries use read-only texture metadata access: {}",
+        compiled.msl
+    );
+    for component in ["width", "height", "depth", "mip_count"] {
+        assert!(
+            compiled.ir.contains(component),
+            "missing {component}: {}",
+            compiled.ir
+        );
+    }
+    assert_eq!(
+        compiled.msl.matches("tex0.get_num_mip_levels()").count(),
+        5,
+        "four validity checks plus the mip-count result: {}",
+        compiled.msl
+    );
+    assert!(
+        compiled.msl.contains("tex0.get_width") && compiled.msl.contains("tex0.get_height"),
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        !compiled.msl.contains("sampler samp0") && !compiled.msl.contains("fault [[buffer(2)]]"),
+        "queries have no sampler or fault word: {}",
+        compiled.msl
+    );
 }
 
 #[test]

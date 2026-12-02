@@ -522,6 +522,12 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     resource,
                     dmask,
                 },
+                ImageSampleOp::ImageGetResInfo => Instruction::ImageGetResInfo {
+                    dst,
+                    coord,
+                    resource,
+                    dmask,
+                },
             },
             len,
         ));
@@ -985,6 +991,7 @@ fn image_sample_operands(
             | ImageSampleOp::ImageLoadMip
             | ImageSampleOp::ImageStore
             | ImageSampleOp::ImageStoreMip
+            | ImageSampleOp::ImageGetResInfo
     );
     let expected_fixed = if typed {
         MIMG_FIXED_2D | 0x1000 // UNORM: integer texel addressing
@@ -1005,6 +1012,12 @@ fn image_sample_operands(
     if dmask == 0 {
         return Err(unsupported(mnemonic, "expected a nonzero data mask"));
     }
+    if op == ImageSampleOp::ImageGetResInfo && dmask != 0xf {
+        return Err(unsupported(
+            mnemonic,
+            "resource-information queries require dmask:0xf in the bounded contract",
+        ));
+    }
     // In word 1: bits 0..7 are VADDR, 8..15 VDATA, 16..20 SRSRC (>> 2) and
     // 21..25 SSAMP (>> 2). The reserved bits 26..29 and the A16/D16 flags must
     // be clear.
@@ -1022,7 +1035,7 @@ fn image_sample_operands(
     if typed && sampler != 0 {
         return Err(unsupported(
             mnemonic,
-            "typed image loads have no sampler operand and require a zero sampler field",
+            "typed image operations have no sampler operand and require a zero sampler field",
         ));
     }
 
@@ -1033,6 +1046,7 @@ fn image_sample_operands(
     }
     // The address tuple is (u, v) for LZ and (u, v, lod) for L.
     let address_components: u16 = match op {
+        ImageSampleOp::ImageGetResInfo => 1,
         ImageSampleOp::ImageSampleLz | ImageSampleOp::ImageLoad | ImageSampleOp::ImageStore => 2,
         ImageSampleOp::ImageSampleL
         | ImageSampleOp::ImageLoadMip

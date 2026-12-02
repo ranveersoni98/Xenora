@@ -191,6 +191,8 @@ pub enum Operation {
     ImageStore,
     /// MIMG `image_store_mip`: typed texel write at an explicit integer mip level.
     ImageStoreMip,
+    /// MIMG `image_get_resinfo`: integer width, height, depth and mip-count query.
+    ImageGetResInfo,
     /// MIMG `image_sample_lz`: sample a 2D texture at level of detail zero.
     ImageSampleLz,
     /// MIMG `image_sample_l`: sample a 2D texture at an explicit level of

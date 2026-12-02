@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1140] = [
+pub static SERVICES: [ServiceMetadata; 1143] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12099,6 +12099,39 @@ pub static SERVICES: [ServiceMetadata; 1140] = [
     },
     ServiceMetadata {
         library: "iphlpapi.dll",
+        symbol: "GetAdapterIndex",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "index", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for malformed names or null pointers and ERROR_DEV_NOT_EXIST for a well-formed device GUID unknown to Xenora; only the canonical synthetic loopback device name is resolved",
+        reference: "iphlpapi.h GetAdapterIndex",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetFriendlyIfIndex",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never; returns the documented lower 24 interface-index bits",
+        reference: "iphlpapi.h GetFriendlyIfIndex",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetNumberOfInterfaces",
+        parameters: &[Parameter { name: "count", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output",
+        reference: "iphlpapi.h GetNumberOfInterfaces",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
         symbol: "GetBestInterface",
         parameters: &[Parameter { name: "destination", kind: "u32" }, Parameter { name: "index", kind: "ptr" }],
         result: "u32",
@@ -22471,6 +22504,31 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_ip_addr_table(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetAdapterIndex", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_adapter_index(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetFriendlyIfIndex", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_friendly_if_index(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetNumberOfInterfaces", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_number_of_interfaces(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

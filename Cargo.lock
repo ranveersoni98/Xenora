@@ -295,6 +295,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-profile"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-ref"
 version = "0.1.0"
 

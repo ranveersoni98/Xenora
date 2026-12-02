@@ -3037,6 +3037,23 @@ Run the CPU suite with `cargo test --locked -p xenora-streaming`. On a native
 Metal device, the feature suite is
 `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-streaming --features gpu-tests -- --test-threads=1`.
 
+### Deterministic local user profiles
+
+The independent `xenora-profile` crate provides host-only local profile
+fixtures informed by public XUser documentation. A validated directory holds
+at most sixteen synthetic users, assigns session-local IDs, exposes bounded
+modern/classic gamertag components with exact UTF-8 buffer-size behavior, and
+reports fixture locale/region metadata. Handle duplication, user comparison,
+independent closure and directory-wide expiry are race-free, with at most 256
+live handles.
+
+The crate does not implement guest `XUser` registration, Xbox Live network
+authentication, account UI, real Microsoft account identity, tokens or any
+privilege elevation. Those operations fail explicitly. Fixture keys are not
+XUIDs and the built-in `XenoraLocal`/`en-US`/`US` values are deterministic
+synthetic defaults, not host-account facts. See `docs/runtime/profiles.md`;
+run the suite with `cargo test --locked -p xenora-profile`.
+
 ### Chunked streaming acceptance guest
 
 `tests/compat_fixtures/stream_archive.c` is an original freestanding witness

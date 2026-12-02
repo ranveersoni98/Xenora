@@ -99,3 +99,55 @@ fn interpolated_lod_selects_distinct_mips_in_one_draw() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires resident Metal textures"
+)]
+fn explicit_lod_draw_observes_only_the_updated_resident_mip() {
+    use xenora_metal::{GuestGpuAddress, HeapArena, HeapConfig};
+    let shader = compile_graphics(Architecture::Gfx1030, VS, &pixel_shader(true)).unwrap();
+    let gpu = NativeCompute::new().unwrap();
+    let arena = HeapArena::new(&gpu, HeapConfig::native_shared(64 * 1024)).unwrap();
+    let mut texture = arena
+        .allocate_rgba8_texture(
+            GuestGpuAddress(0x1000),
+            MetalRgba8TextureDesc::new(2, 1, 2).unwrap(),
+        )
+        .unwrap();
+    let base = [11, 12, 13, 14, 21, 22, 23, 24];
+    texture
+        .upload_mip(&Rgba8MipLevel::new_packed(0, 2, 1, &base))
+        .unwrap();
+    let sampler = MetalSampler::new(gpu.device(), SamplerDesc::nearest_clamp()).unwrap();
+    let positions = [[-1., -1., 0., 1.], [3., -1., 0., 1.], [-1., 3., 0., 1.]];
+    // Pixel centers have LOD 0 and 1. Both sample U=.75: the first reads
+    // x=1 of level zero; the second reads the sole texel of level one.
+    let attrs = [
+        [0.75, 0.5, -0.5, 1.],
+        [0.75, 0.5, 3.5, 1.],
+        [0.75, 0.5, -0.5, 1.],
+    ];
+    for (mip, expected) in [
+        ([51, 52, 53, 54], [21, 23, 24, 255, 51, 53, 54, 255]),
+        ([91, 92, 93, 94], [21, 23, 24, 255, 91, 93, 94, 255]),
+    ] {
+        texture
+            .upload_mip(&Rgba8MipLevel::new_packed(1, 1, 1, &mip))
+            .unwrap();
+        let pixels = gpu
+            .render_rgba8_sampled_heap(
+                &shader.msl,
+                [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
+                &positions,
+                &attrs,
+                [2, 1],
+                [0; 4],
+                &texture,
+                &sampler,
+            )
+            .unwrap();
+        assert_eq!(pixels, expected);
+    }
+}

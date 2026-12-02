@@ -18,9 +18,10 @@ use std::fmt;
 use std::sync::Arc;
 
 pub use xenora_frame::{
-    AddressMode, BackendKind, BorderColor, CONSTANT_BUFFER_ALIGNMENT, FilterMode, Format,
-    FrameBackend, MAX_CONSTANT_BUFFER_BYTES, PipelineCacheStats, PipelineDesc, Program, Region,
-    SamplerDesc, Scissor, SoftwareBackend, TextureDesc, Viewport,
+    AddressMode, BackendKind, BorderColor, CONSTANT_BUFFER_ALIGNMENT, CompareFunction, CullMode,
+    DepthState, FilterMode, Format, FrameBackend, MAX_CONSTANT_BUFFER_BYTES, PipelineCacheStats,
+    PipelineDesc, Program, Region, SamplerDesc, Scissor, SoftwareBackend, StencilMode, TextureDesc,
+    Viewport,
 };
 
 use super::{GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceStates};
@@ -148,6 +149,8 @@ pub enum ViewHeapType {
     Sampler = 1,
     /// Render target views.
     Rtv = 2,
+    /// Depth-stencil views.
+    Dsv = 3,
 }
 
 impl ViewHeapType {
@@ -157,6 +160,7 @@ impl ViewHeapType {
             0 => Some(Self::CbvSrvUav),
             1 => Some(Self::Sampler),
             2 => Some(Self::Rtv),
+            3 => Some(Self::Dsv),
             _ => None,
         }
     }
@@ -190,6 +194,9 @@ enum View {
         len: u32,
     },
     RenderTarget {
+        resource: GraphicsHandle,
+    },
+    DepthStencil {
         resource: GraphicsHandle,
     },
     ShaderResource {
@@ -270,10 +277,13 @@ pub enum Command {
     },
     /// Copy a texture level into its footprint in a readback buffer.
     CopyTextureToBuffer(Footprint),
-    /// `OMSetRenderTargets`; the view is read when the command is recorded.
-    SetRenderTarget {
-        /// Render target.
-        target: GraphicsHandle,
+    /// `OMSetRenderTargets`; the views are read when the command is
+    /// recorded. At least one target is given.
+    SetRenderTargets {
+        /// Colour target.
+        color: Option<GraphicsHandle>,
+        /// Depth-stencil target.
+        depth: Option<GraphicsHandle>,
     },
     /// `ClearRenderTargetView`.
     ClearRenderTarget {
@@ -282,6 +292,17 @@ pub enum Command {
         /// Linear colour.
         color: [f32; 4],
     },
+    /// `ClearDepthStencilView` of the planes given.
+    ClearDepthStencil {
+        /// Depth-stencil target.
+        target: GraphicsHandle,
+        /// Depth value.
+        depth: Option<f32>,
+        /// Stencil value.
+        stencil: Option<u8>,
+    },
+    /// `OMSetStencilRef`.
+    SetStencilReference(u8),
     /// `RSSetViewports` with one viewport.
     SetViewport(Viewport),
     /// `RSSetScissorRects` with one rectangle.
@@ -295,8 +316,8 @@ pub enum Command {
         /// The sampler heap, if the list samples.
         samplers: Option<GraphicsHandle>,
     },
-    /// Bind pixel texture register t0 to a shader resource view of the bound
-    /// heap, read when the list executes.
+    /// Bind pixel texture register t0 or t1 to a shader resource view of the
+    /// bound heap, read when the list executes.
     SetShaderResource {
         /// Texture register.
         register: u32,
@@ -319,8 +340,10 @@ pub enum Command {
         /// Slot of the bound heap.
         slot: u32,
     },
-    /// `IASetVertexBuffers` for input slot 0.
+    /// `IASetVertexBuffers` for input slot 0 (vertices) or 1 (instances).
     SetVertexBuffer {
+        /// Input slot.
+        input: u32,
         /// Buffer.
         resource: GraphicsHandle,
         /// Offset of the first record.
@@ -380,7 +403,8 @@ impl Command {
             | Self::CopyTextureToBuffer(footprint) => {
                 [Some(footprint.buffer), Some(footprint.texture)]
             }
-            Self::SetRenderTarget { target } | Self::ClearRenderTarget { target, .. } => {
+            Self::SetRenderTargets { color, depth } => [color, depth],
+            Self::ClearRenderTarget { target, .. } | Self::ClearDepthStencil { target, .. } => {
                 [Some(target), None]
             }
             _ => [None, None],
@@ -941,7 +965,8 @@ impl GraphicsContext {
         levels: u32,
     ) -> Result<(), FrameError> {
         let (entry, desc) = self.frame.texture(resource)?;
-        if format != desc.format {
+        // Depth textures can be sampled only as 32-bit float depth.
+        if format != desc.format || format == Format::D24UnormS8Uint {
             return Err(FrameError::Invalid("shader resource view format"));
         }
         let available = desc
@@ -995,6 +1020,48 @@ impl GraphicsContext {
         )
     }
 
+    /// `CreateDepthStencilView` of a depth-stencil texture.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a bad heap, slot or texture.
+    pub fn frame_create_depth_stencil_view(
+        &mut self,
+        heap: GraphicsHandle,
+        slot: u32,
+        resource: GraphicsHandle,
+    ) -> Result<(), FrameError> {
+        let (entry, desc) = self.frame.texture(resource)?;
+        if !desc.depth_stencil {
+            return Err(FrameError::Invalid("texture is not a depth-stencil target"));
+        }
+        let device = entry.device;
+        self.write_view(
+            heap,
+            slot,
+            ViewHeapType::Dsv,
+            View::DepthStencil { resource },
+            device,
+        )
+    }
+
+    /// The depth-stencil target a view names, read when a command is
+    /// recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the slot holds a depth-stencil view.
+    pub fn frame_depth_target(
+        &self,
+        heap: GraphicsHandle,
+        slot: u32,
+    ) -> Result<GraphicsHandle, FrameError> {
+        match self.frame.view(heap, slot)? {
+            View::DepthStencil { resource } => Ok(resource),
+            _ => Err(FrameError::Invalid("not a depth-stencil view")),
+        }
+    }
+
     /// The render target a view names, read when a command is recorded.
     ///
     /// # Errors
@@ -1022,6 +1089,7 @@ impl GraphicsContext {
         desc: PipelineDesc,
     ) -> Result<GraphicsHandle, FrameError> {
         self.require_device(device)?;
+        desc.validate()?;
         if self.frame.pipelines.len() >= MAX_FRAME_PIPELINES {
             return Err(FrameError::OutOfMemory("pipeline states"));
         }

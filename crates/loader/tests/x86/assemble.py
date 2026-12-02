@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assemble the original x86-64 fixtures with the LLVM assembler.
 
-  generate   write integer.txt, vector.txt, float.txt, avx.txt and avx_forms.txt next to this file
+  generate   write the fixture files next to this script
   --check    reassemble in memory and fail if a committed fixture differs
 
 Each output line is `<hex bytes> | <Intel-syntax text>`. The assembler is
@@ -695,7 +695,9 @@ def main(argv):
                         ("avx_forms.txt", avx_form_cases()),
                         ("fma.txt", fma_cases()),
                         ("avx2.txt", avx2_cases()),
-                        ("f16c.txt", f16c_cases())):
+                        ("f16c.txt", f16c_cases()),
+                        ("fxstate.txt", ["fxsave [rsi]", "fxsave64 [rsi]",
+                                         "fxrstor [rsi]", "fxrstor64 [rsi]"])):
         text = assemble(lines)
         if argv[1] == "generate":
             (HERE / name).write_text(text)

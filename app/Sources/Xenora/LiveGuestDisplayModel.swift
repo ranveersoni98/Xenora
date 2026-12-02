@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import os.log
 
 /// Drives one live authored-PE session for the display window.
 ///
@@ -49,6 +50,7 @@ final class LiveGuestSessionModel {
     @ObservationIgnored private var receivedDone = false
     @ObservationIgnored private var failure: String?
     @ObservationIgnored private var pendingRestart: AuthoredPESessionConfiguration?
+    @ObservationIgnored private var startupSignpost: OSSignpostID?
     @ObservationIgnored private var controllerTask: Task<Void, Never>?
     @ObservationIgnored private var cancelled = false
     /// Distinguishes this launch's events from a finished launch's late events.
@@ -93,10 +95,12 @@ final class LiveGuestSessionModel {
         sessionGeneration += 1
         resourcePolicy = .current()
         guard resourcePolicy.canRetainLargestFrame else {
+            PerformanceSignposts.event("Session startup failed")
             setPhase(.failed, "The Metal working-set budget cannot hold a 256 by 256 frame.")
             return
         }
         guard let launcher else {
+            PerformanceSignposts.event("Session startup failed")
             setPhase(.failed, "The bundled PE session launcher was not found.")
             return
         }
@@ -116,8 +120,12 @@ final class LiveGuestSessionModel {
                 emit: emit
             )
             self.process = process
+            let signpost = PerformanceSignposts.identifier()
+            startupSignpost = signpost
+            PerformanceSignposts.begin("Session startup", id: signpost)
             setPhase(.starting, "Starting the guest session…")
         } catch {
+            PerformanceSignposts.event("Session startup failed")
             setPhase(.failed, error.localizedDescription)
         }
     }
@@ -184,6 +192,7 @@ final class LiveGuestSessionModel {
 
     private func cancelProcess() {
         guard process != nil else { return }
+        PerformanceSignposts.event("Session cancellation requested")
         cancelled = true
         setPhase(.stopping, "Cancelling the session…")
         process?.cancel()
@@ -211,6 +220,10 @@ final class LiveGuestSessionModel {
                 fail("The guest reported ready outside its startup phase.")
                 return
             }
+            if let signpost = startupSignpost {
+                PerformanceSignposts.end("Session startup", id: signpost)
+                startupSignpost = nil
+            }
             setPhase(.ready, "Waiting for the first guest frame…")
             startControllerPolling()
             // Ask for one genuine frame with the resting input word. The guest
@@ -218,6 +231,7 @@ final class LiveGuestSessionModel {
             inputDirty = true
             flushInput()
         case .frame(let presented):
+            PerformanceSignposts.event("Frame receipt")
             awaitingFrame = false
             receivedFirstFrame = true
             stats.record(presented)
@@ -235,6 +249,10 @@ final class LiveGuestSessionModel {
     }
 
     private func receive(_ exit: LiveGuestExit) {
+        if let signpost = startupSignpost {
+            PerformanceSignposts.end("Session startup", id: signpost)
+            startupSignpost = nil
+        }
         process = nil
         stopControllerPolling()
         diagnostics = exit.diagnostics

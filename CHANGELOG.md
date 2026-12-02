@@ -135,6 +135,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Restore runtime-support API-set aliases for context capture, function lookup, and virtual unwind.
+
 - A runtime DLL that refuses process attachment receives the documented process-detach notification before unload. The failure status remains `ERROR_DLL_INIT_FAILED` after unwind callbacks.
 
 - Temporary heap readback buffers no longer claim a synthetic guest address. A caller may use that address without breaking texture readback; temporary placements still consume the heap’s byte and resource limits (#2423).

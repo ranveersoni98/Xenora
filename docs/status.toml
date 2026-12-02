@@ -6073,6 +6073,78 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "tbuffer_load_format_x"
+encoding = "MTBUF, non-D16, one data VGPR, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_UINT`, `BUF_FMT_32_SINT` or `BUF_FMT_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer dword load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_load_format_xy"
+encoding = "MTBUF, non-D16, aligned pair data, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_32_UINT`, `BUF_FMT_32_32_SINT` or `BUF_FMT_32_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer two-word load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_load_format_xyzw"
+encoding = "MTBUF, non-D16, aligned quartet data, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_32_32_32_UINT`, `BUF_FMT_32_32_32_32_SINT` or `BUF_FMT_32_32_32_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer four-word load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_store_format_x"
+encoding = "MTBUF, non-D16, one data VGPR, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_UINT`, `BUF_FMT_32_SINT` or `BUF_FMT_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer dword store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_store_format_xy"
+encoding = "MTBUF, non-D16, aligned pair data, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_32_UINT`, `BUF_FMT_32_32_SINT` or `BUF_FMT_32_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer two-word store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_store_format_xyzw"
+encoding = "MTBUF, non-D16, aligned quartet data, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_32_32_32_UINT`, `BUF_FMT_32_32_32_32_SINT` or `BUF_FMT_32_32_32_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer four-word store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "buffer_atomic_add"
 encoding = "MUBUF, single VGPR data, VGPR index, four normal SGPRs, `idxen`, zero offsets and other flags except GLC for returning form"
 representation = "8 B"

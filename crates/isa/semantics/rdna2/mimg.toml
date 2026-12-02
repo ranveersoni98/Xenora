@@ -96,6 +96,26 @@ spec = [
 verify = ["reference", "independent", "metal", "llvm_encoding"]
 
 [[form]]
+name = "IMAGE_GET_RESINFO"
+family = "MIMG"
+opcode = 14
+variant = "ImageGetResInfo"
+operation = "image_get_resinfo"
+signedness = "unsigned"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "mimg_2d"
+spec = [
+  { document = "guide", section = "8.2", page = 67 },
+  { document = "guide", section = "12.16", page = 217 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
 name = "IMAGE_SAMPLE_LZ"
 family = "MIMG"
 opcode = 39

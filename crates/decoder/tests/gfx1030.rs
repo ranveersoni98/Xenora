@@ -893,6 +893,39 @@ fn decodes_image_sample_lz_and_rejects_malformed_variants() {
 }
 
 #[test]
+fn decodes_image_get_resinfo_and_rejects_partial_dmask() {
+    // image_get_resinfo v[5:8], v1, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+    let words = [0xf038_1f08_u32, 0x0002_0501_u32];
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let decoded = decode(Architecture::Gfx1030, &bytes).expect("decode image_get_resinfo");
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(
+        decoded[0].instruction,
+        Instruction::ImageGetResInfo {
+            dst: 5,
+            coord: 1,
+            resource: 8,
+            dmask: 0xf,
+        }
+    );
+    assert_eq!(
+        decoded[0].instruction.to_string(),
+        "image_get_resinfo v[5:8], v1, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm"
+    );
+
+    let partial = [0xf038_1108_u32, 0x0002_0501_u32];
+    let partial_bytes: Vec<u8> = partial.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let error = decode(Architecture::Gfx1030, &partial_bytes).unwrap_err();
+    assert!(matches!(
+        error.kind,
+        DecodeErrorKind::UnsupportedForm {
+            mnemonic: "image_get_resinfo",
+            ..
+        }
+    ));
+}
+
+#[test]
 fn rejects_targets_at_eof_or_inside_a_literal() {
     for (words, target) in [
         ([0xbf82_0002u32, 0x7e04_02ff, 0x1234_5678], 12),
@@ -1561,6 +1594,17 @@ fn reference_op(instruction: Instruction) -> Op {
             resource,
             dmask,
             explicit_mip: true,
+        },
+        Instruction::ImageGetResInfo {
+            dst,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageGetResInfo {
+            dst,
+            coord,
+            resource,
+            dmask,
         },
         Instruction::ImageSampleLz {
             dst,
@@ -2314,6 +2358,34 @@ fn sopp_execnz_fixture_matches_llvm() {
         .flat_map(u32::to_le_bytes)
         .collect::<Vec<_>>();
     assert_eq!(compare_against_llvm(&backward, &mut forms), 2);
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn typed_mimg_fixtures_match_llvm() {
+    let fixtures: [&[u8]; 6] = [
+        include_bytes!("../../../fixtures/rdna2/image-load.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-load-mip.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-store.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-store-mip.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-store-dmask5.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-get-resinfo.bin"),
+    ];
+    let mut forms = std::collections::BTreeSet::new();
+    let mut count = 0;
+    for fixture in fixtures {
+        count += compare_against_llvm(fixture, &mut forms);
+    }
+    for form in [
+        "image_load",
+        "image_load_mip",
+        "image_store",
+        "image_store_mip",
+        "image_get_resinfo",
+    ] {
+        assert!(forms.contains(form), "missing {form}: {forms:?}");
+    }
+    eprintln!("{count} three-way typed MIMG fixture instruction comparisons");
 }
 
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]

@@ -324,12 +324,12 @@ impl DataShareOp {
     /// The validated registry row.
     pub fn semantics(self) -> &'static FormSemantics {
         &FORMS[match self {
-            Self::AddU32 => 418,
-            Self::WriteB32 => 419,
-            Self::Write2B32 => 420,
-            Self::AddRtnU32 => 421,
-            Self::ReadB32 => 422,
-            Self::Read2B32 => 423,
+            Self::AddU32 => 419,
+            Self::WriteB32 => 420,
+            Self::Write2B32 => 421,
+            Self::AddRtnU32 => 422,
+            Self::ReadB32 => 423,
+            Self::Read2B32 => 424,
         }]
     }
 }
@@ -345,6 +345,8 @@ pub enum ImageSampleOp {
     ImageStore,
     /// `image_store_mip` (MIMG opcode 9).
     ImageStoreMip,
+    /// `image_get_resinfo` (MIMG opcode 14).
+    ImageGetResInfo,
     /// `image_sample_lz` (MIMG opcode 39).
     ImageSampleLz,
     /// `image_sample_l` (MIMG opcode 36).
@@ -353,11 +355,12 @@ pub enum ImageSampleOp {
 
 impl ImageSampleOp {
     /// Every operation, in registry order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ImageLoad,
         Self::ImageLoadMip,
         Self::ImageStore,
         Self::ImageStoreMip,
+        Self::ImageGetResInfo,
         Self::ImageSampleLz,
         Self::ImageSampleL,
     ];
@@ -378,6 +381,7 @@ impl ImageSampleOp {
             1 => Some(Self::ImageLoadMip),
             8 => Some(Self::ImageStore),
             9 => Some(Self::ImageStoreMip),
+            14 => Some(Self::ImageGetResInfo),
             36 => Some(Self::ImageSampleL),
             39 => Some(Self::ImageSampleLz),
             _ => None,
@@ -391,6 +395,7 @@ impl ImageSampleOp {
             Self::ImageLoadMip => "image_load_mip",
             Self::ImageStore => "image_store",
             Self::ImageStoreMip => "image_store_mip",
+            Self::ImageGetResInfo => "image_get_resinfo",
             Self::ImageSampleLz => "image_sample_lz",
             Self::ImageSampleL => "image_sample_l",
         }
@@ -403,8 +408,9 @@ impl ImageSampleOp {
             Self::ImageLoadMip => 388,
             Self::ImageStore => 389,
             Self::ImageStoreMip => 390,
-            Self::ImageSampleLz => 391,
-            Self::ImageSampleL => 392,
+            Self::ImageGetResInfo => 391,
+            Self::ImageSampleLz => 392,
+            Self::ImageSampleL => 393,
         }]
     }
 }
@@ -10846,31 +10852,31 @@ impl VectorPackedOp {
     /// The validated registry row.
     pub fn semantics(self) -> &'static FormSemantics {
         &FORMS[match self {
-            Self::MultiplyAddI16 => 393,
-            Self::MultiplyLowU16 => 394,
-            Self::AddI16 => 395,
-            Self::SubI16 => 396,
-            Self::ShiftLeftB16 => 397,
-            Self::ShiftRightB16 => 398,
-            Self::ArithmeticShiftRightI16 => 399,
-            Self::MaxI16 => 400,
-            Self::MinI16 => 401,
-            Self::MultiplyAddU16 => 402,
-            Self::AddU16 => 403,
-            Self::SubU16 => 404,
-            Self::MaxU16 => 405,
-            Self::MinU16 => 406,
-            Self::Dot2I16 => 407,
-            Self::Dot2U16 => 408,
-            Self::Dot4I8 => 409,
-            Self::Dot4U8 => 410,
-            Self::Dot8I4 => 411,
-            Self::Dot8U4 => 412,
-            Self::FmaF16 => 413,
-            Self::AddF16 => 414,
-            Self::MulF16 => 415,
-            Self::MinF16 => 416,
-            Self::MaxF16 => 417,
+            Self::MultiplyAddI16 => 394,
+            Self::MultiplyLowU16 => 395,
+            Self::AddI16 => 396,
+            Self::SubI16 => 397,
+            Self::ShiftLeftB16 => 398,
+            Self::ShiftRightB16 => 399,
+            Self::ArithmeticShiftRightI16 => 400,
+            Self::MaxI16 => 401,
+            Self::MinI16 => 402,
+            Self::MultiplyAddU16 => 403,
+            Self::AddU16 => 404,
+            Self::SubU16 => 405,
+            Self::MaxU16 => 406,
+            Self::MinU16 => 407,
+            Self::Dot2I16 => 408,
+            Self::Dot2U16 => 409,
+            Self::Dot4I8 => 410,
+            Self::Dot4U8 => 411,
+            Self::Dot8I4 => 412,
+            Self::Dot8U4 => 413,
+            Self::FmaF16 => 414,
+            Self::AddF16 => 415,
+            Self::MulF16 => 416,
+            Self::MinF16 => 417,
+            Self::MaxF16 => 418,
         }]
     }
 
@@ -13109,7 +13115,7 @@ impl VectorCarryVop3Op {
 /// Identity of every registry form and encoding variant; a family named in
 /// append_after_variants follows the encoding variants to keep existing
 /// positions stable, and the rest keep registry order.
-pub const FORM_IDS: [(&str, EncodingFamily); 424] = [
+pub const FORM_IDS: [(&str, EncodingFamily); 425] = [
     ("S_ADD_U32", EncodingFamily::Sop2),
     ("S_SUB_U32", EncodingFamily::Sop2),
     ("S_ADD_I32", EncodingFamily::Sop2),
@@ -13501,6 +13507,7 @@ pub const FORM_IDS: [(&str, EncodingFamily); 424] = [
     ("IMAGE_LOAD_MIP", EncodingFamily::Mimg),
     ("IMAGE_STORE", EncodingFamily::Mimg),
     ("IMAGE_STORE_MIP", EncodingFamily::Mimg),
+    ("IMAGE_GET_RESINFO", EncodingFamily::Mimg),
     ("IMAGE_SAMPLE_LZ", EncodingFamily::Mimg),
     ("IMAGE_SAMPLE_L", EncodingFamily::Mimg),
     ("V_PK_MAD_I16", EncodingFamily::Vop3p),
@@ -13537,7 +13544,7 @@ pub const FORM_IDS: [(&str, EncodingFamily); 424] = [
 ];
 
 /// One validated row per registry form, in registry order.
-pub static FORMS: [FormSemantics; 424] = [
+pub static FORMS: [FormSemantics; 425] = [
     FormSemantics {
         name: "S_ADD_U32",
         family: EncodingFamily::Sop2,
@@ -21747,6 +21754,27 @@ pub static FORMS: [FormSemantics; 424] = [
         wave: Wave::Wave32,
         operands: OperandRule::Mimg2D,
         spec: &[SpecRef { document: Document::Guide, section: "8.2", page: 67 }, SpecRef { document: Document::Guide, section: "12.16", page: 216 }],
+        verify: &[Evidence::Reference, Evidence::Independent, Evidence::Metal, Evidence::LlvmEncoding],
+    },
+    FormSemantics {
+        name: "IMAGE_GET_RESINFO",
+        family: EncodingFamily::Mimg,
+        opcode: 14,
+        operation: Operation::ImageGetResInfo,
+        signedness: Signedness::Unsigned,
+        carry_in: CarryIn::None,
+        width: 32,
+        shift_count_bits: 0,
+        shift_amount: 0,
+        swap_sources: false,
+        source_bits: 32,
+        relation: None,
+        scc: SccEffect::Unchanged,
+        vcc: MaskEffect::Unchanged,
+        exec: MaskEffect::Unchanged,
+        wave: Wave::Wave32,
+        operands: OperandRule::Mimg2D,
+        spec: &[SpecRef { document: Document::Guide, section: "8.2", page: 67 }, SpecRef { document: Document::Guide, section: "12.16", page: 217 }],
         verify: &[Evidence::Reference, Evidence::Independent, Evidence::Metal, Evidence::LlvmEncoding],
     },
     FormSemantics {

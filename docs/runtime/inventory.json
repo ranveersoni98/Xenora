@@ -13349,6 +13349,26 @@
       "kind": "name",
       "library": "iphlpapi.dll",
       "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetIfEntry"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetIfTable"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "GetIpAddrTable"
@@ -27827,7 +27847,7 @@
   "summary": {
     "aliases": 1194,
     "api_set_aliases": 977,
-    "canonical_services": 1569,
+    "canonical_services": 1571,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 364,
@@ -27835,11 +27855,11 @@
     "libraries": 39,
     "manual_services": 444,
     "ordinal_aliases": 35,
-    "partial": 1198,
+    "partial": 1200,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1125,
-    "typed_services": 1125,
+    "typed_registry_entries": 1127,
+    "typed_services": 1127,
     "wanted_imports": null,
     "wanted_missing": null
   },

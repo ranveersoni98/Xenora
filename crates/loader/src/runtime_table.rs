@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1125] = [
+pub static SERVICES: [ServiceMetadata; 1127] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11977,6 +11977,28 @@ pub static SERVICES: [ServiceMetadata; 1125] = [
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
     ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetIfTable",
+        parameters: &[Parameter { name: "table", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }, Parameter { name: "sorted", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized one-row table size; statistics and link speed are zero because Xenora does not track hardware counters",
+        reference: "iphlpapi.h GetIfTable",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetIfEntry",
+        parameters: &[Parameter { name: "row", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for a null row or ERROR_FILE_NOT_FOUND for an unknown interface index; statistics and link speed are zero because Xenora does not track hardware counters",
+        reference: "iphlpapi.h GetIfEntry",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
         library: "ntdll.dll",
         symbol: "RtlIpv4AddressToStringA",
         parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
@@ -22147,6 +22169,24 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_ip_addr_table(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetIfTable", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_if_table(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetIfEntry", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_if_entry(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

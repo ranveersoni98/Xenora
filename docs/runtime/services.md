@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1125 |
+| Services with a declared ABI | 1127 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1110 |
-| Unique handler implementations | 1034 |
+| Generated adapters | 1112 |
+| Unique handler implementations | 1036 |
 | Implemented | 287 |
-| Partial | 831 |
+| Partial | 833 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1125 |
+| Conformance-tested through guest dispatch | 1127 |
 | API-set aliases (not services) | 953 |
 | Independently accepted | 0 |
 
@@ -1106,6 +1106,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `iphlpapi.dll!GetExtendedUdpTable` | `(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32` | partial | ERROR_INVALID_PARAMETER outside IPv4 UDP_TABLE_OWNER_PID input or ERROR_NOT_SUPPORTED on allocation failure; rows expose loopback sockets owned by this process |
 | `iphlpapi.dll!FreeMibTable` | `(table: ptr) -> void` | implemented | never for Xenora MIB allocations; foreign non-null memory faults because ownership cannot be honored |
 | `iphlpapi.dll!GetIpAddrTable` | `(table: ptr, size: ptr, sorted: u32) -> u32` | implemented | ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized loopback row size |
+| `iphlpapi.dll!GetIfTable` | `(table: ptr, size: ptr, sorted: u32) -> u32` | partial | ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized one-row table size; statistics and link speed are zero because Xenora does not track hardware counters |
+| `iphlpapi.dll!GetIfEntry` | `(row: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for a null row or ERROR_FILE_NOT_FOUND for an unknown interface index; statistics and link speed are zero because Xenora does not track hardware counters |
 | `ntdll.dll!RtlIpv4AddressToStringA` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |
 | `ntdll.dll!RtlIpv4AddressToStringExA` | `(address: ptr, port: u32, output: ptr, length: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required byte count including the terminator |
 | `ntdll.dll!RtlIpv4AddressToStringW` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |

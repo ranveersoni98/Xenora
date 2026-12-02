@@ -6281,6 +6281,66 @@ mod tests {
         })
     }
 
+    // Manual timing only: run in release mode on an otherwise idle ARM64 host.
+    // Each sample verifies the full guest outcome outside the timed interval.
+    #[test]
+    #[ignore = "manual correctness-gated native branch publication benchmark"]
+    fn wave89c_native_publication_benchmark() {
+        const BUDGET: usize = 300_000;
+        const SAMPLES: usize = 9;
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut counted = counted_loop(1);
+        counted[1..5].copy_from_slice(&90_000u32.to_le_bytes());
+        let cases: [(&str, &[u8]); 3] = [
+            ("single_successor", &[0xEB, 0xFE]),
+            ("alternating_successors", &WAVE89B_CONDITIONAL),
+            ("counted_loop", &counted),
+        ];
+        for (name, code) in cases {
+            let expected = interpreted(code, permissions, BUDGET);
+            let mut engines = [
+                DbtEngine::new(1024 * 1024).unwrap(),
+                DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap(),
+            ];
+            let mut memories = [link_memory(code, permissions), link_memory(code, permissions)];
+            for mode in 0..2 {
+                for _ in 0..2 {
+                    let result = engines[mode].run(&mut link_cpu(), &mut memories[mode], BUDGET);
+                    assert_eq!(outcome(result, &memories[mode]), expected, "{name} warmup mode {mode}");
+                }
+                assert!(engines[mode].link_metrics.links_followed > 0);
+            }
+            assert_eq!(engines[0].native_branch_publications(), 0);
+            assert!(engines[1].native_branch_publications() > 0);
+            let before = [engines[0].metrics, engines[1].metrics];
+            let followed_before = [engines[0].link_metrics.links_followed, engines[1].link_metrics.links_followed];
+            let mut samples = [[0u128; SAMPLES]; 2];
+            for sample in 0..SAMPLES {
+                // Alternate order to reduce systematic warmup and thermal bias.
+                for mode in [sample % 2, 1 - sample % 2] {
+                    let mut cpu = link_cpu();
+                    let started = Instant::now();
+                    let result = engines[mode].run(&mut cpu, &mut memories[mode], BUDGET);
+                    samples[mode][sample] = started.elapsed().as_nanos();
+                    assert_eq!(outcome(result, &memories[mode]), expected, "{name} sample {sample} mode {mode}");
+                }
+            }
+            for mode in 0..2 {
+                samples[mode].sort_unstable();
+                let median = samples[mode][SAMPLES / 2];
+                let metrics = engines[mode].metrics;
+                assert_eq!(metrics.blocks_compiled, before[mode].blocks_compiled, "{name} mode {mode} was not warm");
+                println!("WAVE89C case={name} mode={} steps={} samples={} min_ns={} median_ns={} max_ns={} dispatches={} followed={} publications={}",
+                    if mode == 0 { "indirect" } else { "native" },
+                    expected.instructions_executed, SAMPLES, samples[mode][0], median,
+                    samples[mode][SAMPLES - 1], metrics.dbt_dispatches - before[mode].dbt_dispatches,
+                    engines[mode].link_metrics.links_followed - followed_before[mode],
+                    engines[mode].native_branch_publications());
+            }
+            println!("WAVE89C case={name} speedup={:.4}x", samples[0][SAMPLES / 2] as f64 / samples[1][SAMPLES / 2].max(1) as f64);
+        }
+    }
+
     #[test]
     fn wave89b_conditional_native_branches_match_interpreter_at_every_budget() {
         let code = WAVE89B_CONDITIONAL;

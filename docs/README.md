@@ -65,6 +65,7 @@ retired prototype's fixture and coverage record is in
 - [Guest threads](runtime/threads.md) — Deterministic scheduler, thread services, limits and tests.
 - [USER32 windows and posted messages](runtime/thread-messages.md) — Headless guest windows, procedure callbacks, per-thread queues and lifecycle limits.
 - [Guest graphics command path](runtime/guest-graphics.md) — The guest-callable graphics ABI, ordered resource destruction, and the path from a guest program to a rendered framebuffer.
+- [Guest frame pipeline](runtime/guest-frame.md) — A synthetic Direct3D 12-shaped ABI with upload, default and readback heaps, constant buffer views and command lists, on the software reference and native Metal.
 - [Live guest presentation](runtime/live-guest-presentation.md) — The `XPF1` Rust-to-Swift frame transport, pending-frame pacing, Metal surface and its three-texture upload ring, display latency, input forwarding, statistics and honest limits of showing an authored guest's frames as it renders them.
 - [MetalFX upscaling in the Guest Presentation window](app/metalfx-presentation.md) — Capability detection, the scaling decision and its visible fallbacks, scaler reuse, quality presets, versioned graphics settings, tests and preliminary GPU timings.
 - [MetalFX temporal upscaling](app/metalfx-temporal.md) — The versioned temporal input contract, history resets, the authored scene with real depth and motion vectors, and measured reconstruction results.

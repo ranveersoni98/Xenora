@@ -369,7 +369,7 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0xd525_8001, 0x0202_0501], "v_add_nc_u32_e64"),
         (&[0xd525_0001, 0x0202_0480], "v_add_nc_u32_e64"),
         (&[0xbf81_0001], "s_endpgm"),
-        (&[0xbefc_0387], "s_mov_b32"),
+        (&[0xbe90_037c], "s_mov_b32"), // M0 is still refused as a scalar source.
         (&[0xbf06_87fe], "s_cmp_eq_u32"),
         (&[0xbf06_ffff, 0], "s_cmp_eq_u32"),
         (&[0xbf84_fffe], "s_cbranch_scc0"),
@@ -1161,6 +1161,26 @@ fn reference_op(instruction: Instruction) -> Op {
             data0,
             offset,
         },
+        Instruction::DataShareSwizzle { dst, data, pattern } => {
+            Op::DataShareSwizzle { dst, data, pattern }
+        }
+        Instruction::DataSharePermute {
+            dst,
+            addr,
+            data0,
+            offset,
+            scatter,
+        } => Op::DataSharePermute {
+            dst,
+            addr,
+            data0,
+            offset,
+            scatter,
+        },
+        Instruction::DataShareWriteAddTid { data0, offset } => {
+            Op::DataShareWriteAddTid { data0, offset }
+        }
+        Instruction::DataShareReadAddTid { dst, offset } => Op::DataShareReadAddTid { dst, offset },
         Instruction::DataShareWriteNarrow {
             addr,
             data0,
@@ -1180,6 +1200,22 @@ fn reference_op(instruction: Instruction) -> Op {
                 width,
             }
         }
+        Instruction::DataShareWriteD16High {
+            addr,
+            data0,
+            offset,
+            width,
+        } => Op::DataShareWriteD16High {
+            addr,
+            data0,
+            offset,
+            width: match width {
+                xenora_isa::DataShareWriteWidth::Byte => xenora_ref::DataShareWriteWidth::Byte,
+                xenora_isa::DataShareWriteWidth::Halfword => {
+                    xenora_ref::DataShareWriteWidth::Halfword
+                }
+            },
+        },
         Instruction::DataShareWriteWide {
             addr,
             data0,
@@ -1282,6 +1318,23 @@ fn reference_op(instruction: Instruction) -> Op {
                 width,
             }
         }
+        Instruction::DataShareReadD16 {
+            dst,
+            addr,
+            offset,
+            width,
+            high,
+        } => Op::DataShareReadD16 {
+            dst,
+            addr,
+            offset,
+            width: match width {
+                xenora_isa::DataShareD16ReadWidth::I8 => xenora_ref::DataShareReadWidth::I8,
+                xenora_isa::DataShareD16ReadWidth::U8 => xenora_ref::DataShareReadWidth::U8,
+                xenora_isa::DataShareD16ReadWidth::U16 => xenora_ref::DataShareReadWidth::U16,
+            },
+            high,
+        },
         Instruction::DataShareRead2 {
             dst,
             addr,
@@ -1300,6 +1353,17 @@ fn reference_op(instruction: Instruction) -> Op {
             data0,
             offset,
         } => Op::DataShareAtomicAdd {
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareAtomicAddF32 {
+            dst,
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicAddF32 {
+            dst,
             addr,
             data0,
             offset,
@@ -1371,6 +1435,9 @@ fn reference_op(instruction: Instruction) -> Op {
                 }
                 xenora_isa::DataShareExchangeOp::CompareStore => {
                     xenora_ref::DataShareExchangeOp::CompareStore
+                }
+                xenora_isa::DataShareExchangeOp::CompareStoreF32 => {
+                    xenora_ref::DataShareExchangeOp::CompareStoreF32
                 }
                 xenora_isa::DataShareExchangeOp::Exchange => {
                     xenora_ref::DataShareExchangeOp::Exchange
@@ -2863,7 +2930,95 @@ fn mubuf_multiword_and_atomic_fixtures_match_llvm() {
 #[test]
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 fn data_share_fixtures_match_llvm() {
-    let fixtures: [(&[u8], usize); 51] = [
+    let fixtures: [(&[u8], usize); 73] = [
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-add-f32-reduction.bin"),
+            11,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-add-f32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-add-rtn-f32-alias.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-cmpst-f32-copy.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-cmpst-rtn-f32-alias.bin"),
+            20,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-u16-d16-hi-alias.bin"),
+            14,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-u8-d16-copy.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-u8-d16-hi-copy.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-i8-d16-copy.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-i8-d16-hi-copy.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-u16-d16-copy.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-u16-d16-hi-copy.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write-b8-d16-hi-copy.bin"),
+            14,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write-b16-d16-hi-copy.bin"),
+            14,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-swizzle-bitmask.bin"),
+            10,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-swizzle-quad.bin"),
+            10,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-swizzle-fft.bin"),
+            10,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-swizzle-rotate.bin"),
+            10,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-permute-masked.bin"),
+            14,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-bpermute-masked.bin"),
+            14,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-addtid-b32-copy.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write-addtid-b32-copy.bin"),
+            15,
+        ),
         (
             include_bytes!("../../../fixtures/rdna2/ds-read2-b64-copy.bin"),
             30,
@@ -3072,6 +3227,19 @@ fn data_share_fixtures_match_llvm() {
     }
     for form in [
         "ds_write_b32",
+        "ds_read_addtid_b32",
+        "ds_permute_b32",
+        "ds_bpermute_b32",
+        "ds_swizzle_b32",
+        "ds_read_u8_d16",
+        "ds_read_u8_d16_hi",
+        "ds_read_i8_d16",
+        "ds_read_i8_d16_hi",
+        "ds_read_u16_d16",
+        "ds_read_u16_d16_hi",
+        "ds_write_b8_d16_hi",
+        "ds_write_b16_d16_hi",
+        "ds_write_addtid_b32",
         "ds_write_b8",
         "ds_write_b16",
         "ds_write2_b32",
@@ -3109,6 +3277,10 @@ fn data_share_fixtures_match_llvm() {
         "ds_cmpst_b32",
         "ds_mskor_rtn_b32",
         "ds_cmpst_rtn_b32",
+        "ds_cmpst_f32",
+        "ds_cmpst_rtn_f32",
+        "ds_add_f32",
+        "ds_add_rtn_f32",
         "ds_wrxchg_rtn_b32",
         "ds_read2st64_b32",
         "ds_write2st64_b32",
@@ -3402,12 +3574,31 @@ fn compare_against_llvm(
         assert_eq!(llvm_bytes, fixture[llvm_offset..llvm_end]);
         let llvm_mnemonic = assembly.split_whitespace().next().expect("LLVM mnemonic");
         assert_eq!(decoded.instruction.mnemonic(), llvm_mnemonic);
+        let rendered = decoded.instruction.to_string();
         let assembly = normalize_llvm_assembly(assembly.trim(), llvm_end);
-        assert_eq!(
-            decoded.instruction.to_string(),
-            assembly,
-            "LLVM at {llvm_offset:#x}"
-        );
+        if matches!(decoded.instruction, Instruction::DataShareSwizzle { .. }) {
+            // LLVM prints symbolic modes, which may omit unused immediate bits.
+            // Compare register operands and reassemble the raw numeric display.
+            assert_eq!(
+                rendered.split(" offset:").next(),
+                assembly.split(" offset:").next(),
+                "LLVM swizzle operands at {llvm_offset:#x}"
+            );
+            let reassembled = llvm_mc(&[], format!("{rendered}\n").as_bytes());
+            assert_llvm_success(&reassembled);
+            let text = String::from_utf8(reassembled.stdout).unwrap();
+            let (_, encoding) = text
+                .lines()
+                .find_map(|line| line.split_once("; encoding: ["))
+                .unwrap();
+            assert_eq!(
+                encoding_bytes(encoding),
+                llvm_bytes,
+                "swizzle encoding at {llvm_offset:#x}"
+            );
+        } else {
+            assert_eq!(rendered, assembly, "LLVM at {llvm_offset:#x}");
+        }
         assert_eq!(
             reference.op,
             reference_op(decoded.instruction),
@@ -3418,6 +3609,20 @@ fn compare_against_llvm(
     }
     assert_eq!(llvm_offset, fixture.len());
     count
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn numeric_swizzle_display_preserves_the_full_immediate() {
+    let mut forms = std::collections::BTreeSet::new();
+    for pattern in [0_u32, 0x7fff, 0x9fe4, 0xb01b, 0xd020, 0xe001, 0xffff] {
+        let bytes: Vec<_> = [0xd8d4_0000 | pattern, 0x0800_0005]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(compare_against_llvm(&bytes, &mut forms), 1);
+    }
+    assert!(forms.contains("ds_swizzle_b32"));
 }
 
 fn llvm_disassemble(fixture: &[u8]) -> std::process::Output {
@@ -3632,10 +3837,10 @@ fn displays_decoded_instructions_and_decode_errors() {
                 offset: 0,
                 kind: DecodeErrorKind::UnsupportedForm {
                     mnemonic: "s_mov_b32",
-                    detail: "expected a normal SGPR or EXEC/VCC destination",
+                    detail: "expected a normal SGPR, M0, or EXEC/VCC destination",
                 },
             },
-            "gfx1030 decode at byte 0x0: unsupported s_mov_b32 form: expected a normal SGPR or EXEC/VCC destination",
+            "gfx1030 decode at byte 0x0: unsupported s_mov_b32 form: expected a normal SGPR, M0, or EXEC/VCC destination",
         ),
         (
             DecodeError {
@@ -3702,6 +3907,32 @@ fn decodes_inline_negative_and_register_sources() {
 }
 
 #[test]
+fn decodes_s_mov_b32_m0_from_llvm_words() {
+    // s_mov_b32 m0, 0x5a5a0080. ADDTID uses only the low 16 bits.
+    let words = [0xbefc_03ff_u32, 0x5a5a_0080];
+    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let decoded = decode(Architecture::Gfx1030, &bytes).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].byte_len, 8);
+    assert_eq!(
+        decoded[0].instruction.to_string(),
+        "s_mov_b32 m0, 0x5a5a0080"
+    );
+    assert_eq!(
+        decoded[0].instruction,
+        Instruction::ScalarUnary {
+            op: ScalarUnaryOp::MovB32,
+            dst: 124,
+            src: ScalarSource::Immediate(0x5a5a_0080),
+        }
+    );
+    assert!(matches!(
+        xenora_ref::decode(&bytes).unwrap()[0].op,
+        Op::ScalarMove(124, _)
+    ));
+}
+
+#[test]
 fn accepts_scalar_destination_105_and_vgpr_zero_add_sources() {
     // s_mov_b32 s105, 0 is the highest normal SGPR destination.
     let valid = 0xbee9_0380u32.to_le_bytes();
@@ -3719,7 +3950,7 @@ fn accepts_scalar_destination_105_and_vgpr_zero_add_sources() {
         decode(Architecture::Gfx1030, &invalid).unwrap_err().kind,
         DecodeErrorKind::UnsupportedForm {
             mnemonic: "s_mov_b32",
-            detail: "expected a normal SGPR or EXEC/VCC destination",
+            detail: "expected a normal SGPR, M0, or EXEC/VCC destination",
         }
     );
 

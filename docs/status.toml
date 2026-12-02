@@ -3893,6 +3893,102 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "image_load"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm typed texel load at the descriptor base level, UNORM integer addressing, DMASK 1-15, zero result for an out-of-range coordinate under Xenora's bounded contract"
+representation = "8 B"
+lowering = "MSL texture read with explicit mip and coordinate bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "image_load_mip"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm typed texel load at an explicit integer mip, UNORM integer addressing, DMASK 1-15, zero result for an out-of-range coordinate or mip under Xenora's bounded contract"
+representation = "8 B"
+lowering = "MSL texture read with explicit mip and coordinate bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "image_store"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm typed texel store at the descriptor base level, UNORM integer addressing, DMASK 1-15, finite input data, unique in-range texel coordinates, explicit Xenora conversion and refusal contract"
+representation = "8 B"
+lowering = "MSL read-write texture store with explicit bounds/data faults and a texture-memory completion barrier"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "image_store_mip"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm typed texel store at an explicit integer mip, UNORM integer addressing, DMASK 1-15, finite input data, unique in-range texel coordinates, explicit Xenora conversion and refusal contract"
+representation = "8 B"
+lowering = "MSL read-write texture store with explicit bounds/data faults and a texture-memory completion barrier"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "image_get_resinfo"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm resource-information query at an integer mip, DMASK 0xf only, destination order width/height/depth/mip count, zero results for an out-of-range mip under Xenora's bounded contract"
+representation = "8 B"
+lowering = "MSL texture dimension queries with explicit mip-range checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "image_sample_b"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, bounded LOD-bias sample with address tuple (bias,u,v), DMASK 1-15, statically wave-uniform coordinates, integral in-range bias, point filter and clamp-to-last-texel addressing"
+representation = "8 B"
+lowering = "MSL texture sample at the instruction-bias level after a compile-time wave-uniformity proof"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "image_sample_d"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, explicit-derivative sample with address tuple (dudx,dvdx,dudy,dvdy,u,v), DMASK 1-15, exact positive power-of-two maximum scaled footprint under Xenora's bounded contract, point filter and clamp-to-last-texel addressing"
+representation = "8 B"
+lowering = "MSL texture sample at a bit-proven power-of-two derivative mip with explicit coordinate and derivative domain checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "image_gather4"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, single-component 2x2 gather with address tuple (u,v), DMASK exactly one bit, four destination positions in Xenora's documented Metal-compatible order, mip zero, point filter and clamp-to-last-texel addressing"
+representation = "8 B"
+lowering = "MSL texture gather with explicit finite-coordinate domain checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "image_sample_lz"
 encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, explicit LOD 0, DMASK 1-15, point filter and clamp-to-last-texel addressing"
 representation = "8 B"
@@ -5447,3 +5543,39 @@ gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
+
+[[instruction]]
+form = "exp"
+encoding = "EXP, Wave32 graphics stages; full uncompressed EN 0xf exports only: POS0 with DONE, PARAM0-7 without DONE/VM, or contiguous MRT0-3 with VM and DONE only on the final pixel export in program order; compressed exports, MRT4-7, depth/mask and other targets refused"
+representation = "8 B"
+lowering = "MSL vertex position, center-perspective user varying and contiguous color attachment output fields"
+reference = "not implemented for graphics stages"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "assembled fixture matched"
+
+[[instruction]]
+form = "v_interp_p1_f32"
+encoding = "VINTRP, Wave32 pixel stage; attr0-7 and x/y/z/w only, paired adjacently with the matching v_interp_p2_f32 form under Xenora's synthetic graphics ABI; center-perspective interpolation only"
+representation = "4 B"
+lowering = "MSL center-perspective parameter input for the first interpolation phase pair"
+reference = "not implemented for graphics stages"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "assembled fixture matched"
+
+[[instruction]]
+form = "v_interp_p2_f32"
+encoding = "VINTRP, Wave32 pixel stage; attr0-7 and x/y/z/w only, required immediately after the matching v_interp_p1_f32 form under Xenora's synthetic graphics ABI; center-perspective interpolation only"
+representation = "4 B"
+lowering = "MSL center-perspective parameter input completing the interpolation pair"
+reference = "not implemented for graphics stages"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "assembled fixture matched"

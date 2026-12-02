@@ -366,7 +366,7 @@ fn cleanup_map(
     Ok(entries)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // mirrors the unwind-info fields
 fn cleanup_state(
     memory: &GuestMemory,
     base: u64,
@@ -452,7 +452,7 @@ fn cleanup_plan(
     Ok(plan)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // mirrors the RtlUnwindEx callback shape
 fn active_personality(
     args: &Win64Args,
     cpu: &mut CpuState,

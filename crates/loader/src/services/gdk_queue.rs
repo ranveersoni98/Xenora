@@ -184,13 +184,13 @@ impl QueueHandles {
         }
     }
 
-    pub(super) fn contains(&self, handle: u64) -> bool {
-        self.queues.contains_key(&handle)
-    }
-
     #[cfg(test)]
     pub(super) fn process_queue(&self) -> u64 {
         self.process_queue
+    }
+
+    pub(super) fn contains(&self, handle: u64) -> bool {
+        self.queues.contains_key(&handle)
     }
 
     pub(super) fn ensure_process_queue(&mut self) -> u64 {
@@ -1052,7 +1052,7 @@ pub fn xtask_queue_set_current_process(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // mirrors the ABI-shaped callback parameters
 pub(super) fn schedule_async_callback(
     state: &ServicesState,
     teb: u64,

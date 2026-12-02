@@ -6524,6 +6524,7 @@ mod tests {
     // Each sample verifies the full guest outcome outside the timed interval.
     #[test]
     #[ignore = "manual correctness-gated native branch publication benchmark"]
+    #[allow(clippy::needless_range_loop)] // one sample index feeds both mode arrays
     fn wave89c_native_publication_benchmark() {
         const BUDGET: usize = 300_000;
         const SAMPLES: usize = 9;
@@ -6563,14 +6564,14 @@ mod tests {
                 engines[0].link_metrics.links_followed,
                 engines[1].link_metrics.links_followed,
             ];
-            let mut samples = [[0u128; 2]; SAMPLES];
-            for (sample, sample_slots) in samples.iter_mut().enumerate() {
+            let mut samples = [[0u128; SAMPLES]; 2];
+            for sample in 0..SAMPLES {
                 // Alternate order to reduce systematic warmup and thermal bias.
                 for mode in [sample % 2, 1 - sample % 2] {
                     let mut cpu = link_cpu();
                     let started = Instant::now();
                     let result = engines[mode].run(&mut cpu, &mut memories[mode], BUDGET);
-                    sample_slots[mode] = started.elapsed().as_nanos();
+                    samples[mode][sample] = started.elapsed().as_nanos();
                     assert_eq!(
                         outcome(result, &memories[mode]),
                         expected,
@@ -6578,15 +6579,9 @@ mod tests {
                     );
                 }
             }
-            let mut sorted = [[0u128; SAMPLES]; 2];
-            for (mode, mode_samples) in sorted.iter_mut().enumerate() {
-                for (sample, row) in samples.iter().enumerate() {
-                    mode_samples[sample] = row[mode];
-                }
-                mode_samples.sort_unstable();
-            }
-            for (mode, mode_samples) in sorted.iter().enumerate() {
-                let median = mode_samples[SAMPLES / 2];
+            for mode in 0..2 {
+                samples[mode].sort_unstable();
+                let median = samples[mode][SAMPLES / 2];
                 let metrics = engines[mode].metrics;
                 assert_eq!(
                     metrics.blocks_compiled, before[mode].blocks_compiled,
@@ -6597,9 +6592,9 @@ mod tests {
                     if mode == 0 { "indirect" } else { "native" },
                     expected.instructions_executed,
                     SAMPLES,
-                    mode_samples[0],
+                    samples[mode][0],
                     median,
-                    mode_samples[SAMPLES - 1],
+                    samples[mode][SAMPLES - 1],
                     metrics.dbt_dispatches - before[mode].dbt_dispatches,
                     engines[mode].link_metrics.links_followed - followed_before[mode],
                     engines[mode].native_branch_publications()
@@ -6607,7 +6602,7 @@ mod tests {
             }
             println!(
                 "WAVE89C case={name} speedup={:.4}x",
-                sorted[0][SAMPLES / 2] as f64 / sorted[1][SAMPLES / 2].max(1) as f64
+                samples[0][SAMPLES / 2] as f64 / samples[1][SAMPLES / 2].max(1) as f64
             );
         }
     }

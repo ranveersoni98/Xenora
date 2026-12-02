@@ -400,18 +400,34 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if EXP.matches(first) {
         let len = EXP.byte_len();
         let sources = word(bytes, len)?.to_le_bytes();
-        // RDNA 2 ISA Table 56. Match all operand and reserved bits, including
-        // the four enable bits, compression, DONE and valid-mask flags.
-        let target = match first & 0x03ff_ffff {
-            0x08cf => ExportTarget::Position0,
-            0x020f => ExportTarget::Parameter0,
-            0x180f => ExportTarget::RenderTarget0,
-            _ => {
-                return Err(unsupported(
-                    "exp",
-                    "expected full uncompressed POS0 done, PARAM0, or MRT0 done vm",
-                ));
+        // RDNA 2 ISA Table 56. Match the four enable bits, compression,
+        // reserved bits and the bounded target/DONE/VM combinations. DONE is
+        // meaningful on pixel color exports: earlier MRT exports clear it and
+        // the final export sets it.
+        let enable = first & 0xf;
+        let target_index = ((first >> 4) & 0x3f) as u8;
+        let compressed = first & (1 << 10) != 0;
+        let done = first & (1 << 11) != 0;
+        let valid_mask = first & (1 << 12) != 0;
+        let reserved = first & 0x03ff_e000 != 0;
+        let target = if enable != 0xf || compressed || reserved {
+            None
+        } else {
+            match target_index {
+                0..=3 if valid_mask => Some(ExportTarget::RenderTarget {
+                    index: target_index,
+                    done,
+                }),
+                12 if done && !valid_mask => Some(ExportTarget::Position0),
+                32..=39 if !done && !valid_mask => Some(ExportTarget::Parameter(target_index - 32)),
+                _ => None,
             }
+        };
+        let Some(target) = target else {
+            return Err(unsupported(
+                "exp",
+                "expected full uncompressed POS0 done, PARAM0-7, or MRT0-3 vm with DONE on the final export",
+            ));
         };
         return Ok((Instruction::Export { target, sources }, len));
     }
@@ -496,6 +512,57 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     coord,
                     resource,
                     sampler,
+                    dmask,
+                },
+                ImageSampleOp::ImageSampleB => Instruction::ImageSampleB {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
+                ImageSampleOp::ImageSampleD => Instruction::ImageSampleD {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
+                ImageSampleOp::ImageGather4 => Instruction::ImageGather4 {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
+                ImageSampleOp::ImageLoad => Instruction::ImageLoad {
+                    dst,
+                    coord,
+                    resource,
+                    dmask,
+                },
+                ImageSampleOp::ImageLoadMip => Instruction::ImageLoadMip {
+                    dst,
+                    coord,
+                    resource,
+                    dmask,
+                },
+                ImageSampleOp::ImageStore => Instruction::ImageStore {
+                    data: dst,
+                    coord,
+                    resource,
+                    dmask,
+                },
+                ImageSampleOp::ImageStoreMip => Instruction::ImageStoreMip {
+                    data: dst,
+                    coord,
+                    resource,
+                    dmask,
+                },
+                ImageSampleOp::ImageGetResInfo => Instruction::ImageGetResInfo {
+                    dst,
+                    coord,
+                    resource,
                     dmask,
                 },
             },
@@ -955,15 +1022,44 @@ fn image_sample_operands(
     // (12-17) and SLC clear (25). The data mask (8-11) and opcode stay variable.
     const MIMG_FIXED_MASK: u32 = 0x0203_f0fe;
     const MIMG_FIXED_2D: u32 = 0x0000_0008;
-    if first & MIMG_FIXED_MASK != MIMG_FIXED_2D {
+    let typed = matches!(
+        op,
+        ImageSampleOp::ImageLoad
+            | ImageSampleOp::ImageLoadMip
+            | ImageSampleOp::ImageStore
+            | ImageSampleOp::ImageStoreMip
+            | ImageSampleOp::ImageGetResInfo
+    );
+    let expected_fixed = if typed {
+        MIMG_FIXED_2D | 0x1000 // UNORM: integer texel addressing
+    } else {
+        MIMG_FIXED_2D
+    };
+    if first & MIMG_FIXED_MASK != expected_fixed {
         return Err(unsupported(
             mnemonic,
-            "expected dim:SQ_RSRC_IMG_2D with zero modifier flags",
+            if typed {
+                "expected dim:SQ_RSRC_IMG_2D unorm with other modifier flags clear"
+            } else {
+                "expected dim:SQ_RSRC_IMG_2D with zero modifier flags"
+            },
         ));
     }
     let dmask = ((first >> 8) & 0xf) as u8;
     if dmask == 0 {
         return Err(unsupported(mnemonic, "expected a nonzero data mask"));
+    }
+    if op == ImageSampleOp::ImageGetResInfo && dmask != 0xf {
+        return Err(unsupported(
+            mnemonic,
+            "resource-information queries require dmask:0xf in the bounded contract",
+        ));
+    }
+    if op == ImageSampleOp::ImageGather4 && !dmask.is_power_of_two() {
+        return Err(unsupported(
+            mnemonic,
+            "gather4 requires exactly one DMASK component bit",
+        ));
     }
     // In word 1: bits 0..7 are VADDR, 8..15 VDATA, 16..20 SRSRC (>> 2) and
     // 21..25 SSAMP (>> 2). The reserved bits 26..29 and the A16/D16 flags must
@@ -979,16 +1075,36 @@ fn image_sample_operands(
     let dst = ((second >> 8) & 0xff) as u8;
     let resource = (((second >> 16) & 0x1f) * 4) as u8;
     let sampler = (((second >> 21) & 0x1f) * 4) as u8;
+    if typed && sampler != 0 {
+        return Err(unsupported(
+            mnemonic,
+            "typed image operations have no sampler operand and require a zero sampler field",
+        ));
+    }
 
-    // One destination VGPR per DMASK-selected component.
-    let components = u16::from(dmask.count_ones() as u8);
+    // One destination VGPR per DMASK-selected component, except gather4 which
+    // always returns the four texels of its 2x2 footprint.
+    let components = if op == ImageSampleOp::ImageGather4 {
+        4
+    } else {
+        u16::from(dmask.count_ones() as u8)
+    };
     if u16::from(dst) + components - 1 > 255 {
         return Err(unsupported(mnemonic, "destination span exceeds v255"));
     }
-    // The address tuple is (u, v) for LZ and (u, v, lod) for L.
+    // The address tuple is (u, v) for LZ and GATHER4, (u, v, lod) for L,
+    // (bias, u, v) for B and six derivative/coordinate words for D.
     let address_components: u16 = match op {
-        ImageSampleOp::ImageSampleLz => 2,
-        ImageSampleOp::ImageSampleL => 3,
+        ImageSampleOp::ImageGetResInfo => 1,
+        ImageSampleOp::ImageSampleLz
+        | ImageSampleOp::ImageGather4
+        | ImageSampleOp::ImageLoad
+        | ImageSampleOp::ImageStore => 2,
+        ImageSampleOp::ImageSampleL
+        | ImageSampleOp::ImageSampleB
+        | ImageSampleOp::ImageLoadMip
+        | ImageSampleOp::ImageStoreMip => 3,
+        ImageSampleOp::ImageSampleD => 6,
     };
     if u16::from(coord) + address_components - 1 > 255 {
         return Err(unsupported(mnemonic, "coordinate tuple exceeds v255"));
@@ -1003,7 +1119,7 @@ fn image_sample_operands(
             "resource descriptor must fit in normal SGPRs s[0:105]",
         ));
     }
-    if sampler > 102 {
+    if !typed && sampler > 102 {
         return Err(unsupported(
             mnemonic,
             "sampler descriptor must fit in normal SGPRs s[0:105]",

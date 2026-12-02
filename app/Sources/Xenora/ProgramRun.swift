@@ -555,25 +555,25 @@ struct ProgramArgument: Identifiable {
 
 /// Owns one worker slot and publishes results for the current selection.
 @MainActor
-final class ProgramRunModel: ObservableObject {
+@Observable
+final class ProgramRunModel {
     typealias Worker = @Sendable (
         URL, Bool, [String], URL?, ProgramGuestFileExport?, [URL], AuthoredPESessionBackend, [GuestEnvironmentEntry]
     ) async -> ProgramRunResult
 
-    static let shared = ProgramRunModel()
-    @Published private(set) var running = false
-    @Published private(set) var result: ProgramRunResult?
-    @Published private(set) var fileName: String?
-    @Published var arguments: [ProgramArgument] = []
-    @Published var guestEnvironment: [GuestEnvironmentEntry] = []
-    @Published var standardInput: URL?
-    @Published var guestFilePath = ""
-    @Published var guestFileDestination: URL?
-    @Published var graphicsBackend: AuthoredPESessionBackend = .reference
-    @Published private(set) var companionDLLs: [URL] = []
-    @Published private(set) var companionSelectionError: String?
+    private(set) var running = false
+    private(set) var result: ProgramRunResult?
+    private(set) var fileName: String?
+    var arguments: [ProgramArgument] = []
+    var guestEnvironment: [GuestEnvironmentEntry] = []
+    var standardInput: URL?
+    var guestFilePath = ""
+    var guestFileDestination: URL?
+    var graphicsBackend: AuthoredPESessionBackend = .reference
+    private(set) var companionDLLs: [URL] = []
+    private(set) var companionSelectionError: String?
     private let worker: Worker
-    private(set) var latestRequest: UInt64 = 0
+    @ObservationIgnored private(set) var latestRequest: UInt64 = 0
 
     init(worker: @escaping Worker = { url, trace, arguments, standardInput, guestFileExport, companionDLLs, backend, guestEnvironment in
         await Task.detached {
@@ -671,12 +671,12 @@ final class ProgramRunModel: ObservableObject {
 
 /// Whether the Metal HUD is shown. Off by default; remembered between launches.
 @MainActor
-final class HudSettings: ObservableObject {
+@Observable
+final class HudSettings {
     static let key = "MetalHUDEnabled"
-    static let shared = HudSettings()
     private let defaults: UserDefaults
 
-    @Published var enabled: Bool {
+    var enabled: Bool {
         didSet { defaults.set(enabled, forKey: Self.key) }
     }
 
@@ -725,8 +725,8 @@ struct ProgramRunView: View {
     }
 
     let url: URL?
-    @ObservedObject var model: ProgramRunModel
-    @ObservedObject var hud: HudSettings
+    @Bindable var model: ProgramRunModel
+    let hud: HudSettings
     @FocusState private var argumentFocus: ArgumentFocus?
     @State private var standardInputImportError: String?
 

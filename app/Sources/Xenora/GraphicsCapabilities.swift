@@ -57,8 +57,11 @@ struct GraphicsCapabilities: Equatable, Sendable {
     static let systemDefault: GraphicsCapabilities? =
         MTLCreateSystemDefaultDevice().map { probe(device: $0) }
 
-    /// The highest Apple GPU family number in Xenora's SDK. Higher families are
-    /// not queried because the SDK has no constant for them.
+    /// The highest Apple GPU family in the newest SDK Xenora has been built with:
+    /// `MTLGPUFamilyApple11` in the macOS 27.2 SDK. The probe builds each family
+    /// from its raw value, so it also compiles with older SDKs that lack the
+    /// newer constants, such as the macOS 26 SDK in CI. Higher families are not
+    /// queried.
     static let highestKnownAppleGPUFamily = 11
 
     static func probe(

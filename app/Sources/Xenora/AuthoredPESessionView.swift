@@ -18,7 +18,7 @@ struct AuthoredPESessionView: View {
     private static let maxCompanions = 255
     let inspectionURL: URL?
     let inspectedExecutable: URL?
-    @ObservedObject var model: AuthoredPESessionModel
+    let model: AuthoredPESessionModel
     @State private var selectedExecutable: URL?
     @State private var companions: [Companion] = []
     @State private var environment: [GuestEnvironmentEntry] = []

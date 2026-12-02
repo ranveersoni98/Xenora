@@ -23,6 +23,8 @@ use crate::memory::{GuestMemory, MemoryError};
 use crate::pe::{MappedImageBacking, ParsedPe};
 
 mod faults;
+mod msvc_class_throw;
+pub(crate) use msvc_class_throw::RuntimeClassException;
 mod msvc_eh3;
 mod msvc_eh3_metadata;
 mod msvc_eh4;
@@ -1599,6 +1601,7 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
     registry.register_context_service(KERNEL32, "RtlUnwindEx", ServiceStatus::Partial, unwind_ex);
     scope::register(registry);
     msvc_eh3::register(registry);
+    msvc_class_throw::register(registry);
     msvc_eh4::register(registry);
     registry.register_with_status(
         KERNEL32,

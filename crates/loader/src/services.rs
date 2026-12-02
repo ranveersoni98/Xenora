@@ -2677,31 +2677,47 @@ pub(crate) mod handlers {
 
     // Event tracing and UUID services.
     pub(crate) use super::eventing::{
-        event_activity_id_control, event_register, event_set_information, event_unregister,
+        event_activity_id_control, event_enabled, event_provider_enabled, event_register,
+        event_set_information, event_unregister, event_write, event_write_string,
         event_write_transfer, uuid_create,
     };
 
     // Controlled networking and IP Helper services.
     pub(crate) use super::network::{
-        convert_interface_index_to_luid, convert_interface_luid_to_guid, free_addr_info_w,
-        free_mib_table, get_adapters_addresses, get_addr_info_w, get_extended_udp_table,
-        get_ip_addr_table, get_name_info_w, rtl_ipv4_address_to_string_w,
-        rtl_ipv4_string_to_address_ex_w,
+        convert_interface_alias_to_luid, convert_interface_guid_to_luid,
+        convert_interface_index_to_luid, convert_interface_luid_to_alias,
+        convert_interface_luid_to_guid, convert_interface_luid_to_index,
+        convert_interface_luid_to_name_a, convert_interface_luid_to_name_w,
+        convert_interface_name_to_luid_a, convert_interface_name_to_luid_w,
+        convert_ipv4_mask_to_length, convert_length_to_ipv4_mask, free_addr_info_w, free_mib_table,
+        get_adapters_addresses, get_addr_info_w, get_extended_udp_table, get_ip_addr_table,
+        get_name_info_w, if_indextoname, if_nametoindex, rtl_ipv4_address_to_string_a,
+        rtl_ipv4_address_to_string_ex_a, rtl_ipv4_address_to_string_ex_w,
+        rtl_ipv4_address_to_string_w, rtl_ipv4_string_to_address_a,
+        rtl_ipv4_string_to_address_ex_a, rtl_ipv4_string_to_address_ex_w,
+        rtl_ipv4_string_to_address_w, rtl_ipv6_address_to_string_a,
+        rtl_ipv6_address_to_string_ex_a, rtl_ipv6_address_to_string_ex_w,
+        rtl_ipv6_address_to_string_w, rtl_ipv6_string_to_address_a,
+        rtl_ipv6_string_to_address_ex_a, rtl_ipv6_string_to_address_ex_w,
+        rtl_ipv6_string_to_address_w,
     };
 
     // OLE Automation string services.
     pub(crate) use super::oleauto::{
-        sys_add_ref_string, sys_alloc_string, sys_alloc_string_byte_len, sys_alloc_string_len,
-        sys_free_string, sys_realloc_string, sys_realloc_string_len, sys_release_string,
-        sys_string_byte_len, sys_string_len, variant_clear, variant_copy, variant_copy_ind,
-        variant_init,
+        dos_date_time_to_variant_time, sys_add_ref_string, sys_alloc_string,
+        sys_alloc_string_byte_len, sys_alloc_string_len, sys_free_string, sys_realloc_string,
+        sys_realloc_string_len, sys_release_string, sys_string_byte_len, sys_string_len,
+        system_time_to_variant_time, variant_change_type, variant_change_type_ex, variant_clear,
+        variant_copy, variant_copy_ind, variant_init, variant_time_to_dos_date_time,
+        variant_time_to_system_time,
     };
 
     // Extended COM infrastructure services.
     pub(crate) use super::com_ext::{
         co_create_free_threaded_marshaler, co_decrement_mta_usage, co_get_apartment_type,
-        co_get_interface_and_release_stream, co_increment_mta_usage, co_marshal_interface,
-        co_release_marshal_data, co_wait_for_multiple_handles, create_stream_on_hglobal,
+        co_get_interface_and_release_stream, co_get_marshal_size_max, co_increment_mta_usage,
+        co_marshal_inter_thread_interface_in_stream, co_marshal_interface, co_release_marshal_data,
+        co_unmarshal_interface, co_wait_for_multiple_handles, create_stream_on_hglobal,
         ro_get_agile_reference,
     };
 
@@ -2719,7 +2735,9 @@ pub(crate) mod handlers {
         windows_create_string_reference, windows_delete_string, windows_delete_string_buffer,
         windows_duplicate_string, windows_get_string_len, windows_get_string_raw_buffer,
         windows_is_string_empty, windows_preallocate_string_buffer, windows_promote_string_buffer,
-        windows_string_has_embedded_null, windows_trim_string_end, windows_trim_string_start,
+        windows_replace_string, windows_string_has_embedded_null, windows_substring,
+        windows_substring_with_specified_length, windows_trim_string_end,
+        windows_trim_string_start,
     };
 
     /// The XInput controller-state services; ordinal 100 stays handwritten.
@@ -3165,6 +3183,51 @@ pub(crate) mod handlers {
             object_length,
             secret,
             secret_length,
+            flags,
+        )
+    }
+
+    /// BCryptHash performs one complete hash or MAC operation.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
+    pub fn bcrypt_hash(
+        context: &mut ServiceContext<'_>,
+        algorithm: u64,
+        secret: u64,
+        secret_length: u32,
+        input: u64,
+        input_length: u32,
+        output: u64,
+        output_length: u32,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_hash_typed(
+            context.state,
+            context.memory,
+            algorithm,
+            secret,
+            secret_length,
+            input,
+            input_length,
+            output,
+            output_length,
+        )
+    }
+
+    /// BCryptDuplicateHash clones all state of an existing hash object.
+    pub fn bcrypt_duplicate_hash(
+        context: &mut ServiceContext<'_>,
+        hash: u64,
+        output: u64,
+        object: u64,
+        object_length: u32,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_duplicate_hash_typed(
+            context.state,
+            context.memory,
+            hash,
+            output,
+            object,
+            object_length,
             flags,
         )
     }

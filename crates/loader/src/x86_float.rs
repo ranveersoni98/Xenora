@@ -6,6 +6,9 @@
 //! other effect and exits with [`ExitReason::SimdException`]; pre-computation
 //! exceptions in any lane are considered before post-computation ones.
 
+/// Exact x87 binary80 comparison semantics for later guest instruction dispatch.
+pub mod x87_compare;
+
 use crate::cpu::{CpuState, ExitReason, RFlags};
 use crate::memory::GuestMemory;
 use crate::softfloat::{

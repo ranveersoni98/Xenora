@@ -1855,9 +1855,6 @@ pub fn is_translatable(insn: &Insn) -> bool {
     insn.op != Op::Syscall
 }
 
-/// Whether an instruction is lowered to ARM64. Every other decoded instruction
-/// calls the shared semantics and is counted in
-/// [`DbtMetrics::interpreter_fallbacks`].
 /// Whether the host can execute the AArch64 CRC32C instructions used by the
 /// SSE4.2 lowering. Detection is runtime state rather than a target feature so
 /// translated code remains portable to ARM64 hosts without the extension.
@@ -1872,7 +1869,92 @@ fn crc32_native_available() -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FpKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sqrt,
+    Min,
+    Max,
+    CompareMask,
+    CompareFlags,
+    Convert,
+}
+
+#[derive(Clone, Copy)]
+struct FpForm {
+    kind: FpKind,
+    scalar: bool,
+    double: bool,
+    source_bytes: u8,
+}
+
+/// The legacy SSE/SSE2 forms with a guarded native IEEE floating-point path.
+fn fp_form(insn: &Insn) -> Option<FpForm> {
+    if insn.lock || insn.vex.is_some() || insn.rm.is_none() {
+        return None;
+    }
+    use FpKind::*;
+    let kind = match insn.op {
+        Op::Addps | Op::Addpd | Op::Addss | Op::Addsd => Add,
+        Op::Subps | Op::Subpd | Op::Subss | Op::Subsd => Sub,
+        Op::Mulps | Op::Mulpd | Op::Mulss | Op::Mulsd => Mul,
+        Op::Divps | Op::Divpd | Op::Divss | Op::Divsd => Div,
+        Op::Sqrtps | Op::Sqrtpd | Op::Sqrtss | Op::Sqrtsd => Sqrt,
+        Op::Minps | Op::Minpd | Op::Minss | Op::Minsd => Min,
+        Op::Maxps | Op::Maxpd | Op::Maxss | Op::Maxsd => Max,
+        Op::Cmpps | Op::Cmppd | Op::Cmpss | Op::Cmpsd => CompareMask,
+        Op::Comiss | Op::Comisd | Op::Ucomiss | Op::Ucomisd => CompareFlags,
+        Op::Cvtss2sd | Op::Cvtsd2ss | Op::Cvtps2pd | Op::Cvtpd2ps => Convert,
+        _ => return None,
+    };
+    let scalar = insn.rm_size < 16 && insn.op != Op::Cvtps2pd;
+    let double = matches!(
+        insn.op,
+        Op::Addpd
+            | Op::Addsd
+            | Op::Subpd
+            | Op::Subsd
+            | Op::Mulpd
+            | Op::Mulsd
+            | Op::Divpd
+            | Op::Divsd
+            | Op::Sqrtpd
+            | Op::Sqrtsd
+            | Op::Minpd
+            | Op::Minsd
+            | Op::Maxpd
+            | Op::Maxsd
+            | Op::Cmppd
+            | Op::Cmpsd
+            | Op::Comisd
+            | Op::Ucomisd
+            | Op::Cvtss2sd
+            | Op::Cvtps2pd
+    );
+    Some(FpForm {
+        kind,
+        scalar,
+        double,
+        source_bytes: insn.rm_size,
+    })
+}
+
+/// A native-eligible instruction that can still need the interpreter at run time.
+/// Its fallback is counted by the same shared-semantics helper as before.
+pub fn is_guarded_native(insn: &Insn) -> bool {
+    fp_form(insn).is_some()
+}
+
+/// Whether an instruction is eligible for ARM64 lowering. Guarded forms may
+/// call the shared semantics at run time, counted in
+/// [`DbtMetrics::interpreter_fallbacks`].
 pub fn is_native(insn: &Insn) -> bool {
+    if is_guarded_native(insn) {
+        return true;
+    }
     // Locked read-modify-writes stay on the shared semantics, the one place
     // atomicity has to be provided once guest threads run concurrently. So do
     // VEX-encoded forms other than the vector forms `vex_vector_native` accepts
@@ -2729,7 +2811,221 @@ impl Emitter<'_> {
         }
     }
 
+    /// Reject non-finite or subnormal *active* input lanes using integer NEON
+    /// masks. Signed zero is allowed; inactive scalar lanes never participate.
+    fn fp_guard_operand(&mut self, vd: u8, double: bool, bytes: u8, fallback: &mut Vec<usize>) {
+        let asm = &mut *self.asm;
+        let size = if double { 1 << 22 } else { 0 };
+        // Exponent zero and nonzero magnitude denotes a subnormal. An all-ones
+        // exponent denotes infinity or NaN. The sign bit has no role here.
+        asm.neon3(0x4e20_1c00, 5, vd, 3); // AND exponent
+        asm.neon3(0x4ea0_9800 | size, 6, 5, 0); // CMEQ #0
+        asm.neon3(0x4ea0_8c00 | size, 7, vd, 4); // CMTST magnitude
+        asm.neon3(0x4e20_1c00, 6, 6, 7);
+        asm.neon3(0x6ea0_8c00 | size, 5, 5, 3); // CMEQ all-ones exponent
+        asm.neon3(0x4ea0_1c00, 6, 6, 5); // ORR
+        asm.umov_fp_bits(X9, 6, bytes >= 8, 0);
+        if bytes == 16 {
+            asm.umov_fp_bits(X10, 6, true, 1);
+            asm.orr_reg_64(X9, X9, X10);
+        }
+        fallback.push(asm.current_offset());
+        asm.cbnz_64(X9, 0);
+    }
+
+    /// Guard FPCR/MXCSR and inputs before executing host floating point. The
+    /// common masked round-to-nearest domain uses the IEEE ARM instructions.
+    /// The shared semantics handles every other case, before any guest state
+    /// is changed. In particular MXCSR denormal, NaN and exception priorities
+    /// are kept on that path. Checked memory loads retain the normal fault guard.
+    fn floating_point(&mut self, insn: &Insn, completed: usize, form: FpForm) {
+        let mut fallback = Vec::new();
+        let mxcsr = std::mem::offset_of!(CpuState, mxcsr) as u32;
+        let asm = &mut *self.asm;
+        asm.ldr_uoff_32(X9, X19, mxcsr);
+        asm.lsr_imm_64(X9, X9, 6); // Ignore only the sticky exception bits.
+        asm.load_imm_64(X10, 0x1f80 >> 6);
+        asm.eor_reg_64(X9, X9, X10);
+        fallback.push(asm.current_offset());
+        asm.cbnz_64(X9, 0);
+        asm.mrs_fpcr(X9);
+        fallback.push(asm.current_offset());
+        asm.cbnz_64(X9, 0);
+
+        self.load_vector_source(insn, completed);
+        let asm = &mut *self.asm;
+        let destination = xmm_offset(insn.reg.index);
+        asm.ldr_q_uoff(0, X19, destination);
+        let source_double = if form.kind == FpKind::Convert {
+            !form.double
+        } else {
+            form.double
+        };
+        let (exponent, magnitude) = if source_double {
+            (0x7ff0_0000_0000_0000, 0x7fff_ffff_ffff_ffff)
+        } else {
+            (0x7f80_0000, 0x7fff_ffff)
+        };
+        asm.load_imm_64(X9, exponent);
+        asm.dup_fp_bits(3, X9, source_double);
+        asm.load_imm_64(X9, magnitude);
+        asm.dup_fp_bits(4, X9, source_double);
+        self.fp_guard_operand(1, source_double, form.source_bytes, &mut fallback);
+        if !matches!(form.kind, FpKind::Sqrt | FpKind::Convert) {
+            self.fp_guard_operand(0, source_double, form.source_bytes, &mut fallback);
+        }
+
+        let asm = &mut *self.asm;
+        let size = if form.double { 1 << 22 } else { 0 };
+        let cmp_eq = (if form.scalar {
+            0x5e20_e400
+        } else {
+            0x4e20_e400
+        }) | size;
+        let cmp_gt = (if form.scalar {
+            0x7ea0_e400
+        } else {
+            0x6ea0_e400
+        }) | size;
+        let cmp_ge = (if form.scalar {
+            0x7e20_e400
+        } else {
+            0x6e20_e400
+        }) | size;
+        use FpKind::*;
+        match form.kind {
+            CompareFlags => {
+                // FCMP for finite values sets C=0 on less-than and Z=1 on
+                // equality. x86 clears all other arithmetic flags here.
+                asm.neon3(0x1e20_2000 | size, 0, 0, 1);
+                asm.cset_32(X9, Condition::Cc);
+                asm.cset_32(X10, Condition::Eq);
+                asm.strb_uoff(X9, X19, CF);
+                asm.strb_uoff(X10, X19, ZF);
+                for offset in [PF, SF, OF, AF] {
+                    asm.strb_uoff(XZR, X19, offset);
+                }
+            }
+            Min | Max => {
+                // x86 selects the second operand for ties, including opposite
+                // signed zeros. A strict comparison and bit-select preserves it.
+                let (n, m) = if form.kind == Min { (1, 0) } else { (0, 1) };
+                asm.neon3(cmp_gt, 2, n, m);
+                asm.neon3(NEON_BSL, 2, 0, 1);
+            }
+            CompareMask => match insn.imm & 7 {
+                0 => asm.neon3(cmp_eq, 2, 0, 1),
+                1 => asm.neon3(cmp_gt, 2, 1, 0),
+                2 => asm.neon3(cmp_ge, 2, 1, 0),
+                3 => asm.neon3(NEON_EOR, 2, 2, 2),
+                4 => {
+                    asm.neon3(cmp_eq, 2, 0, 1);
+                    asm.neon3(0x6e20_5800, 2, 2, 0); // NOT
+                }
+                5 => asm.neon3(cmp_ge, 2, 0, 1),
+                6 => asm.neon3(cmp_gt, 2, 0, 1),
+                _ => {
+                    asm.neon3(NEON_EOR, 2, 2, 2);
+                    asm.neon3(0x6e20_5800, 2, 2, 0);
+                }
+            },
+            Add | Sub | Mul | Div | Sqrt | Convert => {
+                // Preserve host cumulative FP status independently of the guest.
+                // With FPCR=0 only exact and precision-only results are committed.
+                asm.mrs_fpsr(X12);
+                asm.msr_fpsr(XZR);
+                if form.kind == Convert {
+                    let base = match (form.scalar, form.double) {
+                        (true, true) => 0x1e22_c000,   // FCVT Dd, Sn
+                        (true, false) => 0x1e62_4000,  // FCVT Sd, Dn
+                        (false, true) => 0x0e61_7800,  // FCVTL Vd.2D, Vn.2S
+                        (false, false) => 0x0e61_6800, // FCVTN Vd.2S, Vn.2D
+                    };
+                    asm.neon3(base, 2, 1, 0);
+                } else {
+                    let base = match (form.kind, form.scalar) {
+                        (Add, true) => 0x1e20_2800,
+                        (Add, false) => 0x4e20_d400,
+                        (Sub, true) => 0x1e20_3800,
+                        (Sub, false) => 0x4ea0_d400,
+                        (Mul, true) => 0x1e20_0800,
+                        (Mul, false) => 0x6e20_dc00,
+                        (Div, true) => 0x1e20_1800,
+                        (Div, false) => 0x6e20_fc00,
+                        (Sqrt, true) => 0x1e21_c000,
+                        (Sqrt, false) => 0x6ea1_f800,
+                        _ => unreachable!(),
+                    } | size;
+                    let (n, m) = if form.kind == Sqrt { (1, 0) } else { (0, 1) };
+                    asm.neon3(base, 2, n, m);
+                }
+                asm.mrs_fpsr(X13);
+                asm.msr_fpsr(X12);
+                asm.load_imm_64(X10, !0x10);
+                asm.and_reg_64(X9, X13, X10);
+                fallback.push(asm.current_offset());
+                asm.cbnz_64(X9, 0);
+                // Exact results require no MXCSR store. For inexact results
+                // at the tiny/normal boundary, ARM and x86 differ on when
+                // tininess is detected. Send the whole instruction through
+                // the x86-specific exception model when any lane is there.
+                let exact = asm.current_offset();
+                asm.cbz_64(X13, 0);
+                asm.load_imm_64(X9, if form.double { 1 << 52 } else { 1 << 23 });
+                asm.dup_fp_bits(3, X9, form.double);
+                if form.kind == Convert {
+                    // The destination has a different floating-point lane width.
+                    asm.load_imm_64(
+                        X9,
+                        if form.double {
+                            0x7fff_ffff_ffff_ffff
+                        } else {
+                            0x7fff_ffff
+                        },
+                    );
+                    asm.dup_fp_bits(4, X9, form.double);
+                }
+                asm.neon3(0x4e20_1c00, 5, 2, 4); // AND result magnitude
+                asm.neon3(0x6ea0_3c00 | size, 6, 3, 5); // CMHS min normal >= magnitude
+                asm.neon3(0x4ea0_8c00 | size, 7, 5, 5); // CMTST nonzero
+                asm.neon3(0x4e20_1c00, 6, 6, 7);
+                asm.umov_fp_bits(X9, 6, !form.scalar || form.double, 0);
+                if !form.scalar {
+                    asm.umov_fp_bits(X10, 6, true, 1);
+                    asm.orr_reg_64(X9, X9, X10);
+                }
+                fallback.push(asm.current_offset());
+                asm.cbnz_64(X9, 0);
+                // ARM's IXC bit 4 corresponds to x86's precision bit 5.
+                asm.add_reg_64(X13, X13, X13);
+                asm.ldr_uoff_32(X9, X19, mxcsr);
+                asm.orr_reg_32(X9, X9, X13);
+                asm.str_uoff_32(X9, X19, mxcsr);
+                asm.patch_cbz_64(exact, X13, asm.current_offset() as i32 - exact as i32);
+            }
+        }
+        if form.kind != CompareFlags {
+            if form.scalar {
+                asm.str_scalar_fp_uoff(2, X19, destination, form.double);
+            } else {
+                asm.str_q_uoff(2, X19, destination);
+            }
+        }
+        let done = asm.current_offset();
+        asm.b(0);
+        let slow = asm.current_offset();
+        for branch in fallback {
+            asm.patch_cbz_64(branch, X9, slow as i32 - branch as i32);
+        }
+        self.call_semantics(insn, completed);
+        let end = self.asm.current_offset();
+        self.asm.patch_b(done, end as i32 - done as i32);
+    }
+
     fn vector(&mut self, insn: &Insn, completed: usize, live: u8) {
+        if let Some(form) = fp_form(insn) {
+            return self.floating_point(insn, completed, form);
+        }
         if insn.vex.is_some() {
             return self.vex_vector(insn, completed);
         }

@@ -72,6 +72,22 @@ byte offset and byte length. The backend validates slot zero, little-endian
 range into a Metal buffer. Slot one holds a separate output buffer. The call
 returns owned words after command completion or a stage-specific error.
 
+## Guarded ARM64 floating-point translation
+
+Legacy SSE and SSE2 scalar and 128-bit packed arithmetic, square root,
+minimum/maximum, comparison and binary32/binary64 conversion forms have a
+native-eligible path. `dbt::is_native` indicates eligibility and
+`dbt::is_guarded_native` identifies forms whose runtime operands determine
+whether the shared semantics is needed. Native execution is bounded to masked
+round-to-nearest-even MXCSR, default host FPCR and finite normal or signed-zero
+active inputs. Precision-only results update the guest precision flag, and
+arithmetic preserves the caller's FPSR. Exceptional controls, input classes,
+arithmetic exceptions and inexact results at the tiny/normal boundary use the
+existing shared semantics. Each such execution increments
+`DbtMetrics::interpreter_fallbacks`. The static PE probe reports guarded
+eligibility explicitly.
+
+
 ## Persistent ARM64 DBT translation cache
 
 `xenora_loader::dbt_cache` stores bounded ARM64 translations in a caller-owned

@@ -10,7 +10,7 @@
 //! padding bytes (e.g. INT3 after an unconditional JMP) are never classified as
 //! startup blockers.
 
-use crate::dbt::{is_native, is_translatable};
+use crate::dbt::{is_guarded_native, is_native, is_translatable};
 use crate::import_table::{
     ImportEntry, ImportName, ImportTableError, parse_delay_imports, parse_imports,
 };
@@ -525,6 +525,9 @@ fn decode_one(slice: &[u8], rva: u32, va: u64) -> Option<CfgDecoded> {
             }
             if !is_translatable(&insn) {
                 notes = "raw guest system calls are not dispatched by the DBT".into();
+            } else if is_guarded_native(&insn) {
+                notes =
+                    "eligible for guarded ARM64 translation; may execute shared semantics".into();
             } else if !is_native(&insn) {
                 notes = "executed by the shared semantics, not translated to ARM64".into();
             }

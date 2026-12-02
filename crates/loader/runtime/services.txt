@@ -113,6 +113,7 @@ service kernel32.dll CreatePipe(read_end: ptr, write_end: ptr, attributes: ptr, 
     status implemented
     fails ERROR_NOT_SUPPORTED for security attributes, ERROR_INVALID_PARAMETER for a null output, ERROR_NOACCESS for memory it cannot write
     ref namedpipeapi.h CreatePipe
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
     test osfhandle_interop_wraps_a_kernel_pipe
 
 service kernel32.dll GetSystemTimeAsFileTime(time: out<8>) -> void
@@ -4708,6 +4709,7 @@ service kernel32.dll PeekNamedPipe(handle: ptr, buffer: ptr, buffer_size: u64, c
     status partial
     fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented
     ref namedpipeapi.h PeekNamedPipe
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
     test runtime_pipes::peek_reports_without_taking
 
 service kernel32.dll LockFile(handle: ptr, offset_low: u64, offset_high: u64, length_low: u64, length_high: u64) -> u64
@@ -6523,17 +6525,17 @@ service xgameruntime.dll XTaskQueueCreateComposite(work_port: ptr, completion_po
     ref Microsoft GameCore XTaskQueueCreateComposite — one queue forwarding onto two existing ports
     test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
 
-service xgameruntime.dll XTaskQueueGetCurrentProcessTaskQueue() -> ptr
+service xgameruntime.dll XTaskQueueGetCurrentProcessTaskQueue(output: ptr) -> bool32
     handler xtask_queue_get_current_process
     status implemented
-    fails never; zero when nothing was set, as a null pointer answers there
-    ref Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — the machine-wide slot blockless XAsync operations fall back to
+    fails false if no process queue is available or the output is invalid
+    ref Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — duplicates the current process queue into the output
     test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
 
 service xgameruntime.dll XTaskQueueSetCurrentProcessTaskQueue(handle: ptr) -> void
     handler xtask_queue_set_current_process
     status implemented
-    fails never; the handle is stored as given and a dead one simply fails the operations that later resolve through it
+    fails void; invalid handles and exhausted handle capacity leave the previous queue unchanged
     ref Microsoft GameCore XTaskQueueSetCurrentProcessTaskQueue — void on Windows and validated by nothing
     test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
 
@@ -7816,11 +7818,27 @@ service kernel32.dll ReadDirectoryChangesW(directory: ptr, buffer: ptr, length: 
 
 service kernel32.dll CreateNamedPipeA(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64
     handler create_named_pipe_a
-    status stub
-    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process
+    status partial
+    fails with the invalid handle value and ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for unknown access, mode or instance counts, ERROR_ACCESS_DENIED for a duplicate first instance, and ERROR_NOT_SUPPORTED for duplex access or a second instance
     ref namedpipeapi.h CreateNamedPipeA
-    alias api-ms-win-core-processthreads-l1-1-0.dll
-    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
+    test runtime_pipes::named_pipe_server_instance_and_modes
+
+service kernel32.dll WaitNamedPipeW(name: ptr, timeout: u32) -> bool32
+    handler wait_named_pipe_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for a null name and ERROR_FILE_NOT_FOUND when no server instance exists; a synchronous machine cannot wait for a future instance
+    ref namedpipeapi.h WaitNamedPipeW
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
+    test runtime_pipes::named_pipe_server_instance_and_modes
+
+service kernel32.dll SetNamedPipeHandleState(handle: ptr, mode: ptr, max_collection: ptr, collect_timeout: ptr) -> bool32
+    handler set_named_pipe_handle_state
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe, ERROR_INVALID_PARAMETER for unknown mode bits, and ERROR_NOT_SUPPORTED for client-only collection parameters
+    ref namedpipeapi.h SetNamedPipeHandleState
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
+    test runtime_pipes::named_pipe_server_instance_and_modes
 
 service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
     handler unhandled_exception_filter
@@ -8435,3 +8453,77 @@ module_service kernel32.dll GetProcAddress(module: handle, name: ptr) -> ptr
     fails 0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name; unreadable guest names can fault
     ref libloaderapi.h GetProcAddress
     test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+service msvcp140.dll ?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z(name: ptr, flags: i32, protection: i32) -> ptr
+    handler fiopen_narrow
+    status partial
+    fails null on open failure; unsupported sharing or modes stop the guest
+    ref Microsoft STL file streams and CRT file opening
+    test runtime_file_types::wave5_msvc_file_open
+
+
+service msvcp140.dll ?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z(name: ptr, flags: i32, protection: i32) -> ptr
+    handler fiopen_wide
+    status partial
+    fails null on open failure; unsupported sharing or modes stop the guest
+    ref Microsoft STL file streams and CRT file opening
+    test runtime_file_types::wave5_msvc_file_open
+
+
+service ucrtbase.dll __stdio_common_vfwprintf(options: u64, stream: ptr, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vfwprintf
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails -1 on invalid parameters or stream errors; unsupported formatting stops the guest
+    ref Microsoft CRT vfwprintf and wide formatted output
+    test runtime_file_types::wave4_wide_stream_formatting
+
+
+service ucrtbase.dll __stdio_common_vsnwprintf_s(options: u64, buffer: ptr, count: u64, maximum: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vsnwprintf_s
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails -1 on truncation or invalid parameters
+    ref Microsoft Learn, _vsnwprintf_s
+    test runtime_file_types::wave3_secure_wide_formatting
+
+
+service ucrtbase.dll __stdio_common_vswprintf_s(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vswprintf_s
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails -1 on invalid parameters or insufficient capacity
+    ref Microsoft Learn, vswprintf_s
+    test runtime_file_types::wave3_secure_wide_formatting
+
+
+service ucrtbase.dll __stdio_common_vswscanf(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vswscanf
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails EOF on invalid input; unsupported conversions stop the guest
+    ref Microsoft CRT vswscanf and scanf format specification
+    test runtime_file_types::wave4_wide_numeric_scan
+
+
+service ucrtbase.dll _wstat64(name: ptr, output: ptr) -> i32
+    handler _wstat64
+    status partial
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    fails -1 with errno EINVAL or ENOENT
+    ref Microsoft CRT stat functions; mingw-w64 struct _stat64
+    test runtime_file_types::wave4_stat64_layout
+
+service msvcp140.dll ?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z(object: ptr) -> u64
+    handler ios_base_dtor
+    status partial
+    fails when unsupported callbacks or invalid storage prevent destruction
+    ref Microsoft STL ios_base lifecycle
+    test runtime_file_types::recovered_ios_base_dtor_binding
+
+service msvcp140.dll ?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
+    handler basic_ios_setstate
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test runtime_file_types::recovered_wide_ios_setstate_preserves_existing_bits

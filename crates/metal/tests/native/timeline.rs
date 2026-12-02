@@ -584,16 +584,19 @@ fn concurrent_cross_queue_stress_retires_everything_without_persistent_growth() 
     const THREADS: usize = 4;
     const ROUNDS: usize = 12;
 
-    let start = footprint();
-    std::thread::scope(|scope| {
-        for _ in 0..THREADS {
-            scope.spawn(|| {
-                let pipeline = native(compute_pipeline(device, BUMP, "bump"));
-                let output = native(buffer_with_words(device, &[0]));
-                for _ in 0..ROUNDS {
-                    let first =
-                        native(
-                            timeline.submit(MetalTimelineQueue::Compute, &[], |command| {
+    // Repeat the same workload within one process to
+    // separate cold driver initialization from growth.
+    let workload = || {
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    let pipeline = native(compute_pipeline(device, BUMP, "bump"));
+                    let output = native(buffer_with_words(device, &[0]));
+                    for _ in 0..ROUNDS {
+                        let first = native(timeline.submit(
+                            MetalTimelineQueue::Compute,
+                            &[],
+                            |command| {
                                 let encoder = command.computeCommandEncoder().ok_or_else(|| {
                                     error("computeCommandEncoder", "stress producer encoder failed")
                                 })?;
@@ -616,61 +619,89 @@ fn concurrent_cross_queue_stress_retires_everything_without_persistent_growth() 
                                 }
                                 encoder.endEncoding();
                                 Ok(())
-                            }),
-                        );
-                    let render_marker = native(timeline.submit(
-                        MetalTimelineQueue::Render,
-                        &[first.dependency()],
-                        |_| Ok(()),
-                    ));
-                    drop(first);
-                    let second = native(timeline.submit(
-                        MetalTimelineQueue::Compute,
-                        &[render_marker.dependency()],
-                        |command| {
-                            let encoder = command.computeCommandEncoder().ok_or_else(|| {
-                                error("computeCommandEncoder", "stress consumer encoder failed")
-                            })?;
-                            encoder.setComputePipelineState(&pipeline);
-                            // SAFETY: one word is valid in this thread's shared output buffer.
-                            unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(&output), 0, 0);
-                                encoder.dispatchThreads_threadsPerThreadgroup(
-                                    MTLSize {
-                                        width: 1,
-                                        height: 1,
-                                        depth: 1,
-                                    },
-                                    MTLSize {
-                                        width: 1,
-                                        height: 1,
-                                        depth: 1,
-                                    },
-                                );
-                            }
-                            encoder.endEncoding();
-                            Ok(())
-                        },
-                    ));
-                    drop(render_marker);
-                    native(timeline.wait(second));
-                }
-                let mut word = [0u32];
-                read_words(&output, &mut word);
-                assert_eq!(word[0], (ROUNDS * 2) as u32);
-            });
+                            },
+                        ));
+                        let render_marker = native(timeline.submit(
+                            MetalTimelineQueue::Render,
+                            &[first.dependency()],
+                            |_| Ok(()),
+                        ));
+                        drop(first);
+                        let second = native(timeline.submit(
+                            MetalTimelineQueue::Compute,
+                            &[render_marker.dependency()],
+                            |command| {
+                                let encoder = command.computeCommandEncoder().ok_or_else(|| {
+                                    error("computeCommandEncoder", "stress consumer encoder failed")
+                                })?;
+                                encoder.setComputePipelineState(&pipeline);
+                                // SAFETY: one word is valid in this thread's shared output buffer.
+                                unsafe {
+                                    encoder.setBuffer_offset_atIndex(Some(&output), 0, 0);
+                                    encoder.dispatchThreads_threadsPerThreadgroup(
+                                        MTLSize {
+                                            width: 1,
+                                            height: 1,
+                                            depth: 1,
+                                        },
+                                        MTLSize {
+                                            width: 1,
+                                            height: 1,
+                                            depth: 1,
+                                        },
+                                    );
+                                }
+                                encoder.endEncoding();
+                                Ok(())
+                            },
+                        ));
+                        drop(render_marker);
+                        native(timeline.wait(second));
+                    }
+                    let mut word = [0u32];
+                    read_words(&output, &mut word);
+                    assert_eq!(word[0], (ROUNDS * 2) as u32);
+                });
+            }
+        });
+        for queue in [
+            MetalTimelineQueue::Compute,
+            MetalTimelineQueue::Render,
+            MetalTimelineQueue::Copy,
+        ] {
+            assert!(timeline.completed_value(queue) > 0 || queue == MetalTimelineQueue::Copy);
         }
-    });
-    for queue in [
-        MetalTimelineQueue::Compute,
-        MetalTimelineQueue::Render,
-        MetalTimelineQueue::Copy,
-    ] {
-        assert!(timeline.completed_value(queue) > 0 || queue == MetalTimelineQueue::Copy);
+        assert_eq!(timeline.in_flight(), 0);
+        assert_eq!(timeline.tracked(), 0);
+    };
+
+    let cold_start = footprint();
+
+    workload();
+    workload();
+
+    let start = footprint();
+
+    println!(
+        "timeline warmup growth: {} bytes",
+        start.saturating_sub(cold_start)
+    );
+
+    let mut peak = start;
+
+    for round in 1..=8 {
+        workload();
+
+        let current = footprint();
+        peak = peak.max(current);
+
+        println!(
+            "timeline round {round}: footprint={current}, growth={}",
+            current.saturating_sub(start)
+        );
     }
-    assert_eq!(timeline.in_flight(), 0);
-    assert_eq!(timeline.tracked(), 0);
-    let growth = footprint().saturating_sub(start);
+
+    let growth = peak.saturating_sub(start);
     println!("timeline stress footprint growth: {growth} bytes");
     assert!(
         growth < 16 * 1024 * 1024,

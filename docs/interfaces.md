@@ -72,6 +72,30 @@ byte offset and byte length. The backend validates slot zero, little-endian
 range into a Metal buffer. Slot one holds a separate output buffer. The call
 returns owned words after command completion or a stage-specific error.
 
+## Indirect branch and return prediction
+
+`DbtEngine::new_with_dynamic_link_prediction` enables a replaceable data-only
+last-target slot per near return and indirect jump or call site.
+`DbtEngine::new_with_return_stack_prediction` additionally enables a bounded
+32-entry stack of call-site continuation slots within each execution slice.
+The architectural target is obtained through the existing checked operand or
+stack access before any prediction. A candidate link must match the target,
+verification epoch and remaining instruction budget. A return-stack mismatch
+clears the stack and checks the indirect site's last-target slot. An
+unavailable or invalid link returns to the existing dispatcher, which can
+train that slot after selecting a verified translation. Stack overflow,
+execution slice boundaries, service/fault stops and arena recycling clear the
+return prediction stack. Cached site slots require epoch revalidation.
+Both constructors are opt-in. The standard constructor uses ordinary linking.
+
+`DbtEngine::new_with_rip_hash_prediction` additionally enables a 64-entry
+RIP hash table within one execution slice. Only dispatcher-selected verified
+full blocks populate the table. A predicted target uses the same key, epoch
+and budget checks before entering its native body. Collisions overwrite a
+single slot. `RipHashMetrics` reports probes, followed links, insertions and
+evictions separately from existing dispatch/link counters.
+
+
 ## Persistent ARM64 DBT translation cache
 
 `xenora_loader::dbt_cache` stores bounded ARM64 translations in a caller-owned

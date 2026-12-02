@@ -2055,7 +2055,7 @@ fn the_spawn_image_is_provisioned_in_the_drive_all_or_nothing() {
         let objects = state.objects.lock().expect("guest object state");
         // The drive key folds case exactly as every drive path does.
         assert_eq!(
-            objects.drive_file("prog.exe"),
+            objects.drive_file_bytes("prog.exe").as_deref(),
             Some(image.as_slice()),
             "the drive must hold the exact image bytes"
         );
@@ -2067,7 +2067,7 @@ fn the_spawn_image_is_provisioned_in_the_drive_all_or_nothing() {
     let huge = vec![0x5A; 17 * 1024 * 1024];
     big.set_spawn_image("huge.exe", &huge);
     let objects = big.objects.lock().expect("guest object state");
-    assert_eq!(objects.drive_file("huge.exe"), None);
+    assert_eq!(objects.drive_file_len("huge.exe"), None);
 }
 
 // The CRT directory surface. The process working directory is a path in

@@ -104,7 +104,7 @@ fn aggregate(elements: Elements, imm: u64, a: Fragment, b: Fragment) -> u32 {
 
 pub(crate) fn execute(
     cpu: &mut CpuState,
-    memory: &GuestMemory,
+    memory: &mut GuestMemory,
     insn: &Insn,
 ) -> Result<(), ExitReason> {
     let (explicit, index) = match insn.op {

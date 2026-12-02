@@ -189,19 +189,25 @@ fn invalid_copy_offsets_and_ranges_fail_without_affecting_mapping() {
         );
         assert_eq!(guest.error(), 87);
     }
-    assert_eq!(
-        guest.call("MapViewOfFile", &[mapping, 2, 0, GRANULARITY, PAGE]),
-        0
+    let shared_tail = guest.call("MapViewOfFile", &[mapping, 2, 0, GRANULARITY, PAGE]);
+    assert_ne!(shared_tail, 0);
+    assert_eq!(guest.memory.read_u8(shared_tail).unwrap(), 0);
+    assert_eq!(guest.call("UnmapViewOfFile", &[shared_tail]), 1);
+    let placed = guest.call(
+        "MapViewOfFileEx",
+        &[mapping, 1, 0, GRANULARITY, PAGE, 0x4_0000_0000],
     );
-    assert_eq!(guest.error(), 50);
+    assert_eq!(placed, 0x4_0000_0000);
+    assert_eq!(guest.memory.read_u8(placed).unwrap(), 0);
+    assert_eq!(guest.call("UnmapViewOfFile", &[placed]), 1);
     assert_eq!(
         guest.call(
             "MapViewOfFileEx",
-            &[mapping, 1, 0, GRANULARITY, PAGE, 0x10_0000]
+            &[mapping, 1, 0, GRANULARITY, PAGE, 0x10_1000]
         ),
         0
     );
-    assert_eq!(guest.error(), 50);
+    assert_eq!(guest.error(), 487);
     let good = guest.call("MapViewOfFile", &[mapping, 1, 0, GRANULARITY, PAGE]);
     assert_ne!(good, 0);
     assert_eq!(guest.memory.read_u8(good).unwrap(), 0);

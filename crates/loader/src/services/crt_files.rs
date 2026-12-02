@@ -532,7 +532,7 @@ impl FileStreams {
         };
         // "All write operations occur at the end of the file."
         if stream.append {
-            stream.position = drive.drive_file(&stream.path).ok_or(EBADF)?.len() as u64;
+            stream.position = drive.drive_file_len(&stream.path).ok_or(EBADF)?;
         }
         let outcome = match drive.drive_write(&stream.path, stream.position, &stored) {
             Some(true) => {
@@ -598,15 +598,17 @@ impl FileStreams {
             stream.error = true;
             return Err(EBADF);
         }
-        let data = drive.drive_file(&stream.path).ok_or(EBADF)?;
-        let mut at = usize::try_from(stream.position).map_or(data.len(), |at| at.min(data.len()));
+        let file_arc = drive.drive_file_arc(&stream.path).ok_or(EBADF)?;
+        let file_data = file_arc.lock().expect("synthetic file");
+        let len = file_data.len();
+        let mut at = stream.position.min(len);
         if limit == 0 {
-            let ended = at == data.len() || (stream.text && data[at] == CTRL_Z);
+            let ended = at == len || (stream.text && file_data.read_byte(at) == Some(CTRL_Z));
             return Ok((!ended).then(Vec::new));
         }
         let mut line = Vec::new();
         while line.len() < limit {
-            let Some(mut byte) = data.get(at).copied() else {
+            let Some(mut byte) = file_data.read_byte(at) else {
                 stream.eof = true;
                 break;
             };
@@ -615,7 +617,7 @@ impl FileStreams {
                     stream.eof = true;
                     break;
                 }
-                if byte == b'\r' && data.get(at + 1) == Some(&b'\n') {
+                if byte == b'\r' && file_data.read_byte(at + 1) == Some(b'\n') {
                     at += 1;
                     byte = b'\n';
                 }
@@ -626,7 +628,7 @@ impl FileStreams {
                 break;
             }
         }
-        stream.position = at as u64;
+        stream.position = at;
         Ok((!line.is_empty()).then_some(line))
     }
 
@@ -646,16 +648,16 @@ impl FileStreams {
     /// is `EINVAL`; one past the end is allowed, and a write there fills the
     /// gap with zeros. A stream whose file was deleted fails with `EBADF`.
     /// The raw file bytes and cursor for a formatted byte read.
-    pub(super) fn reading<'d>(
+    pub(super) fn reading(
         &mut self,
-        drive: &'d ObjectState,
+        drive: &ObjectState,
         file: u64,
-    ) -> Result<(&'d [u8], usize, bool), u32> {
+    ) -> Result<(Vec<u8>, usize, bool), u32> {
         let stream = self.open.get_mut(&file).ok_or(EBADF)?;
         if !stream.readable || !orient(stream, false) {
             return Err(EBADF);
         }
-        let data = drive.drive_file(&stream.path).ok_or(EBADF)?;
+        let data = drive.drive_file_bytes(&stream.path).ok_or(EBADF)?;
         let at = usize::try_from(stream.position).map_or(data.len(), |at| at.min(data.len()));
         Ok((data, at, stream.text))
     }
@@ -681,14 +683,14 @@ impl FileStreams {
         let base = match origin {
             0 => 0,
             1 => stream.position,
-            2 => drive.drive_file(&stream.path).ok_or(EBADF)?.len() as u64,
+            2 => drive.drive_file_len(&stream.path).ok_or(EBADF)?,
             _ => return Err(EINVAL),
         };
         let target = i128::from(base) + i128::from(offset);
         if !(0..=i128::from(i64::MAX)).contains(&target) {
             return Err(EINVAL);
         }
-        drive.drive_file(&stream.path).ok_or(EBADF)?;
+        drive.drive_file_len(&stream.path).ok_or(EBADF)?;
         stream.position = target as u64;
         // A successful seek or fsetpos clears the end-of-file indicator
         // (ISO C 7.21.9.2 and 7.21.9.3) and undoes the pushback, as a seek
@@ -742,30 +744,28 @@ impl FileStreams {
         // The NUL device reads end of file from an empty backing, after any
         // pushed-back bytes exactly as a file does.
         let device = is_nul_path(&stream.path);
-        let data = if device {
-            &[][..]
-        } else {
-            drive.drive_file(&stream.path).ok_or(EBADF)?
-        };
-        let mut at = usize::try_from(stream.position).map_or(data.len(), |at| at.min(data.len()));
-        let start = at;
-        while bytes.len() < limit && at < data.len() {
-            let mut byte = data[at];
-            if stream.text {
-                if byte == CTRL_Z {
-                    break;
+        if !device {
+            let file_arc = drive.drive_file_arc(&stream.path).ok_or(EBADF)?;
+            let file_data = file_arc.lock().expect("synthetic file");
+            let len = file_data.len();
+            let mut at = stream.position.min(len);
+            let start = at;
+            while bytes.len() < limit && at < len {
+                let mut byte = file_data.read_byte(at).unwrap_or(0);
+                if stream.text {
+                    if byte == CTRL_Z {
+                        break;
+                    }
+                    if byte == b'\r' && file_data.read_byte(at + 1) == Some(b'\n') {
+                        at += 1;
+                        byte = b'\n';
+                    }
                 }
-                if byte == b'\r' && data.get(at + 1) == Some(&b'\n') {
-                    at += 1;
-                    byte = b'\n';
-                }
+                at += 1;
+                bytes.push(byte);
             }
-            at += 1;
-            bytes.push(byte);
+            stream.position += at - start;
         }
-        // The position advances by the bytes read, from where it was: a read
-        // past the end reads nothing and leaves it there, as POSIX leaves it.
-        stream.position += (at - start) as u64;
         Ok(bytes)
     }
 
@@ -944,20 +944,10 @@ impl FileStreams {
             Descriptor::Shared(file) => {
                 let stream = self.open.get(file).ok_or(EBADF)?;
                 let _ = stream;
-                return Ok((
-                    drive
-                        .drive_file(&stream.path)
-                        .map_or(0, |data| data.len() as u64),
-                    REGULAR,
-                ));
+                return Ok((drive.drive_file_len(&stream.path).unwrap_or(0), REGULAR));
             }
             Descriptor::Owned(stream) => {
-                return Ok((
-                    drive
-                        .drive_file(&stream.path)
-                        .map_or(0, |data| data.len() as u64),
-                    REGULAR,
-                ));
+                return Ok((drive.drive_file_len(&stream.path).unwrap_or(0), REGULAR));
             }
             Descriptor::Handle(handle) => *handle,
             Descriptor::FileHandle(handle) => **handle,
@@ -965,12 +955,9 @@ impl FileStreams {
         };
         match drive.handles.get(&handle) {
             Some(GuestObject::Pipe { .. }) => Ok((0, FIFO)),
-            Some(GuestObject::File(file)) => Ok((
-                drive
-                    .drive_file(file.path())
-                    .map_or(0, |data| data.len() as u64),
-                REGULAR,
-            )),
+            Some(GuestObject::File(file)) => {
+                Ok((drive.drive_file_len(file.path()).unwrap_or(0), REGULAR))
+            }
             _ => Err(EBADF),
         }
     }
@@ -1428,8 +1415,8 @@ impl FileStreams {
             locks: Vec::new(),
             pipe: None,
         };
-        if append && let Some(data) = drive.drive_file(&stream.path) {
-            stream.position = data.len() as u64;
+        if append && let Some(len) = drive.drive_file_len(&stream.path) {
+            stream.position = len;
         }
         self.insert_descriptor(Descriptor::Owned(stream))
     }
@@ -1455,31 +1442,29 @@ impl FileStreams {
             return Err(EBADF);
         }
         let position_path = stream.path.clone();
-        let data = if is_nul_path(&position_path) {
-            &[][..]
-        } else {
-            drive.drive_file(&position_path).ok_or(EBADF)?
-        };
-        let mut at = usize::try_from(stream.position).map_or(data.len(), |at| at.min(data.len()));
-        let start = at;
         let mut bytes = Vec::new();
-        while bytes.len() < limit && at < data.len() {
-            let mut byte = data[at];
-            if stream.text {
-                if byte == CTRL_Z {
-                    break;
+        if !is_nul_path(&position_path) {
+            let file_arc = drive.drive_file_arc(&position_path).ok_or(EBADF)?;
+            let file_data = file_arc.lock().expect("synthetic file");
+            let len = file_data.len();
+            let mut at = stream.position.min(len);
+            let start = at;
+            while bytes.len() < limit && at < len {
+                let mut byte = file_data.read_byte(at).unwrap_or(0);
+                if stream.text {
+                    if byte == CTRL_Z {
+                        break;
+                    }
+                    if byte == b'\r' && file_data.read_byte(at + 1) == Some(b'\n') {
+                        at += 1;
+                        byte = b'\n';
+                    }
                 }
-                if byte == b'\r' && data.get(at + 1) == Some(&b'\n') {
-                    at += 1;
-                    byte = b'\n';
-                }
+                at += 1;
+                bytes.push(byte);
             }
-            at += 1;
-            bytes.push(byte);
+            stream.position += at - start;
         }
-        // The position advances by the bytes read, from where it was: a read
-        // past the end reads nothing and leaves it there, as POSIX leaves it.
-        stream.position += (at - start) as u64;
         Ok(bytes)
     }
 
@@ -1520,7 +1505,7 @@ impl FileStreams {
             stored.extend_from_slice(bytes);
         }
         let position = if stream.append {
-            drive.drive_file(&path).map(|data| data.len() as u64)
+            drive.drive_file_len(&path)
         } else {
             Some(stream.position)
         };
@@ -1595,14 +1580,14 @@ impl FileStreams {
         let base = match origin {
             0 => 0,
             1 => stream.position,
-            2 => drive.drive_file(&path).ok_or(EBADF)?.len() as u64,
+            2 => drive.drive_file_len(&path).ok_or(EBADF)?,
             _ => return Err(EINVAL),
         };
         let target = i128::from(base) + i128::from(offset);
         if !(0..=i128::from(i32::MAX)).contains(&target) {
             return Err(EINVAL);
         }
-        drive.drive_file(&stream.path).ok_or(EBADF)?;
+        drive.drive_file_len(&stream.path).ok_or(EBADF)?;
         stream.position = target as u64;
         self.sync_osfhandle_position(drive, fd, target as u64);
         Ok(target as i64)
@@ -1637,14 +1622,14 @@ impl FileStreams {
         let base = match origin {
             0 => 0,
             1 => stream.position,
-            2 => drive.drive_file(&path).ok_or(EBADF)?.len() as u64,
+            2 => drive.drive_file_len(&path).ok_or(EBADF)?,
             _ => return Err(EINVAL),
         };
         let target = i128::from(base) + i128::from(offset);
         if !(0..=i128::from(i64::MAX)).contains(&target) {
             return Err(EINVAL);
         }
-        drive.drive_file(&stream.path).ok_or(EBADF)?;
+        drive.drive_file_len(&stream.path).ok_or(EBADF)?;
         stream.position = target as u64;
         self.sync_osfhandle_position(drive, fd, target as u64);
         Ok(target as i64)
@@ -1881,22 +1866,24 @@ impl FileStreams {
         if !orient(stream, false) {
             return Err(EBADF);
         }
-        let data = drive.drive_file(&stream.path).ok_or(EBADF)?;
-        let mut at = usize::try_from(stream.position).map_or(data.len(), |at| at.min(data.len()));
-        let ended = at == data.len() || (stream.text && data[at] == CTRL_Z);
+        let file_arc = drive.drive_file_arc(&stream.path).ok_or(EBADF)?;
+        let file_data = file_arc.lock().expect("synthetic file");
+        let len = file_data.len();
+        let mut at = stream.position.min(len);
+        let ended = at == len || (stream.text && file_data.read_byte(at) == Some(CTRL_Z));
         if limit == 0 {
             // No room to read a character: an empty line unless the stream
             // has ended.
             return Ok((!ended).then(Vec::new));
         }
         let mut line = Vec::new();
-        while line.len() < limit && at < data.len() {
-            let mut byte = data[at];
+        while line.len() < limit && at < len {
+            let mut byte = file_data.read_byte(at).unwrap_or(0);
             if stream.text {
                 if byte == CTRL_Z {
                     break;
                 }
-                if byte == b'\r' && data.get(at + 1) == Some(&b'\n') {
+                if byte == b'\r' && file_data.read_byte(at + 1) == Some(b'\n') {
                     at += 1;
                     byte = b'\n';
                 }
@@ -1909,7 +1896,7 @@ impl FileStreams {
         }
         // The position advances by the bytes read, from where it was: a read
         // past the end reads nothing and leaves it there, as POSIX leaves it.
-        stream.position = at as u64;
+        stream.position = at;
         if line.is_empty() {
             // End of file: the indicator is set, as ISO C says of the read
             // functions.
@@ -1960,11 +1947,13 @@ fn handle_read(drive: &super::ObjectState, handle: u64, limit: usize) -> Result<
             if file.access & FILE_READ == 0 {
                 return Err(EACCES);
             }
-            let data = drive.drive_file(file.path()).ok_or(EBADF)?;
+            let file_arc = drive.drive_file_arc(file.path()).ok_or(EBADF)?;
+            let file_data = file_arc.lock().expect("synthetic file");
             let position = file.position().load(Ordering::Relaxed);
-            let at = usize::try_from(position).map_or(data.len(), |at| at.min(data.len()));
-            let taken = limit.min(data.len() - at);
-            let bytes = data[at..at + taken].to_vec();
+            let available = file_data.len().saturating_sub(position);
+            let taken = usize::try_from(available).unwrap_or(usize::MAX).min(limit);
+            let mut bytes = vec![0; taken];
+            file_data.read_at(position, &mut bytes);
             file.position()
                 .store(position + taken as u64, Ordering::Relaxed);
             Ok(bytes)

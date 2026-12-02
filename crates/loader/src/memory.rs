@@ -5,9 +5,170 @@
 //! Provides isolated, page-aligned guest virtual memory with permission checking
 //! (Read, Write, Execute) and bounds enforcement without host OS mapping tricks.
 
-use std::{fmt, ops::Range};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 pub(crate) const ALLOCATION_GRANULARITY: u64 = 65_536;
+pub(crate) const SPARSE_PAGE_SIZE: usize = 4096;
+
+/// Sparse 4 KiB page-backed storage supporting 64-bit logical lengths without
+/// materializing untouched zero gaps. Shared across synthetic drive files and
+/// live file-mapping sections.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SparsePageStorage {
+    pub(crate) len: u64,
+    pub(crate) pages: BTreeMap<u64, Box<[u8; SPARSE_PAGE_SIZE]>>,
+}
+
+impl SparsePageStorage {
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.pages.len().saturating_mul(SPARSE_PAGE_SIZE)
+    }
+
+    pub(crate) fn read_byte(&self, offset: u64) -> Option<u8> {
+        if offset >= self.len {
+            return None;
+        }
+        let page = offset / SPARSE_PAGE_SIZE as u64;
+        let within = (offset % SPARSE_PAGE_SIZE as u64) as usize;
+        Some(self.pages.get(&page).map_or(0, |bytes| bytes[within]))
+    }
+
+    /// Read up to `dst.len()` bytes starting at `offset`, clamped to `self.len`.
+    /// Returns the number of bytes copied.
+    pub(crate) fn read_at(&self, offset: u64, mut dst: &mut [u8]) -> usize {
+        let available = self.len.saturating_sub(offset);
+        let total = usize::try_from(available)
+            .unwrap_or(usize::MAX)
+            .min(dst.len());
+        dst = &mut dst[..total];
+        let mut cursor = offset;
+        while !dst.is_empty() {
+            let page = cursor / SPARSE_PAGE_SIZE as u64;
+            let within = (cursor % SPARSE_PAGE_SIZE as u64) as usize;
+            let take = (SPARSE_PAGE_SIZE - within).min(dst.len());
+            let (head, tail) = dst.split_at_mut(take);
+            match self.pages.get(&page) {
+                Some(bytes) => head.copy_from_slice(&bytes[within..within + take]),
+                None => head.fill(0),
+            }
+            cursor += take as u64;
+            dst = tail;
+        }
+        total
+    }
+
+    /// Count new 4 KiB pages that writing `src` at `offset` would materialize.
+    pub(crate) fn new_pages_for_write(&self, offset: u64, src: &[u8]) -> usize {
+        let mut done = 0usize;
+        let mut needed = 0usize;
+        while done < src.len() {
+            let pos = offset + done as u64;
+            let page = pos / SPARSE_PAGE_SIZE as u64;
+            let within = (pos % SPARSE_PAGE_SIZE as u64) as usize;
+            let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
+            if !self.pages.contains_key(&page) && src[done..done + take].iter().any(|&b| b != 0) {
+                needed += 1;
+            }
+            done += take;
+        }
+        needed
+    }
+
+    /// Write `src` starting at `offset`, extending `self.len` if needed.
+    /// Untouched zero pages remain unallocated, and pages zeroed completely
+    /// are reclaimed.
+    pub(crate) fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<(), MemoryError> {
+        let end = offset
+            .checked_add(src.len() as u64)
+            .ok_or(MemoryError::Overflow)?;
+        let mut pending: Vec<(u64, Box<[u8; SPARSE_PAGE_SIZE]>)> = Vec::new();
+        let mut done = 0usize;
+        while done < src.len() {
+            let pos = offset + done as u64;
+            let page = pos / SPARSE_PAGE_SIZE as u64;
+            let within = (pos % SPARSE_PAGE_SIZE as u64) as usize;
+            let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
+            let chunk = &src[done..done + take];
+            if !self.pages.contains_key(&page) && chunk.iter().any(|&b| b != 0) {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(SPARSE_PAGE_SIZE)
+                    .map_err(|_| MemoryError::AllocationFailed)?;
+                buf.resize(SPARSE_PAGE_SIZE, 0);
+                let boxed: Box<[u8; SPARSE_PAGE_SIZE]> = buf
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("exact page length");
+                pending
+                    .try_reserve(1)
+                    .map_err(|_| MemoryError::AllocationFailed)?;
+                pending.push((page, boxed));
+            }
+            done += take;
+        }
+        for (page, buf) in pending {
+            self.pages.insert(page, buf);
+        }
+        done = 0;
+        while done < src.len() {
+            let pos = offset + done as u64;
+            let page = pos / SPARSE_PAGE_SIZE as u64;
+            let within = (pos % SPARSE_PAGE_SIZE as u64) as usize;
+            let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
+            let chunk = &src[done..done + take];
+            if let Some(existing) = self.pages.get_mut(&page) {
+                existing[within..within + take].copy_from_slice(chunk);
+                if existing.iter().all(|&b| b == 0) {
+                    self.pages.remove(&page);
+                }
+            }
+            done += take;
+        }
+        if end > self.len {
+            self.len = end;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_len(&mut self, new_len: u64) {
+        if new_len < self.len {
+            let page_limit = new_len / SPARSE_PAGE_SIZE as u64;
+            let tail = (new_len % SPARSE_PAGE_SIZE as u64) as usize;
+            self.pages.retain(|&page, _| page <= page_limit);
+            if tail == 0 {
+                self.pages.remove(&page_limit);
+            } else if let Some(last) = self.pages.get_mut(&page_limit) {
+                last[tail..].fill(0);
+                if last.iter().all(|&b| b == 0) {
+                    self.pages.remove(&page_limit);
+                }
+            }
+        }
+        self.len = new_len;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.pages.clear();
+    }
+
+    pub(crate) fn to_vec_bounded(&self, limit: usize) -> Option<Vec<u8>> {
+        let len = usize::try_from(self.len).ok().filter(|&len| len <= limit)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
+        out.resize(len, 0);
+        self.read_at(0, &mut out);
+        Some(out)
+    }
+}
 
 /// Permission flags for a mapped memory region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +286,9 @@ enum AllocationKind {
     /// Persistently mapped upload or readback buffer of the synthetic frame
     /// pipeline; only `xenora_graphics.dll` frees it.
     Graphics,
+    /// Live mapped view of a `CreateFileMapping` section; only `UnmapViewOfFile`
+    /// releases it.
+    MappedView,
 }
 
 // Demand-backed software pages. Ordinary mappings retain their original Vec.
@@ -195,6 +359,13 @@ enum RegionData {
         len: usize,
         pages: std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>>,
     },
+    MappedView {
+        logical_len: usize,
+        mapped_len: usize,
+        section_offset: u64,
+        backing: Arc<Mutex<SparsePageStorage>>,
+        private_pages: Option<BTreeMap<u64, Box<[u8; SPARSE_PAGE_SIZE]>>>,
+    },
 }
 
 impl RegionData {
@@ -202,6 +373,7 @@ impl RegionData {
         match self {
             Self::Dense(bytes) => bytes.len(),
             Self::Wave49 { len, .. } => *len,
+            Self::MappedView { mapped_len, .. } => *mapped_len,
         }
     }
 
@@ -227,6 +399,40 @@ impl RegionData {
                         out.copy_from_slice(&page[within..within + take]);
                     } else {
                         out.fill(0);
+                    }
+                    done += take;
+                }
+            }
+            Self::MappedView {
+                logical_len,
+                section_offset,
+                backing,
+                private_pages,
+                ..
+            } => {
+                let backing = backing.lock().expect("mapped section backing");
+                let mut done = 0usize;
+                while done < dst.len() {
+                    let view_pos = offset + done;
+                    let within = view_pos % SPARSE_PAGE_SIZE;
+                    let take = (SPARSE_PAGE_SIZE - within).min(dst.len() - done);
+                    let out = &mut dst[done..done + take];
+                    if view_pos >= *logical_len {
+                        out.fill(0);
+                    } else {
+                        let valid = take.min(*logical_len - view_pos);
+                        let abs_off = *section_offset + view_pos as u64;
+                        let abs_page = abs_off / SPARSE_PAGE_SIZE as u64;
+                        let page_off = (abs_off % SPARSE_PAGE_SIZE as u64) as usize;
+                        if let Some(priv_page) =
+                            private_pages.as_ref().and_then(|map| map.get(&abs_page))
+                        {
+                            out[..valid].copy_from_slice(&priv_page[page_off..page_off + valid]);
+                        } else {
+                            let read = backing.read_at(abs_off, &mut out[..valid]);
+                            out[read..valid].fill(0);
+                        }
+                        out[valid..].fill(0);
                     }
                     done += take;
                 }
@@ -257,6 +463,47 @@ impl RegionData {
                     } else {
                         let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
                         page[within..within + take].copy_from_slice(input);
+                    }
+                    done += take;
+                }
+            }
+            Self::MappedView {
+                logical_len,
+                section_offset,
+                backing,
+                private_pages,
+                ..
+            } => {
+                let mut backing = backing.lock().expect("mapped section backing");
+                let mut done = 0usize;
+                while done < src.len() {
+                    let view_pos = offset + done;
+                    let within = view_pos % SPARSE_PAGE_SIZE;
+                    let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
+                    if view_pos < *logical_len {
+                        let valid = take.min(*logical_len - view_pos);
+                        let abs_off = *section_offset + view_pos as u64;
+                        let abs_page = abs_off / SPARSE_PAGE_SIZE as u64;
+                        let page_off = (abs_off % SPARSE_PAGE_SIZE as u64) as usize;
+                        let chunk = &src[done..done + valid];
+                        if let Some(priv_map) = private_pages.as_mut() {
+                            let page = priv_map.entry(abs_page).or_insert_with(|| {
+                                let mut buf = Box::new([0u8; SPARSE_PAGE_SIZE]);
+                                let page_start = abs_page * SPARSE_PAGE_SIZE as u64;
+                                let view_end = *section_offset + *logical_len as u64;
+                                let copy_len = view_end
+                                    .saturating_sub(page_start)
+                                    .min(SPARSE_PAGE_SIZE as u64)
+                                    as usize;
+                                if copy_len > 0 {
+                                    backing.read_at(page_start, &mut buf[..copy_len]);
+                                }
+                                buf
+                            });
+                            page[page_off..page_off + valid].copy_from_slice(chunk);
+                        } else {
+                            let _ = backing.write_at(abs_off, chunk);
+                        }
                     }
                     done += take;
                 }
@@ -292,7 +539,7 @@ impl RegionData {
             return 0;
         }
         match self {
-            Self::Dense(_) => 0,
+            Self::Dense(_) | Self::MappedView { .. } => 0,
             Self::Wave49 { pages, .. } => {
                 let first = offset / W49_PAGE;
                 let last = (offset + len - 1) / W49_PAGE;
@@ -310,6 +557,9 @@ impl RegionData {
         let end = offset + len;
         match self {
             Self::Dense(bytes) => bytes[offset..end].fill(byte),
+            Self::MappedView { .. } => {
+                unreachable!("wave51 fill applies only to Wave49 sparse regions")
+            }
             Self::Wave49 { pages, .. } if byte == 0 => {
                 // Inspect existing pages only. An untouched gigabyte of zeros
                 // needs neither a temporary buffer nor new backing pages.
@@ -346,9 +596,40 @@ impl RegionData {
     fn dense_mut(&mut self) -> &mut Vec<u8> {
         match self {
             Self::Dense(bytes) => bytes,
-            Self::Wave49 { .. } => unreachable!("only ordinary heap allocations can resize"),
+            Self::Wave49 { .. } | Self::MappedView { .. } => {
+                unreachable!("only ordinary heap allocations can resize")
+            }
         }
     }
+}
+
+pub(crate) const USER_MIN_ADDRESS: u64 = 0x1_0000;
+pub(crate) const USER_MAX_END: u64 = 0x7fff_ffff_0000;
+const MAX_VIRTUAL_RESERVATIONS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VirtualError {
+    InvalidParameter,
+    InvalidAddress,
+    OutOfMemory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryQueryInfo {
+    pub(crate) base: u64,
+    pub(crate) allocation_base: u64,
+    pub(crate) allocation_protect: u32,
+    pub(crate) region_size: u64,
+    pub(crate) state: u32,
+    pub(crate) protect: u32,
+    pub(crate) kind: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VirtualReservation {
+    base: u64,
+    end: u64,
+    allocation_protect: u32,
 }
 
 #[derive(Clone)]
@@ -356,11 +637,14 @@ struct MappedRegion {
     base: u64,
     data: RegionData,
     permissions: MemoryPermissions,
+    guard: bool,
     allocation: AllocationKind,
     /// Base of the initial allocation this region came from. Splitting a
     /// region for `VirtualProtect` preserves it, so adjacent but independent
     /// allocations remain distinct ownership domains.
     allocation_base: u64,
+    /// Initial protection recorded for mapped views (used by VirtualQuery).
+    allocation_protect: u32,
 }
 
 /// Why a requested protection change was not made.
@@ -428,6 +712,7 @@ pub struct GuestMemory {
     /// spans; the records themselves cost no per-byte backing and exist so
     /// later allocations cannot reuse the uncommitted holes.
     module_reservations: Vec<(u64, u64)>,
+    virtual_reservations: Vec<VirtualReservation>,
     wave48_sparse: Vec<(u64, u64)>,
     wave48_gpu_count: Option<u32>,
     wave50_limits: Option<Wave50Budget>,
@@ -549,8 +834,10 @@ impl GuestMemory {
             && self
                 .module_reservations
                 .iter()
-                .chain(self.wave48_sparse.iter())
-                .any(|&(reservation_base, reservation_end)| {
+                .copied()
+                .chain(self.wave48_sparse.iter().copied())
+                .chain(self.virtual_reservations.iter().map(|r| (r.base, r.end)))
+                .any(|(reservation_base, reservation_end)| {
                     reservation_base <= base && base < reservation_end
                 });
         if self.reservation_overlaps(base, end) || empty_in_reservation {
@@ -590,8 +877,10 @@ impl GuestMemory {
                 base,
                 data,
                 permissions,
+                guard: false,
                 allocation,
                 allocation_base: base,
+                allocation_protect: 0,
             },
         );
         Ok(())
@@ -612,8 +901,10 @@ impl GuestMemory {
     fn reservation_overlaps(&self, base: u64, end: u64) -> bool {
         self.module_reservations
             .iter()
-            .chain(self.wave48_sparse.iter())
-            .any(|&(reservation_base, reservation_end)| {
+            .copied()
+            .chain(self.wave48_sparse.iter().copied())
+            .chain(self.virtual_reservations.iter().map(|r| (r.base, r.end)))
+            .any(|(reservation_base, reservation_end)| {
                 base < reservation_end && reservation_base < end
             })
     }
@@ -1059,59 +1350,39 @@ impl GuestMemory {
     }
 
     fn find_dynamic_base_aligned(&self, size: usize, alignment: u64) -> Result<u64, MemoryError> {
-        let granularity = ALLOCATION_GRANULARITY.max(alignment);
-        let mut base = 0x0000_0003_0000_0000u64
-            .checked_next_multiple_of(granularity)
+        self.find_free_span(
+            size as u64,
+            0x0000_0003_0000_0000,
+            u64::MAX,
+            ALLOCATION_GRANULARITY.max(alignment),
+        )
+    }
+
+    pub(crate) fn find_free_span(
+        &self,
+        size: u64,
+        lower: u64,
+        upper: u64,
+        alignment: u64,
+    ) -> Result<u64, MemoryError> {
+        let mut base = lower
+            .checked_next_multiple_of(alignment)
             .ok_or(MemoryError::Overflow)?;
-        let mut region_index = 0;
-        let mut reservation_index = 0;
-        let combined;
-        let reservations = if self.wave48_sparse.is_empty() {
-            self.module_reservations.as_slice()
-        } else {
-            combined = {
-                let mut all = self.module_reservations.clone();
-                all.extend_from_slice(&self.wave48_sparse);
-                all.sort_unstable();
-                all
-            };
-            combined.as_slice()
-        };
-        loop {
-            let region = self
-                .regions
-                .get(region_index)
-                .map(|region| (region.base, region.base + region.data.len() as u64));
-            let reservation = reservations.get(reservation_index).copied();
-            let Some((interval_base, interval_end)) = (match (region, reservation) {
-                (Some(region), Some(reservation)) => Some(if region.0 <= reservation.0 {
-                    region
-                } else {
-                    reservation
-                }),
-                (Some(region), None) => Some(region),
-                (None, Some(reservation)) => Some(reservation),
-                (None, None) => None,
-            }) else {
-                break;
-            };
-            let end = base.checked_add(size as u64).ok_or(MemoryError::Overflow)?;
+        for (interval_base, interval_end) in self.occupied_intervals() {
+            let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
             if end <= interval_base {
-                return Ok(base);
+                break;
             }
             if base < interval_end {
                 base = interval_end
-                    .checked_next_multiple_of(granularity)
+                    .checked_next_multiple_of(alignment)
                     .ok_or(MemoryError::Overflow)?;
             }
-            if region.is_some_and(|region| region == (interval_base, interval_end)) {
-                region_index += 1;
-            }
-            if reservation.is_some_and(|reservation| reservation == (interval_base, interval_end)) {
-                reservation_index += 1;
-            }
         }
-        base.checked_add(size as u64).ok_or(MemoryError::Overflow)?;
+        let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
+        if end > upper {
+            return Err(MemoryError::AllocationFailed);
+        }
         Ok(base)
     }
 
@@ -1152,8 +1423,10 @@ impl GuestMemory {
         let reservation_boundary = self
             .module_reservations
             .iter()
-            .chain(self.wave48_sparse.iter())
-            .filter_map(|&(reservation_base, reservation_end)| {
+            .copied()
+            .chain(self.wave48_sparse.iter().copied())
+            .chain(self.virtual_reservations.iter().map(|r| (r.base, r.end)))
+            .filter_map(|(reservation_base, reservation_end)| {
                 if reservation_base <= base && base < reservation_end {
                     Some(base)
                 } else {
@@ -1259,6 +1532,7 @@ impl GuestMemory {
                 .any(|slot| slot.index == index)
     }
 
+    #[cfg(test)]
     pub(crate) fn release_virtual_allocation(&mut self, base: u64) -> bool {
         self.release_dynamic_allocation(base, AllocationKind::Virtual)
     }
@@ -1314,11 +1588,21 @@ impl GuestMemory {
     /// Validate the already page-rounded `[start, end)` span for a protection
     /// change and return the first page's current permissions. No mutation is
     /// made, so a service can validate its output pointer before committing.
+    #[cfg(test)]
     pub(crate) fn validate_committed_protection_range(
         &self,
         start: u64,
         end: u64,
     ) -> Result<MemoryPermissions, ProtectionError> {
+        self.validate_committed_protection_range_with_guard(start, end)
+            .map(|(permissions, _)| permissions)
+    }
+
+    pub(crate) fn validate_committed_protection_range_with_guard(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<(MemoryPermissions, bool), ProtectionError> {
         if end <= start {
             return Err(ProtectionError::Overflow);
         }
@@ -1333,7 +1617,7 @@ impl GuestMemory {
             .first()
             .and_then(|&(index, _, _)| self.regions.get(index))
             .ok_or(ProtectionError::Unmapped(start))?;
-        let old = first.permissions;
+        let old = (first.permissions, first.guard);
         if !matches!(
             first.allocation,
             AllocationKind::ImageOrStatic | AllocationKind::Virtual
@@ -1360,6 +1644,17 @@ impl GuestMemory {
         end: u64,
         permissions: MemoryPermissions,
     ) -> Result<MemoryPermissions, ProtectionError> {
+        self.protect_committed_range_with_guard(start, end, permissions, false)
+            .map(|(old, _)| old)
+    }
+
+    pub(crate) fn protect_committed_range_with_guard(
+        &mut self,
+        start: u64,
+        end: u64,
+        permissions: MemoryPermissions,
+        guard: bool,
+    ) -> Result<(MemoryPermissions, bool), ProtectionError> {
         let len = usize::try_from(end - start).map_err(|_| ProtectionError::Overflow)?;
         let pieces = self
             .resolve(start, len, None)
@@ -1367,7 +1662,7 @@ impl GuestMemory {
                 MemoryError::UnmappedAddress(address) => ProtectionError::Unmapped(address),
                 _ => ProtectionError::Overflow,
             })?;
-        let old = self.validate_committed_protection_range(start, end)?;
+        let old = self.validate_committed_protection_range_with_guard(start, end)?;
 
         let regions = std::mem::take(&mut self.regions);
         let mut rebuilt = Vec::with_capacity(regions.len() + pieces.len() * 2);
@@ -1379,6 +1674,7 @@ impl GuestMemory {
             }
             if start <= region.base && region_end <= end {
                 region.permissions = permissions;
+                region.guard = guard;
                 rebuilt.push(region);
                 continue;
             }
@@ -1388,29 +1684,40 @@ impl GuestMemory {
             let base = region.base;
             let allocation = region.allocation;
             let allocation_base = region.allocation_base;
+            let allocation_protect = region.allocation_protect;
             let old_permissions = region.permissions;
+            let old_guard = region.guard;
             let RegionData::Dense(data) = region.data else {
-                unreachable!("protection validation refuses committed XMem allocations");
+                unreachable!("protection validation refuses non-dense allocations");
             };
-            let mut push_piece = |piece_base: u64, offset: usize, len: usize, piece_permissions| {
-                if len != 0 {
-                    rebuilt.push(MappedRegion {
-                        base: piece_base,
-                        data: RegionData::Dense(data[offset..offset + len].to_vec()),
-                        permissions: piece_permissions,
-                        allocation,
-                        allocation_base,
-                    });
-                }
-            };
+            let mut push_piece =
+                |piece_base: u64, offset: usize, len: usize, piece_permissions, piece_guard| {
+                    if len != 0 {
+                        rebuilt.push(MappedRegion {
+                            base: piece_base,
+                            data: RegionData::Dense(data[offset..offset + len].to_vec()),
+                            permissions: piece_permissions,
+                            guard: piece_guard,
+                            allocation,
+                            allocation_base,
+                            allocation_protect,
+                        });
+                    }
+                };
             let prefix_len = (middle_start - base) as usize;
-            push_piece(base, 0, prefix_len, old_permissions);
+            push_piece(base, 0, prefix_len, old_permissions, old_guard);
             let middle_offset = prefix_len;
             let middle_len = (middle_end - middle_start) as usize;
-            push_piece(middle_start, middle_offset, middle_len, permissions);
+            push_piece(middle_start, middle_offset, middle_len, permissions, guard);
             let suffix_offset = middle_offset + middle_len;
             let suffix_len = (region_end - middle_end) as usize;
-            push_piece(middle_end, suffix_offset, suffix_len, old_permissions);
+            push_piece(
+                middle_end,
+                suffix_offset,
+                suffix_len,
+                old_permissions,
+                old_guard,
+            );
         }
         self.regions = rebuilt;
         Ok(old)
@@ -1563,6 +1870,12 @@ impl GuestMemory {
             if region.base > cursor {
                 break;
             }
+            if region.guard && required.is_some() {
+                return Err(MemoryError::PermissionViolation {
+                    address: cursor,
+                    required: "guard",
+                });
+            }
             // The permission kind is the last word of the required string:
             // callers pass either the bare kind or a descriptive spelling
             // like "condition write", which keeps the failure evidence
@@ -1695,6 +2008,7 @@ impl GuestMemory {
     pub fn write_bytes(&mut self, address: u64, src: &[u8]) -> Result<(), MemoryError> {
         if let Some((index, range)) = self.contiguous_region(address, src.len())
             && self.regions[index].permissions.write
+            && !self.regions[index].guard
         {
             let new_pages = self.regions[index].data.wave50_new_pages(range.start, src);
             self.wave50_check_new_pages(new_pages)?;
@@ -1733,6 +2047,7 @@ impl GuestMemory {
     pub fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
         if let Some((index, range)) = self.contiguous_region(address, dst.len())
             && self.regions[index].permissions.read
+            && !self.regions[index].guard
         {
             self.regions[index].data.read(range.start, dst);
             return Ok(());
@@ -1762,6 +2077,12 @@ impl GuestMemory {
             .find(|region| region.base + region.data.len() as u64 > address)
             .filter(|region| region.base <= address)
             .ok_or(MemoryError::UnmappedAddress(address))?;
+        if region.guard {
+            return Err(MemoryError::PermissionViolation {
+                address,
+                required: "guard",
+            });
+        }
         if !region.permissions.execute {
             return Err(MemoryError::PermissionViolation {
                 address,
@@ -1838,6 +2159,753 @@ impl GuestMemory {
     /// Write a 16-bit little-endian integer to guest memory.
     pub fn write_u16(&mut self, address: u64, value: u16) -> Result<(), MemoryError> {
         self.write_bytes(address, &value.to_le_bytes())
+    }
+
+    pub(crate) fn guest_read_bytes(
+        &mut self,
+        address: u64,
+        dst: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        match self.read_bytes(address, dst) {
+            Err(MemoryError::PermissionViolation {
+                address: fault,
+                required: "guard",
+            }) => {
+                self.consume_guard_page(fault);
+                Err(MemoryError::PermissionViolation {
+                    address: fault,
+                    required: "guard",
+                })
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn guest_write_bytes(
+        &mut self,
+        address: u64,
+        src: &[u8],
+    ) -> Result<(), MemoryError> {
+        match self.write_bytes(address, src) {
+            Err(MemoryError::PermissionViolation {
+                address: fault,
+                required: "guard",
+            }) => {
+                self.consume_guard_page(fault);
+                Err(MemoryError::PermissionViolation {
+                    address: fault,
+                    required: "guard",
+                })
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn guest_read_u8(&mut self, address: u64) -> Result<u8, MemoryError> {
+        let mut buf = [0u8; 1];
+        self.guest_read_bytes(address, &mut buf)?;
+        Ok(buf[0])
+    }
+
+    pub(crate) fn guest_read_u16(&mut self, address: u64) -> Result<u16, MemoryError> {
+        let mut buf = [0u8; 2];
+        self.guest_read_bytes(address, &mut buf)?;
+        Ok(u16::from_le_bytes(buf))
+    }
+
+    pub(crate) fn guest_read_u32(&mut self, address: u64) -> Result<u32, MemoryError> {
+        let mut buf = [0u8; 4];
+        self.guest_read_bytes(address, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    pub(crate) fn guest_read_u64(&mut self, address: u64) -> Result<u64, MemoryError> {
+        let mut buf = [0u8; 8];
+        self.guest_read_bytes(address, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    pub(crate) fn guest_write_u8(&mut self, address: u64, value: u8) -> Result<(), MemoryError> {
+        self.guest_write_bytes(address, &[value])
+    }
+
+    pub(crate) fn guest_write_u16(&mut self, address: u64, value: u16) -> Result<(), MemoryError> {
+        self.guest_write_bytes(address, &value.to_le_bytes())
+    }
+
+    pub(crate) fn guest_write_u32(&mut self, address: u64, value: u32) -> Result<(), MemoryError> {
+        self.guest_write_bytes(address, &value.to_le_bytes())
+    }
+
+    pub(crate) fn guest_write_u64(&mut self, address: u64, value: u64) -> Result<(), MemoryError> {
+        self.guest_write_bytes(address, &value.to_le_bytes())
+    }
+
+    /// Clear the one-shot `PAGE_GUARD` marker on the 4 KiB page containing
+    /// `fault_address`, splitting a multi-page guarded region if necessary.
+    pub(crate) fn consume_guard_page(&mut self, fault_address: u64) -> bool {
+        let page_start = fault_address & !(SPARSE_PAGE_SIZE as u64 - 1);
+        let page_end = page_start + SPARSE_PAGE_SIZE as u64;
+        let Some(index) = self.regions.iter().position(|region| {
+            region.guard
+                && region.base <= fault_address
+                && fault_address < region.base + region.data.len() as u64
+        }) else {
+            return false;
+        };
+        let region_end = self.regions[index].base + self.regions[index].data.len() as u64;
+        if self.regions[index].base >= page_start && region_end <= page_end {
+            self.regions[index].guard = false;
+            return true;
+        }
+        let region = self.regions.remove(index);
+        let base = region.base;
+        let allocation = region.allocation;
+        let allocation_base = region.allocation_base;
+        let allocation_protect = region.allocation_protect;
+        let permissions = region.permissions;
+        let RegionData::Dense(data) = region.data else {
+            self.regions.insert(index, region);
+            return false;
+        };
+        let middle_start = page_start.max(base);
+        let middle_end = page_end.min(region_end);
+        let mut pieces = Vec::with_capacity(3);
+        let mut push_piece = |piece_base: u64, offset: usize, len: usize, piece_guard: bool| {
+            if len != 0 {
+                pieces.push(MappedRegion {
+                    base: piece_base,
+                    data: RegionData::Dense(data[offset..offset + len].to_vec()),
+                    permissions,
+                    guard: piece_guard,
+                    allocation,
+                    allocation_base,
+                    allocation_protect,
+                });
+            }
+        };
+        let prefix_len = (middle_start - base) as usize;
+        push_piece(base, 0, prefix_len, true);
+        let middle_len = (middle_end - middle_start) as usize;
+        push_piece(middle_start, prefix_len, middle_len, false);
+        let suffix_len = (region_end - middle_end) as usize;
+        push_piece(middle_end, prefix_len + middle_len, suffix_len, true);
+        self.regions.splice(index..index, pieces);
+        true
+    }
+
+    pub(crate) fn virtual_reserve(
+        &mut self,
+        requested: u64,
+        size: u64,
+        allocation_protect: u32,
+        requirements: Option<(u64, u64, u64)>,
+    ) -> Result<u64, VirtualError> {
+        const PAGE: u64 = SPARSE_PAGE_SIZE as u64;
+        if size == 0 {
+            return Err(VirtualError::InvalidParameter);
+        }
+        if self.virtual_reservations.len() >= MAX_VIRTUAL_RESERVATIONS {
+            return Err(VirtualError::OutOfMemory);
+        }
+        let (base, end) = if let Some((lowest, highest, alignment)) = requirements {
+            if requested != 0 {
+                return Err(VirtualError::InvalidParameter);
+            }
+            let span = size
+                .checked_next_multiple_of(PAGE)
+                .ok_or(VirtualError::InvalidParameter)?;
+            let lower = USER_MIN_ADDRESS.max(lowest);
+            let upper = if highest == 0 {
+                USER_MAX_END
+            } else {
+                highest
+                    .checked_add(1)
+                    .ok_or(VirtualError::InvalidParameter)?
+                    .min(USER_MAX_END)
+            };
+            let align = if alignment == 0 {
+                ALLOCATION_GRANULARITY
+            } else {
+                alignment
+            };
+            if lower >= upper {
+                return Err(VirtualError::OutOfMemory);
+            }
+            let base = self
+                .find_free_span(span, lower, upper, align)
+                .map_err(|_| VirtualError::OutOfMemory)?;
+            (base, base + span)
+        } else if requested == 0 {
+            let span = size
+                .checked_next_multiple_of(PAGE)
+                .ok_or(VirtualError::InvalidParameter)?;
+            let base = self
+                .find_free_span(
+                    span,
+                    0x0000_0003_0000_0000,
+                    USER_MAX_END,
+                    ALLOCATION_GRANULARITY,
+                )
+                .map_err(|_| VirtualError::OutOfMemory)?;
+            (base, base + span)
+        } else {
+            let base = requested & !(ALLOCATION_GRANULARITY - 1);
+            if base < USER_MIN_ADDRESS {
+                return Err(VirtualError::InvalidAddress);
+            }
+            let end = requested
+                .checked_add(size)
+                .and_then(|e| e.checked_next_multiple_of(PAGE))
+                .ok_or(VirtualError::InvalidParameter)?;
+            if end > USER_MAX_END
+                || self.first_region_overlap(base, end).is_some()
+                || self.reservation_overlaps(base, end)
+            {
+                return Err(VirtualError::InvalidAddress);
+            }
+            (base, end)
+        };
+        let pos = self
+            .virtual_reservations
+            .partition_point(|entry| entry.base < base);
+        self.virtual_reservations.insert(
+            pos,
+            VirtualReservation {
+                base,
+                end,
+                allocation_protect,
+            },
+        );
+        Ok(base)
+    }
+
+    pub(crate) fn virtual_commit(
+        &mut self,
+        requested: u64,
+        size: u64,
+        permissions: MemoryPermissions,
+        guard: bool,
+    ) -> Result<u64, VirtualError> {
+        const PAGE: u64 = SPARSE_PAGE_SIZE as u64;
+        if size == 0 {
+            return Err(VirtualError::InvalidParameter);
+        }
+        if requested == 0 {
+            return Err(VirtualError::InvalidAddress);
+        }
+        let start = requested & !(PAGE - 1);
+        let end = requested
+            .checked_add(size)
+            .and_then(|e| e.checked_next_multiple_of(PAGE))
+            .ok_or(VirtualError::InvalidParameter)?;
+        let Some(reservation) = self
+            .virtual_reservations
+            .iter()
+            .copied()
+            .find(|r| r.base <= start && end <= r.end)
+        else {
+            return Err(VirtualError::InvalidAddress);
+        };
+        let mut gaps: Vec<(u64, u64)> = Vec::new();
+        let mut cursor = start;
+        for region in &self.regions {
+            let region_end = region.base + region.data.len() as u64;
+            if region.data.is_empty() || region_end <= cursor {
+                continue;
+            }
+            if region.base >= end {
+                break;
+            }
+            if region.allocation != AllocationKind::Virtual
+                || region.allocation_base != reservation.base
+            {
+                return Err(VirtualError::InvalidAddress);
+            }
+            if region.base > cursor {
+                gaps.push((cursor, region.base.min(end)));
+            }
+            cursor = cursor.max(region_end.min(end));
+            if cursor == end {
+                break;
+            }
+        }
+        if cursor < end {
+            gaps.push((cursor, end));
+        }
+
+        let new_bytes: u64 = gaps.iter().map(|&(a, b)| b - a).sum();
+        let remaining = (MAX_DYNAMIC_BYTES - self.dynamic_bytes(AllocationKind::Virtual)) as u64;
+        if new_bytes > remaining {
+            return Err(VirtualError::OutOfMemory);
+        }
+
+        let mut pending: Vec<(u64, Vec<u8>)> = Vec::with_capacity(gaps.len());
+        for (gap_start, gap_end) in gaps {
+            let len =
+                usize::try_from(gap_end - gap_start).map_err(|_| VirtualError::OutOfMemory)?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|_| VirtualError::OutOfMemory)?;
+            bytes.resize(len, 0);
+            pending.push((gap_start, bytes));
+        }
+
+        // Update protection on already-committed pages in [start, end) without
+        // touching their bytes, splitting only when partially covered.
+        if pending.len() != 1 || pending[0].0 != start || pending[0].1.len() as u64 != end - start {
+            let regions = std::mem::take(&mut self.regions);
+            let mut rebuilt = Vec::with_capacity(regions.len() + 2);
+            for mut region in regions {
+                let region_end = region.base + region.data.len() as u64;
+                if region.data.is_empty()
+                    || region.allocation != AllocationKind::Virtual
+                    || region.allocation_base != reservation.base
+                    || end <= region.base
+                    || region_end <= start
+                {
+                    rebuilt.push(region);
+                    continue;
+                }
+                if start <= region.base && region_end <= end {
+                    region.permissions = permissions;
+                    region.guard = guard;
+                    rebuilt.push(region);
+                    continue;
+                }
+                let middle_start = start.max(region.base);
+                let middle_end = end.min(region_end);
+                let base = region.base;
+                let old_permissions = region.permissions;
+                let old_guard = region.guard;
+                let RegionData::Dense(data) = region.data else {
+                    unreachable!("virtual allocations are dense");
+                };
+                let mut push_piece =
+                    |piece_base: u64, offset: usize, len: usize, p: MemoryPermissions, g: bool| {
+                        if len != 0 {
+                            rebuilt.push(MappedRegion {
+                                base: piece_base,
+                                data: RegionData::Dense(data[offset..offset + len].to_vec()),
+                                permissions: p,
+                                guard: g,
+                                allocation: AllocationKind::Virtual,
+                                allocation_base: reservation.base,
+                                allocation_protect: reservation.allocation_protect,
+                            });
+                        }
+                    };
+                let prefix_len = (middle_start - base) as usize;
+                push_piece(base, 0, prefix_len, old_permissions, old_guard);
+                let middle_len = (middle_end - middle_start) as usize;
+                push_piece(middle_start, prefix_len, middle_len, permissions, guard);
+                let suffix_len = (region_end - middle_end) as usize;
+                push_piece(
+                    middle_end,
+                    prefix_len + middle_len,
+                    suffix_len,
+                    old_permissions,
+                    old_guard,
+                );
+            }
+            self.regions = rebuilt;
+        }
+
+        for (gap_start, bytes) in pending {
+            let pos = self.regions.partition_point(|r| r.base <= gap_start);
+            self.regions.insert(
+                pos,
+                MappedRegion {
+                    base: gap_start,
+                    data: RegionData::Dense(bytes),
+                    permissions,
+                    guard,
+                    allocation: AllocationKind::Virtual,
+                    allocation_base: reservation.base,
+                    allocation_protect: reservation.allocation_protect,
+                },
+            );
+        }
+        Ok(start)
+    }
+
+    pub(crate) fn virtual_reserve_and_commit(
+        &mut self,
+        requested: u64,
+        size: u64,
+        allocation_protect: u32,
+        permissions: MemoryPermissions,
+        guard: bool,
+        requirements: Option<(u64, u64, u64)>,
+    ) -> Result<u64, VirtualError> {
+        const PAGE: u64 = SPARSE_PAGE_SIZE as u64;
+        if size == 0 {
+            return Err(VirtualError::InvalidParameter);
+        }
+        let span = if requested == 0 {
+            size.checked_next_multiple_of(PAGE)
+                .ok_or(VirtualError::InvalidParameter)?
+        } else {
+            let base = requested & !(ALLOCATION_GRANULARITY - 1);
+            let end = requested
+                .checked_add(size)
+                .and_then(|e| e.checked_next_multiple_of(PAGE))
+                .ok_or(VirtualError::InvalidParameter)?;
+            end - base
+        };
+        let remaining = (MAX_DYNAMIC_BYTES - self.dynamic_bytes(AllocationKind::Virtual)) as u64;
+        if span > remaining {
+            return Err(VirtualError::OutOfMemory);
+        }
+        let base = self.virtual_reserve(requested, size, allocation_protect, requirements)?;
+        let end = self
+            .virtual_reservations
+            .iter()
+            .find(|r| r.base == base)
+            .expect("inserted reservation")
+            .end;
+        if let Err(err) = self.virtual_commit(base, end - base, permissions, guard) {
+            self.virtual_reservations.retain(|r| r.base != base);
+            return Err(err);
+        }
+        Ok(base)
+    }
+
+    pub(crate) fn virtual_decommit(&mut self, address: u64, size: u64) -> Result<(), VirtualError> {
+        const PAGE: u64 = SPARSE_PAGE_SIZE as u64;
+        let (reservation_base, start, end) = if size == 0 {
+            let Some(r) = self
+                .virtual_reservations
+                .iter()
+                .find(|r| r.base == address)
+                .copied()
+            else {
+                return Err(VirtualError::InvalidAddress);
+            };
+            (r.base, r.base, r.end)
+        } else {
+            let start = address & !(PAGE - 1);
+            let end = address
+                .checked_add(size)
+                .and_then(|e| e.checked_next_multiple_of(PAGE))
+                .ok_or(VirtualError::InvalidParameter)?;
+            let Some(r) = self
+                .virtual_reservations
+                .iter()
+                .find(|r| r.base <= start && end <= r.end)
+                .copied()
+            else {
+                return Err(VirtualError::InvalidAddress);
+            };
+            (r.base, start, end)
+        };
+
+        let regions = std::mem::take(&mut self.regions);
+        let mut rebuilt = Vec::with_capacity(regions.len() + 1);
+        for region in regions {
+            let region_end = region.base + region.data.len() as u64;
+            if region.data.is_empty()
+                || region.allocation != AllocationKind::Virtual
+                || region.allocation_base != reservation_base
+                || end <= region.base
+                || region_end <= start
+            {
+                rebuilt.push(region);
+                continue;
+            }
+            if start <= region.base && region_end <= end {
+                continue;
+            }
+            let base = region.base;
+            let permissions = region.permissions;
+            let guard = region.guard;
+            let allocation_protect = region.allocation_protect;
+            let RegionData::Dense(data) = region.data else {
+                unreachable!("virtual allocations are dense");
+            };
+            if base < start {
+                let len = (start - base) as usize;
+                rebuilt.push(MappedRegion {
+                    base,
+                    data: RegionData::Dense(data[..len].to_vec()),
+                    permissions,
+                    guard,
+                    allocation: AllocationKind::Virtual,
+                    allocation_base: reservation_base,
+                    allocation_protect,
+                });
+            }
+            if end < region_end {
+                let offset = (end - base) as usize;
+                rebuilt.push(MappedRegion {
+                    base: end,
+                    data: RegionData::Dense(data[offset..].to_vec()),
+                    permissions,
+                    guard,
+                    allocation: AllocationKind::Virtual,
+                    allocation_base: reservation_base,
+                    allocation_protect,
+                });
+            }
+        }
+        self.regions = rebuilt;
+        Ok(())
+    }
+
+    pub(crate) fn virtual_release(&mut self, address: u64, size: u64) -> Result<(), VirtualError> {
+        if size != 0 {
+            return Err(VirtualError::InvalidParameter);
+        }
+        let Some(pos) = self
+            .virtual_reservations
+            .iter()
+            .position(|r| r.base == address)
+        else {
+            return Err(VirtualError::InvalidAddress);
+        };
+        self.virtual_reservations.remove(pos);
+        self.regions.retain(|region| {
+            !(region.allocation == AllocationKind::Virtual && region.allocation_base == address)
+        });
+        Ok(())
+    }
+
+    pub(crate) fn query_memory(&self, address: u64) -> Option<MemoryQueryInfo> {
+        const PAGE: u64 = SPARSE_PAGE_SIZE as u64;
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_FREE: u32 = 0x10000;
+        const MEM_PRIVATE: u32 = 0x2_0000;
+        const MEM_MAPPED: u32 = 0x4_0000;
+        const MEM_IMAGE: u32 = 0x0100_0000;
+
+        let page = address & !(PAGE - 1);
+        if page >= USER_MAX_END {
+            return None;
+        }
+        let protect_bits = |permissions: MemoryPermissions, guard: bool| -> u32 {
+            let base = match (permissions.read, permissions.write, permissions.execute) {
+                (false, false, false) => 0x01,
+                (true, false, false) => 0x02,
+                (true, true, false) => 0x04,
+                (true, false, true) => 0x20,
+                (true, true, true) => 0x40,
+                _ => 0,
+            };
+            if guard { base | 0x100 } else { base }
+        };
+
+        if let Some((index, first)) = self.first_ending_after(page)
+            && first.base <= page
+            && !first.data.is_empty()
+        {
+            let identity = self.allocation_identity(first);
+            let mut end = first.base + first.data.len() as u64;
+            for next in &self.regions[index + 1..] {
+                if next.data.is_empty() {
+                    continue;
+                }
+                if next.base != end
+                    || next.allocation != first.allocation
+                    || self.allocation_identity(next) != identity
+                    || next.permissions != first.permissions
+                    || next.guard != first.guard
+                {
+                    break;
+                }
+                end += next.data.len() as u64;
+            }
+            let protect = protect_bits(first.permissions, first.guard);
+            let is_image = self.image_allocation_base(first).is_some();
+            let kind = if is_image {
+                MEM_IMAGE
+            } else if first.allocation == AllocationKind::MappedView {
+                MEM_MAPPED
+            } else {
+                MEM_PRIVATE
+            };
+            let (allocation_base, allocation_protect) = match first.allocation {
+                AllocationKind::Virtual => self
+                    .virtual_reservations
+                    .iter()
+                    .find(|r| r.base == identity)
+                    .map_or((identity, protect), |r| (r.base, r.allocation_protect)),
+                AllocationKind::MappedView => (first.allocation_base, first.allocation_protect),
+                _ => (identity, protect),
+            };
+            return Some(MemoryQueryInfo {
+                base: page,
+                allocation_base,
+                allocation_protect,
+                region_size: end - page,
+                state: MEM_COMMIT,
+                protect,
+                kind,
+            });
+        }
+
+        if let Some(reservation) = self
+            .virtual_reservations
+            .iter()
+            .find(|r| r.base <= page && page < r.end)
+        {
+            let next_committed = self
+                .regions
+                .iter()
+                .filter(|r| !r.data.is_empty() && r.base > page && r.base < reservation.end)
+                .map(|r| r.base)
+                .min()
+                .unwrap_or(reservation.end);
+            return Some(MemoryQueryInfo {
+                base: page,
+                allocation_base: reservation.base,
+                allocation_protect: reservation.allocation_protect,
+                region_size: next_committed - page,
+                state: MEM_RESERVE,
+                protect: 0,
+                kind: MEM_PRIVATE,
+            });
+        }
+
+        if let Some(&(res_base, res_end)) = self
+            .module_reservations
+            .iter()
+            .chain(self.wave48_sparse.iter())
+            .find(|&&(b, e)| b <= page && page < e)
+        {
+            let next_committed = self
+                .regions
+                .iter()
+                .filter(|r| !r.data.is_empty() && r.base > page && r.base < res_end)
+                .map(|r| r.base)
+                .min()
+                .unwrap_or(res_end);
+            return Some(MemoryQueryInfo {
+                base: page,
+                allocation_base: res_base,
+                allocation_protect: 0x01,
+                region_size: next_committed - page,
+                state: MEM_RESERVE,
+                protect: 0,
+                kind: MEM_PRIVATE,
+            });
+        }
+
+        let mut next_occupied = USER_MAX_END;
+        for region in &self.regions {
+            if !region.data.is_empty() && region.base > page {
+                next_occupied = next_occupied.min(region.base);
+                break;
+            }
+        }
+        for &(res_base, _) in self
+            .module_reservations
+            .iter()
+            .chain(self.wave48_sparse.iter())
+        {
+            if res_base > page {
+                next_occupied = next_occupied.min(res_base);
+            }
+        }
+        for r in &self.virtual_reservations {
+            if r.base > page {
+                next_occupied = next_occupied.min(r.base);
+            }
+        }
+        Some(MemoryQueryInfo {
+            base: page,
+            allocation_base: 0,
+            allocation_protect: 0,
+            region_size: next_occupied - page,
+            state: MEM_FREE,
+            protect: 0x01,
+            kind: 0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn map_view(
+        &mut self,
+        placed: u64,
+        logical_len: usize,
+        section_offset: u64,
+        backing: Arc<Mutex<SparsePageStorage>>,
+        permissions: MemoryPermissions,
+        allocation_protect: u32,
+        copy_on_write: bool,
+    ) -> Result<u64, MemoryError> {
+        let mapped_len = logical_len
+            .max(1)
+            .checked_next_multiple_of(SPARSE_PAGE_SIZE)
+            .ok_or(MemoryError::Overflow)?;
+        let base = if placed != 0 {
+            if !placed.is_multiple_of(ALLOCATION_GRANULARITY) || placed < USER_MIN_ADDRESS {
+                return Err(MemoryError::AllocationFailed);
+            }
+            let end = placed
+                .checked_add(mapped_len as u64)
+                .ok_or(MemoryError::Overflow)?;
+            if end > USER_MAX_END {
+                return Err(MemoryError::AllocationFailed);
+            }
+            if self.first_region_overlap(placed, end).is_some()
+                || self.reservation_overlaps(placed, end)
+            {
+                return Err(MemoryError::OverlappingRegion {
+                    base: placed,
+                    size: mapped_len as u64,
+                });
+            }
+            placed
+        } else {
+            self.find_free_span(
+                mapped_len as u64,
+                0x0000_0003_0000_0000,
+                USER_MAX_END,
+                ALLOCATION_GRANULARITY,
+            )?
+        };
+        let pos = self.regions.partition_point(|r| r.base <= base);
+        self.regions.insert(
+            pos,
+            MappedRegion {
+                base,
+                data: RegionData::MappedView {
+                    logical_len,
+                    mapped_len,
+                    section_offset,
+                    backing,
+                    private_pages: copy_on_write.then(BTreeMap::new),
+                },
+                permissions,
+                guard: false,
+                allocation: AllocationKind::MappedView,
+                allocation_base: base,
+                allocation_protect,
+            },
+        );
+        Ok(base)
+    }
+
+    pub(crate) fn unmap_view(&mut self, base: u64) -> bool {
+        let before = self.regions.len();
+        self.regions.retain(|region| {
+            !(region.base == base && region.allocation == AllocationKind::MappedView)
+        });
+        self.regions.len() != before
+    }
+
+    pub(crate) fn view_logical_len(&self, base: u64) -> Option<usize> {
+        self.regions.iter().find_map(|region| {
+            if region.base == base
+                && region.allocation == AllocationKind::MappedView
+                && let RegionData::MappedView { logical_len, .. } = &region.data
+            {
+                return Some(*logical_len);
+            }
+            None
+        })
     }
 }
 
@@ -3690,6 +4758,12 @@ mod region_lookup_differential_tests {
             if region.base > cursor {
                 break;
             }
+            if region.guard && required.is_some() {
+                return Err(MemoryError::PermissionViolation {
+                    address: cursor,
+                    required: "guard",
+                });
+            }
             // The permission kind is the last word of the required string:
             // callers pass either the bare kind or a descriptive spelling
             // like "condition write", which keeps the failure evidence
@@ -3872,6 +4946,7 @@ impl GuestMemory {
             .collect();
         intervals.extend_from_slice(&self.module_reservations);
         intervals.extend_from_slice(&self.wave48_sparse);
+        intervals.extend(self.virtual_reservations.iter().map(|r| (r.base, r.end)));
         intervals.sort_unstable();
         // Coalesce overlapping and adjacent intervals into their union.
         // Committed module headers and sections lie inside their retained

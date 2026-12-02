@@ -1,176 +1,119 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Guest memory-region queries and paging-file-backed mappings.
+//! Guest virtual and file-backed section mappings.
 //!
 //! Documented (Microsoft Learn, "CreateFileMappingA", "MapViewOfFile",
-//! "UnmapViewOfFile"): a file mapping object describes a region of memory
-//! backed by a file or by the paging file, a view of it is memory the
-//! program can use, and closing the object's last handle destroys it once
-//! every view is gone. A fresh view of paging-file-backed memory reads as
-//! zero, and every view of one object shares the same content.
+//! "MapViewOfFileEx", "UnmapViewOfFile"): a file mapping object describes a
+//! region of memory backed either by the synthetic drive or by the paging file,
+//! views map aligned windows into the section, and closing the last handle
+//! preserves live views until unmapped.
 //!
-//! Xenora's choice, because there is no host file content to share
-//! coherently: only paging-file-backed mappings - `INVALID_HANDLE_VALUE`
-//! as the file - are supported. Mapping a real file fails honestly with
-//! ERROR_NOT_SUPPORTED rather than serving content that writes could not
-//! reach. Each object carries one backing byte store shared across the
-//! machine, so a child process mapping the same handle - the numeric
-//! handles being machine-wide here, as inherited handles are on Windows -
-//! reads what the parent wrote. Because guest memory is private to each
-//! process and only one process executes at a time, the backing store and
-//! the views reconcile at the synchronization points a suspended parent
-//! can observe: mapping copies the backing in, unmapping and flushing copy
-//! the view out, and spawning a child copies every live view out first.
-//! A byte-bounded explicit flush reconciles only its requested span; unmap
-//! and spawn still reconcile whole snapshots. This is a Xenora byte-range
-//! policy, with no native dirty-page tracking.
-//! Writes a process makes while another process's view of the same object
-//! stays mapped do not propagate until those points, which is exact for
-//! the spawn-then-wait hand-off shells use and documented as the limit.
-//! A `FILE_MAP_COPY` view starts from that same snapshot model, but its
-//! writes are private and never reconcile into the backing store. Because
-//! Xenora cannot fault and copy individual pages, the unwritten part of a
-//! copy view does not track later shared writes either; that is the remaining
-//! copy-on-write approximation. Aligned offset views use this private snapshot
-//! path; shared offset and placed views require a separate ownership model.
-//! The backing reserves capacity up front and stores the initialized prefix;
-//! its implicit suffix is zero until a shared view writes it back.
+//! Every view of a section stores an `Arc<Mutex<SparsePageStorage>>` inside
+//! `GuestMemory` (`RegionData::MappedView`):
+//! - Shared writable (`FILE_MAP_WRITE`) and read-only (`FILE_MAP_READ`) views
+//!   read and write the shared `SparsePageStorage` live, so interleaved guest
+//!   threads and processes observe writes immediately and file-backed sections
+//!   share storage directly with `ObjectState::files`.
+//! - Copy-on-write (`FILE_MAP_COPY`) views pass unwritten 4 KiB pages through to
+//!   the live shared `SparsePageStorage` and materialize private per-page
+//!   copies inside the view on the first write.
+//! - Paging-file-backed sections still reserve logical capacity against
+//!   Xenora's conservative 1/16 RAM (1 GiB cap) policy while backing pages
+//!   sparsely on first write.
 
-use super::{GuestObject, ObjectState, ServicesState};
+use super::{ERROR_ACCESS_DENIED, GuestObject, MappingViewEntry, ObjectState, ServicesState};
 use crate::cpu::ExitReason;
-use crate::memory::{ALLOCATION_GRANULARITY, GuestMemory, PROCESS_HEAP};
+use crate::memory::{
+    ALLOCATION_GRANULARITY, GuestMemory, MemoryError, MemoryPermissions, SparsePageStorage,
+};
 use std::collections::BTreeSet;
-use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_FILE_INVALID: u32 = 1006;
 const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_ADDRESS: u32 = 487;
 const INVALID_HANDLE_VALUE_FILE: u64 = u64::MAX;
+const PAGE_READONLY: u32 = 0x2;
+const PAGE_READWRITE: u32 = 0x4;
 const PAGE_WRITECOPY: u32 = 0x8;
 const PAGE_PROTECTIONS: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
 /// FILE_MAP_COPY: a copy-on-write view. Copy access never writes through.
 const FILE_MAP_COPY: u64 = 1;
-/// Per-object ceiling and conservative aggregate policy for this bounded
-/// paging-file model. One sixteenth of detected RAM, capped at 1 GiB, is
-/// available for reserved section backing capacity across the machine. If
-/// detection fails, use the existing single-object ceiling. Guest heap and
-/// other subsystem budgets remain separate; this is not a pressure estimate.
+const FILE_MAP_WRITE: u64 = 2;
+const FILE_MAP_READ: u64 = 4;
+const FILE_MAP_READ_WRITE: u64 = FILE_MAP_WRITE | FILE_MAP_READ;
+const FILE_MAP_ALL_ACCESS: u64 = 0x000f_001f;
+const FILE_READ_RIGHTS: u32 = 0x8000_0000 | 0x1000_0000 | 0x1;
+const FILE_WRITE_RIGHTS: u32 = 0x4000_0000 | 0x1000_0000 | 0x2;
+/// Per-object ceiling and conservative aggregate policy for bounded anonymous
+/// paging-file sections. File-backed sections extend up to `i64::MAX` sparsely
+/// without charging this anonymous capacity budget.
 const MAX_BACKING_SIZE: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL_BACKING_SIZE: u64 = 1024 * 1024 * 1024;
+const MAX_LOGICAL_FILE_SIZE: u64 = i64::MAX as u64;
 
 /// The shared content of one mapping object.
-type Backing = Arc<std::sync::Mutex<Vec<u8>>>;
+type Backing = Arc<Mutex<SparsePageStorage>>;
+
 fn mapping_backing_budget(physical_memory: Option<u64>) -> u64 {
     physical_memory.map_or(MAX_BACKING_SIZE, |bytes| {
         (bytes / 16).min(MAX_TOTAL_BACKING_SIZE)
     })
 }
 
-/// Count each reserved backing once, even when both a handle and a live
-/// view retain it, and even after all its handles have closed.
+/// Count each reserved anonymous backing once, even when both a handle and a
+/// live view retain it, and even after all its handles have closed.
 fn backing_capacity(objects: &ObjectState) -> u64 {
     let handles = objects.handles.values().filter_map(|object| match object {
-        GuestObject::FileMapping { backing, .. } => Some(backing),
+        GuestObject::FileMapping {
+            backing,
+            charged_capacity,
+            ..
+        } => Some((backing, *charged_capacity)),
         _ => None,
     });
     let views = objects
         .mapping_views
         .values()
-        .map(|(_, backing, _)| backing);
+        .map(|entry| (&entry.backing, entry.charged_capacity));
     let mut seen = BTreeSet::new();
     handles
         .chain(views)
-        .filter(|backing| seen.insert(Arc::as_ptr(backing)))
-        .map(|backing| backing.lock().expect("file mapping backing").capacity() as u64)
+        .filter(|(backing, _)| seen.insert(Arc::as_ptr(backing)))
+        .map(|(_, charged)| charged)
         .sum()
 }
 
 /// Called with the object-table lock held so the accounting and insertion
-/// cannot race another creation. Capacity is reserved without touching the
-/// zero suffix or allocating a second full-view staging buffer.
+/// cannot race another creation.
 fn reserve_backing(objects: &ObjectState, size: u64, limit: u64) -> Option<Backing> {
     let remaining = limit.saturating_sub(backing_capacity(objects));
     if size > remaining {
         return None;
     }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(usize::try_from(size).ok()?).ok()?;
-    if bytes.capacity() as u64 > remaining {
-        return None;
-    }
-    Some(Arc::new(std::sync::Mutex::new(bytes)))
+    Some(Arc::new(Mutex::new(SparsePageStorage {
+        len: size,
+        ..SparsePageStorage::default()
+    })))
 }
 
-fn backing_of(objects: &ObjectState, object: u64) -> Option<(u64, Backing, u32)> {
+fn backing_of(objects: &ObjectState, object: u64) -> Option<(u64, Backing, u32, u64)> {
     match objects.handles.get(&object) {
         Some(GuestObject::FileMapping {
             size,
             backing,
             protection,
-        }) => Some((*size, Arc::clone(backing), *protection)),
+            charged_capacity,
+        }) => Some((*size, Arc::clone(backing), *protection, *charged_capacity)),
         _ => None,
     }
 }
 
-/// Reconcile checked bytes from a live shared view. Keep the original heap
-/// allocation identity separate from the requested byte span. Only the new
-/// initialized prefix (including any implicit-zero gap) is materialized.
-fn copy_view_range_to_backing(
-    memory: &GuestMemory,
-    base: u64,
-    length: u64,
-    range: Range<u64>,
-    backing: &Backing,
-) -> bool {
-    if range.start >= range.end || range.end > length {
-        return false;
-    }
-    let (Ok(length), Ok(start), Ok(end)) = (
-        usize::try_from(length),
-        usize::try_from(range.start),
-        usize::try_from(range.end),
-    ) else {
-        return false;
-    };
-    let Some(address) = base.checked_add(range.start) else {
-        return false;
-    };
-    let count = end - start;
-    if memory.heap_allocation_size(PROCESS_HEAP, base) != Some(length)
-        || !memory.can_read(address, count)
-    {
-        return false;
-    }
-    let mut backing = backing.lock().expect("file mapping backing");
-    if end > backing.capacity() {
-        return false;
-    }
-    if end > backing.len() {
-        backing.resize(end, 0);
-    }
-    memory.read_bytes(address, &mut backing[start..end]).is_ok()
-}
-
-/// Full reconciliation remains the unmap/spawn snapshot policy.
-fn copy_view_to_backing(memory: &GuestMemory, base: u64, length: u64, backing: &Backing) -> bool {
-    copy_view_range_to_backing(memory, base, length, 0..length, backing)
-}
-
-/// Every live view belongs to the running process, since only one process
-/// executes at a time: copy them all out before a spawn suspends it.
-pub(super) fn sync_views_to_backings(state: &ServicesState, memory: &GuestMemory) {
-    let objects = state.objects.lock().expect("guest object state");
-    for (&base, (length, backing, copy_on_write)) in &objects.mapping_views {
-        if !copy_on_write {
-            // Foreign/suspended-process views may not be in this address space.
-            copy_view_to_backing(memory, base, *length, backing);
-        }
-    }
-}
+/// Live views reconcile directly into `SparsePageStorage`, so suspending at
+/// spawn does not require copying views out.
+pub(super) fn sync_views_to_backings(_state: &ServicesState, _memory: &GuestMemory) {}
 
 /// The addresses of the live views, for a spawn to tell apart what the
 /// child creates from what the parent already held.
@@ -196,10 +139,8 @@ pub(super) fn drop_views_except(state: &ServicesState, keep: &[u64]) {
 
 // ---- typed file-mapping services, one per catalog handler ----
 
-/// CreateFileMapping in either width: paging-file-backed mappings only.
-/// File-backed content is not served honestly yet, so a real file fails
-/// with ERROR_NOT_SUPPORTED rather than serving content writes could not
-/// reach.
+/// CreateFileMapping in either width: supports anonymous paging-file sections
+/// as well as sparse synthetic `C:` file handles.
 pub(super) fn create_file_mapping_typed(
     state: &ServicesState,
     teb: u64,
@@ -209,26 +150,69 @@ pub(super) fn create_file_mapping_typed(
     size_low: u64,
 ) -> Result<u64, ExitReason> {
     let protect = protect as u32;
-    if protect & !PAGE_PROTECTIONS != 0 {
+    if protect == 0 || protect & !PAGE_PROTECTIONS != 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    if file != INVALID_HANDLE_VALUE_FILE {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
-    }
-    let size = (u64::from(size_high as u32) << 32) | u64::from(size_low as u32);
-    if size == 0 {
-        return state.fail(teb, ERROR_FILE_INVALID, 0);
-    }
-    if size > MAX_BACKING_SIZE {
-        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
-    }
+    let requested_size = (u64::from(size_high as u32) << 32) | u64::from(size_low as u32);
     let limit = mapping_backing_budget(super::sysinfo::HostCapabilities::detect().physical_memory);
     let mut objects = state.objects.lock().expect("guest object state");
     let Some(handle) = objects.next_handle() else {
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
     };
-    let Some(backing) = reserve_backing(&objects, size, limit) else {
-        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+    let (size, backing, charged_capacity) = if file == INVALID_HANDLE_VALUE_FILE {
+        if requested_size == 0 {
+            return state.fail(teb, ERROR_FILE_INVALID, 0);
+        }
+        if requested_size > MAX_BACKING_SIZE {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+        }
+        let Some(backing) = reserve_backing(&objects, requested_size, limit) else {
+            return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+        };
+        (requested_size, backing, requested_size)
+    } else {
+        let open_file = match objects.handles.get(&file) {
+            Some(GuestObject::File(open_file)) => open_file.clone(),
+            _ => return state.fail(teb, ERROR_INVALID_HANDLE, 0),
+        };
+        if open_file.directory || open_file.reparse {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        }
+        if open_file.access & FILE_READ_RIGHTS == 0 {
+            return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+        }
+        let needs_write = matches!(protect, 0x04 | 0x40);
+        let writable_handle = open_file.access & FILE_WRITE_RIGHTS != 0
+            && !objects.readonly.contains(&open_file.path);
+        if needs_write && !writable_handle {
+            return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+        }
+        let Some(backing) = objects.drive_file_arc(&open_file.path) else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        let size = {
+            let mut storage = backing.lock().expect("file mapping backing");
+            let current_len = storage.len();
+            let size = if requested_size == 0 {
+                current_len
+            } else {
+                requested_size
+            };
+            if size == 0 {
+                return state.fail(teb, ERROR_FILE_INVALID, 0);
+            }
+            if size > MAX_LOGICAL_FILE_SIZE {
+                return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
+            }
+            if size > current_len {
+                if !writable_handle {
+                    return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+                }
+                storage.set_len(size);
+            }
+            size
+        };
+        (size, backing, 0)
     };
     objects.insert_handle(
         handle,
@@ -236,15 +220,14 @@ pub(super) fn create_file_mapping_typed(
             size,
             backing,
             protection: protect,
+            charged_capacity,
         },
     );
     Ok(handle)
 }
 
-/// MapViewOfFile and its Ex form: the view opens with the backing store's
-/// content, as shared memory the process is only now joining would.
-/// Aligned offsets are supported for private snapshots, whose bytes never
-/// write back; shared offset and placed views remain unsupported.
+/// MapViewOfFile and its Ex form: maps live shared, read-only, or
+/// page-local copy-on-write views at dynamic or exact aligned addresses.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn map_view_of_file_typed(
     state: &ServicesState,
@@ -257,23 +240,25 @@ pub(super) fn map_view_of_file_typed(
     requested: u64,
     placed: u64,
 ) -> Result<u64, ExitReason> {
-    // Keep backing references in the accounting table until the new view
-    // has been published; all mapping locks use objects, then backing.
     let mut objects = state.objects.lock().expect("guest object state");
-    let Some((size, backing, protection)) = backing_of(&objects, object) else {
+    let Some((size, backing, protection, charged_capacity)) = backing_of(&objects, object) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
-    if protection == PAGE_WRITECOPY && access != FILE_MAP_COPY {
-        // PAGE_WRITECOPY permits read or copy views. This model
-        // cannot enforce read-only memory, so only the exact copy
-        // access is accepted rather than guessing a write-through.
-        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
-    }
-    let copy_on_write = access == FILE_MAP_COPY;
+    let (permissions, allocation_protect, copy_on_write) = match access {
+        FILE_MAP_COPY => (MemoryPermissions::READ_WRITE, PAGE_WRITECOPY, true),
+        FILE_MAP_READ => (MemoryPermissions::READ_ONLY, PAGE_READONLY, false),
+        FILE_MAP_WRITE | FILE_MAP_READ_WRITE | FILE_MAP_ALL_ACCESS => {
+            if protection == PAGE_WRITECOPY {
+                return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+            }
+            if !matches!(protection, 0x04 | 0x40) {
+                return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+            }
+            (MemoryPermissions::READ_WRITE, PAGE_READWRITE, false)
+        }
+        _ => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
+    };
     let offset = (u64::from(offset_high as u32) << 32) | u64::from(offset_low as u32);
-    if placed != 0 || (!copy_on_write && offset != 0) {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
-    }
     if !offset.is_multiple_of(ALLOCATION_GRANULARITY) || offset >= size || requested > size - offset
     {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
@@ -283,31 +268,42 @@ pub(super) fn map_view_of_file_typed(
     } else {
         requested
     };
-    let address = memory.map_heap_allocation(PROCESS_HEAP, length as usize);
-    let Ok(address) = address else {
+    let Ok(logical_len) = usize::try_from(length) else {
         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
     };
-    {
-        let backing = backing.lock().expect("file mapping backing");
-        let start = offset as usize;
-        let count = backing.len().saturating_sub(start).min(length as usize);
-        if count > 0
-            && memory
-                .write_bytes(address, &backing[start..start + count])
-                .is_err()
-        {
-            memory.release_heap_allocation(PROCESS_HEAP, address);
+    let address = match memory.map_view(
+        placed,
+        logical_len,
+        offset,
+        Arc::clone(&backing),
+        permissions,
+        allocation_protect,
+        copy_on_write,
+    ) {
+        Ok(address) => address,
+        Err(MemoryError::OverlappingRegion { .. } | MemoryError::AllocationFailed) => {
+            return state.fail(teb, ERROR_INVALID_ADDRESS, 0);
+        }
+        Err(MemoryError::Overflow) => {
+            return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+        }
+        Err(_) => {
             return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
         }
-    }
-    objects
-        .mapping_views
-        .insert(address, (length, backing, copy_on_write));
+    };
+    objects.mapping_views.insert(
+        address,
+        MappingViewEntry {
+            length,
+            backing,
+            charged_capacity,
+        },
+    );
     Ok(address)
 }
 
-/// FlushViewOfFile reconciles the requested byte range, or the remainder of
-/// the view when size is zero. Private snapshots never write back.
+/// FlushViewOfFile validates the live view range. Shared views write directly
+/// to their `SparsePageStorage` backing, and copy-on-write views never write back.
 pub(super) fn flush_view_of_file_typed(
     state: &ServicesState,
     teb: u64,
@@ -320,33 +316,23 @@ pub(super) fn flush_view_of_file_typed(
         .mapping_views
         .range(..=base_address)
         .next_back()
-        .and_then(|(&base, (length, backing, copy_on_write))| {
-            let length = *length;
+        .and_then(|(&base, entry)| {
             let offset = base_address - base;
-            if offset >= length || size > length - offset {
+            if offset >= entry.length || size > entry.length - offset {
                 return None;
             }
-            let end = if size == 0 { length } else { offset + size };
-            Some((base, length, offset..end, backing, *copy_on_write))
+            Some((base, entry.length))
         });
-    let Some((base, length, range, backing, copy_on_write)) = found else {
+    let Some((base, length)) = found else {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     };
-    let valid = if copy_on_write {
-        usize::try_from(length)
-            .is_ok_and(|length| memory.heap_allocation_size(PROCESS_HEAP, base) == Some(length))
-    } else {
-        copy_view_range_to_backing(memory, base, length, range, backing)
-    };
-    if !valid {
+    if !usize::try_from(length).is_ok_and(|len| memory.view_logical_len(base) == Some(len)) {
         return state.fail(teb, ERROR_INVALID_ADDRESS, 0);
     }
     Ok(1)
 }
 
-/// UnmapViewOfFile copies the view out and releases its memory. If a
-/// recorded view is unavailable or could not be reconciled, retire its
-/// record and report failure. Distinct mapped-view ownership remains pending.
+/// UnmapViewOfFile removes the view record and unmaps its `MappedView` region.
 pub(super) fn unmap_view_of_file_typed(
     state: &ServicesState,
     teb: u64,
@@ -354,15 +340,13 @@ pub(super) fn unmap_view_of_file_typed(
     address: u64,
 ) -> Result<u64, ExitReason> {
     let mut objects = state.objects.lock().expect("guest object state");
-    let Some((length, backing, copy_on_write)) = objects.mapping_views.remove(&address) else {
+    let Some(entry) = objects.mapping_views.remove(&address) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
-    if memory.heap_allocation_size(PROCESS_HEAP, address) != Some(length as usize) {
-        return state.fail(teb, ERROR_INVALID_ADDRESS, 0);
-    }
-    let copied = copy_on_write || copy_view_to_backing(memory, address, length, &backing);
-    let released = memory.release_heap_allocation(PROCESS_HEAP, address);
-    if copied && released {
+    let valid_len = usize::try_from(entry.length)
+        .is_ok_and(|len| memory.view_logical_len(address) == Some(len));
+    let unmapped = memory.unmap_view(address);
+    if valid_len && unmapped {
         Ok(1)
     } else {
         state.fail(teb, ERROR_INVALID_ADDRESS, 0)
@@ -386,7 +370,7 @@ mod tests {
         let mut objects = ObjectState::default();
         let budget = 8192;
         let backing = reserve_backing(&objects, 4096, budget).unwrap();
-        assert_eq!(backing.lock().unwrap().len(), 0);
+        assert_eq!(backing.lock().unwrap().allocated_bytes(), 0);
         for handle in [4, 8] {
             objects.insert_handle(
                 handle,
@@ -394,12 +378,18 @@ mod tests {
                     size: 4096,
                     backing: Arc::clone(&backing),
                     protection: 4,
+                    charged_capacity: 4096,
                 },
             );
         }
-        objects
-            .mapping_views
-            .insert(0x10000, (4096, Arc::clone(&backing), false));
+        objects.mapping_views.insert(
+            0x10000,
+            MappingViewEntry {
+                length: 4096,
+                backing: Arc::clone(&backing),
+                charged_capacity: 4096,
+            },
+        );
         assert_eq!(backing_capacity(&objects), 4096);
         assert!(reserve_backing(&objects, 4097, budget).is_none());
         assert!(reserve_backing(&objects, 4096, budget).is_some());
@@ -413,89 +403,41 @@ mod tests {
     }
 
     #[test]
-    fn partial_writeback_materializes_only_its_prefix_and_preserves_other_bytes() {
+    fn live_shared_and_cow_views_cohere_and_keep_writes_isolated() {
         let objects = ObjectState::default();
         let backing = reserve_backing(&objects, 8192, 8192).unwrap();
         let mut memory = GuestMemory::new();
-        let base = memory.map_heap_allocation(PROCESS_HEAP, 8192).unwrap();
-        memory.write_u8(base + 8, 0x11).unwrap();
-        memory.write_u8(base + 9, 0x99).unwrap();
-        assert!(copy_view_range_to_backing(
-            &memory,
-            base,
-            8192,
-            8..9,
-            &backing
-        ));
-        {
-            let bytes = backing.lock().unwrap();
-            assert_eq!(bytes.len(), 9);
-            assert_eq!(&bytes[..8], &[0; 8]);
-            assert_eq!(bytes[8], 0x11);
-        }
-        memory.write_u8(base + 4097, 0x22).unwrap();
-        assert!(copy_view_range_to_backing(
-            &memory,
-            base,
-            8192,
-            4097..4098,
-            &backing
-        ));
-        {
-            let bytes = backing.lock().unwrap();
-            assert_eq!(bytes.len(), 4098);
-            assert_eq!(bytes[8], 0x11);
-            assert!(bytes[9..4097].iter().all(|&byte| byte == 0));
-            assert_eq!(bytes[4097], 0x22);
-        }
-        memory.write_u8(base + 8, 0x33).unwrap();
-        assert!(copy_view_range_to_backing(
-            &memory,
-            base,
-            8192,
-            8..9,
-            &backing
-        ));
-        assert!(!copy_view_range_to_backing(
-            &memory,
-            base,
-            8192,
-            8191..8193,
-            &backing
-        ));
-        assert!(!copy_view_range_to_backing(
-            &GuestMemory::new(),
-            base,
-            8192,
-            0..1,
-            &backing
-        ));
-        let bytes = backing.lock().unwrap();
-        assert_eq!(bytes.len(), 4098);
-        assert_eq!(bytes[8], 0x33);
-        assert_eq!(bytes[4097], 0x22);
-    }
-
-    #[test]
-    fn unavailable_view_never_initializes_or_changes_backing_bytes() {
-        let objects = ObjectState::default();
-        let backing = reserve_backing(&objects, 4096, 4096).unwrap();
-        let mut memory = GuestMemory::new();
-        assert!(!copy_view_to_backing(&memory, 0x10000, 4096, &backing));
-        assert_eq!(backing.lock().unwrap().len(), 0);
-        let base = memory.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
-        memory.write_u8(base, 0x42).unwrap();
-        assert!(copy_view_to_backing(&memory, base, 4096, &backing));
-        assert_eq!(backing.lock().unwrap()[0], 0x42);
-        assert!(!copy_view_to_backing(
-            &GuestMemory::new(),
-            base,
-            4096,
-            &backing
-        ));
-        let bytes = backing.lock().unwrap();
-        assert_eq!(bytes.len(), 4096);
-        assert_eq!(bytes[0], 0x42);
+        let shared = memory
+            .map_view(
+                0,
+                8192,
+                0,
+                Arc::clone(&backing),
+                MemoryPermissions::READ_WRITE,
+                PAGE_READWRITE,
+                false,
+            )
+            .unwrap();
+        let cow = memory
+            .map_view(
+                0,
+                8192,
+                0,
+                Arc::clone(&backing),
+                MemoryPermissions::READ_WRITE,
+                PAGE_WRITECOPY,
+                true,
+            )
+            .unwrap();
+        memory.write_u8(shared + 8, 0x11).unwrap();
+        assert_eq!(memory.read_u8(cow + 8).unwrap(), 0x11);
+        memory.write_u8(cow + 9, 0x99).unwrap();
+        memory.write_u8(shared + 4097, 0x22).unwrap();
+        assert_eq!(memory.read_u8(shared + 9).unwrap(), 0);
+        assert_eq!(memory.read_u8(cow + 4097).unwrap(), 0x22);
+        assert_eq!(backing.lock().unwrap().read_byte(8), Some(0x11));
+        assert_eq!(backing.lock().unwrap().read_byte(9), Some(0));
+        assert_eq!(backing.lock().unwrap().read_byte(4097), Some(0x22));
     }
 
     #[test]
@@ -506,9 +448,14 @@ mod tests {
         {
             let mut objects = state.objects.lock().unwrap();
             let backing = reserve_backing(&objects, 4096, 4096).unwrap();
-            objects
-                .mapping_views
-                .insert(address, (4096, backing, false));
+            objects.mapping_views.insert(
+                address,
+                MappingViewEntry {
+                    length: 4096,
+                    backing,
+                    charged_capacity: 4096,
+                },
+            );
             assert_eq!(backing_capacity(&objects), 4096);
         }
         let mut memory = GuestMemory::new();
@@ -549,6 +496,7 @@ mod tests {
                                 size: 4096,
                                 backing,
                                 protection: 4,
+                                charged_capacity: 4096,
                             },
                         );
                         true

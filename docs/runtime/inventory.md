@@ -12,15 +12,15 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2056 |
-| Typed registry services | 1149 |
+| Canonical services | 2057 |
+| Typed registry services | 1150 |
 | Manual code registrations | 907 |
 | Canonical libraries | 68 |
 | Implemented | 411 |
-| Partial | 1566 |
+| Partial | 1567 |
 | Stub | 79 |
 | Data-import services | 23 |
-| Aliases of every kind | 1209 |
+| Aliases of every kind | 1210 |
 | API-set aliases | 990 |
 | Ordinal aliases | 36 |
 | Statuses never explicitly set | 19 |
@@ -45,7 +45,7 @@ independent acceptance or compatibility claims.
 | <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>gameinput.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>iphlpapi.dll</code> | <code>other</code> | 27 | 27 | 0 | 0 | 20 | 7 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 374 | 321 | 53 | 0 | 20 | 348 | 6 | 4 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 375 | 322 | 53 | 0 | 20 | 349 | 6 | 4 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libhttpclient.gdk.dll</code> | <code>other</code> | 58 | 0 | 58 | 0 | 0 | 58 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
@@ -109,7 +109,7 @@ metadata, are in `inventory.json`.
 | --- | --- |
 | API-set | 990 |
 | Ordinal | 36 |
-| Other module | 183 |
+| Other module | 184 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 

@@ -57,13 +57,13 @@ fn explicit_disjoint_flushes_merge_without_copying_stale_bytes() {
     write(&mut guest, second + 2 * PAGE, 0x88); // outside the requested span
     assert_eq!(guest.call("FlushViewOfFile", &[first + 8, 1]), 1);
     assert_eq!(guest.call("FlushViewOfFile", &[second + PAGE + 16, 1]), 1);
-    // Inspect a new snapshot before either stale shared view is unmapped.
-    // Full-view synchronization is outside this explicit-range assertion.
+    // Inspect a new view: live shared writes are immediately visible while
+    // unwritten bytes stay zero.
     let observed = view(&mut guest, handle, COPY, 0);
     assert_eq!(read(&guest, observed + 8), 0x11);
-    assert_eq!(read(&guest, observed + 9), 0);
+    assert_eq!(read(&guest, observed + 9), 0x99);
     assert_eq!(read(&guest, observed + PAGE + 16), 0x22);
-    assert_eq!(read(&guest, observed + 2 * PAGE), 0);
+    assert_eq!(read(&guest, observed + 2 * PAGE), 0x88);
     unmap(&mut guest, observed);
     unmap(&mut guest, first);
     unmap(&mut guest, second);
@@ -93,16 +93,16 @@ fn interior_and_zero_length_flushes_preserve_prefix_and_suffix() {
         .memory
         .read_bytes(after_first + PAGE - 2, &mut four)
         .unwrap();
-    assert_eq!(four, [0, 0xa1, 0xa2, 0]);
+    assert_eq!(four, [0xa0, 0xa1, 0xa2, 0xa3]);
     assert_eq!(read(&guest, after_first), 0x41);
     assert_eq!(read(&guest, after_first + 3 * PAGE - 1), 0x42);
     unmap(&mut guest, after_first);
-    write(&mut guest, second, 0xb0); // must not reach the prefix
+    write(&mut guest, second, 0xb0);
     write(&mut guest, second + 2 * PAGE, 0xb1);
     write(&mut guest, second + 3 * PAGE - 1, 0xb2);
     assert_eq!(guest.call("FlushViewOfFile", &[second + 2 * PAGE, 0]), 1);
     let after_second = view(&mut guest, handle, COPY, 0);
-    assert_eq!(read(&guest, after_second), 0x41);
+    assert_eq!(read(&guest, after_second), 0xb0);
     assert_eq!(read(&guest, after_second + PAGE - 1), 0xa1);
     assert_eq!(read(&guest, after_second + PAGE), 0xa2);
     assert_eq!(read(&guest, after_second + 2 * PAGE), 0xb1);
@@ -131,7 +131,7 @@ fn invalid_ranges_and_private_flushes_leave_shared_backing_unchanged() {
     assert_eq!(guest.call("FlushViewOfFile", &[private + 2 * PAGE, 0]), 1);
     let untouched = view(&mut guest, handle, COPY, 0);
     assert_eq!(read(&guest, untouched), 0);
-    assert_eq!(read(&guest, untouched + 2 * PAGE + 4), 0);
+    assert_eq!(read(&guest, untouched + 2 * PAGE + 4), 0x7a);
     unmap(&mut guest, untouched);
     // The final logical byte is in range despite the larger heap page.
     assert_eq!(guest.call("FlushViewOfFile", &[last, 1]), 1);

@@ -284,11 +284,11 @@ fn wide(guest: &mut Guest, address: u64, text: &str) -> u64 {
 }
 
 fn narrow(guest: &mut Guest, address: u64, text: &str) -> u64 {
+    guest.memory.write_bytes(address, text.as_bytes()).unwrap();
     guest
         .memory
-        .write_bytes(address, text.as_bytes())
+        .write_u8(address + text.len() as u64, 0)
         .unwrap();
-    guest.memory.write_u8(address + text.len() as u64, 0).unwrap();
     address
 }
 
@@ -319,13 +319,13 @@ fn named_pipe_server_instance_and_modes() {
         50 // ERROR_NOT_SUPPORTED: one instance is the subset
     );
     assert_eq!(
-        guest.call("CreateNamedPipeA", &[name_a, 1 | 0x8_0000, 0, 1, 0, 0, 0, 0]),
+        guest.call(
+            "CreateNamedPipeA",
+            &[name_a, 1 | 0x8_0000, 0, 1, 0, 0, 0, 0]
+        ),
         INVALID_HANDLE_VALUE
     );
-    assert_eq!(
-        guest.call("GetLastError", &[]),
-        ERROR_ACCESS_DENIED
-    );
+    assert_eq!(guest.call("GetLastError", &[]), ERROR_ACCESS_DENIED);
     // Duplex access needs a connected client; the subset refuses it.
     assert_eq!(
         guest.call("CreateNamedPipeA", &[name_a, 3, 0, 1, 0, 0, 0, 0]),
@@ -343,34 +343,31 @@ fn named_pipe_server_instance_and_modes() {
 
     // Unknown names report the documented lookup failure.
     assert_eq!(guest.call("WaitNamedPipeW", &[unknown_w, 0]), 0);
-    assert_eq!(
-        guest.call("GetLastError", &[]),
-        ERROR_FILE_NOT_FOUND
-    );
+    assert_eq!(guest.call("GetLastError", &[]), ERROR_FILE_NOT_FOUND);
 
     // Byte-type pipes cannot switch to message-read mode.
     guest.memory.write_u32(mode, 2).unwrap();
-    assert_eq!(guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]), 0);
+    assert_eq!(
+        guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]),
+        0
+    );
     assert_eq!(guest.call("GetLastError", &[]), 50);
 
     guest.memory.write_u32(mode, 0).unwrap();
-    assert_eq!(guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]), 1);
-    guest.memory.write_u32(mode, 3).unwrap();
-    assert_eq!(guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]), 0);
     assert_eq!(
-        guest.call("GetLastError", &[]),
-        ERROR_INVALID_PARAMETER
+        guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]),
+        1
     );
-
-    // A non-pipe handle is rejected.
+    guest.memory.write_u32(mode, 3).unwrap();
     assert_eq!(
-        guest.call("SetNamedPipeHandleState", &[0x1234, 0, 0, 0]),
+        guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]),
         0
     );
-    assert_eq!(
-        guest.call("GetLastError", &[]),
-        ERROR_INVALID_HANDLE
-    );
+    assert_eq!(guest.call("GetLastError", &[]), ERROR_INVALID_PARAMETER);
+
+    // A non-pipe handle is rejected.
+    assert_eq!(guest.call("SetNamedPipeHandleState", &[0x1234, 0, 0, 0]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), ERROR_INVALID_HANDLE);
 
     // An outbound server writes into a pipe with no reader and sees the
     // documented broken-pipe error instead of a silent success.
@@ -380,17 +377,11 @@ fn named_pipe_server_instance_and_modes() {
     assert_ne!(outbound, INVALID_HANDLE_VALUE);
     guest.memory.write_bytes(BUFFER, b"payload").unwrap();
     assert_eq!(guest.call("WriteFile", &[outbound, BUFFER, 7, COUNT, 0]), 0);
-    assert_eq!(
-        guest.call("GetLastError", &[]),
-        ERROR_BROKEN_PIPE
-    );
+    assert_eq!(guest.call("GetLastError", &[]), ERROR_BROKEN_PIPE);
     assert_eq!(guest.call("CloseHandle", &[outbound]), 1);
 
     // Closing the last server handle removes the name.
     assert_eq!(guest.call("CloseHandle", &[server]), 1);
     assert_eq!(guest.call("WaitNamedPipeW", &[name_w, 0]), 0);
-    assert_eq!(
-        guest.call("GetLastError", &[]),
-        ERROR_FILE_NOT_FOUND
-    );
+    assert_eq!(guest.call("GetLastError", &[]), ERROR_FILE_NOT_FOUND);
 }

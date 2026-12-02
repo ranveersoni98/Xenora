@@ -183,6 +183,16 @@ pub enum Operation {
     RoundNearestEven,
     /// Binary32 rounding down to an integral value (guide 12.8).
     Floor,
+    /// MIMG `image_load`: typed texel read at the resource base level.
+    ImageLoad,
+    /// MIMG `image_load_mip`: typed texel read at an explicit integer mip level.
+    ImageLoadMip,
+    /// MIMG `image_store`: typed texel write at the resource base level.
+    ImageStore,
+    /// MIMG `image_store_mip`: typed texel write at an explicit integer mip level.
+    ImageStoreMip,
+    /// MIMG `image_get_resinfo`: integer width, height, depth and mip-count query.
+    ImageGetResInfo,
     /// MIMG `image_sample_lz`: sample a 2D texture at level of detail zero.
     ImageSampleLz,
     /// MIMG `image_sample_l`: sample a 2D texture at an explicit level of

@@ -77,5 +77,14 @@ a two-word load at index `0xffffffff` into v254:v255 and byte stores that
 distinguish the metadata-selected zero and poison output fills. The LLVM comparison
 covered 52 instructions in the five assembled fixtures, including all six new
 forms. Both CPU interpreters passed the independent boundary cases and
-refused input-dependent or constant overlapping output addresses. Independent
-acceptance is pending.
+refused input-dependent or constant overlapping output addresses.
+
+The checked-in multi-word and atomic fixtures now also run as one headless
+acceptance case (`tests/acceptance/tests/v9_mubuf_fixtures.rs`): the expected
+words are derived by hand from each fixture's assembly and this ABI, the
+production reference interpreter reproduces them without a GPU, and the
+compiled MSL reproduces them on a native Metal device with API and shader
+validation enabled (`run_words_zeroed` supplies the zeroed shared image).
+That evidence promoted `buffer_load_dwordx2`/`_x4`, `buffer_store_dwordx2`/`_x4`,
+`buffer_atomic_add` and `buffer_atomic_cmpswap` to `fixture verified` (#2511).
+Independent review of this acceptance evidence remains pending.

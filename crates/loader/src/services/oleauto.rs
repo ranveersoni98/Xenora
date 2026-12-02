@@ -293,7 +293,13 @@ pub(crate) fn variant_clear(context: &mut ServiceContext<'_>, variant: u64) -> O
             return Err(fault(MemoryError::UnmappedAddress(text)));
         }
     } else if vt == 9 || vt == 13 {
-        return Ok(DISP_E_BADVARTYPE);
+        let object = context.memory.read_u64(variant + 8).map_err(fault)?;
+        if object != 0
+            && super::com_ext::release_known_object(context.state, context.memory, object)?
+                .is_none()
+        {
+            return Ok(DISP_E_BADVARTYPE);
+        }
     }
     write_variant_empty(context.memory, variant)?;
     Ok(S_OK)
@@ -310,7 +316,10 @@ fn copy_variant_bytes_impl(
         return Ok(DISP_E_BADVARTYPE);
     }
     if vt == 9 || vt == 13 {
-        return Ok(DISP_E_BADVARTYPE);
+        let object = u64::from_le_bytes(bytes[8..16].try_into().expect("variant payload"));
+        if object != 0 && !super::com_ext::addref_object(context.state, object)? {
+            return Ok(DISP_E_BADVARTYPE);
+        }
     }
     // Copying a variant in place must duplicate any owned payload before the
     // destination clear can release the source payload.

@@ -49,6 +49,7 @@ pub mod x86_avx;
 pub mod x86_decode;
 pub mod x86_exec;
 pub mod x86_float;
+pub mod x86_mmx;
 pub mod x86_simd;
 pub mod x86_strings;
 #[rustfmt::skip]

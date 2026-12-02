@@ -100,6 +100,55 @@ control medians differed by 0.13%. Warm DBT medians were 380.625 µs (IQR
 and link counts matched the table above. The native execution is local class
 A evidence for these synthetic runs. Host load limits elapsed-time conclusions.
 
+The merged native-branch publication path is experimental. The same benchmark
+can compare it with the default indirect-link path by alternating their order
+each round:
+
+```sh
+MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 \
+  XENORA_DBT_BENCH_WORKLOAD=call-return-loop \
+  XENORA_DBT_BENCH_LINKING=native-paired \
+  XENORA_DBT_BENCH_SAMPLES=100 XENORA_DBT_BENCH_WARMUP=10 \
+  XENORA_DBT_BENCH_BUILD_LABEL=bench \
+  XENORA_DBT_BENCH_JSON=artifacts/call-native \
+  cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
+XENORA_DBT_BENCH_COMPARE=artifacts/call-native.on.json,artifacts/call-native.native.json \
+  cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
+```
+
+Use `native` to run the experimental mode alone. The export includes the
+publication-mode flag and counts successful branch-site publications separately
+for the last cold and warm samples. The publication count includes successful
+retargets, and native links followed count all links taken without a dispatcher
+return. The warm sample reuses the cache and may follow published branches
+without publishing any new sites. Older version-1 JSON exports remain
+readable, with missing publication metadata reported as unknown.
+
+An exploratory alternating run on translator base `098efeb4d` used the M1 Max,
+macOS 27.2.1, Rust 1.100.0, the bench profile, AC power and validation off.
+It ran 100 checked samples per mode after 10 warm-up rounds for each workload.
+The one-minute host load approached 100 during the run. The table reports
+warm DBT wall time and the counters from the last checked sample.
+
+| Workload and metric | Indirect links | Native publication |
+| --- | ---: | ---: |
+| CALL/RET median µs (IQR) | 193.229 (2.125) | 194.480 (3.666) |
+| CALL/RET median million instructions/s | 77.64 | 77.14 |
+| CALL/RET dispatches / links followed | 3,004 / 5,997 | 3,004 / 5,997 |
+| CALL/RET cold / warm publications | 0 / 0 | 4 / 0 |
+| Branch loop median µs (IQR) | 13.500 (0.166) | 14.333 (0.166) |
+| Branch loop median million instructions/s | 740.89 | 697.83 |
+| Branch loop dispatches / links followed | 3 / 4,998 | 3 / 4,998 |
+| Branch loop cold / warm publications | 0 / 0 | 3 / 0 |
+
+The interpreter control medians differed by 0.14% and 0.01%, respectively.
+The native path's CALL/RET cold and warm medians were 1.23% and 0.65% longer,
+both within the larger IQR of their respective series. The branch-loop cold
+and warm medians were 7.98% and 6.17% longer, both outside the larger IQR.
+Both modes retained the same dispatch and link counts. These are local
+class A synthetic execution observations under substantial concurrent load.
+An idle-host run is needed for a stable elapsed-time conclusion.
+
 For import dispatch, run `cargo bench --locked -j 4 -p xenora-loader --bench
 service_dispatch`. On the same host, the synthetic registered import verified
 100,000 measured host calls and zero warm cache misses. The exploratory

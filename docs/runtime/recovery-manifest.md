@@ -79,7 +79,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/http_request.rs` | Recovered bounded offline request and response objects; actual network transport is unsupported and completion reports network unreachable. Tests: runtime_file_types wave6 and wave14. |
 | `crates/loader/src/services/iocp.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/mapped_section.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/media_foundation.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/media_foundation.rs` | Recovered lite startup accounting and system-time query. Full platform startup and media objects remain unsupported by this module. Test: runtime_file_types wave5c_media_platform_lite_and_clock. |
 | `crates/loader/src/services/mf_attributes.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/modules.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/msvc_condition.rs` | Pending source and contract review; no recovery or verification claim. |

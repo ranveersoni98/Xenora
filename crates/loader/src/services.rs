@@ -48,6 +48,7 @@ mod heap;
 mod http_request;
 mod iocp;
 mod locale;
+mod media_foundation;
 pub(crate) mod modules;
 mod msvc_basic_ios;
 mod msvc_condition;
@@ -1801,6 +1802,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     winsock::register(registry, &state);
     winhttp::register(registry, &state);
     http_request::register(registry, &state);
+    media_foundation::register(registry, &state);
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
     process::register(registry, &state);

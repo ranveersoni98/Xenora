@@ -736,6 +736,15 @@ pub enum Instruction {
         offset1: u8,
         stride: DataSharePairStride,
     },
+    /// Store two separately addressed LDS qwords from two consecutive VGPR pairs.
+    DataShareWrite2Wide {
+        addr: u8,
+        data0: u8,
+        data1: u8,
+        offset0: u8,
+        offset1: u8,
+        stride: DataSharePairStride,
+    },
     /// DS indexed dword read. `offset` is the combined 16-bit byte offset.
     DataShareRead { dst: u8, addr: u8, offset: u16 },
     /// DS indexed narrow read. `offset` is the combined 16-bit byte offset.
@@ -755,6 +764,14 @@ pub enum Instruction {
     },
     /// DS indexed pair of dword reads into `dst` and `dst + 1`.
     DataShareRead2 {
+        dst: u8,
+        addr: u8,
+        offset0: u8,
+        offset1: u8,
+        stride: DataSharePairStride,
+    },
+    /// Read two separately addressed LDS qwords into four consecutive VGPRs.
+    DataShareRead2Wide {
         dst: u8,
         addr: u8,
         offset0: u8,
@@ -1004,6 +1021,10 @@ impl Instruction {
                 DataShareWideWidth::B96 => "ds_write_b96",
                 DataShareWideWidth::B128 => "ds_write_b128",
             },
+            Self::DataShareWrite2Wide { stride, .. } => match stride {
+                DataSharePairStride::Dword => "ds_write2_b64",
+                DataSharePairStride::St64 => "ds_write2st64_b64",
+            },
             Self::DataShareWrite2 { stride, .. } => match stride {
                 DataSharePairStride::Dword => "ds_write2_b32",
                 DataSharePairStride::St64 => "ds_write2st64_b32",
@@ -1019,6 +1040,10 @@ impl Instruction {
                 DataShareWideWidth::B64 => "ds_read_b64",
                 DataShareWideWidth::B96 => "ds_read_b96",
                 DataShareWideWidth::B128 => "ds_read_b128",
+            },
+            Self::DataShareRead2Wide { stride, .. } => match stride {
+                DataSharePairStride::Dword => "ds_read2_b64",
+                DataSharePairStride::St64 => "ds_read2st64_b64",
             },
             Self::DataShareRead2 { stride, .. } => match stride {
                 DataSharePairStride::Dword => "ds_read2_b32",
@@ -1220,6 +1245,28 @@ impl fmt::Display for Instruction {
                 }
                 Ok(())
             }
+            Self::DataShareWrite2Wide {
+                addr,
+                data0,
+                data1,
+                offset0,
+                offset1,
+                ..
+            } => {
+                write!(
+                    formatter,
+                    " v{addr}, v[{data0}:{}], v[{data1}:{}]",
+                    u16::from(data0) + 1,
+                    u16::from(data1) + 1
+                )?;
+                if offset0 != 0 {
+                    write!(formatter, " offset0:{offset0}")?;
+                }
+                if offset1 != 0 {
+                    write!(formatter, " offset1:{offset1}")?;
+                }
+                Ok(())
+            }
             Self::DataShareWrite2 {
                 addr,
                 data0,
@@ -1257,6 +1304,22 @@ impl fmt::Display for Instruction {
                 write!(formatter, " v[{dst}:{last}], v{addr}")?;
                 if offset != 0 {
                     write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareRead2Wide {
+                dst,
+                addr,
+                offset0,
+                offset1,
+                ..
+            } => {
+                write!(formatter, " v[{dst}:{}], v{addr}", u16::from(dst) + 3)?;
+                if offset0 != 0 {
+                    write!(formatter, " offset0:{offset0}")?;
+                }
+                if offset1 != 0 {
+                    write!(formatter, " offset1:{offset1}")?;
                 }
                 Ok(())
             }
@@ -1870,7 +1933,7 @@ impl DataShareWideWidth {
     }
 }
 
-/// Scaling of each immediate in the indexed dword-pair DS instructions.
+/// Scaling of each immediate in the indexed DS pair instructions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataSharePairStride {
     Dword,
@@ -1885,6 +1948,11 @@ impl DataSharePairStride {
             Self::St64 => 256,
         };
         offset as u16 * step
+    }
+
+    /// A qword has twice the byte width of a dword. Use a wide result for ST64.
+    pub const fn qword_byte_offset(self, offset: u8) -> u32 {
+        self.byte_offset(offset) as u32 * 2
     }
 }
 

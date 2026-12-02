@@ -190,11 +190,11 @@ pub enum Operation {
     ImageSampleL,
     /// DS single-address write.
     DataShareWrite,
-    /// DS indexed pair of dword writes.
+    /// DS indexed pair of separately addressed writes.
     DataShareWrite2,
     /// DS single-address read.
     DataShareRead,
-    /// DS indexed pair of dword reads.
+    /// DS indexed pair of separately addressed reads.
     DataShareRead2,
     /// DS indexed wrapping unsigned dword add, optionally returning the old value.
     DataShareAtomicAdd,
@@ -916,6 +916,8 @@ pub enum OperandRule {
     DsWrite,
     /// DS two-address write: ADDR, DATA0 and DATA1 are byte-wise VGPR fields.
     DsWrite2,
+    /// DS pair of qword writes using two consecutive-register sources.
+    DsWrite2B64,
     /// DS single-address read: ADDR is a VGPR input and VDST a written VGPR.
     DsRead,
     /// DS single-address read of 64 bits.
@@ -932,6 +934,8 @@ pub enum OperandRule {
     DsWriteB128,
     /// DS two-address read: ADDR is a VGPR input and VDST the first of two written VGPRs.
     DsRead2,
+    /// DS pair of qword reads into four consecutive VGPRs.
+    DsRead2B64,
     /// DS atomic with return: ADDR and DATA0 are VGPR inputs and VDST is written.
     DsAtomicReturn,
     /// LDS address, two data words and one returning VGPR.

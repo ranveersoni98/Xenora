@@ -26,6 +26,15 @@ A single-address form adds its unsigned 16-bit immediate offset in bytes. For
 write offsets use DATA0 and issue one write. Equal read offsets issue one
 read and return the same word in both destinations.
 
+`ds_read2_b64` and `ds_write2_b64` address two 64-bit words with a scale of
+8 bytes per offset unit. `ds_read2st64_b64` and `ds_write2st64_b64` use a
+scale of 512 bytes. The two words may lie anywhere within the allocation
+when both complete spans are proven aligned and in range. The first
+address supplies the first pair of consecutive destination VGPRs. The
+second address supplies the next pair. Equal offsets read one 64-bit word
+and duplicate it to both destination pairs. Equal write offsets use the
+first source pair and leave the second source pair unread.
+
 `ds_read_b64`, `ds_read_b96`, `ds_read_b128` and the corresponding writes
 transfer two, three or four consecutive dwords starting at one byte address.
 Xenora proves dword alignment of the effective address and bounds of the
@@ -66,7 +75,8 @@ register, including when a replacement and a destination share a register.
 Every supported DS read and returning atomic publishes its result through LGKM_CNT.
 The bounded contract permits at most one outstanding returning DS operation.
 `s_waitcnt lgkmcnt(0)` publishes its destination values. A wide read
-publishes every destination at the same wait. Reading or writing a
+publishes every destination at the same wait, including all four registers
+from a paired 64-bit read. Reading or writing a
 pending destination before that wait, overlapping another returning DS
 operation, or terminating with a return outstanding is rejected. Non-returning
 writes and atomics are ordered in the synthetic wave model; cross-lane use in

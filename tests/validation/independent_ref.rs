@@ -255,6 +255,12 @@ enum Insn {
         words: u8,
         load: bool,
     },
+    DsQwordPair {
+        addr: u8,
+        data: u8,
+        second_input: Option<u8>,
+        byte_offsets: [u32; 2],
+    },
     DsExchangePair {
         addr: u8,
         dst: u8,
@@ -566,6 +572,14 @@ impl WriteProof {
                 self.clear(data, usize::from(words));
                 return Ok(());
             }
+            Insn::DsQwordPair {
+                data,
+                second_input: None,
+                ..
+            } => {
+                self.clear(data, 4);
+                return Ok(());
+            }
             Insn::DsExchangePair { dst, .. } => {
                 self.clear(dst, 2);
                 return Ok(());
@@ -776,6 +790,7 @@ fn run_wave(
                     | Insn::DsNarrow { .. }
                     | Insn::Ds(..)
                     | Insn::DsWide { .. }
+                    | Insn::DsQwordPair { .. }
                     | Insn::DsExchangePair { .. }
                     | Insn::DsWriteNarrow { .. }
                     | Insn::DsAtomic32 { .. }
@@ -1481,6 +1496,83 @@ fn run_wave(
                             written.fill(true);
                             lds[slots].copy_from_slice(&source[..count]);
                         }
+                    }
+                }
+                Ok(None)
+            }
+            Insn::DsQwordPair {
+                addr,
+                data,
+                second_input,
+                byte_offsets,
+            } => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on paired qwords"),
+                    ));
+                }
+                let mut occupied = [false; 256];
+                let equal = byte_offsets[0] == byte_offsets[1];
+                for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
+                    let address = u64::from(read_vgpr(lane, addr, offset)?);
+                    let words_at = |difference: u32| -> Result<std::ops::Range<usize>, String> {
+                        let target = address + u64::from(difference);
+                        if !target.is_multiple_of(4) {
+                            return Err(format!("{offset:#x}: misaligned data-share qword"));
+                        }
+                        let first = (target / 4) as usize;
+                        if first == lds.len() - 1 {
+                            return Err(format!(
+                                "{offset:#x}: data-share qword crosses the LDS allocation"
+                            ));
+                        }
+                        Ok(first..first + 2)
+                    };
+                    let low = words_at(byte_offsets[0])?;
+                    let high = words_at(byte_offsets[1])?;
+                    if let Some(second) = second_input {
+                        let mut stores = [(data, low), (second, high)].into_iter().take(if equal {
+                            1
+                        } else {
+                            2
+                        });
+                        for (source, range) in &mut stores {
+                            let words = [
+                                read_vgpr(lane, source, offset)?,
+                                read_vgpr(lane, source + 1, offset)?,
+                            ];
+                            if let Some(previous) = occupied.get_mut(range.clone()) {
+                                if previous.iter().any(|&used| used) {
+                                    return Err(format!(
+                                        "{offset:#x}: overlapping writes to a data-share qword"
+                                    ));
+                                }
+                                previous.fill(true);
+                                lds[range].copy_from_slice(&words);
+                            }
+                        }
+                    } else {
+                        if lane.pending_ds.is_some() {
+                            return Err(format!("{offset:#x}: overlapping data-share return"));
+                        }
+                        for component in 0..4 {
+                            check_destination(
+                                data + component,
+                                lane.pending_read,
+                                lane.pending_ds,
+                                offset,
+                            )?;
+                        }
+                        let first = lds.get(low).unwrap_or(&[0; 2]);
+                        let last = if equal {
+                            first
+                        } else {
+                            lds.get(high).unwrap_or(&[0; 2])
+                        };
+                        let values = [first[0], first[1], last[0], last[1]].map(Some);
+                        lane.vgpr[usize::from(data)..usize::from(data) + 4].fill(None);
+                        lane.pending_ds = Some((data, values));
                     }
                 }
                 Ok(None)
@@ -5119,6 +5211,24 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 offset: combined,
                 opcode,
             },
+            78 | 79 | 119 | 120 => {
+                let load = opcode >= 119;
+                if load && (vdst > 252 || data0 != 0 || data1 != 0)
+                    || !load
+                        && (vdst != 0 || data0 == u8::MAX || (off0 != off1 && data1 == u8::MAX))
+                {
+                    return Err(fail(
+                        "unsupported qword pair operand span or unused DS field",
+                    ));
+                }
+                let scale = if matches!(opcode, 79 | 120) { 512 } else { 8 };
+                Insn::DsQwordPair {
+                    addr,
+                    data: if load { vdst } else { data0 },
+                    second_input: (!load).then_some(data1),
+                    byte_offsets: [u32::from(off0), u32::from(off1)].map(|raw| raw * scale),
+                }
+            }
             77 | 118 | 222..=223 | 254..=255 => {
                 let load = matches!(opcode, 118 | 254 | 255);
                 if data1 != 0 || (load && data0 != 0) || (!load && vdst != 0) {

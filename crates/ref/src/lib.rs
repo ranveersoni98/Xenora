@@ -356,6 +356,21 @@ pub enum Op {
         offset: u16,
         dwords: u8,
     },
+    DataShareWrite2Wide {
+        addr: u8,
+        data0: u8,
+        data1: u8,
+        offset0: u8,
+        offset1: u8,
+        stride_bytes: u16,
+    },
+    DataShareRead2Wide {
+        dst: u8,
+        addr: u8,
+        offset0: u8,
+        offset1: u8,
+        stride_bytes: u16,
+    },
     DataShareWrite2 {
         addr: u8,
         data0: u8,
@@ -4309,6 +4324,28 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             dwords,
                         }
                     }
+                    78 | 79 if *vdst == 0 => {
+                        if *data0 == u8::MAX || (*offset0 != *offset1 && *data1 == u8::MAX) {
+                            return Err(error(offset, "qword DS source pair exceeds v255"));
+                        }
+                        Op::DataShareWrite2Wide {
+                            addr: *addr,
+                            data0: *data0,
+                            data1: *data1,
+                            offset0: *offset0,
+                            offset1: *offset1,
+                            stride_bytes: if opcode == 79 { 512 } else { 8 },
+                        }
+                    }
+                    119 | 120 if *data0 == 0 && *data1 == 0 && *vdst <= 252 => {
+                        Op::DataShareRead2Wide {
+                            dst: *vdst,
+                            addr: *addr,
+                            offset0: *offset0,
+                            offset1: *offset1,
+                            stride_bytes: if opcode == 120 { 512 } else { 8 },
+                        }
+                    }
                     55 | 56 if *vdst != u8::MAX && (opcode == 55 || *data0 == 0 && *data1 == 0) => {
                         Op::DataShareRead2 {
                             dst: *vdst,
@@ -4820,6 +4857,10 @@ impl OutputProof {
                 self.clear(dst, usize::from(dwords));
                 return Ok(());
             }
+            Op::DataShareRead2Wide { dst, .. } => {
+                self.clear(dst, 4);
+                return Ok(());
+            }
             Op::ImageSample { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
                 return Ok(());
@@ -4999,10 +5040,12 @@ fn execute_wave(
                     | Op::DataShareWriteNarrow { .. }
                     | Op::DataShareWrite2 { .. }
                     | Op::DataShareWriteWide { .. }
+                    | Op::DataShareWrite2Wide { .. }
                     | Op::DataShareReadNarrow { .. }
                     | Op::DataShareRead { .. }
                     | Op::DataShareRead2 { .. }
                     | Op::DataShareReadWide { .. }
+                    | Op::DataShareRead2Wide { .. }
                     | Op::DataShareAtomicExchange2 { .. }
                     | Op::DataShareAtomicAdd { .. }
                     | Op::DataShareAtomicAddReturn { .. }
@@ -5245,6 +5288,7 @@ fn execute_wave(
                 | Op::DataShareRead { .. }
                 | Op::DataShareRead2 { .. }
                 | Op::DataShareReadWide { .. }
+                | Op::DataShareRead2Wide { .. }
                 | Op::DataShareAtomicExchange2 { .. }
                 | Op::DataShareAtomicAddReturn { .. }
                 | Op::DataShareAtomicBitwise { dst: Some(_), .. }
@@ -5255,6 +5299,7 @@ fn execute_wave(
         if ds_returning {
             let (dst, width) = match op {
                 Op::DataShareReadWide { dst, dwords, .. } => (dst, usize::from(dwords)),
+                Op::DataShareRead2Wide { dst, .. } => (dst, 4),
                 Op::DataShareReadNarrow { dst, .. } => (dst, 1),
                 Op::DataShareRead { dst, .. }
                 | Op::DataShareAtomicAddReturn { dst, .. }
@@ -5322,10 +5367,12 @@ fn execute_wave(
                 | Op::DataShareWriteNarrow { .. }
                 | Op::DataShareWrite2 { .. }
                 | Op::DataShareWriteWide { .. }
+                | Op::DataShareWrite2Wide { .. }
                 | Op::DataShareReadNarrow { .. }
                 | Op::DataShareRead { .. }
                 | Op::DataShareRead2 { .. }
                 | Op::DataShareReadWide { .. }
+                | Op::DataShareRead2Wide { .. }
                 | Op::DataShareAtomicExchange2 { .. }
                 | Op::DataShareAtomicAdd { .. }
                 | Op::DataShareAtomicAddReturn { .. }
@@ -5710,26 +5757,44 @@ fn execute_wave(
                     lds[word_index] = (lds[word_index] & !mask) | store_value;
                 }
             }
-            Op::DataShareWriteWide {
-                addr,
-                data0,
-                offset: immediate,
-                dwords,
-            } => {
+            Op::DataShareWriteWide { addr, data0, .. }
+            | Op::DataShareWrite2Wide { addr, data0, .. } => {
+                let (first, count, second) = match op {
+                    Op::DataShareWriteWide {
+                        offset: immediate,
+                        dwords,
+                        ..
+                    } => (u64::from(immediate), dwords, None),
+                    Op::DataShareWrite2Wide {
+                        data1,
+                        offset0,
+                        offset1,
+                        stride_bytes,
+                        ..
+                    } => (
+                        u64::from(offset0) * u64::from(stride_bytes),
+                        2,
+                        (offset0 != offset1)
+                            .then_some((data1, u64::from(offset1) * u64::from(stride_bytes))),
+                    ),
+                    _ => unreachable!(),
+                };
                 let mut writes = [false; 256];
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
-                    let address = u64::from(read(lane, addr)?) + u64::from(immediate);
-                    let base = ds_wide_index(address, dwords, offset)?;
-                    for component in 0..dwords {
-                        let value = read(lane, data0 + component)?;
-                        if let Some(index) = base {
-                            ds_write(
-                                &mut lds,
-                                &mut writes,
-                                (index as u64 + u64::from(component)) * 4,
-                                value,
-                                offset,
-                            )?;
+                    let address = u64::from(read(lane, addr)?);
+                    for (data, immediate) in std::iter::once((data0, first)).chain(second) {
+                        let base = ds_wide_index(address + immediate, count, offset)?;
+                        for component in 0..count {
+                            let value = read(lane, data + component)?;
+                            if let Some(index) = base {
+                                ds_write(
+                                    &mut lds,
+                                    &mut writes,
+                                    (index as u64 + u64::from(component)) * 4,
+                                    value,
+                                    offset,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -5802,20 +5867,45 @@ fn execute_wave(
                     results[lane] = Some((dst, ds_read(&lds, u64::from(address), offset)?));
                 }
             }
-            Op::DataShareReadWide {
-                dst,
-                addr,
-                offset: immediate,
-                dwords,
-            } => {
+            Op::DataShareReadWide { dst, addr, .. } | Op::DataShareRead2Wide { dst, addr, .. } => {
+                let (first, count, second) = match op {
+                    Op::DataShareReadWide {
+                        offset: immediate,
+                        dwords,
+                        ..
+                    } => (u64::from(immediate), dwords, None),
+                    Op::DataShareRead2Wide {
+                        offset0,
+                        offset1,
+                        stride_bytes,
+                        ..
+                    } => (
+                        u64::from(offset0) * u64::from(stride_bytes),
+                        2,
+                        Some(u64::from(offset1) * u64::from(stride_bytes)),
+                    ),
+                    _ => unreachable!(),
+                };
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
-                    let address = u64::from(read(lane, addr)?) + u64::from(immediate);
-                    let base = ds_wide_index(address, dwords, offset)?;
-                    results[lane] = Some((dst, base.map_or(0, |index| lds[index])));
-                    for component in 1..dwords {
-                        let value = base.map_or(0, |index| lds[index + usize::from(component)]);
-                        extra_ds_results[lane][usize::from(component - 1)] =
-                            Some((dst + component, value));
+                    let address = u64::from(read(lane, addr)?);
+                    let first_start = ds_wide_index(address + first, count, offset)?;
+                    let mut words = [0; 4];
+                    if let Some(base) = first_start {
+                        let count = usize::from(count);
+                        words[..count].copy_from_slice(&lds[base..base + count]);
+                    }
+                    let mut total = count;
+                    if let Some(second) = second {
+                        if first == second {
+                            words.copy_within(..2, 2);
+                        } else if let Some(base) = ds_wide_index(address + second, 2, offset)? {
+                            words[2..].copy_from_slice(&lds[base..base + 2]);
+                        }
+                        total = 4;
+                    }
+                    results[lane] = Some((dst, words[0]));
+                    for (component, &word) in words[1..usize::from(total)].iter().enumerate() {
+                        extra_ds_results[lane][component] = Some((dst + 1 + component as u8, word));
                     }
                 }
             }

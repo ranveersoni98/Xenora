@@ -1557,6 +1557,16 @@ OPERAND_RULES = {
         "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 254}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
         "unsupported": set(), "kind": "data_share",
     },
+    "ds_write2_b64": {
+        "rust": "DsWrite2B64", "enum": "DataShareOp", "width": 64,
+        "shape": {"family": "DS", "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}, {"field": "DATA1", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_read2_b64": {
+        "rust": "DsRead2B64", "enum": "DataShareOp", "width": 64,
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 252}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
     "ds_atomic_pair_return": {
         "rust": "DsAtomicPairReturn", "enum": "DataShareOp",
         "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 254}, "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}, {"field": "DATA1", "class": "vgpr"}], "max_literals": 0},
@@ -1887,6 +1897,18 @@ def _check_xml(form, rule, snapshot, errors):
             }
             if operands != expected_operands:
                 errors.append(f"{label}: XML explicit operands do not match the wide DS operand rule")
+            return
+        if form["operation"] in {"ds_read2", "ds_write2"} and form["width"] == 64:
+            read = form["operation"] == "ds_read2"
+            if dsmem != [("FMT_NUM_B64", 64, read, not read)]:
+                errors.append(f"{label}: XML DSMEM does not match the qword pair")
+            expected_operands = {"ADDR": vgpr("FMT_NUM_B32", 32, (True, False))}
+            if read:
+                expected_operands["VDST"] = vgpr("FMT_NUM_PK2_B64", 128, (False, True))
+            else:
+                expected_operands.update((field, vgpr("FMT_NUM_B64", 64, (True, False))) for field in ("DATA0", "DATA1"))
+            if operands != expected_operands:
+                errors.append(f"{label}: XML explicit operands do not match the qword pair rule")
             return
         if atomic:
             fmt = {"signed": "FMT_NUM_I32", "unsigned": "FMT_NUM_U32", "bitwise": "FMT_NUM_B32"}.get(form["signedness"])

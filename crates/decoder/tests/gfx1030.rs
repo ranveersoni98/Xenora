@@ -1116,6 +1116,34 @@ fn reference_op(instruction: Instruction) -> Op {
             offset,
             dwords: width.dwords(),
         },
+        Instruction::DataShareWrite2Wide {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+            stride,
+        } => Op::DataShareWrite2Wide {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+            stride_bytes: stride.qword_byte_offset(1) as u16,
+        },
+        Instruction::DataShareRead2Wide {
+            dst,
+            addr,
+            offset0,
+            offset1,
+            stride,
+        } => Op::DataShareRead2Wide {
+            dst,
+            addr,
+            offset0,
+            offset1,
+            stride_bytes: stride.qword_byte_offset(1) as u16,
+        },
         Instruction::DataShareWrite2 {
             addr,
             data0,
@@ -2477,7 +2505,23 @@ fn mubuf_multiword_and_atomic_fixtures_match_llvm() {
 #[test]
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 fn data_share_fixtures_match_llvm() {
-    let fixtures: [(&[u8], usize); 47] = [
+    let fixtures: [(&[u8], usize); 51] = [
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read2-b64-copy.bin"),
+            30,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read2st64-b64-copy.bin"),
+            30,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write2-b64-copy.bin"),
+            31,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write2st64-b64-copy.bin"),
+            31,
+        ),
         (
             include_bytes!("../../../fixtures/rdna2/ds-wide-b64-copy.bin"),
             19,
@@ -2718,6 +2762,10 @@ fn data_share_fixtures_match_llvm() {
         "ds_write_b64",
         "ds_write_b96",
         "ds_write_b128",
+        "ds_read2_b64",
+        "ds_read2st64_b64",
+        "ds_write2_b64",
+        "ds_write2st64_b64",
         "s_barrier",
     ] {
         assert!(forms.contains(form), "missing {form}");

@@ -12,7 +12,7 @@ use crate::CompareRelation;
 /// Registry schema of the generated tables.
 pub const GENERATED_SCHEMA: u32 = 1;
 
-/// DS operations declared in the semantic registry (operand rules `ds_atomic_dual_return`, `ds_atomic_pair_return`, `ds_atomic_return`, `ds_read`, `ds_read2`, `ds_read_b128`, `ds_read_b64`, `ds_read_b96`, `ds_write`, `ds_write2`, `ds_write_b128`, `ds_write_b64`, `ds_write_b96`).
+/// DS operations declared in the semantic registry (operand rules `ds_atomic_dual_return`, `ds_atomic_pair_return`, `ds_atomic_return`, `ds_read`, `ds_read2`, `ds_read2_b64`, `ds_read_b128`, `ds_read_b64`, `ds_read_b96`, `ds_write`, `ds_write2`, `ds_write2_b64`, `ds_write_b128`, `ds_write_b64`, `ds_write_b96`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataShareOp {
     /// `ds_add_u32` (DS opcode 0): unsigned ds_atomic_add, SCC = unchanged.
@@ -113,6 +113,14 @@ pub enum DataShareOp {
     WriteB96,
     /// `ds_write_b128` (DS opcode 223): bitwise ds_write, SCC = unchanged.
     WriteB128,
+    /// `ds_write2_b64` (DS opcode 78): bitwise ds_write2, SCC = unchanged.
+    Write2B64,
+    /// `ds_write2st64_b64` (DS opcode 79): bitwise ds_write2, SCC = unchanged.
+    Write2St64B64,
+    /// `ds_read2_b64` (DS opcode 119): bitwise ds_read2, SCC = unchanged.
+    Read2B64,
+    /// `ds_read2st64_b64` (DS opcode 120): bitwise ds_read2, SCC = unchanged.
+    Read2St64B64,
 }
 
 /// DataShareOp by DS OP field value; `None` for undeclared opcodes.
@@ -195,8 +203,8 @@ const DATA_SHARE_OP_BY_OPCODE: [Option<DataShareOp>; 256] = [
     None,
     None,
     Some(DataShareOp::WriteB64),
-    None,
-    None,
+    Some(DataShareOp::Write2B64),
+    Some(DataShareOp::Write2St64B64),
     None,
     None,
     None,
@@ -236,8 +244,8 @@ const DATA_SHARE_OP_BY_OPCODE: [Option<DataShareOp>; 256] = [
     None,
     None,
     Some(DataShareOp::ReadB64),
-    None,
-    None,
+    Some(DataShareOp::Read2B64),
+    Some(DataShareOp::Read2St64B64),
     None,
     None,
     None,
@@ -377,7 +385,7 @@ const DATA_SHARE_OP_BY_OPCODE: [Option<DataShareOp>; 256] = [
 
 impl DataShareOp {
     /// Every operation, in registry order.
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 53] = [
         Self::AddU32,
         Self::WriteB32,
         Self::Write2B32,
@@ -427,6 +435,10 @@ impl DataShareOp {
         Self::WriteB64,
         Self::WriteB96,
         Self::WriteB128,
+        Self::Write2B64,
+        Self::Write2St64B64,
+        Self::Read2B64,
+        Self::Read2St64B64,
     ];
 
     /// Selects the operation from a first instruction word: the DS encoding
@@ -490,6 +502,10 @@ impl DataShareOp {
             Self::WriteB64 => "ds_write_b64",
             Self::WriteB96 => "ds_write_b96",
             Self::WriteB128 => "ds_write_b128",
+            Self::Write2B64 => "ds_write2_b64",
+            Self::Write2St64B64 => "ds_write2st64_b64",
+            Self::Read2B64 => "ds_read2_b64",
+            Self::Read2St64B64 => "ds_read2st64_b64",
         }
     }
 
@@ -545,6 +561,10 @@ impl DataShareOp {
             Self::WriteB64 => 460,
             Self::WriteB96 => 461,
             Self::WriteB128 => 462,
+            Self::Write2B64 => 463,
+            Self::Write2St64B64 => 464,
+            Self::Read2B64 => 465,
+            Self::Read2St64B64 => 466,
         }]
     }
 }
@@ -13300,7 +13320,7 @@ impl VectorCarryVop3Op {
 /// Identity of every registry form and encoding variant; a family named in
 /// append_after_variants follows the encoding variants to keep existing
 /// positions stable, and the rest keep registry order.
-pub const FORM_IDS: [(&str, EncodingFamily); 463] = [
+pub const FORM_IDS: [(&str, EncodingFamily); 467] = [
     ("S_ADD_U32", EncodingFamily::Sop2),
     ("S_SUB_U32", EncodingFamily::Sop2),
     ("S_ADD_I32", EncodingFamily::Sop2),
@@ -13764,10 +13784,14 @@ pub const FORM_IDS: [(&str, EncodingFamily); 463] = [
     ("DS_WRITE_B64", EncodingFamily::Ds),
     ("DS_WRITE_B96", EncodingFamily::Ds),
     ("DS_WRITE_B128", EncodingFamily::Ds),
+    ("DS_WRITE2_B64", EncodingFamily::Ds),
+    ("DS_WRITE2ST64_B64", EncodingFamily::Ds),
+    ("DS_READ2_B64", EncodingFamily::Ds),
+    ("DS_READ2ST64_B64", EncodingFamily::Ds),
 ];
 
 /// One validated row per registry form, in registry order.
-pub static FORMS: [FormSemantics; 463] = [
+pub static FORMS: [FormSemantics; 467] = [
     FormSemantics {
         name: "S_ADD_U32",
         family: EncodingFamily::Sop2,
@@ -23489,6 +23513,90 @@ pub static FORMS: [FormSemantics; 463] = [
         wave: Wave::Wave32,
         operands: OperandRule::DsWriteB128,
         spec: &[SpecRef { document: Document::Guide, section: "12.13", page: 206 }],
+        verify: &[Evidence::Reference, Evidence::Independent, Evidence::Metal, Evidence::LlvmEncoding],
+    },
+    FormSemantics {
+        name: "DS_WRITE2_B64",
+        family: EncodingFamily::Ds,
+        opcode: 78,
+        operation: Operation::DataShareWrite2,
+        signedness: Signedness::Bitwise,
+        carry_in: CarryIn::None,
+        width: 64,
+        shift_count_bits: 0,
+        shift_amount: 0,
+        swap_sources: false,
+        source_bits: 64,
+        relation: None,
+        scc: SccEffect::Unchanged,
+        vcc: MaskEffect::Unchanged,
+        exec: MaskEffect::Unchanged,
+        wave: Wave::Wave32,
+        operands: OperandRule::DsWrite2B64,
+        spec: &[SpecRef { document: Document::Guide, section: "10.4.3", page: 95 }, SpecRef { document: Document::Guide, section: "10.4.3", page: 96 }],
+        verify: &[Evidence::Reference, Evidence::Independent, Evidence::Metal, Evidence::LlvmEncoding],
+    },
+    FormSemantics {
+        name: "DS_WRITE2ST64_B64",
+        family: EncodingFamily::Ds,
+        opcode: 79,
+        operation: Operation::DataShareWrite2,
+        signedness: Signedness::Bitwise,
+        carry_in: CarryIn::None,
+        width: 64,
+        shift_count_bits: 0,
+        shift_amount: 0,
+        swap_sources: false,
+        source_bits: 64,
+        relation: None,
+        scc: SccEffect::Unchanged,
+        vcc: MaskEffect::Unchanged,
+        exec: MaskEffect::Unchanged,
+        wave: Wave::Wave32,
+        operands: OperandRule::DsWrite2B64,
+        spec: &[SpecRef { document: Document::Guide, section: "10.4.3", page: 95 }, SpecRef { document: Document::Guide, section: "10.4.3", page: 96 }],
+        verify: &[Evidence::Reference, Evidence::Independent, Evidence::Metal, Evidence::LlvmEncoding],
+    },
+    FormSemantics {
+        name: "DS_READ2_B64",
+        family: EncodingFamily::Ds,
+        opcode: 119,
+        operation: Operation::DataShareRead2,
+        signedness: Signedness::Bitwise,
+        carry_in: CarryIn::None,
+        width: 64,
+        shift_count_bits: 0,
+        shift_amount: 0,
+        swap_sources: false,
+        source_bits: 64,
+        relation: None,
+        scc: SccEffect::Unchanged,
+        vcc: MaskEffect::Unchanged,
+        exec: MaskEffect::Unchanged,
+        wave: Wave::Wave32,
+        operands: OperandRule::DsRead2B64,
+        spec: &[SpecRef { document: Document::Guide, section: "10.4.3", page: 95 }, SpecRef { document: Document::Guide, section: "10.4.3", page: 96 }],
+        verify: &[Evidence::Reference, Evidence::Independent, Evidence::Metal, Evidence::LlvmEncoding],
+    },
+    FormSemantics {
+        name: "DS_READ2ST64_B64",
+        family: EncodingFamily::Ds,
+        opcode: 120,
+        operation: Operation::DataShareRead2,
+        signedness: Signedness::Bitwise,
+        carry_in: CarryIn::None,
+        width: 64,
+        shift_count_bits: 0,
+        shift_amount: 0,
+        swap_sources: false,
+        source_bits: 64,
+        relation: None,
+        scc: SccEffect::Unchanged,
+        vcc: MaskEffect::Unchanged,
+        exec: MaskEffect::Unchanged,
+        wave: Wave::Wave32,
+        operands: OperandRule::DsRead2B64,
+        spec: &[SpecRef { document: Document::Guide, section: "10.4.3", page: 95 }, SpecRef { document: Document::Guide, section: "10.4.3", page: 96 }],
         verify: &[Evidence::Reference, Evidence::Independent, Evidence::Metal, Evidence::LlvmEncoding],
     },
 ];

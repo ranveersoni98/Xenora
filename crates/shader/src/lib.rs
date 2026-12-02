@@ -3935,10 +3935,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     | Instruction::DataShareWrite { .. }
                     | Instruction::DataShareWriteNarrow { .. }
                     | Instruction::DataShareWriteWide { .. }
+                    | Instruction::DataShareWrite2Wide { .. }
                     | Instruction::DataShareWrite2 { .. }
                     | Instruction::DataShareRead { .. }
                     | Instruction::DataShareReadNarrow { .. }
                     | Instruction::DataShareReadWide { .. }
+                    | Instruction::DataShareRead2Wide { .. }
                     | Instruction::DataShareRead2 { .. }
                     | Instruction::DataShareAtomicAdd { .. }
                     | Instruction::DataShareAtomicAddReturn { .. }
@@ -5837,30 +5839,44 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     },
                 )
             }
-            Instruction::DataShareWriteWide {
-                addr,
-                data0,
-                offset: immediate,
-                width,
-            } => {
+            Instruction::DataShareWriteWide { addr, data0, .. }
+            | Instruction::DataShareWrite2Wide { addr, data0, .. } => {
                 let address = read(addr)?;
-                let count = width.dwords();
-                // The last component bounds the full contiguous write. Each preceding
-                // component has the same dword alignment and a smaller offset.
-                let last = u32::from(immediate) + 4 * (u32::from(count) - 1);
-                verify_ds_address(&facts, address, &[last]).map_err(error)?;
-                for component in 0..count {
-                    let value = read(data0 + component)?;
-                    operations.push((
-                        offset,
-                        Op::DsWrite {
-                            address,
-                            value,
-                            offset: immediate + 4 * u16::from(component),
-                            width: None,
-                        },
-                    ));
-                    facts.push(KnownBits::UNKNOWN);
+                let (first, count, second) = match instruction.instruction {
+                    Instruction::DataShareWriteWide { offset, width, .. } => {
+                        (u32::from(offset), width.dwords(), None)
+                    }
+                    Instruction::DataShareWrite2Wide {
+                        data1,
+                        offset0,
+                        offset1,
+                        stride,
+                        ..
+                    } => (
+                        stride.qword_byte_offset(offset0),
+                        2,
+                        (offset0 != offset1).then_some((data1, stride.qword_byte_offset(offset1))),
+                    ),
+                    _ => unreachable!("only wide LDS writes reach this branch"),
+                };
+                for (data, base) in std::iter::once((data0, first)).chain(second) {
+                    // Each preceding component has the last component's alignment and
+                    // a smaller offset. The proof also makes the u16 conversion safe.
+                    verify_ds_address(&facts, address, &[base + 4 * (u32::from(count) - 1)])
+                        .map_err(error)?;
+                    for component in 0..count {
+                        let value = read(data + component)?;
+                        operations.push((
+                            offset,
+                            Op::DsWrite {
+                                address,
+                                value,
+                                offset: base as u16 + 4 * u16::from(component),
+                                width: None,
+                            },
+                        ));
+                        facts.push(KnownBits::UNKNOWN);
+                    }
                 }
                 ds_seen = true;
                 continue;
@@ -6035,15 +6051,33 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 ds_seen = true;
                 continue;
             }
-            Instruction::DataShareReadWide {
-                dst,
-                addr,
-                offset: immediate,
-                width,
-            } => {
+            Instruction::DataShareReadWide { dst, addr, .. }
+            | Instruction::DataShareRead2Wide { dst, addr, .. } => {
+                let (offsets, read_count, duplicate_pair) = match instruction.instruction {
+                    Instruction::DataShareReadWide { offset, width, .. } => (
+                        [0, 4, 8, 12].map(|component| u32::from(offset) + component),
+                        usize::from(width.dwords()),
+                        false,
+                    ),
+                    Instruction::DataShareRead2Wide {
+                        offset0,
+                        offset1,
+                        stride,
+                        ..
+                    } => {
+                        let first = stride.qword_byte_offset(offset0);
+                        let second = stride.qword_byte_offset(offset1);
+                        let duplicate = offset0 == offset1;
+                        (
+                            [first, first + 4, second, second + 4],
+                            if duplicate { 2 } else { 4 },
+                            duplicate,
+                        )
+                    }
+                    _ => unreachable!("only wide LDS reads reach this branch"),
+                };
                 let slot = usize::from(dst);
-                let count = usize::from(width.dwords());
-                let slots = slot..slot + count;
+                let slots = slot..slot + if duplicate_pair { 4 } else { read_count };
                 if dst == 0
                     || pending_ds_return.is_some()
                     || pending_load.as_ref().is_some_and(|writes| {
@@ -6055,21 +6089,26 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     ));
                 }
                 let address = read(addr)?;
-                let last = u32::from(immediate) + 4 * (u32::from(width.dwords()) - 1);
-                verify_ds_address(&facts, address, &[last]).map_err(error)?;
+                let offsets = &offsets[..read_count];
+                verify_ds_address(&facts, address, offsets).map_err(error)?;
                 let mut values = [None; 4];
-                for (component, result) in values[..count].iter_mut().enumerate() {
+                for (result, &byte_offset) in values.iter_mut().zip(offsets) {
                     *result = Some(Value(operations.len()));
                     operations.push((
                         offset,
                         Op::DsRead {
                             address,
-                            offset: immediate + 4 * component as u16,
+                            offset: byte_offset as u16,
                             second: false,
                             width: None,
                         },
                     ));
                     facts.push(KnownBits::UNKNOWN);
+                }
+                if duplicate_pair {
+                    // One qword snapshot supplies both destination pairs for equal offsets.
+                    let [low, high, _, _] = values;
+                    values = [low, high, low, high];
                 }
                 registers[slots].fill(None);
                 pending_ds_return = Some((slot, values));

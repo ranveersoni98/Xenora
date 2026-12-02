@@ -422,6 +422,22 @@ pub enum Instruction {
         resource: u8,
         width: BufferStoreWidth,
     },
+    /// Typed-buffer formatted read in the tightly packed 32-bit synthetic subset.
+    TypedBufferLoad {
+        data: u8,
+        index: u8,
+        resource: u8,
+        width: TypedBufferWidth,
+        format: TypedBufferFormat,
+    },
+    /// Typed-buffer formatted write in the tightly packed 32-bit synthetic subset.
+    TypedBufferStore {
+        data: u8,
+        index: u8,
+        resource: u8,
+        width: TypedBufferWidth,
+        format: TypedBufferFormat,
+    },
     /// Indexed wrapping unsigned buffer add. `data` is the addend and, when
     /// `returning`, also receives the previous memory value.
     BufferAtomicAdd {
@@ -1133,6 +1149,16 @@ impl Instruction {
                 BufferStoreWidth::Dwordx2 => "buffer_store_dwordx2",
                 BufferStoreWidth::Dwordx4 => "buffer_store_dwordx4",
             },
+            Self::TypedBufferLoad { width, .. } => match width {
+                TypedBufferWidth::X => "tbuffer_load_format_x",
+                TypedBufferWidth::XY => "tbuffer_load_format_xy",
+                TypedBufferWidth::XYZW => "tbuffer_load_format_xyzw",
+            },
+            Self::TypedBufferStore { width, .. } => match width {
+                TypedBufferWidth::X => "tbuffer_store_format_x",
+                TypedBufferWidth::XY => "tbuffer_store_format_xy",
+                TypedBufferWidth::XYZW => "tbuffer_store_format_xyzw",
+            },
             Self::BufferAtomicAdd { .. } => "buffer_atomic_add",
             Self::BufferAtomicCmpSwap { .. } => "buffer_atomic_cmpswap",
             Self::FlatLoadDword { .. } => "flat_load_dword",
@@ -1401,6 +1427,33 @@ impl fmt::Display for Instruction {
                         u16::from(data) + span
                     )
                 }
+            }
+            Self::TypedBufferLoad {
+                data,
+                index,
+                resource,
+                width,
+                format,
+            }
+            | Self::TypedBufferStore {
+                data,
+                index,
+                resource,
+                width,
+                format,
+            } => {
+                let last = u16::from(resource) + 3;
+                let span = width.components() - 1;
+                let register = if span == 0 {
+                    format!("v{data}")
+                } else {
+                    format!("v[{data}:{}]", u16::from(data) + u16::from(span))
+                };
+                write!(
+                    formatter,
+                    " {register}, v{index}, s[{resource}:{last}], 0 format:[{}] idxen",
+                    format.llvm_name()
+                )
             }
             Self::BufferAtomicAdd {
                 data,
@@ -2402,6 +2455,106 @@ pub enum DataShareReadWidth {
     U16,
     /// Signed 16-bit read, sign-extended to 32 bits.
     I16,
+}
+
+/// Component count of a supported non-D16 MTBUF typed-buffer access.
+///
+/// AMD RDNA 2 ISA guide §12.15 and §13.6.1. The bounded decoder does not yet
+/// accept the XYZ form; this enum is the x, xy and xyzw subset claimed for the
+/// first typed-buffer batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TypedBufferWidth {
+    /// One 32-bit register component.
+    X,
+    /// Two consecutive 32-bit register components.
+    XY,
+    /// Four consecutive 32-bit register components.
+    XYZW,
+}
+
+impl TypedBufferWidth {
+    /// Number of 32-bit register components transferred by the instruction.
+    pub const fn components(self) -> u8 {
+        match self {
+            Self::X => 1,
+            Self::XY => 2,
+            Self::XYZW => 4,
+        }
+    }
+
+    /// Payload size in bytes for the tightly packed 32-bit formats in the
+    /// initial typed-buffer subset.
+    pub const fn payload_bytes(self) -> u8 {
+        self.components() * 4
+    }
+}
+
+/// A supported 32-bit typed-buffer memory format (AMD RDNA 2 ISA guide §8.2.8
+/// Table 47). FLOAT, UINT and SINT are bit-preserving for non-D16 32-bit
+/// memory elements; the distinction is still validated because it is part of
+/// the instruction contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TypedBufferFormat {
+    /// `BUF_FMT_32_UINT` (format 20).
+    Uint32,
+    /// `BUF_FMT_32_SINT` (format 21).
+    Sint32,
+    /// `BUF_FMT_32_FLOAT` (format 22).
+    Float32,
+    /// `BUF_FMT_32_32_UINT` (format 62).
+    Uint32x2,
+    /// `BUF_FMT_32_32_SINT` (format 63).
+    Sint32x2,
+    /// `BUF_FMT_32_32_FLOAT` (format 64).
+    Float32x2,
+    /// `BUF_FMT_32_32_32_32_UINT` (format 75).
+    Uint32x4,
+    /// `BUF_FMT_32_32_32_32_SINT` (format 76).
+    Sint32x4,
+    /// `BUF_FMT_32_32_32_32_FLOAT` (format 77).
+    Float32x4,
+}
+
+impl TypedBufferFormat {
+    /// Decode the seven-bit MTBUF FORMAT field for the supported 32-bit subset.
+    pub const fn from_field(field: u8) -> Option<Self> {
+        match field {
+            20 => Some(Self::Uint32),
+            21 => Some(Self::Sint32),
+            22 => Some(Self::Float32),
+            62 => Some(Self::Uint32x2),
+            63 => Some(Self::Sint32x2),
+            64 => Some(Self::Float32x2),
+            75 => Some(Self::Uint32x4),
+            76 => Some(Self::Sint32x4),
+            77 => Some(Self::Float32x4),
+            _ => None,
+        }
+    }
+
+    /// Number of memory components in the format.
+    pub const fn components(self) -> u8 {
+        match self {
+            Self::Uint32 | Self::Sint32 | Self::Float32 => 1,
+            Self::Uint32x2 | Self::Sint32x2 | Self::Float32x2 => 2,
+            Self::Uint32x4 | Self::Sint32x4 | Self::Float32x4 => 4,
+        }
+    }
+
+    /// LLVM/AMD buffer-format name.
+    pub const fn llvm_name(self) -> &'static str {
+        match self {
+            Self::Uint32 => "BUF_FMT_32_UINT",
+            Self::Sint32 => "BUF_FMT_32_SINT",
+            Self::Float32 => "BUF_FMT_32_FLOAT",
+            Self::Uint32x2 => "BUF_FMT_32_32_UINT",
+            Self::Sint32x2 => "BUF_FMT_32_32_SINT",
+            Self::Float32x2 => "BUF_FMT_32_32_FLOAT",
+            Self::Uint32x4 => "BUF_FMT_32_32_32_32_UINT",
+            Self::Sint32x4 => "BUF_FMT_32_32_32_32_SINT",
+            Self::Float32x4 => "BUF_FMT_32_32_32_32_FLOAT",
+        }
+    }
 }
 
 /// Width and extension behavior of an LDS read into a 16-bit register half.

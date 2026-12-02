@@ -23,6 +23,35 @@ read as zero. A multi-word store drops only the missing components. Atomics
 are word granular: an out-of-range atomic has no effect, and a returning
 out-of-range atomic yields zero.
 
+## Typed formatted buffers
+
+The first `MTBUF` subset covers non-D16 `tbuffer_load_format_x`, `_xy` and
+`_xyzw` plus the matching stores. The encodings use VGPR data and record-index
+operands, a four-SGPR resource, `idxen`, zero immediate/vector/scalar offsets
+and all cache/control bits clear. SGPRs 0–3 select input and SGPRs 4–7 select
+output. Only component-count-matched 32-bit formats are implemented in this
+batch: `BUF_FMT_32_UINT`, `_SINT` and `_FLOAT` for x; the corresponding
+`32_32` formats for xy; and the corresponding `32_32_32_32` formats for xyzw.
+Those three numeric-format interpretations are bit-preserving at 32 bits, so
+the current typed memory path moves exact dwords and still validates the
+format field rather than ignoring it.
+
+The synthetic typed-buffer resource is a tightly packed structured buffer at
+the start of the selected memory image: base zero, stride equal to the format
+payload, no swizzle and no ADD_TID. Consequently a record index addresses
+`index * components` dwords. This is a deliberate subset of the public AMD
+resource model, not a claim that arbitrary V# descriptors are implemented.
+Formats whose payload is not 4, 8 or 16 bytes, XYZ, D16, nonzero offsets,
+cache-control bits, general bases/strides, swizzling and ADD_TID remain
+unsupported.
+
+Following the public guide's formatted-access rule, typed-buffer loads and
+stores are range-checked all-or-nothing. If the complete record payload is not
+inside the bounded memory image, every load component reads as zero and the
+whole store is dropped. This differs from Xenora's component-wise multi-word
+MUBUF subset. Output stores use the same affine disjointness proof as indexed
+MUBUF memory after scaling the record index by the component count.
+
 ## Determinism rule
 
 Metal does not give a cross-thread ordering that matches the CPU interpreters.

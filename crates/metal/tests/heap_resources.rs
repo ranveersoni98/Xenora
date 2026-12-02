@@ -440,3 +440,168 @@ fn readback_staging_obeys_the_same_placement_budget_as_guest_buffers() {
     );
     assert_eq!(arena.stats(), before);
 }
+
+#[test]
+fn fragment_samples_live_placement_texture_after_mip_update() {
+    use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
+    // Interpolate U,V; sample RGBA at LOD zero; export the sample to MRT0.
+    let pixel: Vec<u8> = [
+        0xc8080000u32,
+        0xc8090001,
+        0xc80c0100,
+        0xc80d0101,
+        0xf09c0f08,
+        0x00400402,
+        0xf800180f,
+        0x07060504,
+        0xbf810000,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let shader = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../fixtures/rdna2/x9-varying-vs.bin"),
+        &pixel,
+    )
+    .unwrap();
+    let gpu = context();
+    let arena = native(HeapArena::new(&gpu, HeapConfig::native_shared(64 * 1024)));
+    let mut texture = native(arena.allocate_rgba8_texture(
+        GuestGpuAddress(0xc000),
+        MetalRgba8TextureDesc::new(2, 1, 2).unwrap(),
+    ));
+    let nearest = xenora_texture::SamplerDesc::nearest_clamp();
+    let base = native(xenora_metal::MetalSampler::new(gpu.device(), nearest));
+    let tail = native(xenora_metal::MetalSampler::new(
+        gpu.device(),
+        nearest.with_lod_range(1., 1.),
+    ));
+    let positions = [[-1., -1., 0., 1.], [3., -1., 0., 1.], [-1., 3., 0., 1.]];
+    let uv = [[0., 0.5, 0., 1.], [2., 0.5, 0., 1.], [0., 0.5, 0., 1.]];
+    let draw = |tex: &xenora_metal::HeapTexture, sampler: &xenora_metal::MetalSampler| {
+        native(gpu.render_rgba8_sampled_heap(
+            &shader.msl,
+            [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
+            &positions,
+            &uv,
+            [2, 1],
+            [0; 4],
+            tex,
+            sampler,
+        ))
+    };
+    let colors = [11, 21, 31, 41, 51, 61, 71, 81];
+    native(texture.upload_mip(&Rgba8MipLevel::new_packed(0, 2, 1, &colors)));
+    let before = arena.stats();
+    for rgba in [[17, 53, 91, 137], [201, 151, 101, 51]] {
+        native(texture.upload_mip(&Rgba8MipLevel::new_packed(1, 1, 1, &rgba)));
+        assert_eq!(draw(&texture, &tail), rgba.repeat(2));
+        assert_eq!(draw(&texture, &base), colors);
+        assert_eq!(arena.stats(), before);
+    }
+}
+
+#[test]
+fn resource_ids_cannot_select_another_arenas_live_buffer() {
+    let gpu = context();
+    let make = || native(HeapArena::new(&gpu, HeapConfig::native_shared(64 * 1024)));
+    let a = make();
+    let b = make();
+    let mut a_in = native(a.allocate_buffer(GuestGpuAddress(0x1000), 4));
+    let mut a_out = native(a.allocate_buffer(GuestGpuAddress(0x2000), 4));
+    let b_in = native(b.allocate_buffer(GuestGpuAddress(0x3000), 4));
+    let b_out = native(b.allocate_buffer(GuestGpuAddress(0x4000), 4));
+    native(a_in.write_words(&[7]));
+    native(a_out.write_words(&[0xfeed_face]));
+    // Both arenas have issued the same ordinals, but not the same handles.
+    assert_eq!(
+        a.guest_address_of(b_in.id()).unwrap_err().operation,
+        "unknown resource"
+    );
+    let run =
+        |input, output| a.run_compute_resident(&gpu, MIX_KERNEL, "resident_mix", input, output, 1);
+    for (input, output) in [(b_in.id(), a_out.id()), (a_in.id(), b_out.id())] {
+        assert_eq!(
+            run(input, output).unwrap_err().operation,
+            "unknown resource"
+        );
+        assert_eq!(native(a_out.read_words(1)), [0xfeed_face]);
+    }
+    native(run(a_in.id(), a_out.id()));
+    assert_eq!(
+        native(a_out.read_words(1)),
+        [(7 ^ 0xa5a5_5a5au32).wrapping_add(3)]
+    );
+    let stale = b_in.id();
+    drop(b_in);
+    let addr = GuestGpuAddress(0x3000);
+    for _ in 0..128 {
+        let reused = native(b.allocate_buffer(addr, 4));
+        assert_ne!(reused.id(), stale);
+        assert_eq!(native(b.guest_address_of(reused.id())), addr);
+        assert_eq!(
+            b.guest_address_of(stale).unwrap_err().operation,
+            "use-after-release"
+        );
+    }
+    assert_eq!(
+        b.guest_address_of(stale).unwrap_err().operation,
+        "use-after-release"
+    );
+    assert_eq!(
+        a.guest_address_of(stale).unwrap_err().operation,
+        "unknown resource"
+    );
+    drop(b_out);
+    drop(b);
+    let c = make();
+    let _first = native(c.allocate_buffer(addr, 4));
+    assert_eq!(
+        c.guest_address_of(stale).unwrap_err().operation,
+        "unknown resource"
+    );
+}
+
+#[test]
+fn resident_grid_leaves_every_word_after_the_requested_extent_untouched() {
+    let gpu = context();
+    let arena = native(HeapArena::new(&gpu, HeapConfig::native_shared(64 * 1024)));
+    let input_words: Vec<u32> = (0..128).collect();
+    let guard = [0xfeedface; 128];
+    let mut input = native(arena.allocate_buffer(GuestGpuAddress(0x8000), 512));
+    let mut output = native(arena.allocate_buffer(GuestGpuAddress(0x9000), 512));
+    native(input.write_words(&input_words));
+    for count in [1, 31, 32, 33, 63, 64, 65, 127, 128] {
+        native(output.write_words(&guard));
+        native(arena.run_compute_resident(
+            &gpu,
+            MIX_KERNEL,
+            "resident_mix",
+            input.id(),
+            output.id(),
+            count,
+        ));
+        let actual = native(output.read_words(128));
+        let expected: Vec<u32> = input_words[..count]
+            .iter()
+            .map(|&v| (v ^ 0xa5a55a5a).wrapping_add(v * 17 + 3))
+            .collect();
+        assert_eq!(&actual[..count], expected, "active grid {count}");
+        assert_eq!(&actual[count..], &guard[count..], "words past grid {count}");
+    }
+    assert_eq!(
+        arena
+            .run_compute_resident(
+                &gpu,
+                MIX_KERNEL,
+                "resident_mix",
+                input.id(),
+                output.id(),
+                129
+            )
+            .unwrap_err()
+            .operation,
+        "buffer bounds"
+    );
+}

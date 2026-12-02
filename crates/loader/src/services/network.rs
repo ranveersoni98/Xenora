@@ -384,8 +384,10 @@ pub(crate) fn rtl_ipv6_address_to_string_w(
 
 pub(super) fn format_ipv6_windows(bytes: [u8; 16]) -> String {
     let segments: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|part| u16::from_be_bytes([part[0], part[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|part| u16::from_be_bytes(*part))
         .collect();
     let embedded = u32::from_be_bytes(bytes[12..16].try_into().expect("IPv4 tail"));
     let ipv4_compatible = segments[..6].iter().all(|part| *part == 0) && embedded > 1;
@@ -461,13 +463,12 @@ fn parse_ipv6_ex(units: &[u16]) -> Option<([u8; 16], u32, u16)> {
         let tail = &rest[close + 1..];
         let port = if tail.is_empty() {
             0
-        } else if let Some(port) = tail.strip_prefix(':') {
+        } else {
+            let port = tail.strip_prefix(':')?;
             if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             port.parse().ok()?
-        } else {
-            return None;
         };
         (inner, port)
     } else {

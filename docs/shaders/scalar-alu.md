@@ -92,6 +92,14 @@ cases worked by hand, including -1 + 1 and 0 - 1, which carry or borrow but do
 not overflow. The reference checks that the exact signed result fits in i32.
 The independent interpreter applies the guide's sign-bit rule.
 
+`tests/acceptance/tests/v9_sop2_fixtures.rs` runs both scalar fixtures as one
+headless acceptance case: it recomputes the documented masks (`input ^
+0x0000000e` and `input ^ 0x887f00f8`), executes the fixtures on the production
+reference without a GPU, and reproduces the same images on native Metal with API
+and shader validation enabled (Apple M1 Max). That evidence promoted all 17 SOP2
+forms to `fixture verified`; the Metal case is wired into `scripts/test-gpu.sh`.
+Independent review of this acceptance evidence remains pending (#2566).
+
 `fixtures/rdna2/scalar-alu.s` is an original program, assembled by LLVM. It
 chains a carry through `s_add_u32`/`s_addc_u32` and a borrow through
 `s_sub_u32`/`s_subb_u32`. It also covers aliased destinations, inline and

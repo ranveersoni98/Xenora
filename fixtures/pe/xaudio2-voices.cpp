@@ -8,8 +8,8 @@
 // every check passed. The runner also asserts that every engine, voice and
 // buffer is gone afterwards.
 //
-// Clock contract until the #306 mixer drives it (docs/runtime/xaudio2.md):
-// each valid IXAudio2SourceVoice::GetState call first advances every started source
+// Offline unscheduled fixture contract (docs/runtime/xaudio2.md):
+// each valid IXAudio2SourceVoice::GetState call renders every started source
 // voice of the engine by one 10 ms quantum of the mastering rate (480 frames
 // at 48 kHz, frequency ratio 1, same source and mastering rate).
 
@@ -83,6 +83,14 @@ struct IXAudio2 { const IXAudio2Vtbl *v; };
     HRESULT (*SetOutputMatrix)(Self *, Any, u32, u32, const float *, u32);      \
     void (*GetOutputMatrix)(Self *, Any, u32, u32, float *);                    \
     void (*DestroyVoice)(Self *);
+
+struct IXAudio2VoiceVtbl { VOICE_METHODS(IXAudio2Voice) };
+struct IXAudio2Voice { const IXAudio2VoiceVtbl *v; };
+#pragma pack(push, 1)
+struct SendDescriptor { u32 flags; IXAudio2Voice *destination; };
+struct SendList { u32 count; const SendDescriptor *sends; };
+#pragma pack(pop)
+static_assert(sizeof(SendDescriptor) == 12 && sizeof(SendList) == 12, "packed sends");
 
 struct IXAudio2SourceVoiceVtbl {
     VOICE_METHODS(IXAudio2SourceVoice)
@@ -198,7 +206,7 @@ static void round_trip(bool first) {
     // Explicitly unsupported pieces fail instead of pretending.
     expect(x->v->RegisterForCallbacks(x, (Any)0x1000) == E_NOTIMPL);
     Any submix = nullptr;
-    expect(x->v->CreateSubmixVoice(x, &submix, 2, 48000, 0, 0, nullptr, nullptr) == E_NOTIMPL);
+    expect(x->v->CreateSubmixVoice(x, &submix, 2, 48000, 0, 0, nullptr, nullptr) == INVALID_CALL && !submix);
 
     WAVEFORMATEX f = pcm16(2, 48000);
     IXAudio2SourceVoice *s = nullptr;
@@ -209,6 +217,17 @@ static void round_trip(bool first) {
     IXAudio2MasteringVoice *m2 = nullptr;
     expect(x->v->CreateMasteringVoice(x, &m2, 2, 48000, 0, nullptr, nullptr, 6) == INVALID_CALL);
     expect(m->v->SetEffectChain(m, (Any)0x1000) == E_NOTIMPL);
+    expect(x->v->CreateSubmixVoice(x, &submix, 2, 48000, 0, 1, nullptr, nullptr) == S_OK && submix);
+    IXAudio2Voice *mix = (IXAudio2Voice *)submix;
+    float levels[2] = {0.5f, 1.0f}, result_levels[2] = {};
+    expect(mix->v->SetChannelVolumes(mix, 2, levels, 7) == S_OK);
+    mix->v->GetChannelVolumes(mix, 2, result_levels);
+    expect(result_levels[0] == 0.5f && result_levels[1] == 1.0f);
+    float matrix[4] = {1.0f, 0.0f, 0.0f, 0.5f}, result_matrix[4] = {};
+    expect(mix->v->SetOutputMatrix(mix, m, 2, 2, matrix, 7) == S_OK);
+    mix->v->GetOutputMatrix(mix, m, 2, 2, result_matrix);
+    expect(result_matrix[0] == 1.0f && result_matrix[1] == 0.0f && result_matrix[2] == 0.0f && result_matrix[3] == 0.5f);
+    expect(x->v->CommitChanges(x, 7) == S_OK);
 
     // Format validation through guest memory.
     WAVEFORMATEX bad = f;
@@ -216,10 +235,18 @@ static void round_trip(bool first) {
     expect(x->v->CreateSourceVoice(x, &s, &bad, 0, 2.0f, nullptr, nullptr, nullptr) == E_INVALIDARG);
     WAVEFORMATEX adpcm = f;
     adpcm.tag = 2;
-    expect(x->v->CreateSourceVoice(x, &s, &adpcm, 0, 2.0f, nullptr, nullptr, nullptr) == E_NOTIMPL);
+    expect(x->v->CreateSourceVoice(x, &s, &adpcm, 0, 2.0f, nullptr, nullptr, nullptr) == E_INVALIDARG);
     expect(x->v->CreateSourceVoice(x, &s, (const WAVEFORMATEX *)0x10, 0, 2.0f, nullptr, nullptr, nullptr) == E_POINTER);
     expect(x->v->CreateSourceVoice(x, nullptr, &f, 0, 2.0f, nullptr, nullptr, nullptr) == E_POINTER);
     expect(x->v->CreateSourceVoice(x, &s, &f, 0, 2.0f, nullptr, nullptr, nullptr) == S_OK && s);
+
+    SendDescriptor send = {0, mix}; SendList sends = {1, &send};
+    expect(s->v->SetOutputVoices(s, &sends) == S_OK);
+    expect(s->v->SetOutputMatrix(s, nullptr, 2, 2, matrix, 8) == S_OK);
+    expect(x->v->CommitChanges(x, 8) == S_OK);
+    // A live send keeps the submix alive.
+    mix->v->DestroyVoice(mix);
+    expect(mix->v->SetVolume(mix, 0.5f, 0) == S_OK);
 
     // Volume and frequency ratio round-trip through the guest.
     float value = -1.0f;
@@ -289,7 +316,8 @@ static void round_trip(bool first) {
     st = state_of(s);  // 480 frames: four loop ends, cursor at frame 80.
     expect(st.BuffersQueued == 1);
     expect(s->v->ExitLoop(s, 0) == S_OK);
-    expect(s->v->ExitLoop(s, 9) == E_NOTIMPL);
+    expect(s->v->ExitLoop(s, 9) == S_OK);
+    expect(x->v->CommitChanges(x, 9) == S_OK);
     for (int i = 0; i < 10; ++i) st = state_of(s);
     expect(st.BuffersQueued == 0 && st.SamplesPlayed == 5200);
 
@@ -307,6 +335,7 @@ static void round_trip(bool first) {
 
     // Use after DestroyVoice is refused, not a host fault.
     s->v->DestroyVoice(s);
+    mix->v->DestroyVoice(mix);
     expect(s->v->Start(s, 0, 0) == INVALID_CALL);
     expect(s->v->SubmitSourceBuffer(s, &a, nullptr) == INVALID_CALL);
     m->v->DestroyVoice(m);

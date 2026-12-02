@@ -33,9 +33,6 @@ const ACCEPTED_FLAGS: u32 = ALLOCATE_BUFFER
     | ARGUMENT_ARRAY
     | MAX_WIDTH_MASK;
 
-const ERRHANDLING_API: &str = "api-ms-win-core-errorhandling-l1-1-0.dll";
-const DEBUG_API: &str = "api-ms-win-core-debug-l1-1-0.dll";
-
 /// The system message table, in en-US, from the public winerror.h
 /// documentation. Entries end with the trailing newline real system
 /// messages carry; programs strip it.

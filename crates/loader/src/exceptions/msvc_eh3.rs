@@ -60,6 +60,9 @@ pub(crate) struct Eh3Catch {
     image_base: u64,
     object_size: u32,
     class_object: bool,
+    /// Private standard-library exception object constructed by the recovered
+    /// MSVC `_Throw_C_error`/`_X...` helpers, owned by Xenora.
+    runtime_object: Option<u64>,
 }
 
 impl Eh3Catch {
@@ -92,6 +95,10 @@ impl Eh3Catch {
         Ok(())
     }
 
+    pub(super) fn runtime_object(&self) -> Option<u64> {
+        self.runtime_object
+    }
+
     /// Class-object destruction for an abandoned nested handler is outside
     /// the bounded scalar contract. Refuse rather than silently skip it.
     pub(crate) fn release_abandoned(
@@ -99,7 +106,9 @@ impl Eh3Catch {
         teb: u64,
         memory: &mut GuestMemory,
     ) -> Result<(), ExitReason> {
-        if self.class_object && self.exception_object != 0 {
+        if let Some(object) = self.runtime_object {
+            super::msvc_class_throw::retire_if_unused(memory, teb, object)?;
+        } else if self.class_object && self.exception_object != 0 {
             return Err(ExitReason::InvalidUnwind);
         }
         self.release_scalar(teb, memory)
@@ -469,6 +478,7 @@ fn search_phase(
     let state = metadata::state_at(memory, &info, image_base, control_pc)?;
     let mut thrown = None;
     let mut canonical = None;
+    let mut runtime = None;
     if is_cxx {
         if parameters.len() != 4
             || parameters[0] != metadata::CXX_MAGIC
@@ -478,6 +488,7 @@ fn search_phase(
             return Err(ExitReason::InvalidUnwind);
         }
         let throw = metadata::throw_info(memory, parameters[2], parameters[3])?;
+        runtime = super::msvc_class_throw::identify(memory, cpu.gs_base, &parameters)?;
         require_scalar_nesting(memory, cpu.gs_base, &throw)?;
         for key in active_catch_keys(memory, cpu.gs_base) {
             let catch = memory
@@ -532,6 +543,22 @@ fn search_phase(
                 let Some(catchable) = matched else {
                     continue;
                 };
+                // A private standard-library exception owns its message and
+                // virtual table inside Xenora. Match its host-side class
+                // hierarchy rather than trusting guest-writable arena names,
+                // and refuse by-value catches, which would duplicate ownership
+                // without a guest copy constructor.
+                if let Some(exception) = &runtime {
+                    let name = metadata::type_name(memory, handler.type_descriptor)?;
+                    if !exception.matches(&name) {
+                        continue;
+                    }
+                    if handler.object_offset != 0
+                        && handler.adjectives & metadata::HANDLER_REFERENCE == 0
+                    {
+                        return Err(ExitReason::InvalidUnwind);
+                    }
+                }
                 Some(catchable)
             };
             let key = (cpu.gs_base, establisher);
@@ -589,6 +616,7 @@ fn search_phase(
                             (throw.types.len() == 1).then_some(throw.types[0].class_object)
                         })
                         .unwrap_or(true),
+                    runtime_object: runtime.as_ref().map(|exception| exception.object()),
                 },
             );
             let target = Target {
@@ -873,6 +901,9 @@ pub(crate) fn eh3_resume(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result
             let Some(catch) = memory.eh3_catches.remove(&key) else {
                 return Err(ExitReason::InvalidUnwind);
             };
+            if let Some(object) = catch.runtime_object {
+                super::msvc_class_throw::retire_if_unused(memory, cpu.gs_base, object)?;
+            }
             catch.release_scalar(cpu.gs_base, memory)?;
             write_unwind_help(memory, catch.object_frame, catch.unwind_help, -2, -1)?;
             let continuation = cpu.get(Register::Rax);
@@ -1149,6 +1180,7 @@ mod tests {
                 image_base: 0x6000,
                 object_size: 4,
                 class_object: false,
+                runtime_object: None,
             },
         );
         assert_eq!(

@@ -415,12 +415,12 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 2 => "scratch_load_ushort",
                 _ => "scratch_load_sshort",
             };
-            let (data, addr) = scratch_operands(first, second, mnemonic, true, 1)?;
+            let (data, addr, imm) = scratch_operands(first, second, mnemonic, true, 1)?;
             let instruction = match kind {
-                0 => Instruction::ScratchLoadUbyte { data, addr },
-                1 => Instruction::ScratchLoadSbyte { data, addr },
-                2 => Instruction::ScratchLoadUshort { data, addr },
-                _ => Instruction::ScratchLoadSshort { data, addr },
+                0 => Instruction::ScratchLoadUbyte { data, addr, imm },
+                1 => Instruction::ScratchLoadSbyte { data, addr, imm },
+                2 => Instruction::ScratchLoadUshort { data, addr, imm },
+                _ => Instruction::ScratchLoadSshort { data, addr, imm },
             };
             return Ok((instruction, len));
         }
@@ -434,11 +434,11 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             } else {
                 "scratch_store_byte"
             };
-            let (data, addr) = scratch_operands(first, second, mnemonic, false, 1)?;
+            let (data, addr, imm) = scratch_operands(first, second, mnemonic, false, 1)?;
             let instruction = if short {
-                Instruction::ScratchStoreShort { data, addr }
+                Instruction::ScratchStoreShort { data, addr, imm }
             } else {
-                Instruction::ScratchStoreByte { data, addr }
+                Instruction::ScratchStoreByte { data, addr, imm }
             };
             return Ok((instruction, len));
         }
@@ -466,16 +466,16 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 (false, 3) => "scratch_store_dwordx3",
                 (false, _) => "scratch_store_dwordx4",
             };
-            let (data, addr) = scratch_operands(first, second, mnemonic, load, dwords)?;
+            let (data, addr, imm) = scratch_operands(first, second, mnemonic, load, dwords)?;
             let instruction = match (load, dwords) {
-                (true, 1) => Instruction::ScratchLoadDword { data, addr },
-                (true, 2) => Instruction::ScratchLoadDwordx2 { data, addr },
-                (true, 3) => Instruction::ScratchLoadDwordx3 { data, addr },
-                (true, _) => Instruction::ScratchLoadDwordx4 { data, addr },
-                (false, 1) => Instruction::ScratchStoreDword { data, addr },
-                (false, 2) => Instruction::ScratchStoreDwordx2 { data, addr },
-                (false, 3) => Instruction::ScratchStoreDwordx3 { data, addr },
-                (false, _) => Instruction::ScratchStoreDwordx4 { data, addr },
+                (true, 1) => Instruction::ScratchLoadDword { data, addr, imm },
+                (true, 2) => Instruction::ScratchLoadDwordx2 { data, addr, imm },
+                (true, 3) => Instruction::ScratchLoadDwordx3 { data, addr, imm },
+                (true, _) => Instruction::ScratchLoadDwordx4 { data, addr, imm },
+                (false, 1) => Instruction::ScratchStoreDword { data, addr, imm },
+                (false, 2) => Instruction::ScratchStoreDwordx2 { data, addr, imm },
+                (false, 3) => Instruction::ScratchStoreDwordx3 { data, addr, imm },
+                (false, _) => Instruction::ScratchStoreDwordx4 { data, addr, imm },
             };
             return Ok((instruction, len));
         }
@@ -1377,7 +1377,7 @@ fn flat_operands(
     Ok((data, addr))
 }
 
-/// SCRATCH operand validation for the bounded synthetic subset: zero immediate
+/// SCRATCH operand validation for the bounded synthetic subset: signed immediate
 /// offset, null SADDR (so the VGPR supplies the private-memory offset), no
 /// cache-control bits and no LDS aperture.
 fn scratch_operands(
@@ -1386,11 +1386,11 @@ fn scratch_operands(
     mnemonic: &'static str,
     load: bool,
     dwords: u8,
-) -> Result<(u8, u8), DecodeErrorKind> {
-    if first & 0x0003_3fff != 0 {
+) -> Result<(u8, u8, i16), DecodeErrorKind> {
+    if first & 0x0003_3000 != 0 {
         return Err(unsupported(
             mnemonic,
-            "expected zero offset with cache-control and LDS bits clear",
+            "expected cache-control and LDS bits clear",
         ));
     }
     let bytes = second.to_le_bytes();
@@ -1421,7 +1421,13 @@ fn scratch_operands(
             "consecutive VGPR range exceeds the register file",
         ));
     }
-    Ok((data, addr))
+    let raw = first & 0xfff;
+    let imm = if raw & 0x800 != 0 {
+        (raw | 0xf000) as u16 as i16
+    } else {
+        raw as i16
+    };
+    Ok((data, addr, imm))
 }
 
 /// VOPC: SRC0 in bits 0-8, VSRC1 in bits 9-16 (RDNA 2 ISA section 12.9). The

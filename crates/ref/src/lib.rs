@@ -257,12 +257,14 @@ pub enum Op {
         data: u8,
         addr: u8,
         kind: ScratchLoadKind,
+        imm: i16,
     },
     /// SCRATCH write at the per-lane 32-bit private-memory byte offset in `addr`.
     ScratchStore {
         data: u8,
         addr: u8,
         kind: ScratchStoreKind,
+        imm: i16,
     },
     WaitRead,
     WaitWrite,
@@ -3083,11 +3085,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 };
                 (op, 8)
             }
-            // SCRATCH loads and stores (guide 9.5 and 12.18.2): zero
+            // SCRATCH loads and stores (guide 9.5 and 12.18.2): signed
             // immediate offset, null SADDR 0x7d, no cache-control or LDS bits.
             [
-                0,
-                0x40,
+                offset_lo,
+                offset_seg,
                 opcode @ (0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 | 0x38 | 0x3c | 0x60 | 0x68
                 | 0x70 | 0x74 | 0x78 | 0x7c),
                 0xdc,
@@ -3096,7 +3098,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 0x7d,
                 vdst,
                 ..,
-            ] => {
+            ] if offset_seg & 0xf0 == 0x40 => {
                 let load = matches!(
                     opcode,
                     0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 | 0x38 | 0x3c
@@ -3132,17 +3134,25 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 if usize::from(data) + usize::from(span as u8) > 256 {
                     return Err(error(offset, "scratch register range exceeds the file"));
                 }
+                let raw = u16::from(*offset_lo) | (u16::from(*offset_seg & 0x0f) << 8);
+                let imm = if raw & 0x800 != 0 {
+                    (raw | 0xf000) as i16
+                } else {
+                    raw as i16
+                };
                 let op = if load {
                     Op::ScratchLoad {
                         data,
                         addr: *addr,
                         kind: load_kind,
+                        imm,
                     }
                 } else {
                     Op::ScratchStore {
                         data,
                         addr: *addr,
                         kind: store_kind,
+                        imm,
                     }
                 };
                 (op, 8)
@@ -5386,6 +5396,7 @@ fn execute_wave(
                 data: dst,
                 addr,
                 kind,
+                imm,
             } => {
                 if dst == 0 || pending_read.is_some() {
                     return Err(error(
@@ -5409,8 +5420,9 @@ fn execute_wave(
                 let width_bytes = kind.bytes();
                 let mut writes = Vec::new();
                 for (lane, lane_memory) in scratch.iter().enumerate().take(lanes) {
-                    let byte = u64::from(read(lane, addr)?);
-                    let in_range = byte + width_bytes <= 64;
+                    let signed_byte = i64::from(read(lane, addr)?) + i64::from(imm);
+                    let in_range = signed_byte >= 0 && signed_byte + width_bytes as i64 <= 64;
+                    let byte = signed_byte.max(0) as u64;
                     for component in 0..kind.span() {
                         let component_bytes = if kind.dword_components() {
                             4
@@ -5444,14 +5456,16 @@ fn execute_wave(
                 data: src,
                 addr,
                 kind,
+                imm,
             } => {
                 if pending_read.is_some() {
                     return Err(error(offset, "scratch store before the load wait"));
                 }
                 let width_bytes = kind.bytes();
                 for lane in 0..lanes {
-                    let byte = u64::from(read(lane, addr)?);
-                    let in_range = byte + width_bytes <= 64;
+                    let signed_byte = i64::from(read(lane, addr)?) + i64::from(imm);
+                    let in_range = signed_byte >= 0 && signed_byte + width_bytes as i64 <= 64;
+                    let byte = signed_byte.max(0) as u64;
                     let mut values = Vec::new();
                     for component in 0..kind.span() {
                         values.push(read(lane, src + component)?);

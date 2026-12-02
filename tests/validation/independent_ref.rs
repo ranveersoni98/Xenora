@@ -238,12 +238,14 @@ enum Insn {
         data: u8,
         addr: u8,
         width: LoadWidth,
+        imm: i16,
     },
     /// SCRATCH private-memory store at a per-lane byte offset.
     ScratchStore {
         data: u8,
         addr: u8,
         width: StoreWidth,
+        imm: i16,
     },
     WaitRead,
     WaitWrite,
@@ -3096,7 +3098,12 @@ fn lane_step(
             }
             return Ok(());
         }
-        Insn::ScratchLoad { data, addr, width } => {
+        Insn::ScratchLoad {
+            data,
+            addr,
+            width,
+            imm,
+        } => {
             if data == 0 || lane.pending_read.is_some() {
                 return Err(format!("{offset:#x}: invalid or overlapping scratch load"));
             }
@@ -3106,7 +3113,8 @@ fn lane_step(
             for component in 0..width.span() {
                 check_destination(data + component, pending_read, lane.pending_ds, offset)?;
             }
-            let byte = u64::from(read_vgpr(lane, addr, offset)?);
+            let signed_byte = i64::from(read_vgpr(lane, addr, offset)?) + i64::from(imm);
+            let byte = signed_byte.max(0) as u64;
             let width_bytes = match width {
                 LoadWidth::U8 | LoadWidth::S8 => 1,
                 LoadWidth::U16 | LoadWidth::S16 => 2,
@@ -3119,7 +3127,7 @@ fn lane_step(
                 width,
                 LoadWidth::Dword | LoadWidth::Dwordx2 | LoadWidth::Dwordx3 | LoadWidth::Dwordx4
             );
-            let in_range = byte + width_bytes <= 64;
+            let in_range = signed_byte >= 0 && signed_byte + width_bytes as i64 <= 64;
             let mut values = [0; 4];
             if in_range {
                 for component in 0..width.span() {
@@ -3145,11 +3153,17 @@ fn lane_step(
             });
             return Ok(());
         }
-        Insn::ScratchStore { data, addr, width } => {
+        Insn::ScratchStore {
+            data,
+            addr,
+            width,
+            imm,
+        } => {
             if lane.pending_read.is_some() {
                 return Err(format!("{offset:#x}: scratch store before the load wait"));
             }
-            let byte = u64::from(read_vgpr(lane, addr, offset)?);
+            let signed_byte = i64::from(read_vgpr(lane, addr, offset)?) + i64::from(imm);
+            let byte = signed_byte.max(0) as u64;
             let width_bytes = match width {
                 StoreWidth::Byte => 1,
                 StoreWidth::Short => 2,
@@ -3162,7 +3176,7 @@ fn lane_step(
                 width,
                 StoreWidth::Dword | StoreWidth::Dwordx2 | StoreWidth::Dwordx3 | StoreWidth::Dwordx4
             );
-            let in_range = byte + width_bytes <= 64;
+            let in_range = signed_byte >= 0 && signed_byte + width_bytes as i64 <= 64;
             let mut values = Vec::new();
             for component in 0..width.span() {
                 values.push(read_vgpr(lane, data + component, offset)?);
@@ -4551,10 +4565,10 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             return Ok((insn, 8));
         }
     }
-    // SCRATCH (SEG 1) dword, dwordx2 and dwordx4 loads and stores: zero
-    // immediate offset, null SADDR, cache-control bits clear and no LDS route.
+    // SCRATCH (SEG 1) loads and stores: signed immediate offset, null SADDR,
+    // cache-control bits clear and no LDS route.
     if first & 0xfc00_0000 == 0xdc00_0000 && first & 0xc000 == 0x4000 {
-        if first & 0x0003_3fff != 0 {
+        if first & 0x0003_3000 != 0 {
             return Err(fail("scratch operand outside the synthetic space"));
         }
         let op = (first >> 18) & 0x7f;
@@ -4613,18 +4627,26 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         {
             return Err(fail("scratch register range exceeds the file"));
         }
+        let raw = first & 0xfff;
+        let imm = if raw & 0x800 != 0 {
+            (raw | 0xf000) as u16 as i16
+        } else {
+            raw as i16
+        };
         return Ok((
             if load {
                 Insn::ScratchLoad {
                     data,
                     addr,
                     width: load_width,
+                    imm,
                 }
             } else {
                 Insn::ScratchStore {
                     data,
                     addr,
                     width: store_width,
+                    imm,
                 }
             },
             8,

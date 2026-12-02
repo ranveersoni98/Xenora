@@ -308,6 +308,8 @@ fn concurrent_reads_and_serialized_commits_are_race_free() {
                 let value = thread * 10 + iteration;
                 let mut update = container.create_update().unwrap();
                 update.write_blob("shared", [value]).unwrap();
+                let unique = format!("thread-{thread}-iteration-{iteration}");
+                update.write_blob(&unique, [value]).unwrap();
                 update.submit().unwrap();
                 let read = container.read_blob("shared").unwrap();
                 assert_eq!(read.len(), 1);
@@ -320,7 +322,15 @@ fn concurrent_reads_and_serialized_commits_are_race_free() {
     }
     let final_value = container.read_blob("shared").unwrap();
     assert_eq!(final_value.len(), 1);
-    assert!(container.info().unwrap().generation <= 41);
+    assert_eq!(container.info().unwrap().generation, 41);
+    assert_eq!(container.enumerate_blobs().unwrap().len(), 41);
+    for thread in 0..4u8 {
+        for iteration in 0..10u8 {
+            let value = thread * 10 + iteration;
+            let unique = format!("thread-{thread}-iteration-{iteration}");
+            assert_eq!(container.read_blob(&unique).unwrap(), [value]);
+        }
+    }
 }
 
 #[test]

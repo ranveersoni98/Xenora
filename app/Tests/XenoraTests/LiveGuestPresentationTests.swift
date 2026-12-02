@@ -139,6 +139,17 @@ struct LiveGuestSessionStatsTests {
             rgba: Data(count: width * height * 4), sha256: [UInt8](repeating: 0, count: 32))
     }
 
+
+    @Test func guestFramesEncodeAsPNGWithoutHostCompositing() throws {
+        let rgba = Data([255, 0, 0, 255, 0, 255, 0, 255])
+        let frame = LiveGuestFrame(
+            sequence: 1, width: 2, height: 1, presentedNanoseconds: 0,
+            rgba: rgba, sha256: [UInt8](SHA256.hash(data: rgba)))
+        let png = try frame.pngData()
+        #expect(png.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+        #expect(png.count > rgba.count)
+    }
+
     @Test func cadenceAndAveragesFollowTheGuestClock() {
         var stats = LiveGuestSessionStats()
         stats.record(frame(sequence: 1, presented: 0))
@@ -231,6 +242,20 @@ struct GuestSurfaceAspectFitTests {
         #expect(viewport.width == 360)
         #expect(abs(viewport.originX - 460) < 0.001)
         #expect(viewport.originY == 0)
+    }
+
+    @Test func stretchPresentationUsesTheWholeTargetAndPreserveStillFits() {
+        let content = PixelSize(width: 4, height: 3)
+        let target = PixelSize(width: 500, height: 200)
+        let stretch = GuestSurfaceRenderer.presentationFrame(
+            content: content, into: target, mode: .stretch)
+        #expect(stretch.x == 0 && stretch.y == 0)
+        #expect(stretch.size == target)
+        let preserve = GuestSurfaceRenderer.presentationFrame(
+            content: content, into: target, mode: .preserve)
+        #expect(preserve.size.width == 266 || preserve.size.width == 267)
+        #expect(preserve.size.height == 200)
+        #expect(preserve.y == 0)
     }
 }
 
@@ -351,6 +376,33 @@ struct LiveGuestSessionBundleTests {
         #expect(model.phase == .failed, "\(model.statusText) \(model.diagnostics)")
         #expect(model.frame == nil, "a guest that never presented must not produce a frame")
         #expect(model.diagnostics.contains("NextInput"), "\(model.diagnostics)")
+    }
+
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["XENORA_PE_SESSION_TEST_DIRECTORY"] != nil))
+    func restartAfterCancellationWaitsForTheOldSessionAndUsesANewIdentity() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let fixtures = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION_TEST_DIRECTORY"]))
+        let runner = URL(fileURLWithPath: try #require(environment["XENORA_PE_SESSION"]))
+        let model = LiveGuestSessionModel(launcher: runner)
+        defer { model.cancel() }
+        let configuration = AuthoredPESessionConfiguration(
+            executable: AuthoredPESessionImage(url: fixtures.appendingPathComponent("authored-session.exe")),
+            companions: [],
+            backend: .reference
+        )
+
+        model.start(configuration)
+        try await reach({ model.stats.frames >= 1 }) { describe(model) }
+        let firstGeneration = model.sessionGeneration
+        model.restart(configuration)
+        try await reach({ model.sessionGeneration == firstGeneration + 1 && model.stats.frames >= 1 }) {
+            describe(model)
+        }
+        #expect(model.frame?.sequence == 1, "the replacement session restarts the guest sequence")
+        model.stop()
+        try await reach({ model.phase == .finished || model.phase == .failed }) { describe(model) }
+        #expect(model.phase == .finished, "\(model.statusText) \(model.diagnostics)")
     }
 
     @Test func aMissingLauncherFailsBeforeAnyGuestRuns() async throws {

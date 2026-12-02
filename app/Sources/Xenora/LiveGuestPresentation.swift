@@ -14,11 +14,14 @@
 // The limits are the session contract's, not this file's: at most 256 by 256
 // pixels and at most 64 inputs per session.
 
+import CoreGraphics
 import CryptoKit
 import CXenora
 import Darwin
 import Foundation
+import ImageIO
 import Metal
+import UniformTypeIdentifiers
 
 // MARK: - Wire format
 
@@ -36,6 +39,54 @@ struct LiveGuestFrame: Equatable, Sendable {
 
     var digestHex: String {
         sha256.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+
+extension LiveGuestFrame {
+    /// Encodes the exact guest RGBA bytes as PNG. No host pixels, scaling or
+    /// compositing are added; screenshots therefore represent the frame the
+    /// guest presented, not the window contents.
+    func pngData() throws -> Data {
+        guard width > 0, height > 0, rgba.count == width * height * 4 else {
+            throw LiveGuestCaptureError.invalidFrame
+        }
+        guard let provider = CGDataProvider(data: rgba as CFData),
+              let image = CGImage(
+                width: width, height: height,
+                bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            throw LiveGuestCaptureError.invalidFrame
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output, UTType.png.identifier as CFString, 1, nil
+        ) else {
+            throw LiveGuestCaptureError.encoderUnavailable
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw LiveGuestCaptureError.encodingFailed
+        }
+        return output as Data
+    }
+}
+
+enum LiveGuestCaptureError: LocalizedError {
+    case invalidFrame
+    case encoderUnavailable
+    case encodingFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidFrame: "The guest frame cannot be encoded as an image."
+        case .encoderUnavailable: "The PNG encoder is unavailable."
+        case .encodingFailed: "The PNG encoder could not finish the image."
+        }
     }
 }
 

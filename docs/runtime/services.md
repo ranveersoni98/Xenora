@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1079 |
+| Services with a declared ABI | 1080 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1064 |
-| Unique handler implementations | 988 |
-| Implemented | 260 |
+| Generated adapters | 1065 |
+| Unique handler implementations | 989 |
+| Implemented | 261 |
 | Partial | 812 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1079 |
+| Conformance-tested through guest dispatch | 1080 |
 | API-set aliases (not services) | 945 |
 | Independently accepted | 0 |
 
@@ -1071,6 +1071,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!RoReportFailedDelegate` | `(delegate: ptr, error_info: ptr) -> i32` | partial | E_INVALIDARG for foreign error objects or RO_E_UNSUPPORTED_ERROR for non-system implementations; Xenora has no global error handler to invoke |
 | `oleaut32.dll!SysAllocString` | `(input: ptr) -> ptr` | implemented | null for null input, empty input, oversized input, or allocation failure |
 | `oleaut32.dll!SysAllocStringLen` | `(input: ptr, length: u32) -> ptr` | implemented | null only for oversized input or allocation failure; null input allocates an uninitialized payload of the requested length |
+| `oleaut32.dll!SysAllocStringByteLen` | `(input: ptr, length: u32) -> ptr` | implemented | null for zero length, oversized input, unreadable non-null input, or allocation failure; null input allocates an uninitialized payload of the requested byte length |
 | `oleaut32.dll!SysFreeString` | `(text: ptr) -> void` | implemented | never for null or owned strings; foreign non-null memory faults because ownership cannot be honored |
 | `oleaut32.dll!SysStringLen` | `(text: ptr) -> u32` | implemented | never for null or owned strings; foreign pointers answer zero outside the documented ownership contract |
 | `oleaut32.dll!SysStringByteLen` | `(text: ptr) -> u32` | implemented | never for null or owned strings; foreign pointers answer zero outside the documented ownership contract |

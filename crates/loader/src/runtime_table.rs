@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1079] = [
+pub static SERVICES: [ServiceMetadata; 1080] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11593,6 +11593,17 @@ pub static SERVICES: [ServiceMetadata; 1079] = [
     },
     ServiceMetadata {
         library: "oleaut32.dll",
+        symbol: "SysAllocStringByteLen",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "length", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null for zero length, oversized input, unreadable non-null input, or allocation failure; null input allocates an uninitialized payload of the requested byte length",
+        reference: "oleauto.h SysAllocStringByteLen",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
         symbol: "SysFreeString",
         parameters: &[Parameter { name: "text", kind: "ptr" }],
         result: "void",
@@ -21294,6 +21305,15 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u32(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::sys_alloc_string_len(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysAllocStringByteLen", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sys_alloc_string_byte_len(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

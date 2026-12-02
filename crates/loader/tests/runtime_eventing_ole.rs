@@ -11,8 +11,10 @@ const IMPORTS: &[(&str, &str)] = &[
     ("rpcrt4.dll", "UuidCreate"),
     ("oleaut32.dll", "SysAllocString"),
     ("oleaut32.dll", "SysAllocStringLen"),
+    ("oleaut32.dll", "SysAllocStringByteLen"),
     ("oleaut32.dll", "SysFreeString"),
     ("oleaut32.dll", "SysStringLen"),
+    ("oleaut32.dll", "SysStringByteLen"),
     ("oleaut32.dll", "SysAddRefString"),
     ("oleaut32.dll", "SysReAllocString"),
     ("oleaut32.dll", "SysReleaseString"),
@@ -101,6 +103,21 @@ fn oleautomation_bstr_variant_copy_clear_lifecycle() {
         "allocator appends the terminator"
     );
     g.call("SysFreeString", &[uninitialized]);
+
+    g.memory.write_bytes(OUT + 0x180, b"a\0bcd").unwrap();
+    let binary = g.call("SysAllocStringByteLen", &[OUT + 0x180, 5]);
+    assert_ne!(binary, 0);
+    assert_eq!(g.call("SysStringByteLen", &[binary]), 5);
+    let mut copied = [0; 7];
+    g.memory.read_bytes(binary, &mut copied).unwrap();
+    assert_eq!(&copied[..5], b"a\0bcd");
+    assert_eq!(&copied[5..], &[0, 0], "byte strings are NUL-terminated");
+    g.call("SysFreeString", &[binary]);
+    let odd = g.call("SysAllocStringByteLen", &[0, 3]);
+    assert_ne!(odd, 0);
+    assert_eq!(g.call("SysStringByteLen", &[odd]), 3);
+    assert_eq!(g.u16_at(odd + 3), 0, "terminator follows odd byte payloads");
+    g.call("SysFreeString", &[odd]);
     assert_eq!(g.call("SysAddRefString", &[bstr]), 0);
     // Reallocate through a pointer, then use it as a deep-copied VARIANT payload.
     wide(&mut g, OUT, "replacement");

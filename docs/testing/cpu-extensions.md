@@ -70,14 +70,26 @@ canonical VEX width/form rows), and 20 absent AVX2 VEX.256 registry rows at
 The existing [issue #1602](https://github.com/ranveersoni98/Xenora/issues/1602)
 and [PR #1964](https://github.com/ranveersoni98/Xenora/pull/1964) covered the
 first 19 rows and merged at `9f91c6501`. VMOVNTDQA ymm, m256 remains refused.
-The open [PR #2069](https://github.com/ranveersoni98/Xenora/pull/2069) also
-proposes the four VEX reciprocal mnemonics in its registry at `f50b6d6d`.
+The former [PR #2069](https://github.com/ranveersoni98/Xenora/pull/2069)
+proposed the four VEX reciprocal mnemonics in its registry at `f50b6d6d`.
 Independent probe compilation on that exact head failed before instruction
 execution. The generated `Op` lacked the `Rdtscp` variant referenced by
-`crates/loader/src/x86_exec.rs` at lines 1050 and 1060. These reciprocal forms
-remain candidate-level until independently accepted. The other AVX and AVX2
-instruction families are represented in the registry, but
-operand/prefix coverage and correct execution require separate verification.
+`crates/loader/src/x86_exec.rs` at lines 1050 and 1060. That PR closed
+without merging. On `098efeb4` the reciprocal rows are present through
+subsequent upstream changes, and [PR #2471](https://github.com/ranveersoni98/Xenora/pull/2471)
+added a positive dual-engine witness for six register forms and negative
+checks for reserved VEX.vvvv encodings. Those tests passed locally on that
+base. A replay of the four original independent probes from the former
+#2069 review on untouched `098efeb4` also passed all four, with no failures
+or ignored tests. The probes cover packed and scalar special values, exact
+memory widths, the specified relative approximation bound on normal
+inputs, ignored W/L as applicable, scalar merge and upper-half clearing,
+and MXCSR and flag preservation. The combined command also ran the
+separate VEX address-size baseline target, which had six expected failures;
+only the reciprocal target passed. Full-family independent acceptance
+remains pending.
+The other AVX and AVX2 instruction families are represented in the registry,
+but operand/prefix coverage and correct execution require separate verification.
 Reserved encodings are not evidence that legal instructions are missing.
 
 ### Independent review of PR #1964
@@ -261,12 +273,64 @@ FSTP of an 80-bit destination copies the stored payload under the Intel
 instruction-specific contract, which excludes the invalid exception for a
 signaling NaN or unsupported encoding when storing extended precision.
 Equivalent AMD hardware behavior for raw noncanonical restored operands
-is unresolved. Narrowing stores, arithmetic, FWAIT, instruction and data
-pointer updates, memory access ordering and actual guest exception delivery
-remain separate work. The 14 model tests cover literal expected 80-bit
-encodings, stack and tag wraparound, exception priority, masked and unmasked
+is unresolved. Narrowing stores and arithmetic are modeled separately below.
+Guest FWAIT, instruction and data pointer updates, memory access ordering and
+actual guest exception delivery remain separate work. The 14 model tests cover
+literal expected 80-bit encodings, stack and tag wraparound, exception priority, masked and unmasked
 behavior, pending flags, FNCLEX and an Intel-policy raw restored signaling
 NaN. Two independent source reviews checked the candidate before execution.
+
+## Isolated x87 arithmetic and narrowing stores
+
+The integer-only `cpu::x87_arithmetic` module implements four binary
+operations on raw 80-bit extended floating-point values: addition,
+subtraction, multiplication and division. It retains the extended exponent
+range for all three valid precision-control choices (24, 53 and 64 bits)
+and rounds in the four directions selected by the x87 control word. It
+reports newly raised exception bits and whether the magnitude rounded up.
+An unmasked pre-computation exception suppresses the result; an unmasked
+range exception can deliver a scaled register result with a pending
+exception, and a precision exception can deliver the rounded result.
+Reserved precision control and opposite-sign NaNs with equal payloads
+are rejected explicitly. The model follows the AMD interpretation of
+arithmetic pseudo-denormal operands as exponent-one values with the denormal
+exception. It uses exact integer products and quotient remainder bits.
+
+The separate `cpu::x87_conversion` module computes binary32 and binary64
+store bits and signed 16/32/64-bit integer store bits, including truncating
+FISTTP. The destination precision controls floating-point rounding,
+independently of x87 register precision control. Unmasked invalid, overflow
+and underflow can suppress the memory result, while an unmasked precision
+exception can deliver it. The conversion tests cover target-format range
+boundaries after rounding with an unbounded exponent, ties, signed zero,
+NaNs, indefinite integer responses and true extended denormal inputs.
+Raw pseudo-denormal payload stores are explicitly unsupported by this model
+pending vendor-specific evidence. Both API results describe newly raised
+exceptions; the guest stack, memory access and deferred delivery remain
+responsibilities of future instruction integration. No host floating-point
+mode is used. The arithmetic and conversion candidates were checked against
+Intel SDM volumes 1 and 2 and AMD's x87 exception tables by independent reviewers.
+
+## Guest capability policy
+
+The fixed guest `cpu::cpuid` function now delegates to
+`cpu::capabilities::GuestCapabilities::baseline`. It returns the same
+synthetic vendor identity, existing baseline feature values and unmodeled
+leaves as before. The module validates explicit hypothetical accepted
+feature profiles, including dependencies for the x87/SSE/AVX instruction
+families, the supported and enabled extended state masks and the size and
+component layout enumerated by CPUID leaf 0xD. The modeled XGETBV fails
+when OSXSAVE is clear and refuses a nonzero index when OSXSAVE is available.
+Its Windows processor-feature function derives availability from the same
+bits and XCR0, including Microsoft feature 60 (BMI2), and requires OSXSAVE
+and enabled SSE/YMM state for usable AVX and AVX2.
+
+The production system-information service still has its older fixed feature
+answers and does not report BMI2. Connecting that service and guest XGETBV
+requires coordinated changes to the remaining runtime and decoder paths.
+Only the baseline is used by guest CPUID, and no feature bit has changed.
+The hypothetical profiles test the policy contract and do not establish
+execution support or independent feature acceptance.
 
 Public architectural sources (class B specification evidence):
 
@@ -282,7 +346,7 @@ Run on native Apple Silicon:
 fixtures/pe/cpu-extensions/build.sh --check
 CARGO_BUILD_JOBS=2 cargo test --locked --target aarch64-apple-darwin -p xenora-loader \
   --test cpu_extensions --test cpu_simd_state --test cpu_xstate_model --test cpu_x87_stack \
-  --test cpu_features \
+  --test cpu_features --test cpu_capabilities --test cpu_x87_arithmetic --test cpu_x87_conversion \
   --test x86_avx --test x86_avx2 --test x86_avx_forms --test runtime_sysinfo \
   --test guest_msvc_wide_ostream_insert
 ```
@@ -296,7 +360,7 @@ identified the compiler, linker and Rust tools as ARM64 host executables.
 The earlier focused suite passed 84 tests and the subsequent suite passed
 86 tests, both with zero failures and zero ignored. The latter total includes
 the upstream-added AVX2 width test, the wide-ostream baseline control and 31
-new tests. On the latest base `590631df7`, the nine CPU-focused integration
+new tests. On the first model PR base `590631df7`, the nine CPU-focused integration
 suites passed 85 tests with zero failures and zero ignored; the wide-ostream
 control was left to the full workspace run. Eight exercise the isolated state-image model, and 14 exercise
 the x87 stack and conversion model. This is class A local execution evidence for these synthetic
@@ -322,3 +386,43 @@ checks. The full native workspace command then succeeded on `590631df7`
 with 3,483 passed, zero failed and 139 ignored tests. All 174 runtime-service
 tests passed, as did the wide-ostream control. No ignored GPU test is counted
 as native GPU verification.
+
+On 2026-12-02 the arithmetic, conversion and capability models were
+integrated into the loader crate at base `098efeb4` on the same native
+Apple M1 Max host. The nine focused integration suites passed 87 tests,
+with zero failures and zero ignored. A subsequently added independent
+range-exception witness checked the inexact scaled register results for
+all three precision settings and all four rounding directions. The
+arithmetic suite then passed 15 tests with zero failures or ignored tests.
+The conversion and capability suites passed 13 and 11 tests respectively.
+The existing executed CPUID golden-leaf tests and the updated reciprocal
+witness passed. Scoped formatting passed. Strict workspace Clippy reported
+15 pre-existing errors in unchanged loader paths, and workspace formatting
+identified differences in unchanged files. These upstream gates are being
+addressed in PR #2475. A scoped Clippy run reported no finding in the new
+models or their tests, but retained the existing loader warnings. The
+first sandboxed workspace run stopped at 27 WinHTTP loopback tests denied
+by host sandbox permissions (1,354 passed, 27 failed, 52 ignored). An
+unrestricted native rerun reached the existing reciprocal test
+`unsupported_and_misencoded_forms_are_refused`, which expects the now
+supported VEX.256 RCPPS bytes to be rejected. It reported 3,211 passed, one
+failed and 73 ignored up to that stopping point. The three model targets
+all passed (15 arithmetic, 13 conversion, 11 capabilities). PR #2475 is
+addressing the stale reciprocal expectation as well as the format and lint
+failures. No feature advertising or guest x87 instruction execution has
+changed.
+
+The maintainer reconciled #2503 with main `3bf82f8b9` at head `031c3b554`.
+The loader CPU model and test sources were unchanged by that merge. The
+final nine focused tests suites passed 88 tests with zero failures or
+ignored tests. Workspace formatting still reports the same 18 unchanged
+paths, and strict workspace Clippy still stops on the upstream loader
+library and test diagnostics. PR #2475 has been independently verified on
+its own exact head but remains unmerged at this checkpoint. A separate
+original guest feature witness added Microsoft PF60 to the existing
+executed-CPUID comparison on untouched `098efeb4`; the test failed because
+CPUID leaf 7 EBX bit 8 is set in both engines while the current
+`IsProcessorFeaturePresent` service returns zero. The capability model
+returns the expected true value for PF60; actual runtime adapter
+integration remains outside the current issue scope until its owner
+coordinates the change.

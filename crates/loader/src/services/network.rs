@@ -352,6 +352,55 @@ pub(crate) fn convert_interface_luid_to_index(
     Ok(ERROR_SUCCESS)
 }
 
+/// ConvertLengthToIpv4Mask converts a prefix length to the API's network-order mask value.
+pub(crate) fn convert_length_to_ipv4_mask(
+    context: &mut ServiceContext<'_>,
+    length: u32,
+    mask_out: u64,
+) -> Outcome<u32> {
+    if mask_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if length > 32 {
+        context
+            .memory
+            .write_u32(mask_out, u32::MAX)
+            .map_err(fault)?;
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let host = if length == 0 {
+        0
+    } else {
+        u32::MAX << (32 - length)
+    };
+    context
+        .memory
+        .write_u32(mask_out, host.swap_bytes())
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// ConvertIpv4MaskToLength validates a contiguous network-order mask.
+pub(crate) fn convert_ipv4_mask_to_length(
+    context: &mut ServiceContext<'_>,
+    mask: u32,
+    length_out: u64,
+) -> Outcome<u32> {
+    if length_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let host = mask.swap_bytes();
+    let contiguous = host == 0 || (host | host.wrapping_sub(1)) == u32::MAX;
+    if !contiguous {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    context
+        .memory
+        .write_bytes(length_out, &[host.count_ones() as u8])
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
 /// ConvertInterfaceGuidToLuid reverses the stable loopback GUID conversion.
 pub(crate) fn convert_interface_guid_to_luid(
     context: &mut ServiceContext<'_>,

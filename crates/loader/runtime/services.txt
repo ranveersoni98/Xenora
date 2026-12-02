@@ -8963,6 +8963,20 @@ service iphlpapi.dll ConvertInterfaceGuidToLuid(guid: ptr, luid: ptr) -> u32
     ref iphlpapi.h ConvertInterfaceGuidToLuid
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll ConvertLengthToIpv4Mask(length: u32, mask: ptr) -> u32
+    handler convert_length_to_ipv4_mask
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or lengths over 32; invalid lengths write INADDR_NONE
+    ref iphlpapi.h ConvertLengthToIpv4Mask
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertIpv4MaskToLength(mask: u32, length: ptr) -> u32
+    handler convert_ipv4_mask_to_length
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or a non-contiguous mask
+    ref iphlpapi.h ConvertIpv4MaskToLength
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll GetExtendedUdpTable(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32
     handler get_extended_udp_table
     status partial

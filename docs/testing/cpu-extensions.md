@@ -289,6 +289,18 @@ guest opcodes. Broader x87 arithmetic, narrowing stores and actual deferred
 exception delivery remain pending coordinated dispatch. No feature bit has
 been promoted.
 
+A separate native integration archive combined this adapter with the
+#2503 numeric/capability model, #2528 ordinary VEX address-size correction
+and #2534 extended-state memory adapter on the exact upstream #2475
+gate-fix head `39ededc4`. That local composition passed workspace formatting,
+strict Clippy and all 3,982 native workspace tests with zero failures
+and 147 ignored cases. The composition excluded the #2516 AVX-width
+candidate, whose two obsolete negative expectations remain under
+coordination, and the later MASKMOVDQU/MMX candidates. The gate-fix PR
+remains unmerged, so this result does not establish the direct current-main
+status of any of the component PRs or independent feature acceptance.
+
+
 
 Public architectural sources (class B specification evidence):
 

@@ -3917,6 +3917,30 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "image_store"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm typed texel store at the descriptor base level, UNORM integer addressing, DMASK 1-15, finite input data, unique in-range texel coordinates, explicit Xenora conversion and refusal contract"
+representation = "8 B"
+lowering = "MSL read-write texture store with explicit bounds/data faults and a texture-memory completion barrier"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "image_store_mip"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm typed texel store at an explicit integer mip, UNORM integer addressing, DMASK 1-15, finite input data, unique in-range texel coordinates, explicit Xenora conversion and refusal contract"
+representation = "8 B"
+lowering = "MSL read-write texture store with explicit bounds/data faults and a texture-memory completion barrier"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "image_sample_lz"
 encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, explicit LOD 0, DMASK 1-15, point filter and clamp-to-last-texel addressing"
 representation = "8 B"

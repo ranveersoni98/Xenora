@@ -1538,6 +1538,30 @@ fn reference_op(instruction: Instruction) -> Op {
             dmask,
             explicit_mip: true,
         },
+        Instruction::ImageStore {
+            data,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageStore {
+            data,
+            coord,
+            resource,
+            dmask,
+            explicit_mip: false,
+        },
+        Instruction::ImageStoreMip {
+            data,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageStore {
+            data,
+            coord,
+            resource,
+            dmask,
+            explicit_mip: true,
+        },
         Instruction::ImageSampleLz {
             dst,
             coord,

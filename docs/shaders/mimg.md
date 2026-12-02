@@ -146,9 +146,54 @@ The two assembled fixtures use a two-level 4x4/2x2 texture whose texel byte is
 `(level << 6) | (y << 4) | (x << 2) | channel`. They cover in-range texels,
 negative and positive out-of-range coordinates, DMASK channel order, base-level
 selection for plain `IMAGE_LOAD`, explicit mip 1 for `IMAGE_LOAD_MIP`, and
-CPU-reference/second-interpreter/native-Metal equality. `image_store`,
-non-RGBA8 formats, arrays, cubes, 3D images, NSA, packed addresses, subword
-results and cache/control modifiers remain unsupported and are refused.
+CPU-reference/second-interpreter/native-Metal equality. Non-RGBA8 formats,
+arrays, cubes, 3D images, NSA, packed addresses, subword results and
+cache/control modifiers remain unsupported and are refused.
+
+## Typed integer texel stores
+
+`IMAGE_STORE` and `IMAGE_STORE_MIP` are implemented in the same non-NSA linear
+RGBA8 unorm 2D T# scope, without a sampler. VDATA supplies one consecutive
+VGPR per DMASK-selected component in R, G, B, A order. VADDR is `(x, y)` for
+`IMAGE_STORE` and `(x, y, mip)` for `IMAGE_STORE_MIP`; coordinates and mip are
+raw integer words. DMASK 1-15 is supported. Unselected channels preserve the
+existing texel value.
+
+The public RDNA 2 text available to Xenora does not define the exact normalized
+conversion rounding or the result of an out-of-range typed store. Xenora uses
+an explicit bounded contract rather than presenting a guess as hardware truth:
+finite input components clamp to `[0, 1]`, scale by 255 and round to nearest,
+ties to even. NaN and infinite components are refused. An out-of-range x/y
+coordinate or mip is also a whole-dispatch refusal. This is deliberately
+stricter than the typed-load zeroing rule.
+
+A typed store must complete with `s_waitcnt_vscnt null, 0` before a dependent
+typed load or program termination. The compiler rejects a load before that
+wait and emits a Metal texture-memory barrier at the wait. Simultaneous stores
+from multiple lanes to the same texel are outside the deterministic verified
+domain: public ordering is not established, and Metal cannot reproduce a lane
+order. The fixtures therefore use unique in-range texel coordinates.
+
+The generated MSL binds the texture as `texture2d<float, access::read_write>`.
+It checks active-lane coordinates, mip and finite source bits before writing
+and reports violations through a fault word at `[[buffer(2)]]`. For a partial
+DMASK it reads the old texel and writes back a channelwise merge; this is
+equivalent only inside the unique-texel domain above. Normalized writes use a
+canonically quantized value in the lower half of the target byte interval, so
+Metal's final normalized-write conversion reproduces Xenora's round-to-nearest-even
+byte whether the device conversion truncates or rounds to nearest. The backend
+entry point is `NativeCompute::run_words_typed_image_store`; it validates the
+input T# against the bound texture, allocates no sampler, and refuses the
+dispatch if the fault word is nonzero.
+
+Three assembled fixtures cover base-level full-DMASK stores, explicit-mip
+stores and a partial DMASK 5 store whose green and alpha channels must survive.
+They use one-level 8x8 and two-level 8x8/4x4 textures, compare compiler,
+production-reference, second-interpreter and native-Metal readback results,
+and include an out-of-range native fault test. Stores in other formats,
+dimensions, NSA encodings, packed forms and cache/modifier variants remain
+unsupported and are refused. Mixing typed images with `IMAGE_SAMPLE*` in one
+compute fixture remains refused.
 
 ## Evidence
 
@@ -161,5 +206,6 @@ channel order and the level of the generated IR and MSL without a GPU, and a
 partially active sample keeps the prior destination value in the lanes the EXEC
 mask excludes. The fixtures are assembled with `llvm-mc` and compared with its
 disassembly, which also checks the single-component destination text. Local
-native verification is on Apple M4 with Metal API and shader validation;
-independent acceptance is pending.
+native sampling verification is on Apple M4 with Metal API and shader validation.
+Typed-store native verification is on Apple M1 Max with the same validation
+layers. Independent acceptance is pending.

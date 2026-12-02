@@ -187,6 +187,10 @@ pub enum Operation {
     ImageLoad,
     /// MIMG `image_load_mip`: typed texel read at an explicit integer mip level.
     ImageLoadMip,
+    /// MIMG `image_store`: typed texel write at the resource base level.
+    ImageStore,
+    /// MIMG `image_store_mip`: typed texel write at an explicit integer mip level.
+    ImageStoreMip,
     /// MIMG `image_sample_lz`: sample a 2D texture at level of detail zero.
     ImageSampleLz,
     /// MIMG `image_sample_l`: sample a 2D texture at an explicit level of

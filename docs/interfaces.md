@@ -2634,6 +2634,23 @@ contract returns zero for an out-of-range coordinate or mip. Other image
 formats, dimensions, store operations, NSA and cache/modifier bits are
 unsupported.
 
+### Translated typed image stores
+
+`NativeCompute::run_words_typed_image_store` executes a compiled gfx1030
+compute kernel containing the bounded non-NSA 2D `IMAGE_STORE` or
+`IMAGE_STORE_MIP` forms. The backend performs the same T# validation as typed
+loads, binds the texture with Metal read/write usage, and provides a zeroed
+fault word at `[[buffer(2)]]`. Generated MSL sets the fault when an active
+lane uses an out-of-range coordinate or mip or non-finite store data; a
+nonzero fault makes the dispatch an error. In-range finite components follow
+Xenora's documented clamp/scale/round-to-nearest-even RGBA8 contract. Partial
+DMASK stores preserve unselected channels through a read-modify-write merge,
+with simultaneous same-texel stores outside the deterministic verified domain.
+A typed store requires `s_waitcnt_vscnt null, 0` before dependent typed reads
+or termination; the compiler emits a texture-memory barrier at that point.
+Other image formats, dimensions, NSA and cache/modifier bits remain
+unsupported.
+
 ### Guest texture binding (descriptor tables)
 
 `GraphicsContext` supports sampling one texture in the pixel stage through a

@@ -127,6 +127,24 @@ separate from the passing regression suite and the PR #1964 review.
 | VPGATHERDD with destination/mask, destination/index and mask/index aliases | IllegalInstruction for each reserved encoding | All three retired |
 | VPGATHERDD partial fault (`c4 e2 69 90 04 8e`) | First lane loaded, mask normalized to [0, ffffffff, 0, ffffffff] | First lane loaded, mask [0, ffffffff, 1, 80000000] |
 
+The ordinary VEX address-size correction (#2509) was checked against an
+untouched `098efeb4` archive using nine original tests. Three reserved or
+unimplemented-form controls passed and all six positive cases failed at
+decode. The corrected decoder carries the 67H prefix through the existing
+32-bit address arithmetic, including SIB, EIP-relative displacement, wrap
+into the low address space, and subsequent FS/GS base addition. The exact
+VMOVUPS witness in the table above now executes. Separate cases cover
+128/256-bit loads and stores, scalar BMI RORX, and forbidden prefix
+combinations. The decoder still refuses address-size overrides on VSIB
+gather and implicit VMASKMOVDQU memory operands, whose specialized address
+calculations require follow-up. Nonmemory use of 67H is reserved by Intel
+SDM Vol. 2A §2.1.1 and remains unsupported. The old blanket VMOVSS refusal
+witness was changed to independently check the 32-bit memory value in the
+low address space and upper vector clearing. The final native ARM64 focused
+run passed 154 tests across ten integration suites, including all nine
+new tests and the existing CPU, AVX/AVX2, prefix and integer regressions,
+with zero failures or ignored tests. No feature bit has changed.
+
 The partial-fault case uses indices [0, 1, 0, 2], mask lanes
 [80000001, ffffffff, 1, 80000000], and only the first dword mapped. Intel's
 gather operation requires distinct destination, mask and VSIB index registers

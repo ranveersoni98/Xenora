@@ -304,6 +304,42 @@ pub fn sample_rgba8_2d(
     Ok([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+/// Gather the four texels contributing to a bilinear 2x2 footprint at mip
+/// level zero. The result order is the Apple Metal texture-gather order used
+/// by Xenora's lowering target: `(-,+)`, `(+,+)`, `(+,-)` and `(-,-)`, where
+/// each unnormalized coordinate delta is half a texel. This is also the order
+/// publicly associated with gather operations by the graphics API contract the
+/// hardware operation serves; the RDNA 2 ISA text itself only says "2x2", so
+/// this ordering remains an explicitly documented Xenora translation contract
+/// rather than independently verified AMD hardware evidence.
+pub fn gather4_rgba8_2d(
+    data: &[u8],
+    desc: &Rgba8TextureDesc,
+    u: f32,
+    v: f32,
+) -> Result<[[u8; 4]; 4], SamplingError> {
+    if !u.is_finite() || !v.is_finite() {
+        return Err(SamplingError::NonFiniteCoordinates);
+    }
+    let layout = desc
+        .mip_layouts
+        .first()
+        .ok_or(SamplingError::InvalidMipCount)?;
+    let du = 0.5 / layout.width as f32;
+    let dv = 0.5 / layout.height as f32;
+    let coordinates = [
+        (u - du, v + dv),
+        (u + du, v + dv),
+        (u + du, v - dv),
+        (u - du, v - dv),
+    ];
+    let mut texels = [[0; 4]; 4];
+    for (texel, &(x, y)) in texels.iter_mut().zip(&coordinates) {
+        *texel = sample_rgba8_2d(data, desc, 0, x, y)?;
+    }
+    Ok(texels)
+}
+
 /// Read one integer-addressed RGBA8 texel under Xenora's explicit typed-image
 /// zeroing contract.
 ///

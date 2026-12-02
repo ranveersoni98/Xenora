@@ -1493,7 +1493,7 @@ fn image_samples_guard_their_runtime_domain() {
         let lod_checks = msl
             .matches("tex0.get_num_mip_levels())) { bad |= 1u; }")
             .count();
-        if form == "sample_l.2d.f32" {
+        if form == "sample_l.2d.f32" || form == "sample_b.2d.f32" {
             assert_eq!(lod_checks, samples, "explicit LOD check: {msl}");
             assert!(
                 compiled.ir.contains(", lod t"),
@@ -1524,6 +1524,125 @@ fn image_sample_domain_guard_follows_a_partial_exec() {
         compiled.msl
     );
     assert!(compiled.ir.contains("exec=0x00000005"), "{}", compiled.ir);
+}
+
+/// IMAGE_GATHER4 writes four positions even though DMASK selects exactly one
+/// texture channel. The lowering must preserve the documented position order
+/// and guard every generated gather expression.
+#[test]
+fn image_gather4_lowers_positions_channel_and_domain_guards() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/image-gather4.bin");
+    let compiled = compile(Architecture::Gfx1030, fixture).expect("compile image_gather4");
+    assert_eq!(
+        compiled.ir.matches("gather4.2d.f32").count(),
+        4,
+        "{}",
+        compiled.ir
+    );
+    for position in 0..4 {
+        assert!(
+            compiled.ir.contains(&format!("[r][{position}]")),
+            "missing position {position}: {}",
+            compiled.ir
+        );
+    }
+    assert_eq!(
+        compiled.msl.matches(".gather(samp0").count(),
+        4,
+        "{}",
+        compiled.msl
+    );
+    assert!(compiled.msl.contains("component::x"), "{}", compiled.msl);
+    assert_eq!(
+        compiled
+            .msl
+            .matches("atomic_fetch_or_explicit(fault, bad, memory_order_relaxed)")
+            .count(),
+        4,
+        "every gather expression is domain-guarded: {}",
+        compiled.msl
+    );
+    assert!(
+        !compiled.msl.contains("xenora_whole_level(t"),
+        "gather has no explicit LOD call: {}",
+        compiled.msl
+    );
+
+    for (dmask, component) in [(2u8, "y"), (4, "z"), (8, "w")] {
+        let mut fixture = fixture.to_vec();
+        let mimg = fixture.len() - 24;
+        assert_eq!(fixture[mimg + 1], 1);
+        fixture[mimg + 1] = dmask;
+        let compiled =
+            compile(Architecture::Gfx1030, &fixture).expect("compile gather DMASK variant");
+        assert!(
+            compiled.msl.contains(&format!("component::{component}")),
+            "{}",
+            compiled.msl
+        );
+    }
+}
+
+/// The four gather destinations are independent architectural writes. Under a
+/// partial EXEC mask each active value merges with that destination's prior
+/// lane value instead of overwriting inactive lanes.
+#[test]
+fn image_gather4_under_a_partial_exec_merges_every_destination() {
+    let mut program: Vec<u32> = (0..12).map(|index| 0xbe88_0380 + (index << 16)).collect();
+    program.extend_from_slice(&IMAGE_SAMPLE_LOADS);
+    program.extend([
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0x7e04_0280, // v_mov_b32_e32 v2, 0
+        0x7e06_0280, // v_mov_b32_e32 v3, 0
+        0x7e0a_0280, // v_mov_b32_e32 v5, 0
+        0x7e0c_0280, // v_mov_b32_e32 v6, 0
+        0x7e0e_0280, // v_mov_b32_e32 v7, 0
+        0x7e10_0280, // v_mov_b32_e32 v8, 0
+        0xbefe_0385, // s_mov_b32 exec_lo, 5
+        0xf100_0108, // image_gather4 v[5:8], v[2:3], s[8:15], s[16:19] dmask:0x1
+        0x0082_0502,
+        0xbefe_03c1, // s_mov_b32 exec_lo, -1
+        0xe070_2000, // buffer_store_dword v5, v0, s[4:7], 0 idxen
+        0x8001_0500,
+        0xbbfd_0000,
+        0xbf81_0000,
+    ]);
+    let compiled = compile(Architecture::Gfx1030, &words(&program))
+        .expect("compile partially active image_gather4");
+    assert_eq!(
+        compiled.ir.matches("merge.lanes mask=0x00000005").count(),
+        4,
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled.ir.matches("exec=0x00000005").count() >= 4,
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled
+            .msl
+            .contains("if (bad != 0u && ((0x00000005u >> (index & 31u)) & 1u) != 0u)"),
+        "{}",
+        compiled.msl
+    );
+}
+
+/// IMAGE_SAMPLE_B shares the same sampler/resource binding contract as the
+/// other sampling forms. This is a regression test for the binding verifier's
+/// coverage of opcode 37.
+#[test]
+fn image_sample_b_uses_the_synthetic_binding_contract() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/image-sample-b.bin");
+    compile(Architecture::Gfx1030, fixture).expect("compile image_sample_b");
+    let mut wrong = fixture.to_vec();
+    // Move the sampler field from s[16:19] to s[12:15] in the second MIMG word.
+    let mimg = wrong.len() - 24;
+    assert_eq!(wrong[mimg + 6], 0x82);
+    wrong[mimg + 6] = 0x62;
+    let error = compile(Architecture::Gfx1030, &wrong).unwrap_err();
+    assert!(matches!(error, CompileError::Verify { .. }), "{error:?}");
 }
 
 /// A program without an image sample keeps the two-buffer kernel signature.

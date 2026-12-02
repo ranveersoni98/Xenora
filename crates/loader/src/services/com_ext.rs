@@ -605,6 +605,23 @@ fn stream_read_bytes(
     Some(bytes)
 }
 
+fn stream_position(state: &ServicesState, stream: u64) -> Option<u64> {
+    let ext = ext(state);
+    let Data::Stream { position, .. } = &ext.objects.get(&stream)?.data else {
+        return None;
+    };
+    Some(*position)
+}
+
+fn stream_set_position(state: &ServicesState, stream: u64, next: u64) {
+    let mut ext = ext(state);
+    if let Some(object) = ext.objects.get_mut(&stream)
+        && let Data::Stream { position, .. } = &mut object.data
+    {
+        *position = next;
+    }
+}
+
 fn stream_zero_bytes(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -947,10 +964,15 @@ pub(crate) fn co_unmarshal_interface(
         return Ok(E_INVALIDARG);
     }
     context.memory.write_u64(output, 0).map_err(fault)?;
-    let Some(bytes) = stream_read_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN)
+    let Some(position) = stream_position(context.state, stream) else {
+        return Ok(E_INVALIDARG);
+    };
+    let Some(bytes) =
+        stream_read_bytes(context.state, context.memory, stream, position, MARSHAL_LEN)
     else {
         return Ok(E_INVALIDARG);
     };
+    stream_set_position(context.state, stream, position + MARSHAL_LEN as u64);
     let Some((object, marshaled_iid)) = unmarshal_record(&bytes) else {
         return Ok(E_INVALIDARG);
     };
@@ -978,7 +1000,7 @@ pub(crate) fn co_unmarshal_interface(
             // Xenora transfers that same reference to the output and then
             // invalidates the process-local record so rewinding the stream
             // cannot manufacture additional references.
-            let _ = stream_zero_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN);
+            let _ = stream_zero_bytes(context.state, context.memory, stream, position, MARSHAL_LEN);
             Ok(S_OK)
         }
         None => Ok(E_NOINTERFACE),
@@ -1004,17 +1026,22 @@ pub(crate) fn co_release_marshal_data(
     context: &mut ServiceContext<'_>,
     stream: u64,
 ) -> Outcome<i32> {
-    let Some(bytes) = stream_read_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN)
+    let Some(position) = stream_position(context.state, stream) else {
+        return Ok(E_INVALIDARG);
+    };
+    let Some(bytes) =
+        stream_read_bytes(context.state, context.memory, stream, position, MARSHAL_LEN)
     else {
         return Ok(E_INVALIDARG);
     };
+    stream_set_position(context.state, stream, position + MARSHAL_LEN as u64);
     let Some((object, _)) = unmarshal_record(&bytes) else {
         return Ok(E_INVALIDARG);
     };
     let _ = release_object(context.state, context.memory, object)?;
     // Releasing normal marshal data consumes its serialized reference. Prevent
     // a rewound stream from manufacturing another unowned interface reference.
-    let _ = stream_zero_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN);
+    let _ = stream_zero_bytes(context.state, context.memory, stream, position, MARSHAL_LEN);
     Ok(S_OK)
 }
 

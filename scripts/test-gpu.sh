@@ -63,6 +63,11 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixt
 cargo test --locked -p xenora-acceptance --test v9_ds_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_ds_fixtures -- \
     --ignored --nocapture --test-threads=1
+# Checked-in scalar-memory fixture for the three SMEM loads (#2522).
+cargo test --locked -p xenora-acceptance --test v9_smem_fixture --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_smem_fixture -- \
+    --ignored --nocapture --test-threads=1
+
 
 
 

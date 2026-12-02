@@ -86,7 +86,7 @@ fn vector_conversion_expected(data: &[u32]) -> Vec<u32> {
         .enumerate()
         .map(|(lane, &word)| {
             let bytes = word.to_le_bytes();
-            let mut fold = f32_bits(word as i32 as f32) ^ f32_bits(word as u32 as f32);
+            let mut fold = f32_bits(word as i32 as f32) ^ f32_bits(word as f32);
             fold ^= f32_bits(f32::from(bytes[0])) ^ f32_bits(f32::from(bytes[1]));
             // Even lanes ran under EXEC 0x55555555: byte 3 replaced byte 2.
             let third = if lane % 2 == 0 {

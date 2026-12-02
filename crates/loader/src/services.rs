@@ -59,6 +59,7 @@ mod gameinput_v0;
 pub mod gaming_runtime;
 mod gdk_queue;
 mod graphics;
+mod graphics_frame;
 mod heap;
 mod http_request;
 mod iocp;
@@ -1538,6 +1539,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 
     synch::register(registry, &state);
     graphics::register(registry, &state);
+    graphics_frame::register(registry, &state);
     ffx_loader_public::register(registry);
     dstorage_identity::register(registry);
     xg_linear::register(registry);
@@ -2690,8 +2692,13 @@ pub(crate) mod handlers {
         convert_interface_luid_to_name_a, convert_interface_luid_to_name_w,
         convert_interface_name_to_luid_a, convert_interface_name_to_luid_w,
         convert_ipv4_mask_to_length, convert_length_to_ipv4_mask, free_addr_info_w, free_mib_table,
-        get_adapters_addresses, get_addr_info_w, get_extended_udp_table, get_ip_addr_table,
-        get_name_info_w, if_indextoname, if_nametoindex, rtl_ipv4_address_to_string_a,
+        get_adapter_index, get_adapters_addresses, get_addr_info_w, get_best_interface,
+        get_best_interface_ex, get_extended_udp_table, get_friendly_if_index, get_if_entry,
+        get_if_table, get_ip_addr_table, get_ip_net_table, get_name_info_w,
+        get_number_of_interfaces, if_indextoname, if_nametoindex,
+        initialize_unicast_ip_address_entry, rtl_ethernet_address_to_string_a,
+        rtl_ethernet_address_to_string_w, rtl_ethernet_string_to_address_a,
+        rtl_ethernet_string_to_address_w, rtl_ipv4_address_to_string_a,
         rtl_ipv4_address_to_string_ex_a, rtl_ipv4_address_to_string_ex_w,
         rtl_ipv4_address_to_string_w, rtl_ipv4_string_to_address_a,
         rtl_ipv4_string_to_address_ex_a, rtl_ipv4_string_to_address_ex_w,

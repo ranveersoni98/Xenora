@@ -281,7 +281,6 @@ struct GraphicsSettings: Codable, Equatable, Sendable {
 @Observable
 final class GraphicsSettingsStore {
     static let key = "GraphicsSettings"
-    static let shared = GraphicsSettingsStore()
 
     @ObservationIgnored private let defaults: UserDefaults
     private(set) var loadResult: GraphicsSettings.LoadResult

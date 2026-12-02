@@ -9,9 +9,10 @@
 //! pointers, adds the backing heap to an `MTLResidencySet`, and releases heap
 //! intervals deterministically when owned handles drop.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::{NonNull, copy_nonoverlapping};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -63,7 +64,13 @@ impl GuestGpuAddress {
 
 /// Unique allocation handle issued by [`HeapArena`], checked against release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct HeapResourceId(u64);
+pub struct HeapResourceId {
+    arena: u64,
+    ordinal: u64,
+}
+
+// A dropped heap's identity must not be recycled even if its address is reused.
+static NEXT_ARENA: AtomicU64 = AtomicU64::new(1);
 
 /// Heap placement mode selector. Only [`HeapKind::Placement`] is supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,10 +232,10 @@ struct ArenaState {
     capacity: usize,
     used_bytes: usize,
     staging_count: usize,
+    identity: u64,
     next_id: u64,
     free_ranges: Vec<FreeRange>,
-    live: BTreeMap<HeapResourceId, LiveAllocation>,
-    retired: BTreeSet<HeapResourceId>,
+    live: BTreeMap<u64, LiveAllocation>,
 }
 
 struct PlacedBuffer {
@@ -238,6 +245,36 @@ struct PlacedBuffer {
 }
 
 impl ArenaState {
+    // Called while locked; advance the counter only after successful placement.
+    fn pending_id(&self) -> Result<(HeapResourceId, u64), MetalError> {
+        let next = self.next_id.checked_add(1).ok_or_else(|| {
+            MetalError::new("heap identity", "resource identifier space exhausted")
+        })?;
+        Ok((
+            HeapResourceId {
+                arena: self.identity,
+                ordinal: self.next_id,
+            },
+            next,
+        ))
+    }
+
+    fn lookup(&self, id: HeapResourceId) -> Result<&LiveAllocation, MetalError> {
+        if id.arena != self.identity || !(1..self.next_id).contains(&id.ordinal) {
+            return Err(MetalError::new(
+                "unknown resource",
+                format!("heap resource {id:?} was not issued by this arena"),
+            ));
+        }
+        // Issued ordinals have no gaps. If an issued handle is not live, it was released.
+        self.live.get(&id.ordinal).ok_or_else(|| {
+            MetalError::new(
+                "use-after-release",
+                format!("heap resource {id:?} has been released"),
+            )
+        })
+    }
+
     fn place_buffer(&mut self, byte_len: usize) -> Result<PlacedBuffer, MetalError> {
         let size_align = self
             .device
@@ -378,9 +415,8 @@ impl ArenaState {
     }
 
     fn release_id(&mut self, id: HeapResourceId) {
-        if let Some(entry) = self.live.remove(&id) {
+        if let Some(entry) = self.live.remove(&id.ordinal) {
             self.free_interval(entry.offset, entry.aligned_size);
-            self.retired.insert(id);
         }
     }
 }
@@ -441,6 +477,11 @@ impl HeapArena {
                     )
                 })?;
 
+            let identity = NEXT_ARENA
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| {
+                    MetalError::new("heap identity", "arena identifier space exhausted")
+                })?;
             let heap_alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*heap);
             residency_set.addAllocation(heap_alloc);
             residency_set.commit();
@@ -455,13 +496,13 @@ impl HeapArena {
                 capacity: actual_capacity,
                 used_bytes: 0,
                 staging_count: 0,
+                identity,
                 next_id: 1,
                 free_ranges: vec![FreeRange {
                     offset: 0,
                     len: actual_capacity,
                 }],
                 live: BTreeMap::new(),
-                retired: BTreeSet::new(),
             };
             Ok(Self {
                 state: Arc::new(Mutex::new(state)),
@@ -498,16 +539,16 @@ impl HeapArena {
         let guest_end = guest_address.checked_range(byte_len)?;
         let mut state = self.lock();
         state.check_guest_range(guest_address, guest_end)?;
+        let (id, next_id) = state.pending_id()?;
 
         let PlacedBuffer {
             buffer,
             offset,
             size,
         } = state.place_buffer(byte_len)?;
-        let id = HeapResourceId(state.next_id);
-        state.next_id += 1;
+        state.next_id = next_id;
         state.live.insert(
-            id,
+            id.ordinal,
             LiveAllocation {
                 offset,
                 aligned_size: size,
@@ -551,6 +592,7 @@ impl HeapArena {
 
         let mut state = self.lock();
         state.check_guest_range(guest_address, guest_end)?;
+        let (id, next_id) = state.pending_id()?;
 
         autoreleasepool(|_| {
             // SAFETY: Dimensions and mip count were validated by `Rgba8TextureDesc::new`.
@@ -602,10 +644,9 @@ impl HeapArena {
                 }
             };
 
-            let id = HeapResourceId(state.next_id);
-            state.next_id += 1;
+            state.next_id = next_id;
             state.live.insert(
-                id,
+                id.ordinal,
                 LiveAllocation {
                     offset,
                     aligned_size: size_align.size,
@@ -632,20 +673,7 @@ impl HeapArena {
     /// Look up the live guest virtual address for a resource handle, refusing
     /// use-after-release deterministically.
     pub fn guest_address_of(&self, id: HeapResourceId) -> Result<GuestGpuAddress, MetalError> {
-        let state = self.lock();
-        if let Some(entry) = state.live.get(&id) {
-            return Ok(entry.guest_address);
-        }
-        if state.retired.contains(&id) {
-            return Err(MetalError::new(
-                "use-after-release",
-                format!("heap resource {:?} has already been released", id),
-            ));
-        }
-        Err(MetalError::new(
-            "unknown resource",
-            format!("heap resource {:?} does not belong to this arena", id),
-        ))
+        Ok(self.lock().lookup(id)?.guest_address)
     }
 
     /// Execute a native Metal compute kernel against two resident buffers in this
@@ -734,28 +762,17 @@ fn lookup_live_buffer(
     state: &ArenaState,
     id: HeapResourceId,
 ) -> Result<SendSync<Retained<ProtocolObject<dyn MTLBuffer>>>, MetalError> {
-    if let Some(entry) = state.live.get(&id) {
-        if entry.kind != HeapAllocationKind::Buffer {
-            return Err(MetalError::new(
-                "resource kind",
-                format!("heap resource {:?} is not a buffer", id),
-            ));
-        }
-        return entry
-            .buffer
-            .clone()
-            .ok_or_else(|| MetalError::new("use-after-release", "buffer backing missing"));
-    }
-    if state.retired.contains(&id) {
+    let entry = state.lookup(id)?;
+    if entry.kind != HeapAllocationKind::Buffer {
         return Err(MetalError::new(
-            "use-after-release",
-            format!("heap buffer {:?} was already released", id),
+            "resource kind",
+            format!("heap resource {id:?} is not a buffer"),
         ));
     }
-    Err(MetalError::new(
-        "unknown resource",
-        format!("heap buffer {:?} was not allocated in this arena", id),
-    ))
+    entry
+        .buffer
+        .clone()
+        .ok_or_else(|| MetalError::new("use-after-release", "buffer backing missing"))
 }
 
 /// Owned Metal `MTLBuffer` placed on a [`HeapArena`]. Releases its heap interval

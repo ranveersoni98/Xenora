@@ -3006,11 +3006,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             // SCRATCH loads and stores (guide 9.5 and 12.18.2): zero
             // immediate offset, null SADDR 0x7d, no cache-control or LDS bits.
             // The bounded implementable subset covers naturally endian-defined
-            // dword widths; byte/short and x3 forms remain unsupported.
+            // dword widths; byte/short forms remain unsupported.
             [
                 0,
                 0x40,
-                opcode @ (0x30 | 0x34 | 0x38 | 0x70 | 0x74 | 0x78),
+                opcode @ (0x30 | 0x34 | 0x38 | 0x3c | 0x70 | 0x74 | 0x78 | 0x7c),
                 0xdc,
                 addr,
                 data,
@@ -3018,9 +3018,10 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 vdst,
                 ..,
             ] => {
-                let load = matches!(opcode, 0x30 | 0x34 | 0x38);
+                let load = matches!(opcode, 0x30 | 0x34 | 0x38 | 0x3c);
                 let dwords = match opcode {
                     0x34 | 0x74 => 2,
+                    0x3c | 0x7c => 3,
                     0x38 | 0x78 => 4,
                     _ => 1,
                 };

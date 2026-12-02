@@ -2971,3 +2971,15 @@ fn scratch_private_fixture_compiles_to_thread_private_memory() {
         compiled.msl
     );
 }
+
+#[test]
+fn scratch_private_x3_fixture_compiles_to_thread_private_memory() {
+    let code = include_bytes!("../../../fixtures/rdna2/scratch-private-x3.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.compute_output,
+        Some(ComputeOutputMemory::LaneLocal)
+    );
+    assert!(compiled.ir.contains("scratch.store.u32 private"));
+    assert!(compiled.ir.contains("scratch.load.u32 private"));
+}

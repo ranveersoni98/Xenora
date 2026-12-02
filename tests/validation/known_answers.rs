@@ -3024,6 +3024,17 @@ mod review {
     }
 
     #[test]
+    fn scratch_private_x3_roundtrips_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
+        let input: [u32; 6] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 5];
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
+            .collect();
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
     fn scratch_private_supports_misaligned_accesses_and_bounds_whole_accesses() {
         let fixture = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
         let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
@@ -3053,6 +3064,48 @@ mod review {
             .map(|value| value.wrapping_add(0x40).wrapping_mul(2))
             .collect();
         verify(&out_of_range, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_x3_misaligns_and_bounds_whole_accesses() {
+        let fixture = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
+            .collect();
+
+        // The inline zero immediate in the v1 move starts at byte 44. A byte
+        // offset of one is misaligned but wholly inside the 64-byte private
+        // allocation for a twelve-byte x3 access.
+        let mut misaligned = fixture.to_vec();
+        misaligned[44] = 0x81;
+        verify(&misaligned, &input, Some(&expected));
+
+        // At byte 53 the twelve-byte access crosses the end. Xenora's
+        // whole-access rule ignores the store and makes every loaded word zero.
+        let mut out_of_range = fixture.to_vec();
+        out_of_range[44] = 0xb5; // inline integer 53
+        verify(&out_of_range, &input, Some(&[0; 4]));
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_x3_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 41 + 3).collect();
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
+            .collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

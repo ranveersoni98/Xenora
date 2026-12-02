@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add bounded gfx1030 `IMAGE_SAMPLE_D` explicit-derivative sampling. The decoder, shader compiler, both CPU references, LLVM fixture validation and native Apple M1 Max Metal readback implement the six-register `(dudx,dvdx,dudy,dvdy,u,v)` tuple for non-NSA 2D RGBA8 unorm textures. Because public RDNA 2 material does not define exact derivative LOD arithmetic, Xenora explicitly limits the contract to finite derivatives whose maximum scaled footprint is a positive exact power of two, with sub-texel powers clamped to mip zero; fractional, zero, non-finite and out-of-range levels fault. This is validated Metal behavior for Xenora's contract, not a general AMD or Xbox hardware LOD claim.
+
 ### Added
 
 - Added a bounded Wave32 `IMAGE_GATHER4` path for non-NSA 2D RGBA8 textures. Decoder, compiler, both CPU interpreters and native Metal support the `(u, v)` address tuple, exactly-one-bit DMASK channel selection and four fixed destination positions at mip zero. Because public AMD documentation does not state the four-texel result order, Xenora explicitly defines and documents the Metal-compatible `(-,+), (+,+), (+,-), (-,-)` ordering as its translation contract rather than claiming AMD hardware verification. The assembled fixture passed compiler/CPU/independent comparison, LLVM encoding coverage and Apple M1 Max Metal validation across every position and R/G/B/A selection. Other formats and dimensions, multi-bit DMASK, explicit-LOD gather variants, NSA, packed forms and cache modifiers remain unsupported. Independent acceptance and Xbox hardware verification are not claimed.

@@ -864,6 +864,21 @@ pub enum Instruction {
         /// Data mask as for [`Self::ImageSampleLz`].
         dmask: u8,
     },
+    /// MIMG image_sample_d 2D RGBA8 texture sample with explicit derivatives
+    /// read from the address tuple.
+    ImageSampleD {
+        /// First destination VGPR of the DMASK-selected components.
+        dst: u8,
+        /// Six contiguous address VGPRs [coord..coord+5] containing
+        /// (dudx, dvdx, dudy, dvdy, u, v) in the bounded non-NSA form.
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// First SGPR of the four-word sampler descriptor s[sampler..sampler+3].
+        sampler: u8,
+        /// Data mask as for [`Self::ImageSampleLz`].
+        dmask: u8,
+    },
     /// MIMG image_gather4 2D RGBA8 single-component 2x2 gather.
     ImageGather4 {
         /// First destination VGPR of the four gather results.
@@ -1028,6 +1043,7 @@ impl Instruction {
             Self::ImageSampleLz { .. } => "image_sample_lz",
             Self::ImageSampleL { .. } => "image_sample_l",
             Self::ImageSampleB { .. } => "image_sample_b",
+            Self::ImageSampleD { .. } => "image_sample_d",
             Self::ImageGather4 { .. } => "image_gather4",
             Self::EndProgram => "s_endpgm",
         }
@@ -1698,6 +1714,13 @@ impl fmt::Display for Instruction {
                 sampler,
                 dmask,
             }
+            | Self::ImageSampleD {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            }
             | Self::ImageGather4 {
                 dst,
                 coord,
@@ -1717,7 +1740,9 @@ impl fmt::Display for Instruction {
                     format!("v[{dst}:{}]", usize::from(dst) + components - 1)
                 };
                 let last_coord = coord
-                    + if matches!(self, Self::ImageSampleL { .. } | Self::ImageSampleB { .. }) {
+                    + if matches!(self, Self::ImageSampleD { .. }) {
+                        5
+                    } else if matches!(self, Self::ImageSampleL { .. } | Self::ImageSampleB { .. }) {
                         2
                     } else {
                         1

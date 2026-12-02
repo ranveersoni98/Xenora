@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+mod support;
+use support::{Guest, SCRATCH};
+
+const IMPORTS: &[(&str, &str)] = &[
+    ("ws2_32.dll", "GetAddrInfoW"),
+    ("ws2_32.dll", "FreeAddrInfoW"),
+    ("ws2_32.dll", "GetNameInfoW"),
+    ("iphlpapi.dll", "GetAdaptersAddresses"),
+    ("iphlpapi.dll", "ConvertInterfaceIndexToLuid"),
+    ("iphlpapi.dll", "ConvertInterfaceLuidToGuid"),
+    ("iphlpapi.dll", "GetExtendedUdpTable"),
+    ("iphlpapi.dll", "FreeMibTable"),
+    ("iphlpapi.dll", "GetIpAddrTable"),
+    ("ntdll.dll", "RtlIpv4AddressToStringW"),
+    ("ntdll.dll", "RtlIpv4StringToAddressExW"),
+];
+const OUT: u64 = SCRATCH;
+const TEXT: u64 = SCRATCH + 0x100;
+fn wide(guest: &mut Guest, address: u64, text: &str) {
+    for (i, u) in text.encode_utf16().chain([0]).enumerate() {
+        guest.memory.write_u16(address + 2 * i as u64, u).unwrap();
+    }
+}
+fn read_wide(guest: &Guest, address: u64) -> String {
+    let mut u = Vec::new();
+    for i in 0..64 {
+        let x = guest.u16_at(address + 2 * i);
+        if x == 0 {
+            break;
+        }
+        u.push(x)
+    }
+    String::from_utf16(&u).unwrap()
+}
+
+#[test]
+fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
+    let mut g = Guest::new(IMPORTS, &[]);
+    // Strict IPv4 parse plus textual formatting round trip.
+    wide(&mut g, TEXT, "127.0.0.1:443");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressExW", &[TEXT, 1, OUT, OUT + 8]),
+        0
+    );
+    assert_eq!(g.u16_at(OUT + 8), 443u16.to_be());
+    let end = g.call("RtlIpv4AddressToStringW", &[OUT, TEXT + 0x40]);
+    assert_ne!(end, 0);
+    assert_eq!(read_wide(&g, TEXT + 0x40), "127.0.0.1");
+    // Numeric getaddrinfo result: AF_INET, sockaddr length and network-order port/address.
+    wide(&mut g, TEXT, "127.0.0.1");
+    wide(&mut g, TEXT + 0x20, "443");
+    assert_eq!(
+        g.call("GetAddrInfoW", &[TEXT, TEXT + 0x20, 0, OUT + 0x10]),
+        0
+    );
+    let ai = g.u64_at(OUT + 0x10);
+    assert_ne!(ai, 0);
+    assert_eq!(g.u32_at(ai + 4), 2);
+    assert_eq!(g.u64_at(ai + 16), 16);
+    let sa = g.u64_at(ai + 32);
+    assert_eq!(g.u16_at(sa), 2);
+    assert_eq!(g.u16_at(sa + 2), 443u16.to_be());
+    let bytes = (0..4)
+        .map(|i| g.memory.read_u8(sa + 4 + i).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(bytes, vec![127, 0, 0, 1]);
+    g.call("FreeAddrInfoW", &[ai]);
+    assert!(
+        g.memory.read_u64(ai).is_err(),
+        "FreeAddrInfoW unmaps the owned allocation"
+    );
+    // Numeric reverse lookup.
+    let mut sa_bytes = [0u8; 16];
+    sa_bytes[..2].copy_from_slice(&2u16.to_le_bytes());
+    sa_bytes[2..4].copy_from_slice(&443u16.to_be_bytes());
+    sa_bytes[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    g.memory.write_bytes(OUT + 0x40, &sa_bytes).unwrap();
+    assert_eq!(
+        g.call(
+            "GetNameInfoW",
+            &[OUT + 0x40, 16, TEXT + 0x80, 64, TEXT + 0x100, 32, 0]
+        ),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT + 0x80), "127.0.0.1");
+    assert_eq!(read_wide(&g, TEXT + 0x100), "443");
+    // Loopback LUID and stable GUID conversion.
+    assert_eq!(g.call("ConvertInterfaceIndexToLuid", &[1, OUT + 0x60]), 0);
+    let luid = g.u64_at(OUT + 0x60);
+    assert_ne!(luid, 0);
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToGuid", &[OUT + 0x60, OUT + 0x68]),
+        0
+    );
+    assert_eq!(g.call("ConvertInterfaceIndexToLuid", &[2, OUT + 0x70]), 2);
+    // IPv4 table has one loopback row.
+    g.memory.write_u32(OUT + 0x78, 4).unwrap();
+    assert_eq!(g.call("GetIpAddrTable", &[OUT + 0x80, OUT + 0x78, 0]), 122);
+    assert_eq!(g.u32_at(OUT + 0x78), 28);
+    assert_eq!(g.call("GetIpAddrTable", &[OUT + 0x80, OUT + 0x78, 0]), 0);
+    assert_eq!(g.u32_at(OUT + 0x80), 1);
+    assert_eq!(
+        (0..4)
+            .map(|i| g.memory.read_u8(OUT + 0x84 + i).unwrap())
+            .collect::<Vec<_>>(),
+        vec![127, 0, 0, 1]
+    );
+    // Adapter structure uses the documented x64 length/index and loopback type fields.
+    g.memory.write_u32(OUT + 0x78, 0).unwrap();
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[0, 0, 0, OUT + 0x200, OUT + 0x78]),
+        122
+    );
+    let need = g.u32_at(OUT + 0x78);
+    assert!(need >= 448);
+    g.memory.write_u32(OUT + 0x78, need).unwrap();
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[0, 0, 0, OUT + 0x200, OUT + 0x78]),
+        0
+    );
+    assert_eq!(g.u32_at(OUT + 0x200), 448);
+    assert_eq!(g.u32_at(OUT + 0x204), 1);
+    assert_eq!(g.u32_at(OUT + 0x268), 24);
+    // Empty owner-PID UDP table is valid when the guest owns no UDP sockets.
+    g.memory.write_u64(OUT + 0x300, 0).unwrap();
+    assert_eq!(
+        g.call(
+            "GetExtendedUdpTable",
+            &[OUT + 0x300, OUT + 0x310, 1, 2, 1, 0]
+        ),
+        0
+    );
+    let table = g.u64_at(OUT + 0x300);
+    assert_ne!(table, 0);
+    assert_eq!(g.u32_at(table), 0);
+    g.call("FreeMibTable", &[table]);
+}

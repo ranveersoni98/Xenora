@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! OLE Automation BSTR storage used by COM and WinRT error infrastructure.
+//! Full variant support is layered here in a later batch.
+
+use super::ServicesState;
+use crate::cpu::ExitReason;
+use crate::memory::{GuestMemory, MemoryError};
+use crate::runtime::ServiceContext;
+use std::collections::BTreeMap;
+
+const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+const MEM_E_INVALID_SIZE: i32 = 0x8000_000cu32 as i32;
+const MAX_BSTR_CHARS: usize = 16 * 1024 * 1024;
+
+fn fault(error: MemoryError) -> ExitReason {
+    ExitReason::MemoryFault(error)
+}
+type Outcome<T> = Result<T, ExitReason>;
+
+#[derive(Default)]
+pub(crate) struct OleAuto {
+    heap: Option<u64>,
+    strings: BTreeMap<u64, u32>, // character pointer -> byte length without terminator
+    pins: BTreeMap<u64, u32>,
+}
+
+fn ole(state: &ServicesState) -> std::sync::MutexGuard<'_, OleAuto> {
+    state.oleauto.lock().expect("OLE Automation state")
+}
+
+pub(crate) fn alloc_bstr_units(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    units: &[u16],
+) -> Outcome<u64> {
+    if units.len() > MAX_BSTR_CHARS {
+        return Ok(0);
+    }
+    let byte_len = units.len() * 2;
+    let bytes = 4 + byte_len + 2;
+    let mut ole = ole(state);
+    let heap = match ole.heap.filter(|heap| memory.has_heap(*heap)) {
+        Some(heap) => heap,
+        None => {
+            let Some(heap) = memory.create_private_heap(0) else {
+                return Ok(0);
+            };
+            ole.heap = Some(heap);
+            heap
+        }
+    };
+    let Ok(base) = memory.map_heap_allocation(heap, bytes) else {
+        return Ok(0);
+    };
+    let mut image = Vec::with_capacity(bytes);
+    image.extend_from_slice(&(byte_len as u32).to_le_bytes());
+    for unit in units {
+        image.extend_from_slice(&unit.to_le_bytes())
+    }
+    image.extend_from_slice(&0u16.to_le_bytes());
+    if let Err(error) = memory.write_bytes(base, &image) {
+        memory.release_heap_allocation(heap, base);
+        return Err(fault(error));
+    }
+    let text = base + 4;
+    ole.strings.insert(text, byte_len as u32);
+    Ok(text)
+}
+
+pub(crate) fn free_bstr(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    text: u64,
+) -> Outcome<bool> {
+    if text == 0 {
+        return Ok(true);
+    }
+    let mut ole = ole(state);
+    if ole.strings.get(&text).is_none() {
+        return Ok(false);
+    }
+    if ole.pins.get(&text).copied().unwrap_or(0) != 0 {
+        return Ok(true); // pinned memory stays valid, as documented for scripting hosts
+    }
+    ole.strings.remove(&text);
+    let Some(heap) = ole.heap.filter(|heap| memory.has_heap(*heap)) else {
+        return Ok(false);
+    };
+    Ok(memory.release_heap_allocation(heap, text - 4))
+}
+
+pub(crate) fn bstr_len(state: &ServicesState, text: u64) -> Option<u32> {
+    ole(state).strings.get(&text).copied()
+}
+
+fn read_c_string(memory: &GuestMemory, address: u64) -> Outcome<Vec<u16>> {
+    if address == 0 {
+        return Ok(Vec::new());
+    }
+    let mut units = Vec::new();
+    for index in 0..MAX_BSTR_CHARS + 1 {
+        let unit = memory.read_u16(address + 2 * index as u64).map_err(fault)?;
+        if unit == 0 {
+            return Ok(units);
+        }
+        units.push(unit);
+    }
+    Err(ExitReason::IllegalInstruction(0xfe))
+}
+
+/// SysAllocStringLen copies exactly len UTF-16 units into a BSTR.
+pub(crate) fn sys_alloc_string_len(
+    context: &mut ServiceContext<'_>,
+    input: u64,
+    len: u32,
+) -> Outcome<u64> {
+    if input == 0 && len != 0 {
+        return Ok(0);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let mut units = Vec::with_capacity(len as usize);
+    for index in 0..len {
+        units.push(
+            context
+                .memory
+                .read_u16(input + 2 * u64::from(index))
+                .map_err(fault)?,
+        );
+    }
+    alloc_bstr_units(context.state, context.memory, &units)
+}
+
+/// SysAllocString copies a null-terminated UTF-16 string; NULL means the empty BSTR.
+pub(crate) fn sys_alloc_string(context: &mut ServiceContext<'_>, input: u64) -> Outcome<u64> {
+    if input == 0 {
+        return Ok(0);
+    }
+    let units = read_c_string(context.memory, input)?;
+    if units.is_empty() {
+        return Ok(0);
+    }
+    alloc_bstr_units(context.state, context.memory, &units)
+}
+
+/// SysFreeString releases a BSTR this allocator owns; unknown non-null input faults the guest.
+pub(crate) fn sys_free_string(context: &mut ServiceContext<'_>, text: u64) -> Outcome<()> {
+    if !free_bstr(context.state, context.memory, text)? {
+        return Err(fault(MemoryError::UnmappedAddress(text)));
+    }
+    Ok(())
+}
+
+/// SysStringLen answers the length in UTF-16 code units.
+pub(crate) fn sys_string_len(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u32> {
+    if text == 0 {
+        return Ok(0);
+    }
+    Ok(bstr_len(context.state, text).map_or(0, |bytes| bytes / 2))
+}
+
+/// SysStringByteLen answers the length in bytes, excluding the terminator.
+pub(crate) fn sys_string_byte_len(context: &mut ServiceContext<'_>, text: u64) -> Outcome<u32> {
+    if text == 0 {
+        return Ok(0);
+    }
+    Ok(bstr_len(context.state, text).unwrap_or(0))
+}
+
+/// SysReAllocStringLen replaces an existing BSTR through a pointer to it.
+pub(crate) fn sys_realloc_string_len(
+    context: &mut ServiceContext<'_>,
+    text_ptr: u64,
+    input: u64,
+    len: u32,
+) -> Outcome<i32> {
+    if text_ptr == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let old = context.memory.read_u64(text_ptr).map_err(fault)?;
+    let new = sys_alloc_string_len(context, input, len)?;
+    if new == 0 && len != 0 {
+        return Ok(MEM_E_INVALID_SIZE);
+    }
+    if old != 0 && !free_bstr(context.state, context.memory, old)? {
+        return Err(fault(MemoryError::UnmappedAddress(old)));
+    }
+    context.memory.write_u64(text_ptr, new).map_err(fault)?;
+    Ok(1)
+}
+
+const VT_BSTR: u16 = 8;
+const VT_BYREF: u16 = 0x4000;
+const S_OK: i32 = 0;
+const DISP_E_BADVARTYPE: i32 = 0x8002_0008u32 as i32;
+
+fn write_variant_empty(memory: &mut GuestMemory, address: u64) -> Outcome<()> {
+    memory.write_bytes(address, &[0; 24]).map_err(fault)
+}
+
+/// VariantInit initializes the complete x64 VARIANT to VT_EMPTY.
+pub(crate) fn variant_init(context: &mut ServiceContext<'_>, variant: u64) -> Outcome<()> {
+    if variant == 0 {
+        return Err(fault(MemoryError::UnmappedAddress(variant)));
+    }
+    write_variant_empty(context.memory, variant)
+}
+
+/// VariantClear releases owned BSTR payloads in scalar variants. Interface-pointer
+/// ownership is not interpreted because arbitrary foreign COM implementations cannot
+/// be inspected safely; such variants return DISP_E_BADVARTYPE.
+pub(crate) fn variant_clear(context: &mut ServiceContext<'_>, variant: u64) -> Outcome<i32> {
+    if variant == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let vt = context.memory.read_u16(variant).map_err(fault)?;
+    if vt & (VT_BYREF | 0x2000) != 0 {
+        return Ok(DISP_E_BADVARTYPE);
+    }
+    if vt == VT_BSTR {
+        let text = context.memory.read_u64(variant + 8).map_err(fault)?;
+        if text != 0 && !free_bstr(context.state, context.memory, text)? {
+            return Err(fault(MemoryError::UnmappedAddress(text)));
+        }
+    } else if vt == 9 || vt == 13 {
+        return Ok(DISP_E_BADVARTYPE);
+    }
+    write_variant_empty(context.memory, variant)?;
+    Ok(S_OK)
+}
+
+/// VariantCopy performs a deep copy of scalar payload bits and owned BSTR strings.
+pub(crate) fn variant_copy(
+    context: &mut ServiceContext<'_>,
+    output: u64,
+    input: u64,
+) -> Outcome<i32> {
+    if output == 0 || input == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let vt = context.memory.read_u16(input).map_err(fault)?;
+    let result = variant_clear(context, output)?;
+    if result != S_OK {
+        return Ok(result);
+    }
+    if vt & (VT_BYREF | 0x2000) != 0 {
+        return Ok(DISP_E_BADVARTYPE);
+    }
+    let mut bytes = [0; 24];
+    context
+        .memory
+        .read_bytes(input, &mut bytes)
+        .map_err(fault)?;
+    if vt == VT_BSTR {
+        let text = u64::from_le_bytes(bytes[8..16].try_into().expect("variant payload"));
+        let duplicate = if text == 0 {
+            0
+        } else {
+            let byte_len = match bstr_len(context.state, text) {
+                Some(len) => len as usize,
+                None => return Err(fault(MemoryError::UnmappedAddress(text))),
+            };
+            let mut raw = vec![0u8; byte_len + 2];
+            context.memory.read_bytes(text, &mut raw).map_err(fault)?;
+            let units: Vec<u16> = raw[..byte_len]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            let duplicated = alloc_bstr_units(context.state, context.memory, &units)?;
+            if duplicated == 0 && !units.is_empty() {
+                return Ok(0x8007_000eu32 as i32);
+            }
+            duplicated
+        };
+        bytes[8..16].copy_from_slice(&duplicate.to_le_bytes());
+    } else if vt == 9 || vt == 13 {
+        return Ok(DISP_E_BADVARTYPE);
+    }
+    context.memory.write_bytes(output, &bytes).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// SysAddRefString increments the documented pinning count for an owned BSTR.
+pub(crate) fn sys_add_ref_string(context: &mut ServiceContext<'_>, text: u64) -> Outcome<i32> {
+    if text == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    if bstr_len(context.state, text).is_none() {
+        return Err(fault(MemoryError::UnmappedAddress(text)));
+    }
+    let mut ole = ole(context.state);
+    let pin_count = ole.pins.entry(text).or_insert(0);
+    *pin_count = pin_count.saturating_add(1);
+    Ok(S_OK)
+}
+
+/// SysReleaseString decrements one pinning reference. It does not itself free the BSTR.
+pub(crate) fn sys_release_string(context: &mut ServiceContext<'_>, text: u64) -> Outcome<()> {
+    if text == 0 {
+        return Ok(());
+    }
+    if bstr_len(context.state, text).is_none() {
+        return Err(fault(MemoryError::UnmappedAddress(text)));
+    }
+    let mut ole = ole(context.state);
+    if let Some(count) = ole.pins.get_mut(&text) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            ole.pins.remove(&text);
+        }
+    }
+    Ok(())
+}
+
+/// SysReAllocString replaces a BSTR through a pointer using its NUL-terminated input.
+pub(crate) fn sys_realloc_string(
+    context: &mut ServiceContext<'_>,
+    text_ptr: u64,
+    input: u64,
+) -> Outcome<i32> {
+    if text_ptr == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let units = if input == 0 {
+        Vec::new()
+    } else {
+        read_c_string(context.memory, input)?
+    };
+    sys_realloc_string_len(context, text_ptr, input, units.len() as u32)
+}

@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Controlled loopback networking and IP Helper structure serialization.
+//! Xenora has one software loopback adapter and no external route. Name
+//! resolution therefore supports numeric IPv4 and localhost forms only.
+
+use super::ServicesState;
+use crate::cpu::ExitReason;
+use crate::memory::{GuestMemory, MemoryError};
+use crate::runtime::ServiceContext;
+use std::collections::BTreeSet;
+
+const ERROR_SUCCESS: u32 = 0;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const WSAEINVAL: u32 = 10022;
+const WSAHOST_NOT_FOUND: u32 = 11001;
+const WSATYPE_NOT_FOUND: u32 = 10109;
+const WSAEAFNOSUPPORT: u32 = 10047;
+const STATUS_SUCCESS: u32 = 0;
+const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const LOOPBACK_INDEX: u32 = 1;
+const LOOPBACK_LUID: u64 = ((IF_TYPE_SOFTWARE_LOOPBACK as u64) << 48) | LOOPBACK_INDEX as u64;
+const ADAPTER_SIZE: usize = 448;
+
+fn fault(error: MemoryError) -> ExitReason {
+    ExitReason::MemoryFault(error)
+}
+type Outcome<T> = Result<T, ExitReason>;
+
+#[derive(Default)]
+pub(crate) struct Network {
+    heap: Option<u64>,
+    allocations: BTreeSet<u64>,
+}
+
+fn network(state: &ServicesState) -> std::sync::MutexGuard<'_, Network> {
+    state.network.lock().expect("network state")
+}
+
+fn allocate(state: &ServicesState, memory: &mut GuestMemory, bytes: usize) -> Option<u64> {
+    let mut net = network(state);
+    let heap = match net.heap.filter(|heap| memory.has_heap(*heap)) {
+        Some(heap) => heap,
+        None => {
+            let heap = memory.create_private_heap(0)?;
+            net.heap = Some(heap);
+            heap
+        }
+    };
+    let base = memory.map_heap_allocation(heap, bytes).ok()?;
+    net.allocations.insert(base);
+    Some(base)
+}
+
+fn free_allocation(state: &ServicesState, memory: &mut GuestMemory, base: u64) -> bool {
+    let mut net = network(state);
+    if !net.allocations.remove(&base) {
+        return base == 0;
+    }
+    if let Some(heap) = net.heap.filter(|heap| memory.has_heap(*heap)) {
+        memory.release_heap_allocation(heap, base);
+    }
+    true
+}
+
+fn write_wide(memory: &mut GuestMemory, address: u64, units: &[u16]) -> Outcome<()> {
+    let mut bytes = Vec::with_capacity(2 * (units.len() + 1));
+    for unit in units.iter().chain([0].iter()) {
+        bytes.extend_from_slice(&unit.to_le_bytes())
+    }
+    memory.write_bytes(address, &bytes).map_err(fault)
+}
+
+fn read_wide(memory: &GuestMemory, address: u64, max: usize) -> Outcome<Vec<u16>> {
+    if address == 0 {
+        return Ok(Vec::new());
+    }
+    let mut units = Vec::new();
+    for index in 0..max {
+        let unit = memory.read_u16(address + 2 * index as u64).map_err(fault)?;
+        if unit == 0 {
+            return Ok(units);
+        }
+        units.push(unit);
+    }
+    Err(ExitReason::IllegalInstruction(0xfe))
+}
+
+fn parse_ipv4(units: &[u16]) -> Option<u32> {
+    let text = String::from_utf16(units).ok()?;
+    let mut parts = Vec::new();
+    for part in text.split('.') {
+        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(part.parse::<u8>().ok()?);
+    }
+    if parts.len() != 4 {
+        return None;
+    }
+    Some(u32::from_be_bytes([parts[0], parts[1], parts[2], parts[3]]))
+}
+
+fn ipv4_units(address: u32) -> Vec<u16> {
+    address
+        .to_be_bytes()
+        .iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
+        .encode_utf16()
+        .collect()
+}
+
+/// RtlIpv4AddressToStringW writes dotted decimal and answers the terminator address.
+pub(crate) fn rtl_ipv4_address_to_string_w(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    if address == 0 || output == 0 {
+        return Ok(0);
+    }
+    let raw = context.memory.read_u32(address).map_err(fault)?;
+    // in_addr stores the four bytes in network order in guest memory; read_u32
+    // exposes them little-endian on x64, so convert through the raw bytes.
+    let bytes = raw.to_le_bytes();
+    let text = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+    let units: Vec<_> = text.encode_utf16().collect();
+    write_wide(context.memory, output, &units)?;
+    Ok(output + 2 * units.len() as u64)
+}
+
+/// RtlIpv4StringToAddressExW parses dotted IPv4 plus an optional port.
+pub(crate) fn rtl_ipv4_string_to_address_ex_w(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    strict: u32,
+    address: u64,
+    port: u64,
+) -> Outcome<u32> {
+    if text == 0 || address == 0 || port == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let units = read_wide(context.memory, text, 64)?;
+    let string = String::from_utf16(&units).map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
+    let (address_text, port_text) = match string.split_once(':') {
+        Some((a, p)) => (a, p),
+        None => (string.as_str(), "0"),
+    };
+    if strict != 0 && address_text.starts_with('0') && address_text.len() > 1 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let units: Vec<_> = address_text.encode_utf16().collect();
+    let Some(parsed) = parse_ipv4(&units) else {
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    if port_text.is_empty() || port_text.len() > 5 || !port_text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let port_number: u16 = port_text
+        .parse()
+        .map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
+    context
+        .memory
+        .write_u32(address, u32::from_le_bytes(parsed.to_be_bytes()))
+        .map_err(fault)?;
+    context
+        .memory
+        .write_u16(port, port_number.to_be())
+        .map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
+/// ConvertInterfaceIndexToLuid builds the documented bit layout for the loopback interface.
+pub(crate) fn convert_interface_index_to_luid(
+    context: &mut ServiceContext<'_>,
+    index: u32,
+    luid: u64,
+) -> Outcome<u32> {
+    if luid == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if index != LOOPBACK_INDEX {
+        return Ok(ERROR_FILE_NOT_FOUND);
+    }
+    context
+        .memory
+        .write_u64(luid, LOOPBACK_LUID)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// ConvertInterfaceLuidToGuid returns Xenora's stable synthetic loopback interface GUID.
+pub(crate) fn convert_interface_luid_to_guid(
+    context: &mut ServiceContext<'_>,
+    luid: u64,
+    guid_out: u64,
+) -> Outcome<u32> {
+    if luid == 0 || guid_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if context.memory.read_u64(luid).map_err(fault)? != LOOPBACK_LUID {
+        return Ok(ERROR_FILE_NOT_FOUND);
+    }
+    let guid = [
+        0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x6c, 0x6f, 0x6f, 0x70, 0x00,
+        0x01,
+    ];
+    context.memory.write_bytes(guid_out, &guid).map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// GetIpAddrTable serializes the one loopback IPv4 row.
+pub(crate) fn get_ip_addr_table(
+    context: &mut ServiceContext<'_>,
+    table: u64,
+    size: u64,
+    sorted: u32,
+) -> Outcome<u32> {
+    let _ = sorted;
+    if size == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let required = 4 + 24;
+    if table == 0 || context.memory.read_u32(size).map_err(fault)? < required as u32 {
+        context
+            .memory
+            .write_u32(size, required as u32)
+            .map_err(fault)?;
+        return Ok(ERROR_INSUFFICIENT_BUFFER);
+    }
+    let mut image = vec![0u8; required];
+    image[..4].copy_from_slice(&1u32.to_le_bytes());
+    // addr, index, mask, broadcast, reassembly size, type, padding.
+    image[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    image[8..12].copy_from_slice(&LOOPBACK_INDEX.to_le_bytes());
+    image[12..16].copy_from_slice(&[255, 0, 0, 0]);
+    image[20..24].copy_from_slice(&0xffffu32.to_le_bytes());
+    image[24..26].copy_from_slice(&4u16.to_le_bytes()); // MIB_IPADDR_PRIMARY
+    // Rows begin immediately after the count; repack at offset 4 correctly.
+    let mut packed = vec![0u8; required];
+    packed[..4].copy_from_slice(&1u32.to_le_bytes());
+    packed[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    packed[8..12].copy_from_slice(&LOOPBACK_INDEX.to_le_bytes());
+    packed[12..16].copy_from_slice(&[255, 0, 0, 0]);
+    packed[20..24].copy_from_slice(&0xffffu32.to_le_bytes());
+    packed[24..26].copy_from_slice(&4u16.to_le_bytes());
+    context
+        .memory
+        .write_bytes(table, &packed[..required])
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+fn parse_port(units: &[u16]) -> Option<u16> {
+    let text = String::from_utf16(units).ok()?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn sockaddr_ipv4(memory: &GuestMemory, address: u64) -> Outcome<(u32, u16)> {
+    let family = memory.read_u16(address).map_err(fault)?;
+    if family != 2 {
+        return Err(ExitReason::IllegalInstruction(0xfe));
+    }
+    let port = u16::from_be(memory.read_u16(address + 2).map_err(fault)?);
+    let mut raw = [0; 4];
+    memory.read_bytes(address + 4, &mut raw).map_err(fault)?;
+    Ok((u32::from_be_bytes(raw), port))
+}
+
+/// GetAddrInfoW resolves numeric IPv4 and localhost into guest-owned serialized results.
+pub(crate) fn get_addr_info_w(
+    context: &mut ServiceContext<'_>,
+    node: u64,
+    service: u64,
+    hints: u64,
+    result: u64,
+) -> Outcome<u32> {
+    if result == 0 {
+        return Ok(WSAEINVAL);
+    }
+    context.memory.write_u64(result, 0).map_err(fault)?;
+    if node == 0 && service == 0 {
+        return Ok(WSAHOST_NOT_FOUND);
+    }
+    if hints != 0 {
+        let family = context.memory.read_u32(hints + 4).map_err(fault)?;
+        if family != 0 && family != 2 {
+            return Ok(WSAEAFNOSUPPORT);
+        }
+        let socktype = context.memory.read_u32(hints + 8).map_err(fault)?;
+        if socktype > 3 {
+            return Ok(WSATYPE_NOT_FOUND);
+        }
+    }
+    let node_units = read_wide(context.memory, node, 256)?;
+    let loopback = u32::from_be_bytes([127, 0, 0, 1]);
+    let address = if node == 0 {
+        loopback
+    } else if let Some(address) = parse_ipv4(&node_units) {
+        address
+    } else if String::from_utf16(&node_units)
+        .map(|name| name.eq_ignore_ascii_case("localhost"))
+        .unwrap_or(false)
+    {
+        loopback
+    } else {
+        return Ok(WSAHOST_NOT_FOUND);
+    };
+    let service_units = read_wide(context.memory, service, 64)?;
+    let port = if service == 0 {
+        0
+    } else if let Some(port) = parse_port(&service_units) {
+        port
+    } else {
+        return Ok(WSATYPE_NOT_FOUND);
+    };
+    let Some(allocation) = allocate(context.state, context.memory, 128) else {
+        return Ok(WSAEINVAL);
+    };
+    let addrinfo = allocation;
+    let sockaddr = allocation + 48;
+    let canon = allocation + 64;
+    let host = ipv4_units(address);
+    write_wide(context.memory, canon, &host)?;
+    let mut packed = [0u8; 48];
+    packed[4..8].copy_from_slice(&2u32.to_le_bytes());
+    let socktype = if hints == 0 {
+        0
+    } else {
+        context.memory.read_u32(hints + 8).unwrap_or(0)
+    };
+    packed[8..12].copy_from_slice(&socktype.to_le_bytes());
+    let protocol = if socktype == 0 {
+        0
+    } else if socktype == 1 {
+        6u32
+    } else {
+        17u32
+    };
+    packed[12..16].copy_from_slice(&protocol.to_le_bytes());
+    packed[16..24].copy_from_slice(&16u64.to_le_bytes());
+    packed[24..32].copy_from_slice(&canon.to_le_bytes());
+    packed[32..40].copy_from_slice(&sockaddr.to_le_bytes());
+    context
+        .memory
+        .write_bytes(addrinfo, &packed)
+        .map_err(fault)?;
+    let mut sa = [0u8; 16];
+    sa[..2].copy_from_slice(&2u16.to_le_bytes());
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&address.to_be_bytes());
+    context.memory.write_bytes(sockaddr, &sa).map_err(fault)?;
+    context.memory.write_u64(result, addrinfo).map_err(fault)?;
+    Ok(0)
+}
+
+/// FreeAddrInfoW releases the allocation owned by GetAddrInfoW.
+pub(crate) fn free_addr_info_w(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
+    if !free_allocation(context.state, context.memory, address) {
+        return Err(fault(MemoryError::UnmappedAddress(address)));
+    }
+    Ok(())
+}
+
+/// GetNameInfoW performs numeric IPv4 reverse formatting for the loopback-only machine.
+#[allow(clippy::too_many_arguments)] // Preserves the documented Win64 ABI.
+pub(crate) fn get_name_info_w(
+    context: &mut ServiceContext<'_>,
+    sockaddr: u64,
+    sockaddr_len: u32,
+    host: u64,
+    host_len: u32,
+    service: u64,
+    service_len: u32,
+    flags: u32,
+) -> Outcome<u32> {
+    if sockaddr == 0 || sockaddr_len < 16 {
+        return Ok(WSAEINVAL);
+    }
+    let (address, port) = sockaddr_ipv4(context.memory, sockaddr)?;
+    if host != 0 {
+        let units = ipv4_units(address);
+        if host_len as usize <= units.len() {
+            return Ok(WSAEINVAL);
+        }
+        write_wide(context.memory, host, &units)?;
+    }
+    if service != 0 {
+        let units: Vec<_> = port.to_string().encode_utf16().collect();
+        if service_len as usize <= units.len() {
+            return Ok(WSAEINVAL);
+        }
+        write_wide(context.memory, service, &units)?;
+    }
+    let _ = flags;
+    Ok(0)
+}
+
+/// GetAdaptersAddresses serializes Xenora's one loopback adapter with no external routes.
+pub(crate) fn get_adapters_addresses(
+    context: &mut ServiceContext<'_>,
+    family: u32,
+    flags: u32,
+    _reserved: u64,
+    output: u64,
+    size: u64,
+) -> Outcome<u32> {
+    if size == 0 || family > 23 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if flags & !0x7f != 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let required = ADAPTER_SIZE + 64;
+    if output == 0 || context.memory.read_u32(size).map_err(fault)? < required as u32 {
+        context
+            .memory
+            .write_u32(size, required as u32)
+            .map_err(fault)?;
+        return Ok(ERROR_INSUFFICIENT_BUFFER);
+    }
+    let mut packed = vec![0u8; required];
+    packed[0..4].copy_from_slice(&(ADAPTER_SIZE as u32).to_le_bytes());
+    packed[4..8].copy_from_slice(&LOOPBACK_INDEX.to_le_bytes());
+    let strings = output + ADAPTER_SIZE as u64;
+    packed[16..24].copy_from_slice(&strings.to_le_bytes());
+    packed[64..72].copy_from_slice(&(strings + 24).to_le_bytes());
+    packed[72..80].copy_from_slice(&(strings + 24).to_le_bytes());
+    packed[88..92].copy_from_slice(&0u32.to_le_bytes());
+    packed[96..100].copy_from_slice(&(1u32 << 7).to_le_bytes()); // IPv4 enabled, no multicast/DHCP claims.
+    packed[100..104].copy_from_slice(&1500u32.to_le_bytes());
+    packed[104..108].copy_from_slice(&IF_TYPE_SOFTWARE_LOOPBACK.to_le_bytes());
+    packed[108..112].copy_from_slice(&1u32.to_le_bytes()); // IfOperStatusUp
+    packed[112..116].copy_from_slice(&LOOPBACK_INDEX.to_le_bytes());
+    packed[184..192].copy_from_slice(&u64::MAX.to_le_bytes());
+    packed[192..200].copy_from_slice(&u64::MAX.to_le_bytes());
+    context.memory.write_bytes(output, &packed).map_err(fault)?;
+    context
+        .memory
+        .write_bytes(strings, b"loopback\0")
+        .map_err(fault)?;
+    write_wide(
+        context.memory,
+        strings + 24,
+        &"Xenora loopback".encode_utf16().collect::<Vec<_>>(),
+    )?;
+    context
+        .memory
+        .write_u32(size, required as u32)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// GetExtendedUdpTable serializes the live loopback UDP socket table.
+pub(crate) fn get_extended_udp_table(
+    context: &mut ServiceContext<'_>,
+    table: u64,
+    size: u64,
+    order: u32,
+    family: u32,
+    table_class: u32,
+    reserved: u32,
+) -> Outcome<u32> {
+    if size == 0 || family != 2 || table_class != 1 || reserved != 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let mut ports = context.state.winsock().udp_ports();
+    if order != 0 {
+        ports.sort_unstable()
+    }
+    let required = 4 + ports.len() * 12;
+    let Some(allocation) = allocate(context.state, context.memory, required.max(4)) else {
+        return Ok(ERROR_NOT_SUPPORTED);
+    };
+    let mut packed = vec![0u8; required.max(4)];
+    packed[..4].copy_from_slice(&(ports.len() as u32).to_le_bytes());
+    for (index, port) in ports.iter().enumerate() {
+        let row = 4 + index * 12;
+        packed[row..row + 4].copy_from_slice(&0u32.to_le_bytes()); // IPv4 any/loopback bind boundary
+        packed[row + 4..row + 8].copy_from_slice(&(u32::from(*port) << 16).to_le_bytes());
+        packed[row + 8..row + 12].copy_from_slice(&context.state.process_id.to_le_bytes());
+    }
+    context
+        .memory
+        .write_bytes(allocation, &packed)
+        .map_err(fault)?;
+    if table != 0 {
+        context.memory.write_u64(table, allocation).map_err(fault)?;
+    }
+    context
+        .memory
+        .write_u32(size, required as u32)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// FreeMibTable releases allocations Xenora made for extended MIB tables.
+pub(crate) fn free_mib_table(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
+    if !free_allocation(context.state, context.memory, address) {
+        return Err(fault(MemoryError::UnmappedAddress(address)));
+    }
+    Ok(())
+}

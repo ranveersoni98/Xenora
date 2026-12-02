@@ -58,5 +58,9 @@ cargo clippy --locked -j 4 -p xenora-package-vfs --all-targets -- -D warnings
 Tests cover multi-mount reads, lowercase drives, slash normalization,
 case-insensitive component lookup, traversal and host-absolute path refusal,
 missing paths, directories, duplicate mounts, oversized sparse files, symlinked
-roots/components, handle limits and expiry, VFS close, and concurrent opens and
-reads. Evidence is local Apple Silicon host evidence only.
+roots/components, handle limits and expiry, VFS close, concurrent opens and
+reads, 10,000 open/close churn cycles, path-length and component-count bounds,
+repeated-separator normalization, and a deterministic 2,048-case adversarial
+path corpus that combines malformed prefixes, traversal tokens, controls and
+separator ambiguity without escaping the package root. Evidence is local Apple
+Silicon host evidence only.

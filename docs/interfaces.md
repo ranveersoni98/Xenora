@@ -3047,6 +3047,8 @@ drive-relative paths, host absolute paths, `.`/`..` traversal, control
 characters, symlinks and escapes outside a mount. Only regular files up to
 64 MiB open; one table supports 256 live handles and a 128 MiB concurrent-read
 memory budget. Handles close independently and expire when the VFS closes.
+Tests include deterministic adversarial path inputs and 10,000-cycle open/close
+churn.
 
 This is not guest Win32 file-service registration, writable storage, package
 compression/encryption, or an authentic Xbox package format. Unicode lowercase

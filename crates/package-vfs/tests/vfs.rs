@@ -218,3 +218,85 @@ fn ten_thousand_open_close_cycles_leave_handle_table_reusable() {
     }
     assert_eq!(vfs.read_file(r"D:\ok.txt").unwrap(), b"ok");
 }
+
+#[test]
+fn deterministic_adversarial_path_corpus_never_escapes_or_panics() {
+    let temp = TempRoot::new();
+    let root = temp.package("game");
+    write(&root.join("assets/ok.txt"), b"ok");
+    write(&temp.0.join("outside/secret.txt"), b"secret");
+    let vfs = PackageVfs::new(vec![mount('D', root)]).unwrap();
+    let pieces = [
+        "",
+        ".",
+        "..",
+        "assets",
+        "ok.txt",
+        "outside",
+        "secret.txt",
+        "D:",
+        "/",
+        "\\",
+        "\u{0}",
+        "%2e%2e",
+        "é",
+    ];
+    let prefixes = ["D:\\", "d:/", "D:", "X:\\", "1:\\", "", "\\D:\\"];
+    let mut seed = 0x853c_49e6u32;
+    for case in 0..2_048u32 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let prefix = prefixes[(seed as usize) % prefixes.len()];
+        let mut path = prefix.to_owned();
+        for index in 0..8 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            path.push_str(pieces[(seed as usize) % pieces.len()]);
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if index != 7 {
+                path.push(if seed & 1 == 0 { '\\' } else { '/' });
+            }
+        }
+        let result = vfs.read_file(&path);
+        if path.chars().any(char::is_control) {
+            assert!(
+                matches!(&result, Err(VfsError::InvalidPath)),
+                "case {case}: {result:?}"
+            );
+        }
+        if !prefix.starts_with(['D', 'd']) || prefix.len() < 3 {
+            assert!(result.is_err(), "case {case}");
+        }
+        if let Ok(bytes) = result {
+            assert_ne!(bytes, b"secret", "case {case} escaped the package root");
+        }
+    }
+}
+
+#[test]
+fn path_length_component_count_and_separator_normalization_are_bounded() {
+    let temp = TempRoot::new();
+    let root = temp.package("game");
+    write(&root.join("assets/repeat.txt"), b"repeat");
+    let vfs = PackageVfs::new(vec![mount('D', root)]).unwrap();
+
+    let long_component = "a".repeat(1_030);
+    let long_path = format!(r"D:\{long_component}");
+    assert_eq!(
+        vfs.read_file(&long_path).unwrap_err(),
+        VfsError::InvalidPath
+    );
+
+    let deep_path = format!(
+        "D:\\{}",
+        (1..=65)
+            .map(|n| format!("d{n}"))
+            .collect::<Vec<_>>()
+            .join("\\")
+    );
+    assert_eq!(
+        vfs.read_file(&deep_path).unwrap_err(),
+        VfsError::InvalidPath
+    );
+
+    let repeated = r"D:\\/\\/assets/repeat.txt";
+    assert_eq!(vfs.read_file(repeated).unwrap(), b"repeat");
+}

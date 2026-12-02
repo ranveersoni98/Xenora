@@ -64,6 +64,7 @@ pub enum DataShareArithmeticOp {
 pub enum DataShareExchangeOp {
     MaskedOr,
     CompareStore,
+    CompareStoreF32,
     Exchange,
 }
 
@@ -432,8 +433,39 @@ pub enum Op {
         data0: u8,
         offset: u16,
     },
+    /// DS gather using a raw 16-bit swizzle control word.
+    DataShareSwizzle {
+        dst: u8,
+        data: u8,
+        pattern: u16,
+    },
+    /// DS gather or scatter among lanes in the current wave.
+    DataSharePermute {
+        dst: u8,
+        addr: u8,
+        data0: u8,
+        offset: u16,
+        scatter: bool,
+    },
+    /// Store a dword to the lane's implicit ADDTID address.
+    DataShareWriteAddTid {
+        data0: u8,
+        offset: u16,
+    },
+    /// Load a dword from the lane's implicit ADDTID address.
+    DataShareReadAddTid {
+        dst: u8,
+        offset: u16,
+    },
     /// DS indexed narrow write. `offset` is the combined byte offset.
     DataShareWriteNarrow {
+        addr: u8,
+        data0: u8,
+        offset: u16,
+        width: DataShareWriteWidth,
+    },
+    /// Store the byte or halfword starting at DATA0 bit 16.
+    DataShareWriteD16High {
         addr: u8,
         data0: u8,
         offset: u16,
@@ -482,6 +514,14 @@ pub enum Op {
         offset: u16,
         width: DataShareReadWidth,
     },
+    /// Read into one half of VDST, preserving the other half.
+    DataShareReadD16 {
+        dst: u8,
+        addr: u8,
+        offset: u16,
+        width: DataShareReadWidth,
+        high: bool,
+    },
     /// DS indexed dword read.
     DataShareRead {
         dst: u8,
@@ -512,6 +552,13 @@ pub enum Op {
         offset: u16,
     },
     /// DS indexed wrapping unsigned add returning the previous memory value.
+    /// Binary32 addition, with an optional return of the original LDS word.
+    DataShareAtomicAddF32 {
+        dst: Option<u8>,
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
     DataShareAtomicBitwise {
         op: DataShareBitwiseOp,
         dst: Option<u8>,
@@ -1844,9 +1891,9 @@ impl VectorFloat {
                 unreachable!("legacy multiply returned before the common domain")
             }
             _ if f32_nan(a) || f32_nan(b) => None,
-            Self::Add => f32_add(a, b),
-            Self::Subtract => f32_add(a, b ^ SIGN),
-            Self::SubtractReverse => f32_add(b, a ^ SIGN),
+            Self::Add => f32_add(a, b, false),
+            Self::Subtract => f32_add(a, b ^ SIGN, false),
+            Self::SubtractReverse => f32_add(b, a ^ SIGN, false),
             Self::Multiply => f32_multiply(a, b),
             Self::PackedConvert => unreachable!("packed conversion returned before the domain"),
         }
@@ -1906,7 +1953,7 @@ fn f32_select(minimum: bool, a: u32, b: u32) -> Option<u32> {
 }
 
 /// Correctly rounded (nearest even) binary32 sum of two non-NaN words.
-fn f32_add(a: u32, b: u32) -> Option<u32> {
+fn f32_add(a: u32, b: u32, preserve_subnormals: bool) -> Option<u32> {
     const INFINITY: u32 = 0x7f80_0000;
     let infinite = |x: u32| x & 0x7fff_ffff == INFINITY;
     match (infinite(a), infinite(b)) {
@@ -1916,8 +1963,19 @@ fn f32_add(a: u32, b: u32) -> Option<u32> {
         (false, true) => return Some(b),
         (false, false) => {}
     }
-    let (sign_a, mut significand_a, power_a) = f32_split(a);
-    let (sign_b, mut significand_b, power_b) = f32_split(b);
+    let split = |bits| {
+        if preserve_subnormals && f32_subnormal(bits) {
+            (
+                bits & 0x8000_0000 != 0,
+                u128::from(bits & 0x007f_ffff),
+                -149,
+            )
+        } else {
+            f32_split(bits)
+        }
+    };
+    let (sign_a, mut significand_a, power_a) = split(a);
+    let (sign_b, mut significand_b, power_b) = split(b);
     if significand_a == 0 && significand_b == 0 {
         // Only -0 + -0 is -0 under round to nearest.
         return Some(a & b);
@@ -1949,7 +2007,25 @@ fn f32_add(a: u32, b: u32) -> Option<u32> {
         // An exact cancellation is +0 under round to nearest.
         return Some(0);
     }
-    f32_round(sum < 0, sum.unsigned_abs(), power)
+    let magnitude = sum.unsigned_abs();
+    f32_round(sum < 0, magnitude, power).or_else(|| {
+        // Binary32 addition has an exact subnormal result when the sum is
+        // below the smallest normal: both inputs are multiples of 2^-149.
+        preserve_subnormals.then(|| {
+            let sign = u32::from(sum < 0) << 31;
+            sign | (magnitude << (power + 149)) as u32
+        })
+    })
+}
+
+fn lds_f32_add(old: u32, operand: u32) -> u32 {
+    if f32_nan(old) {
+        return old | 0x0040_0000;
+    }
+    if f32_nan(operand) {
+        return operand | 0x0040_0000;
+    }
+    f32_add(old, operand, true).unwrap_or(0xffc0_0000)
 }
 
 /// Guide 12.12 V_MED3_F32. Quiet NaNs take the MIN3 branch through the
@@ -3373,7 +3449,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             [
                 source,
                 3,
-                destination @ (0x80..=0xeb | 0xfe..=0xff),
+                destination @ (0x80..=0xeb | 0xfc | 0xfe..=0xff),
                 0xbe,
                 tail @ ..,
             ] => {
@@ -4397,12 +4473,38 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 let opcode = ((op_hi & 3) << 6) | (op_lo >> 2);
                 let combined = u16::from_le_bytes([*offset0, *offset1]);
                 let op = match opcode {
-                    12 | 16 | 44 | 45 | 48
+                    53 if *data0 == 0 && *data1 == 0 => {
+                        if combined >> 13 == 6 && combined % 32 != 0 {
+                            return Err(error(offset, "unsupported masked DS_SWIZZLE rotate"));
+                        }
+                        Op::DataShareSwizzle {
+                            dst: *vdst,
+                            data: *addr,
+                            pattern: combined,
+                        }
+                    }
+                    178 | 179 if *data1 == 0 => Op::DataSharePermute {
+                        dst: *vdst,
+                        addr: *addr,
+                        data0: *data0,
+                        offset: combined,
+                        scatter: opcode == 178,
+                    },
+                    176 if *addr == 0 && *data1 == 0 && *vdst == 0 => Op::DataShareWriteAddTid {
+                        data0: *data0,
+                        offset: combined,
+                    },
+                    177 if *addr == 0 && *data0 == 0 && *data1 == 0 => Op::DataShareReadAddTid {
+                        dst: *vdst,
+                        offset: combined,
+                    },
+                    12 | 16 | 17 | 44 | 45 | 48 | 49
                         if (opcode != 45 || *data1 == 0) && (opcode >= 44 || *vdst == 0) =>
                     {
                         let op = match opcode {
                             12 | 44 => DataShareExchangeOp::MaskedOr,
                             16 | 48 => DataShareExchangeOp::CompareStore,
+                            17 | 49 => DataShareExchangeOp::CompareStoreF32,
                             _ => DataShareExchangeOp::Exchange,
                         };
                         Op::DataShareAtomicExchange {
@@ -4463,6 +4565,14 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         data0: *data0,
                         offset: combined,
                     },
+                    21 | 85 if *data1 == 0 && (opcode == 85 || *vdst == 0) => {
+                        Op::DataShareAtomicAddF32 {
+                            dst: (opcode == 85).then_some(*vdst),
+                            addr: *addr,
+                            data0: *data0,
+                            offset: combined,
+                        }
+                    }
                     13 => Op::DataShareWrite {
                         addr: *addr,
                         data0: *data0,
@@ -4479,6 +4589,16 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         data0: *data0,
                         offset: combined,
                         width: DataShareWriteWidth::Halfword,
+                    },
+                    160 | 161 if *data1 == 0 && *vdst == 0 => Op::DataShareWriteD16High {
+                        addr: *addr,
+                        data0: *data0,
+                        offset: combined,
+                        width: if opcode == 160 {
+                            DataShareWriteWidth::Byte
+                        } else {
+                            DataShareWriteWidth::Halfword
+                        },
                     },
                     14 | 15 if opcode == 14 || *vdst == 0 => Op::DataShareWrite2 {
                         addr: *addr,
@@ -4519,6 +4639,18 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             },
                         }
                     }
+                    162..=167 if *data0 == 0 && *data1 == 0 => Op::DataShareReadD16 {
+                        dst: *vdst,
+                        addr: *addr,
+                        offset: combined,
+                        width: match opcode {
+                            162 | 163 => DataShareReadWidth::U8,
+                            164 | 165 => DataShareReadWidth::I8,
+                            166 | 167 => DataShareReadWidth::U16,
+                            _ => unreachable!(),
+                        },
+                        high: opcode & 1 != 0,
+                    },
                     46 | 47 if *vdst != u8::MAX => Op::DataShareAtomicExchange2 {
                         dst: *vdst,
                         addr: *addr,
@@ -4832,6 +4964,7 @@ fn vector_alu(op: VectorAlu, a: u32, b: u32) -> u32 {
 
 const VCC_LO: usize = 106;
 const VCC_HI: usize = 107;
+const M0: usize = 124;
 const EXEC_LO: usize = 126;
 
 /// Translates a byte address in the bounded 1024-byte LDS allocation. Guide
@@ -4936,6 +5069,56 @@ fn ds_wide_index(address: u64, dwords: u8, offset: usize) -> Result<Option<usize
         ));
     }
     Ok(index)
+}
+
+fn ds_addtid_base(
+    m0: Option<u32>,
+    dynamic_m0: bool,
+    immediate: u16,
+    offset: usize,
+) -> Result<u64, ReferenceError> {
+    let m0 = m0
+        .filter(|_| !dynamic_m0)
+        .ok_or_else(|| error(offset, "LDS ADDTID requires a statically known M0"))?;
+    let m0_base = u64::from(m0 as u16);
+    if m0_base & 3 != 0 {
+        return Err(error(offset, "LDS ADDTID requires aligned M0"));
+    }
+    let base = m0_base + u64::from(immediate);
+    if base & 3 != 0 || base + 127 >= 1024 {
+        return Err(error(
+            offset,
+            "unaligned or out-of-range LDS ADDTID address",
+        ));
+    }
+    Ok(base)
+}
+
+fn swizzle_source_lane(lane: usize, pattern: u16) -> usize {
+    let pattern = usize::from(pattern);
+    match pattern {
+        0..=0x7fff => {
+            let and_mask = pattern & 31;
+            let or_mask = (pattern >> 5) & 31;
+            let xor_mask = (pattern >> 10) & 31;
+            ((lane & and_mask) | or_mask) ^ xor_mask
+        }
+        0x8000..=0xbfff => (lane & 28) + ((pattern >> ((lane % 4) * 2)) & 3),
+        0xc000..=0xdfff => {
+            let count = (pattern >> 5) & 31;
+            let rotated = if pattern & 0x400 == 0 {
+                lane + count
+            } else {
+                lane + 32 - count
+            };
+            rotated % 32
+        }
+        _ => {
+            let mask = pattern & 31;
+            let reverse_five = ((lane as u8).reverse_bits() >> 3) as usize;
+            (reverse_five >> mask.count_ones()) | (lane & mask)
+        }
+    }
 }
 
 fn ds_write(
@@ -5182,8 +5365,13 @@ impl OutputProof {
                 return Ok(());
             }
             Op::DataShareReadNarrow { dst, .. }
+            | Op::DataShareReadD16 { dst, .. }
             | Op::DataShareRead { dst, .. }
+            | Op::DataShareReadAddTid { dst, .. }
+            | Op::DataSharePermute { dst, .. }
+            | Op::DataShareSwizzle { dst, .. }
             | Op::DataShareAtomicAddReturn { dst, .. }
+            | Op::DataShareAtomicAddF32 { dst: Some(dst), .. }
             | Op::DataShareAtomicBitwise { dst: Some(dst), .. }
             | Op::DataShareAtomicMinMax { dst: Some(dst), .. }
             | Op::DataShareAtomicArithmetic { dst: Some(dst), .. }
@@ -5397,11 +5585,17 @@ fn execute_wave(
                     | Op::ImageLoad { .. }
                     | Op::ImageStore { .. }
                     | Op::DataShareWrite { .. }
+                    | Op::DataShareWriteAddTid { .. }
+                    | Op::DataSharePermute { .. }
+                    | Op::DataShareSwizzle { .. }
+                    | Op::DataShareReadAddTid { .. }
                     | Op::DataShareWriteNarrow { .. }
+                    | Op::DataShareWriteD16High { .. }
                     | Op::DataShareWrite2 { .. }
                     | Op::DataShareWriteWide { .. }
                     | Op::DataShareWrite2Wide { .. }
                     | Op::DataShareReadNarrow { .. }
+                    | Op::DataShareReadD16 { .. }
                     | Op::DataShareRead { .. }
                     | Op::DataShareRead2 { .. }
                     | Op::DataShareReadWide { .. }
@@ -5409,6 +5603,7 @@ fn execute_wave(
                     | Op::DataShareAtomicExchange2 { .. }
                     | Op::DataShareAtomicAdd { .. }
                     | Op::DataShareAtomicAddReturn { .. }
+                    | Op::DataShareAtomicAddF32 { .. }
                     | Op::DataShareAtomicBitwise { .. }
                     | Op::DataShareAtomicMinMax { .. }
                     | Op::DataShareAtomicArithmetic { .. }
@@ -5642,15 +5837,28 @@ fn execute_wave(
         };
         // Lanes that execute a vector ALU instruction under the current EXEC.
         let executes = |lane: usize| exec & (1 << lane) != 0;
+        if exec == 0
+            && matches!(
+                op,
+                Op::DataSharePermute { .. } | Op::DataShareSwizzle { .. }
+            )
+        {
+            continue;
+        }
         let ds_returning = matches!(
             op,
             Op::DataShareReadNarrow { .. }
+                | Op::DataShareReadD16 { .. }
                 | Op::DataShareRead { .. }
+                | Op::DataShareReadAddTid { .. }
+                | Op::DataSharePermute { .. }
+                | Op::DataShareSwizzle { .. }
                 | Op::DataShareRead2 { .. }
                 | Op::DataShareReadWide { .. }
                 | Op::DataShareRead2Wide { .. }
                 | Op::DataShareAtomicExchange2 { .. }
                 | Op::DataShareAtomicAddReturn { .. }
+                | Op::DataShareAtomicAddF32 { dst: Some(_), .. }
                 | Op::DataShareAtomicBitwise { dst: Some(_), .. }
                 | Op::DataShareAtomicMinMax { dst: Some(_), .. }
                 | Op::DataShareAtomicArithmetic { dst: Some(_), .. }
@@ -5660,9 +5868,14 @@ fn execute_wave(
             let (dst, width) = match op {
                 Op::DataShareReadWide { dst, dwords, .. } => (dst, usize::from(dwords)),
                 Op::DataShareRead2Wide { dst, .. } => (dst, 4),
-                Op::DataShareReadNarrow { dst, .. } => (dst, 1),
+                Op::DataShareReadNarrow { dst, .. }
+                | Op::DataShareReadD16 { dst, .. }
+                | Op::DataShareReadAddTid { dst, .. } => (dst, 1),
                 Op::DataShareRead { dst, .. }
+                | Op::DataSharePermute { dst, .. }
+                | Op::DataShareSwizzle { dst, .. }
                 | Op::DataShareAtomicAddReturn { dst, .. }
+                | Op::DataShareAtomicAddF32 { dst: Some(dst), .. }
                 | Op::DataShareAtomicBitwise { dst: Some(dst), .. }
                 | Op::DataShareAtomicMinMax { dst: Some(dst), .. }
                 | Op::DataShareAtomicArithmetic { dst: Some(dst), .. }
@@ -5724,11 +5937,15 @@ fn execute_wave(
                     return Err(error(offset, "vector memory requires full Wave32 EXEC"));
                 }
                 Op::DataShareWrite { .. }
+                | Op::DataShareWriteAddTid { .. }
+                | Op::DataShareReadAddTid { .. }
                 | Op::DataShareWriteNarrow { .. }
+                | Op::DataShareWriteD16High { .. }
                 | Op::DataShareWrite2 { .. }
                 | Op::DataShareWriteWide { .. }
                 | Op::DataShareWrite2Wide { .. }
                 | Op::DataShareReadNarrow { .. }
+                | Op::DataShareReadD16 { .. }
                 | Op::DataShareRead { .. }
                 | Op::DataShareRead2 { .. }
                 | Op::DataShareReadWide { .. }
@@ -5736,6 +5953,7 @@ fn execute_wave(
                 | Op::DataShareAtomicExchange2 { .. }
                 | Op::DataShareAtomicAdd { .. }
                 | Op::DataShareAtomicAddReturn { .. }
+                | Op::DataShareAtomicAddF32 { .. }
                 | Op::DataShareAtomicBitwise { .. }
                 | Op::DataShareAtomicMinMax { .. }
                 | Op::DataShareAtomicArithmetic { .. }
@@ -6175,16 +6393,34 @@ fn execute_wave(
                     ds_write(&mut lds, &mut writes, u64::from(address), value, offset)?;
                 }
             }
+            Op::DataShareWriteAddTid {
+                data0,
+                offset: immediate,
+            } => {
+                let base = ds_addtid_base(scalars[M0], scalar_dynamic[M0], immediate, offset)?;
+                let mut writes = [false; 256];
+                for lane in 0..lanes {
+                    let value = read(lane, data0)?;
+                    ds_write(&mut lds, &mut writes, base + 4 * lane as u64, value, offset)?;
+                }
+            }
             Op::DataShareWriteNarrow {
                 addr,
                 data0,
                 offset: immediate,
                 width,
+            }
+            | Op::DataShareWriteD16High {
+                addr,
+                data0,
+                offset: immediate,
+                width,
             } => {
+                let high = matches!(op, Op::DataShareWriteD16High { .. });
                 let mut occupied = [false; 1024];
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let base = u64::from(read(lane, addr)?) + u64::from(immediate);
-                    let value = read(lane, data0)?;
+                    let value = read(lane, data0)? >> if high { 16 } else { 0 };
                     let width_bytes: u64 = match width {
                         DataShareWriteWidth::Byte => 1,
                         DataShareWriteWidth::Halfword => 2,
@@ -6280,11 +6516,66 @@ fn execute_wave(
                     }
                 }
             }
+            Op::DataSharePermute { dst, .. } | Op::DataShareSwizzle { dst, .. } => {
+                let (address, data, immediate, scatter) = match op {
+                    Op::DataSharePermute {
+                        addr,
+                        data0,
+                        offset,
+                        scatter,
+                        ..
+                    } => (Some(addr), data0, offset, scatter),
+                    Op::DataShareSwizzle { data, pattern, .. } => (None, data, pattern, false),
+                    _ => unreachable!(),
+                };
+                let mut payloads = [0; 32];
+                let mut selectors = [0; 32];
+                let mut scattered = [0; 32];
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    payloads[lane] = read(lane, data)?;
+                    selectors[lane] = if let Some(addr) = address {
+                        let effective = read(lane, addr)?.wrapping_add(u32::from(immediate));
+                        ((effective >> 2) & 31) as usize
+                    } else {
+                        swizzle_source_lane(lane, immediate)
+                    };
+                    // Resolve ties deterministically to a sender. The synthetic
+                    // policy uses the highest lane number in the wave.
+                    scattered[selectors[lane]] = payloads[lane];
+                }
+                for (lane, result) in results.iter_mut().enumerate() {
+                    let value = if !executes(lane) {
+                        read(lane, dst)?
+                    } else if scatter {
+                        scattered[lane]
+                    } else {
+                        payloads[selectors[lane]]
+                    };
+                    *result = Some((dst, value));
+                }
+            }
+            Op::DataShareReadAddTid {
+                dst,
+                offset: immediate,
+            } => {
+                let base = ds_addtid_base(scalars[M0], scalar_dynamic[M0], immediate, offset)?;
+                for (lane, result) in results.iter_mut().enumerate() {
+                    let address = base + 4 * lane as u64;
+                    *result = Some((dst, ds_read(&lds, address, offset)?));
+                }
+            }
             Op::DataShareReadNarrow {
                 dst,
                 addr,
                 offset: immediate,
                 width,
+            }
+            | Op::DataShareReadD16 {
+                dst,
+                addr,
+                offset: immediate,
+                width,
+                ..
             } => {
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
                     let address = u64::from(read(lane, addr)?) + u64::from(immediate);
@@ -6314,6 +6605,13 @@ fn execute_wave(
                                 (((word >> byte_shift) & 0xffff) as u16) as i16 as i32 as u32
                             }
                         }
+                    };
+                    let value = if let Op::DataShareReadD16 { high, .. } = op {
+                        let shift = if high { 16 } else { 0 };
+                        let previous = read(lane, dst)?;
+                        (previous & !(0xffffu32 << shift)) | ((value & 0xffff) << shift)
+                    } else {
+                        value
                     };
                     results[lane] = Some((dst, value));
                 }
@@ -6453,7 +6751,13 @@ fn execute_wave(
                     results[lane] = Some((dst, old));
                 }
             }
-            Op::DataShareAtomicBitwise {
+            Op::DataShareAtomicAddF32 {
+                dst,
+                addr,
+                data0,
+                offset: immediate,
+            }
+            | Op::DataShareAtomicBitwise {
                 dst,
                 addr,
                 data0,
@@ -6491,6 +6795,7 @@ fn execute_wave(
                         _ => None,
                     };
                     let old = apply_lds_atomic(&mut lds, address, immediate, |word| match op {
+                        Op::DataShareAtomicAddF32 { .. } => lds_f32_add(word, operand),
                         Op::DataShareAtomicBitwise { op, .. } => match op {
                             DataShareBitwiseOp::And => word & operand,
                             DataShareBitwiseOp::Or => word | operand,
@@ -6507,7 +6812,15 @@ fn execute_wave(
                             DataShareExchangeOp::CompareStore if word == operand => {
                                 second.expect("CMPST has DATA1")
                             }
-                            DataShareExchangeOp::CompareStore => word,
+                            DataShareExchangeOp::CompareStoreF32
+                                if !f32_nan(word)
+                                    && !f32_nan(operand)
+                                    && (word == operand || (word | operand) & 0x7fff_ffff == 0) =>
+                            {
+                                second.expect("CMPST F32 has DATA1")
+                            }
+                            DataShareExchangeOp::CompareStore
+                            | DataShareExchangeOp::CompareStoreF32 => word,
                             DataShareExchangeOp::Exchange => operand,
                         },
                         _ => unreachable!("only DS dword atomics reach this branch"),

@@ -37,9 +37,18 @@ fixtures='add bitwise-branch float-exact or shifts ashr
     ds-dec-rtn-u32-copy ds-sub-rtn-u32-copy ds-inc-rtn-u32-copy ds-rsub-rtn-u32-copy
     ds-mskor-b32-reduction ds-cmpst-b32-reduction
     ds-cmpst-rtn-b32-copy ds-mskor-rtn-b32-copy ds-wrxchg-rtn-b32-copy
+    ds-cmpst-f32-copy ds-cmpst-rtn-f32-alias
+    ds-add-f32-copy ds-add-rtn-f32-alias ds-add-f32-reduction
     ds-read2st64-b32-copy ds-read2st64-b32-alias ds-write2st64-b32-copy ds-write2st64-b32-alias
     ds-wrxchg2-rtn-b32-copy ds-wrxchg2st64-rtn-b32-copy
     ds-wide-b64-copy ds-wide-b96-copy ds-wide-b128-copy
+    ds-read-addtid-b32-copy ds-write-addtid-b32-copy
+    ds-permute-masked ds-bpermute-masked
+    ds-swizzle-bitmask ds-swizzle-quad ds-swizzle-fft ds-swizzle-rotate
+    ds-read-u8-d16-copy ds-read-u8-d16-hi-copy
+    ds-read-i8-d16-copy ds-read-i8-d16-hi-copy
+    ds-read-u16-d16-copy ds-read-u16-d16-hi-copy ds-read-u16-d16-hi-alias
+    ds-write-b8-d16-hi-copy ds-write-b16-d16-hi-copy
     ds-read2-b64-copy ds-read2st64-b64-copy ds-write2-b64-copy ds-write2st64-b64-copy
 
     image-sample-lz-dmask1 image-sample-lz-dmask8 image-sample-lz-dmask5

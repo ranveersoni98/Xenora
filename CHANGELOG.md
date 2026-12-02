@@ -68,6 +68,38 @@ exact revision and known limitations.
 - Improved the Guest Presentation session window lifecycle. Restart now cancels and reaps the previous authored-session process before starting a replacement with a fresh session identity, preventing overlapping guests and stale transport statistics. The window adds explicit aspect-preserving or labelled stretch presentation, an optional measured-performance overlay, session information, and PNG screenshots encoded from exact unscaled guest frame bytes rather than host-composited window contents. This applies only to executables implementing the authored PE session protocol; arbitrary game execution is not claimed.
 - Add bounded, deterministic session diagnostics to `crates/xtre`. `SessionDiagnostics` counts begun and presented frames, keeps a 120-sample ring of frame-render and input-to-present intervals with nearest-rank min/median/p95/max summaries, tracks the current and peak memory watermark, retains only the first failure, and projects all of it to compact JSON for the host application. Host-observed timing only; no GPU or Xbox performance claim. Tests cover percentile ranking, the sample bound, watermark retention, first-failure stability and JSON escaping (#2598).
 
+- Add Wave32 `ds_add_f32` and `ds_add_rtn_f32` to the synthetic Local Data
+  Share model. Integer Metal arithmetic preserves binary32 subnormals and
+  rounds halfway results to even. The returning form publishes the original
+  LDS word at the LGKM wait. Both CPU references and native Metal readback
+  on an Apple M1 Max matched the fixtures. Independent acceptance is pending.
+
+- Add Wave32 `ds_cmpst_f32` and `ds_cmpst_rtn_f32` in the synthetic Local
+  Data Share model. Ordered binary32 equality controls the replacement, and
+  the returning form supplies the previous word after the LGKM wait. The
+  fixtures passed both CPU references and native Metal readback on an Apple
+  M1 Max. Independent acceptance is pending.
+
+- Add eight Wave32 Local Data Share (LDS) D16 transfers. Reads of bytes and
+  halfwords preserve the other half of the destination register and publish the
+  complete word at the LGKM wait. Two stores source the high half of the data
+  register. Synthetic fixtures passed both CPU references and native Metal
+  readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add Wave32 `ds_swizzle_b32` with bitmask, quad, FFT and zero-preservation-mask
+  rotation controls. Synthetic fixtures passed both CPU references and
+  native Metal readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add Wave32 `ds_permute_b32` and `ds_bpermute_b32` for wave-local scatter
+  and gather with a static execution mask. Synthetic fixtures passed both
+  CPU references and native Metal readback on an Apple M1 Max. Independent
+  acceptance is pending.
+
+- Add Wave32 Local Data Share dword reads and writes addressed by M0 and
+  the lane ID. Xenora checks register initialization, alignment and the full
+  address span. Synthetic fixtures passed both CPU references and native
+  Metal readback on an Apple M1 Max. Independent acceptance is pending.
+
 - Added the native macOS application library and details view. The main window can add authorized local executables or bounded scan folders, persist security-scoped file references, scan metadata asynchronously, search/sort/filter grid and list presentations, mark favorites, identify exact SHA-256 duplicates, store bounded user artwork, notes and per-application arguments/backend settings, and preserve availability states for missing or external files. Details expose the evidence ladder without inflating it: static parsing is the only static level, while higher levels require validated runtime-observed session stages. Interactive execution is not inferred. This is library organization and evidence bookkeeping, not a claim that arbitrary games execute.
 - Promote the four checked-in VOP3A binary32 rounding forms (`v_trunc_f32_e64`, `v_ceil_f32_e64`, `v_rndne_f32_e64`, `v_floor_f32_e64`) from local readback to `fixture verified`. A new headless acceptance case drives the fixture with a directed table of signed zeros, half-integer ties, integers, subnormals, normals and infinities (NaN is an unsupported operand variant the interpreters refuse) and replays IEEE truncate, ceiling, round-to-nearest-even and floor including the signed-zero results. It reproduces the image on the production reference and on a native Metal device with API and shader validation enabled. `docs/shaders/semantic-coverage.md` adds 4 Metal-verified and reference-verified forms (VOP3 21 to 25); the Metal case is wired into `scripts/test-gpu.sh` (#2583).
 - Promote the nine checked-in VOP1 conversion forms (`v_cvt_u32_f32_e32`, `v_cvt_i32_f32_e32`, `v_cvt_off_f32_i4_e32`, `v_cvt_f32_i32_e32`, `v_cvt_f32_u32_e32` and `v_cvt_f32_ubyte0`-`3_e32`) from local readback to `fixture verified`. The fixtures cover truncation toward zero with saturation and the NaN-to-zero rule, the signed 4-bit offset table, integer-to-float round-to-nearest-even, the per-byte conversions and the byte-3 partial-EXEC replacement. A new headless acceptance case replays those documented rules, reproduces both images on the production reference, and reproduces them on a native Metal device with API and shader validation enabled. `docs/shaders/semantic-coverage.md` adds 9 Metal-verified and reference-verified forms (VOP1 1 to 10); the Metal case is wired into `scripts/test-gpu.sh` (#2578).

@@ -99,6 +99,7 @@ EXPORTS
     XenoraCreateRenderTarget
     XenoraCreateRootSignature
     XenoraCreateSampler
+    XenoraCreateSamplerFromDesc
     XenoraCreateShaderResourceView
     XenoraCreateTexture2D
     XenoraCloseCommandList
@@ -124,7 +125,10 @@ DEF
 cat > kernel32.def <<'DEF'
 LIBRARY kernel32.dll
 EXPORTS
+    CloseHandle
+    CreateFileA
     ExitProcess
+    WriteFile
 DEF
 link /lib /machine:x64 /def:xenora_graphics.def /out:xenora_graphics.lib
 link /lib /machine:x64 /def:kernel32.def /out:kernel32.lib
@@ -139,6 +143,10 @@ build() {
 for level in O0 O1 O2 Os; do
     build "guest-textured-$level" "$level" ""
 done
+build guest-textured-bc1-O1 O1 GATE_BC1
+build guest-textured-bc1-export-O1 O1 GATE_BC1_EXPORT
+build guest-textured-mirror-O1 O1 GATE_MIRROR_EXPORT
+build guest-textured-desc-O1 O1 GATE_DESC_EXPORT
 build guest-textured-index16-O1 O1 GATE_INDEX16
 build guest-textured-index32-O2 O2 GATE_INDEX32
 # Control: an import nobody provides. The loader must refuse the image before

@@ -238,13 +238,11 @@ fn packed_memory_forms_enforce_alignment_and_scalar_forms_report_bad_addresses()
 
 #[test]
 fn unsupported_and_misencoded_forms_are_refused() {
-    // VEX.256 RCPPS and misprefixed legacy forms are not registered. They must
-    // not silently execute as the supported scalar or packed legacy forms.
-    for code in [
-        &[0xC5, 0xFC, 0x53, 0xCB][..],
-        &[0x66, 0x0F, 0x53, 0xD9][..],
-        &[0xF2, 0x0F, 0x52, 0xD9][..],
-    ] {
+    // Misprefixed legacy forms are not registered. They must not silently
+    // execute as the supported scalar or packed legacy forms. VEX.256 RCPPS is
+    // deliberately supported now and is covered by
+    // `x86_avx::tests::wave54_packed_estimates_and_upper_zeroing`.
+    for code in [&[0x66, 0x0F, 0x53, 0xD9][..], &[0xF2, 0x0F, 0x52, 0xD9][..]] {
         let decoded = decode(ENTRY, |address| {
             code.get((address - ENTRY) as usize).copied().ok_or(())
         });

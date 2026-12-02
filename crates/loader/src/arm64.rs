@@ -499,6 +499,12 @@ impl Arm64Assembler {
         self.emit(0xd51b_4420 | u32::from(xt));
     }
 
+    /// FMADD Sd, Sn, Sm, Sa or FMADD Dd, Dn, Dm, Da.
+    pub fn fmadd_scalar(&mut self, vd: u8, vn: u8, vm: u8, va: u8, double: bool) {
+        let base = if double { 0x1f40_0000 } else { 0x1f00_0000 };
+        self.neon3(base | ((u32::from(va) & 0x1f) << 10), vd, vn, vm);
+    }
+
     /// Three-register vector instruction from its base word
     pub fn neon3(&mut self, base: u32, vd: u8, vn: u8, vm: u8) {
         self.emit(
@@ -957,6 +963,29 @@ mod tests {
                 0x4e21_d822,
                 0x0f20_a422,
                 0x4e61_d842
+            ]
+        );
+    }
+
+    #[test]
+    fn fused_multiply_add_encodings_match_llvm_mc() {
+        // LLVM 23.1.6, -triple=aarch64-apple-darwin -show-encoding.
+        let mut asm = Arm64Assembler::new();
+        asm.fmadd_scalar(2, 0, 1, 16, false);
+        asm.fmadd_scalar(2, 0, 1, 16, true);
+        asm.neon3(0x4e20_cc00, 2, 0, 1); // FMLA V2.4S, V0.4S, V1.4S
+        asm.neon3(0x4e60_cc00, 2, 0, 1); // FMLA V2.2D, V0.2D, V1.2D
+        asm.neon3(0x4ea0_1c00, 2, 16, 16); // MOV V2.16B, V16.16B
+        asm.neon3(0x6e20_1c00, 0, 0, 3); // EOR V0.16B, V0.16B, V3.16B
+        assert_eq!(
+            asm.instructions(),
+            &[
+                0x1f01_4002,
+                0x1f41_4002,
+                0x4e21_cc02,
+                0x4e61_cc02,
+                0x4eb0_1e02,
+                0x6e23_1c00
             ]
         );
     }

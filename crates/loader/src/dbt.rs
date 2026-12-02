@@ -16,8 +16,10 @@ use crate::dbt_cache::{
 };
 use crate::jit::{JitBlock, JitBranchSite, JitError, JitMemory};
 use crate::memory::{GuestMemory, MemoryPermissions};
+use crate::softfloat::Fused as FusedOperation;
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment, decode};
 use crate::x86_exec;
+use crate::x86_float::{FusedShape, fused_shape};
 use crate::x86_table::{FORMS, Op, lane_binary_rule};
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -1882,6 +1884,7 @@ enum FpKind {
     CompareFlags,
     Convert,
     FromInteger,
+    Fused(FusedShape),
 }
 
 #[derive(Clone, Copy)]
@@ -1892,10 +1895,32 @@ struct FpForm {
     source_bytes: u8,
 }
 
-/// The legacy SSE/SSE2 forms with a guarded native IEEE floating-point path.
+/// Legacy SSE/SSE2 and register-only 128-bit nonalternating FMA3 forms
+/// with a guarded native IEEE floating-point path.
 fn fp_form(insn: &Insn) -> Option<FpForm> {
-    if insn.lock || insn.vex.is_some() || insn.rm.is_none() {
+    if insn.lock || insn.rm.is_none() {
         return None;
+    }
+    if let Some(vex) = insn.vex {
+        let shape = fused_shape(insn.op)?;
+        if vex.length != 16
+            || vex.source.is_none()
+            || shape.alternate
+            || !matches!(insn.rm, Some(RmOperand::Reg(_)))
+        {
+            return None;
+        }
+        let source_bytes = if shape.scalar {
+            if vex.wide { 8 } else { 4 }
+        } else {
+            16
+        };
+        return Some(FpForm {
+            kind: FpKind::Fused(shape),
+            scalar: shape.scalar,
+            double: vex.wide,
+            source_bytes,
+        });
     }
     use FpKind::*;
     let kind = match insn.op {
@@ -2887,6 +2912,13 @@ impl Emitter<'_> {
             if !matches!(form.kind, FpKind::Sqrt | FpKind::Convert) {
                 self.fp_guard_operand(0, source_double, form.source_bytes, &mut fallback);
             }
+            if matches!(form.kind, FpKind::Fused(_)) {
+                // A separate caller-saved vector register holds the VEX.vvvv
+                // source. All three inputs are read before changing the destination.
+                let second = insn.vex.and_then(|vex| vex.source).expect("FMA source");
+                self.asm.ldr_q_uoff(16, X19, xmm_offset(second));
+                self.fp_guard_operand(16, source_double, form.source_bytes, &mut fallback);
+            }
         }
 
         let asm = &mut *self.asm;
@@ -2943,7 +2975,7 @@ impl Emitter<'_> {
                     asm.neon3(0x6e20_5800, 2, 2, 0);
                 }
             },
-            Add | Sub | Mul | Div | Sqrt | Convert | FromInteger => {
+            Add | Sub | Mul | Div | Sqrt | Convert | FromInteger | Fused(_) => {
                 // Preserve host cumulative FP status independently of the guest.
                 // With FPCR=0 only exact and precision-only results are committed.
                 asm.mrs_fpsr(X12);
@@ -2961,6 +2993,39 @@ impl Emitter<'_> {
                         asm.neon3(0x4e61_d800, 2, 2, 0);
                     } else {
                         asm.neon3(0x4e21_d800, 2, 1, 0);
+                    }
+                } else if let Fused(shape) = form.kind {
+                    // Intel SDM FMA ordering: V0 = destination, V16 = SRC2,
+                    // V1 = SRC3. Select the exact product and addend.
+                    let (a, b, c) = match shape.ordering {
+                        132 => (0, 1, 16),
+                        213 => (16, 0, 1),
+                        231 => (16, 1, 0),
+                        _ => unreachable!("decoded FMA ordering"),
+                    };
+                    let negate =
+                        matches!(shape.form, FusedOperation::NegAdd | FusedOperation::NegSub);
+                    let subtract =
+                        matches!(shape.form, FusedOperation::Sub | FusedOperation::NegSub);
+                    if negate || subtract {
+                        // XOR sign bits rather than using a separately
+                        // rounded arithmetic operation. The guards exclude
+                        // NaNs and infinities, so signed zeros and finite
+                        // values are exact under either sign change.
+                        asm.load_imm_64(X9, if form.double { 1 << 63 } else { 1 << 31 });
+                        asm.dup_fp_bits(3, X9, form.double);
+                        if negate {
+                            asm.neon3(NEON_EOR, a, a, 3);
+                        }
+                        if subtract {
+                            asm.neon3(NEON_EOR, c, c, 3);
+                        }
+                    }
+                    if form.scalar {
+                        asm.fmadd_scalar(2, a, b, c, form.double);
+                    } else {
+                        asm.neon3(0x4ea0_1c00, 2, c, c); // MOV accumulator
+                        asm.neon3(0x4e20_cc00 | size, 2, a, b); // FMLA
                     }
                 } else if form.kind == Convert {
                     let base = match (form.scalar, form.double) {
@@ -3043,6 +3108,10 @@ impl Emitter<'_> {
                 asm.str_q_uoff(2, X19, destination);
             }
         }
+        if matches!(form.kind, FpKind::Fused(_)) {
+            self.clear_upper(insn.reg.index);
+        }
+        let asm = &mut *self.asm;
         let done = asm.current_offset();
         asm.b(0);
         let slow = asm.current_offset();

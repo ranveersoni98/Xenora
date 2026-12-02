@@ -206,11 +206,17 @@ final class GuestSurfaceRenderer {
             // `presentedTime` is host time in seconds, the same timebase as
             // `CACurrentMediaTime`, or zero when the drawable was never shown.
             drawable.addPresentedHandler { [weak self] presented in
+                PerformanceSignposts.event("Drawable presentation")
                 let presentedAt = presented.presentedTime
                 Task { @MainActor [weak self] in
                     self?.recordPresentation(receivedAt: receivedAt, presentedAt: presentedAt)
                 }
             }
+        }
+        let completionSignpost = PerformanceSignposts.identifier()
+        PerformanceSignposts.begin("GPU completion", id: completionSignpost)
+        command.addCompletedHandler { _ in
+            PerformanceSignposts.end("GPU completion", id: completionSignpost)
         }
         command.present(drawable)
         if let plan { report(plan, when: command) }
@@ -235,6 +241,9 @@ final class GuestSurfaceRenderer {
         commandBuffer: MTLCommandBuffer,
         liveResize: Bool
     ) -> PresentationScalingPlan? {
+        let encodingSignpost = PerformanceSignposts.identifier()
+        PerformanceSignposts.begin("Command encoding", id: encodingSignpost)
+        defer { PerformanceSignposts.end("Command encoding", id: encodingSignpost) }
         encodedFrameReceivedAt = nil
         if let waiting = pending {
             do throws(GuestFrameError) {
@@ -280,6 +289,9 @@ final class GuestSurfaceRenderer {
                         stage = try MetalFXSpatialStage(device: device)
                         spatialStage = stage
                     }
+                    let metalFXSignpost = PerformanceSignposts.identifier()
+                    PerformanceSignposts.begin("MetalFX execution", id: metalFXSignpost)
+                    defer { PerformanceSignposts.end("MetalFX execution", id: metalFXSignpost) }
                     source = try stage.encode(
                         input: texture,
                         configuration: spatialConfiguration,

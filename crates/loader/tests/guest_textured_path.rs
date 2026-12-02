@@ -6,7 +6,7 @@
 //! A guest PE32+ program is built from source by
 //! `tests/compat_fixtures/build-guest-textured.sh`, loaded by the real startup
 //! path, and driven through the guest graphics services. The program creates a
-//! 2x2 `R8G8B8A8` texture, a descriptor heap, a view, a sampler and a root
+//! 2x2 `R8G8B8A8` texture (or one 4x4 `BC1` block), a descriptor heap, a view, a sampler and a root
 //! signature, binds them, draws, reads the pixels back into its own memory and
 //! reports through a `.gate` section.
 //!
@@ -68,6 +68,7 @@ const EXPECTED_FRAME: [u8; FRAME_BYTES] = [
 /// Both indexed draws resolve the same three blue vertices. With a
 /// constant u = 0.75 and a two-column texture, every pixel picks column 1.
 const INDEXED_PIXEL: [u8; 4] = [0, 0, 255, 255];
+const BC1_GUEST: &str = "guest-textured-bc1-O1";
 const INDEXED_GUESTS: [&str; 2] = ["guest-textured-index16-O1", "guest-textured-index32-O2"];
 
 // ---------------------------------------------------------------------------
@@ -387,7 +388,11 @@ fn the_guest_textured_path_draws_the_sampled_texture_on_the_software_backend() {
         "guest-textured-O2",
         "guest-textured-Os",
     ];
-    for name in original.into_iter().chain(INDEXED_GUESTS) {
+    for name in original
+        .into_iter()
+        .chain(INDEXED_GUESTS)
+        .chain([BC1_GUEST])
+    {
         let outcome = run(name, BUDGET).unwrap_or_else(|error| panic!("{name}: {error}"));
         let result = &outcome.result;
         let state = &outcome.state;
@@ -444,7 +449,13 @@ fn the_guest_textured_path_draws_the_sampled_texture_on_the_software_backend() {
 }
 
 fn assert_expected_frame(name: &str, frame: &[u8]) {
-    if INDEXED_GUESTS.contains(&name) {
+    if name == BC1_GUEST {
+        assert_eq!(
+            frame,
+            [0, 255, 0, 255].repeat(FRAME_BYTES / 4),
+            "BC1 selector at (1,2) must sample the green endpoint"
+        );
+    } else if INDEXED_GUESTS.contains(&name) {
         assert_eq!(
             frame,
             INDEXED_PIXEL.repeat(FRAME_BYTES / INDEXED_PIXEL.len()),
@@ -502,7 +513,10 @@ fn the_guest_textured_path_draws_the_sampled_texture_on_native_metal() {
     let gpu = Arc::new(NativeCompute::new().expect("native Metal GPU device"));
     let entries = [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT];
 
-    for name in std::iter::once("guest-textured-O1").chain(INDEXED_GUESTS) {
+    for name in std::iter::once("guest-textured-O1")
+        .chain(INDEXED_GUESTS)
+        .chain([BC1_GUEST])
+    {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         {
             let backend = Arc::clone(&gpu);
@@ -511,7 +525,11 @@ fn the_guest_textured_path_draws_the_sampled_texture_on_native_metal() {
             graphics.set_metal_textured_backend(move |draw| {
                 assert_eq!(
                     draw.texture.format,
-                    TextureFormat::Rgba8Unorm,
+                    if name == BC1_GUEST {
+                        TextureFormat::Bc1Unorm
+                    } else {
+                        TextureFormat::Rgba8Unorm
+                    },
                     "the guest's texture format"
                 );
                 let metal_error = |error: xenora_metal::MetalError| {
@@ -524,6 +542,36 @@ fn the_guest_textured_path_draws_the_sampled_texture_on_native_metal() {
                 .map_err(metal_error)?;
                 let width = draw.texture.width as usize;
                 let height = draw.texture.height as usize;
+                if draw.texture.format == TextureFormat::Bc1Unorm {
+                    use xenora_texture::{Bc1Upload, Bc1UploadDesc};
+                    assert_eq!((width, height, draw.texture.bytes.len()), (4, 4, 8));
+                    let upload = Bc1Upload::new(
+                        draw.texture.bytes,
+                        Bc1UploadDesc {
+                            width,
+                            height,
+                            mips: 1,
+                            layers: 1,
+                            format: 1,
+                            usage: 1,
+                            row_pitch: 8,
+                            slice_pitch: 8,
+                        },
+                    )
+                    .expect("guest BC1 block");
+                    return backend
+                        .render_rgba8_sampled_bc1(
+                            &msl,
+                            entries,
+                            &draw.positions,
+                            &draw.texcoords,
+                            [draw.viewport.0, draw.viewport.1],
+                            draw.clear_color,
+                            &upload,
+                            &sampler,
+                        )
+                        .map_err(metal_error);
+                }
                 let desc = Rgba8TextureDesc::new(width, height, 1).map_err(metal_error)?;
                 let level = Rgba8MipLevel::new_packed(0, width, height, draw.texture.bytes);
                 let texture = MetalRgba8Texture::upload(backend.device(), desc, &[level])

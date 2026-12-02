@@ -21,6 +21,9 @@
 //! the views reconcile at the synchronization points a suspended parent
 //! can observe: mapping copies the backing in, unmapping and flushing copy
 //! the view out, and spawning a child copies every live view out first.
+//! A byte-bounded explicit flush reconciles only its requested span; unmap
+//! and spawn still reconcile whole snapshots. This is a Xenora byte-range
+//! policy, with no native dirty-page tracking.
 //! Writes a process makes while another process's view of the same object
 //! stays mapped do not propagate until those points, which is exact for
 //! the spawn-then-wait hand-off shells use and documented as the limit.
@@ -37,6 +40,7 @@ use super::{GuestObject, ObjectState, ServicesState};
 use crate::cpu::ExitReason;
 use crate::memory::{ALLOCATION_GRANULARITY, GuestMemory, PROCESS_HEAP};
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -112,24 +116,48 @@ fn backing_of(objects: &ObjectState, object: u64) -> Option<(u64, Backing, u32)>
     }
 }
 
-/// Reconcile a complete readable view into the initialized backing prefix.
-/// The guest read is validated before changing the backing; a stale view
-/// belonging to an exited process is reported to its caller.
-fn copy_view_to_backing(memory: &GuestMemory, base: u64, length: u64, backing: &Backing) -> bool {
-    let count = length as usize;
-    if memory.heap_allocation_size(PROCESS_HEAP, base) != Some(count)
-        || !memory.can_read(base, count)
+/// Reconcile checked bytes from a live shared view. Keep the original heap
+/// allocation identity separate from the requested byte span. Only the new
+/// initialized prefix (including any implicit-zero gap) is materialized.
+fn copy_view_range_to_backing(
+    memory: &GuestMemory,
+    base: u64,
+    length: u64,
+    range: Range<u64>,
+    backing: &Backing,
+) -> bool {
+    if range.start >= range.end || range.end > length {
+        return false;
+    }
+    let (Ok(length), Ok(start), Ok(end)) = (
+        usize::try_from(length),
+        usize::try_from(range.start),
+        usize::try_from(range.end),
+    ) else {
+        return false;
+    };
+    let Some(address) = base.checked_add(range.start) else {
+        return false;
+    };
+    let count = end - start;
+    if memory.heap_allocation_size(PROCESS_HEAP, base) != Some(length)
+        || !memory.can_read(address, count)
     {
         return false;
     }
     let mut backing = backing.lock().expect("file mapping backing");
-    if count > backing.capacity() {
+    if end > backing.capacity() {
         return false;
     }
-    if count > backing.len() {
-        backing.resize(count, 0);
+    if end > backing.len() {
+        backing.resize(end, 0);
     }
-    memory.read_bytes(base, &mut backing[..count]).is_ok()
+    memory.read_bytes(address, &mut backing[start..end]).is_ok()
+}
+
+/// Full reconciliation remains the unmap/spawn snapshot policy.
+fn copy_view_to_backing(memory: &GuestMemory, base: u64, length: u64, backing: &Backing) -> bool {
+    copy_view_range_to_backing(memory, base, length, 0..length, backing)
 }
 
 /// Every live view belongs to the running process, since only one process
@@ -278,7 +306,8 @@ pub(super) fn map_view_of_file_typed(
     Ok(address)
 }
 
-/// FlushViewOfFile copies the containing view out to its backing store.
+/// FlushViewOfFile reconciles the requested byte range, or the remainder of
+/// the view when size is zero. Private snapshots never write back.
 pub(super) fn flush_view_of_file_typed(
     state: &ServicesState,
     teb: u64,
@@ -292,20 +321,24 @@ pub(super) fn flush_view_of_file_typed(
         .range(..=base_address)
         .next_back()
         .and_then(|(&base, (length, backing, copy_on_write))| {
+            let length = *length;
             let offset = base_address - base;
-            (offset < *length && size <= length - offset).then_some((
-                base,
-                *length,
-                backing,
-                *copy_on_write,
-            ))
+            if offset >= length || size > length - offset {
+                return None;
+            }
+            let end = if size == 0 { length } else { offset + size };
+            Some((base, length, offset..end, backing, *copy_on_write))
         });
-    let Some((base, length, backing, copy_on_write)) = found else {
+    let Some((base, length, range, backing, copy_on_write)) = found else {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     };
-    if memory.heap_allocation_size(PROCESS_HEAP, base) != Some(length as usize)
-        || (!copy_on_write && !copy_view_to_backing(memory, base, length, backing))
-    {
+    let valid = if copy_on_write {
+        usize::try_from(length)
+            .is_ok_and(|length| memory.heap_allocation_size(PROCESS_HEAP, base) == Some(length))
+    } else {
+        copy_view_range_to_backing(memory, base, length, range, backing)
+    };
+    if !valid {
         return state.fail(teb, ERROR_INVALID_ADDRESS, 0);
     }
     Ok(1)
@@ -377,6 +410,70 @@ mod tests {
         drop(backing);
         assert_eq!(backing_capacity(&objects), 0);
         assert!(reserve_backing(&objects, budget, budget).is_some());
+    }
+
+    #[test]
+    fn partial_writeback_materializes_only_its_prefix_and_preserves_other_bytes() {
+        let objects = ObjectState::default();
+        let backing = reserve_backing(&objects, 8192, 8192).unwrap();
+        let mut memory = GuestMemory::new();
+        let base = memory.map_heap_allocation(PROCESS_HEAP, 8192).unwrap();
+        memory.write_u8(base + 8, 0x11).unwrap();
+        memory.write_u8(base + 9, 0x99).unwrap();
+        assert!(copy_view_range_to_backing(
+            &memory,
+            base,
+            8192,
+            8..9,
+            &backing
+        ));
+        {
+            let bytes = backing.lock().unwrap();
+            assert_eq!(bytes.len(), 9);
+            assert_eq!(&bytes[..8], &[0; 8]);
+            assert_eq!(bytes[8], 0x11);
+        }
+        memory.write_u8(base + 4097, 0x22).unwrap();
+        assert!(copy_view_range_to_backing(
+            &memory,
+            base,
+            8192,
+            4097..4098,
+            &backing
+        ));
+        {
+            let bytes = backing.lock().unwrap();
+            assert_eq!(bytes.len(), 4098);
+            assert_eq!(bytes[8], 0x11);
+            assert!(bytes[9..4097].iter().all(|&byte| byte == 0));
+            assert_eq!(bytes[4097], 0x22);
+        }
+        memory.write_u8(base + 8, 0x33).unwrap();
+        assert!(copy_view_range_to_backing(
+            &memory,
+            base,
+            8192,
+            8..9,
+            &backing
+        ));
+        assert!(!copy_view_range_to_backing(
+            &memory,
+            base,
+            8192,
+            8191..8193,
+            &backing
+        ));
+        assert!(!copy_view_range_to_backing(
+            &GuestMemory::new(),
+            base,
+            8192,
+            0..1,
+            &backing
+        ));
+        let bytes = backing.lock().unwrap();
+        assert_eq!(bytes.len(), 4098);
+        assert_eq!(bytes[8], 0x33);
+        assert_eq!(bytes[4097], 0x22);
     }
 
     #[test]

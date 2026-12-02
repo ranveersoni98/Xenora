@@ -10,6 +10,9 @@ use crate::x86_decode::{DecodeError, decode};
 use crate::x86_exec;
 use std::fmt;
 
+pub mod capabilities;
+pub mod x87_arithmetic;
+pub mod x87_conversion;
 pub mod x87_stack;
 pub mod xstate;
 
@@ -90,9 +93,7 @@ impl Default for Mxcsr {
 
 /// x87 FPU control, status and tag words.
 ///
-/// FNINIT is the only instruction that writes them and nothing reads them yet.
-/// The x87 data registers and every other x87 instruction are not modelled.
-/// The host's floating-point state is never involved.
+/// The guest state is independent of the host floating-point environment.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct X87State {
@@ -143,6 +144,13 @@ pub struct CpuState {
     /// step of its own, so this is not architectural state. It is kept here so
     /// that where a step budget splits a repeat cannot change its result.
     pub repeat_flags: Option<(u64, RFlags)>,
+    /// Physical x87/MMX register order R0–R7, as little-endian binary80.
+    pub x87_st: [[u8; 10]; 8],
+    pub x87_fip: u64,
+    pub x87_fdp: u64,
+    pub x87_fop: u16,
+    pub x87_fcs: u16,
+    pub x87_fds: u16,
 }
 
 impl CpuState {
@@ -161,7 +169,44 @@ impl CpuState {
             x87: X87State::INIT,
             ymm_high: [0; 16],
             repeat_flags: None,
+            x87_st: [[0; 10]; 8],
+            x87_fip: 0,
+            x87_fdp: 0,
+            x87_fop: 0,
+            x87_fcs: 0,
+            x87_fds: 0,
         }
+    }
+
+    /// Scratch image for the checked extended-state model. CpuState remains
+    /// the authoritative live register bank for both execution engines.
+    pub(crate) fn extended_state(&self) -> xstate::ExtendedState {
+        xstate::ExtendedState {
+            x87: self.x87,
+            st: self.x87_st,
+            fip: self.x87_fip,
+            fdp: self.x87_fdp,
+            fop: self.x87_fop,
+            fcs: self.x87_fcs,
+            fds: self.x87_fds,
+            xmm: self.xmm,
+            ymm_high: self.ymm_high,
+            mxcsr: self.mxcsr,
+        }
+    }
+
+    /// Commit a fully validated scratch image without touching integer state.
+    pub(crate) fn restore_extended_state(&mut self, state: xstate::ExtendedState) {
+        self.x87 = state.x87;
+        self.x87_st = state.st;
+        self.x87_fip = state.fip;
+        self.x87_fdp = state.fdp;
+        self.x87_fop = state.fop;
+        self.x87_fcs = state.fcs;
+        self.x87_fds = state.fds;
+        self.xmm = state.xmm;
+        self.ymm_high = state.ymm_high;
+        self.mxcsr = state.mxcsr;
     }
 
     pub fn get(&self, reg: Register) -> u64 {
@@ -200,38 +245,10 @@ pub const CPUID_LONG_MODE: u32 = 1 << 29;
 
 /// What the guest's CPUID returns in EAX, EBX, ECX and EDX.
 ///
-/// The table is fixed and never reads the host. It names a synthetic
-/// processor, not an Intel or AMD product, and sets a feature bit only when
-/// every instruction of that feature is implemented. Leaves 2 through 6 are
-/// zero because Xenora models no cache, topology, monitor or power state. A
-/// leaf or subleaf that is not listed returns zeros.
+/// The fixed guest profile is independent of host CPU features. Instruction
+/// execution uses the baseline profile; optional profiles are not selected here.
 pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
-    let word = |text: &[u8; 4]| u32::from_le_bytes(*text);
-    match leaf {
-        // Highest basic leaf, then "Xenora guest" in EBX, EDX, ECX.
-        0 => [7, word(b"Xeno"), word(b"uest"), word(b"ra g")],
-        // No family, model or stepping: this is no shipped processor.
-        1 => [
-            0,
-            0,
-            CPUID_CMPXCHG16B | CPUID_MOVBE | CPUID_POPCNT,
-            CPUID_TSC | CPUID_CX8 | CPUID_CMOV,
-        ],
-        // Structured extended features. EAX is the maximum subleaf. BMI1
-        // and BMI2 are reported because every instruction of those bounded
-        // families runs; AVX2 and the other leaf-7 features remain partial
-        // or absent.
-        7 if subleaf == 0 => [0, CPUID_BMI1 | CPUID_BMI2, 0, 0],
-        // Highest extended leaf.
-        0x8000_0000 => [0x8000_0001, 0, 0, 0],
-        0x8000_0001 => [
-            0,
-            0,
-            CPUID_LAHF_SAHF | CPUID_LZCNT,
-            CPUID_RDTSCP | CPUID_LONG_MODE,
-        ],
-        _ => [0; 4],
-    }
+    capabilities::GuestCapabilities::baseline().cpuid(leaf, subleaf)
 }
 
 /// Termination reason for guest execution.

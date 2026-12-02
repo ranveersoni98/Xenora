@@ -163,19 +163,14 @@ fn open_process_and_read_process_memory_see_the_one_process() {
 fn cross_process_machinery_is_honestly_unsupported() {
     let mut guest = Guest::new(IMPORTS, &[]);
     // A remote thread in another process has no target on a machine with
-    // one process; directory watching has no watcher machinery; a named
-    // pipe's cross-process meaning is empty. Each fails with the invalid
-    // handle value and ERROR_NOT_SUPPORTED rather than a silent no-op.
+    // one process; directory watching has no watcher machinery. Each fails
+    // with the invalid handle value and ERROR_NOT_SUPPORTED rather than a
+    // silent no-op. Local named pipes are covered by runtime_pipes.
     assert_eq!(
         guest.call(
             "ReadDirectoryChangesW",
             &[0x102, SCRATCH, 0x100, 0, 0, SCRATCH + 0x200, 0, 0]
         ),
-        u64::MAX
-    );
-    assert_eq!(guest.call("GetLastError", &[]) & 0xFFFF_FFFF, 50);
-    assert_eq!(
-        guest.call("CreateNamedPipeA", &[SCRATCH, 0, 0, 0, 0, 0, 0, 0]),
         u64::MAX
     );
     assert_eq!(guest.call("GetLastError", &[]) & 0xFFFF_FFFF, 50);

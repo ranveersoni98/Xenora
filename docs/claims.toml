@@ -449,3 +449,13 @@ retrieved = "2026-12-02"
 architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
 test = "cargo test --locked -p xenora-package-vfs"
 uncertainty = "Seven original host-side tests use temporary synthetic files. Unicode lowercase lookup is a host approximation, not NTFS evidence. No Windows reference comparison, Xbox hardware, guest ABI, authentic package format, commercial title or independent acceptance is claimed."
+
+[[claim]]
+id = "CLAIM-HOST-MEDIA-SYNC"
+class = "A"
+claim = "Xenora's original host media synchronization core converts an audio sample clock to 100-nanosecond media time with non-accumulating integer arithmetic, validates bounded timestamped frame input, and produces deterministic hold, present, drop, pause, seek, EOF and loop decisions."
+sources = ["crates/media/src/lib.rs", "crates/media/tests/sync.rs", "docs/runtime/media-sync.md"]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64, Rust 1.100.0"
+test = "cargo test --locked -p xenora-media"
+uncertainty = "Original synthetic timestamp input on one local host only. No Media Foundation ABI, decoder, compressed media stream, AVFoundation integration, real-time guarantee, Windows behavior, Xbox hardware behavior or commercial-title compatibility is claimed."

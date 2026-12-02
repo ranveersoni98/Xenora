@@ -23,7 +23,7 @@ use crate::import_table::ImportName;
 use crate::imports::{
     CallbackStep, CallbackTask, DynamicTrampolines, ImportRegistry, ServiceStatus,
 };
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, MemoryError};
 use crate::module_binding::{ModuleBindingError, ModuleBindingPlan};
 use crate::module_exceptions::{ModuleExceptionError, register_module_exception_directories};
 use crate::module_graph::{DependencyComponent, ModuleGraph, ModuleGraphError, PackageModule};
@@ -55,6 +55,44 @@ pub(crate) const RUNTIME_MODULE_ARENA: ModuleLayoutArena = ModuleLayoutArena {
     base: 0x0000_0180_0000_0000,
     size: 0x4_0000_0000,
 };
+
+/// Map an immutable provisioned snapshot without executing or binding it.
+pub(crate) fn map_module_data(
+    bytes: &[u8],
+    image_layout: bool,
+    memory: &mut GuestMemory,
+) -> Result<u64, PeError> {
+    if !image_layout {
+        return memory
+            .map_module_data(bytes)
+            .map_err(PeError::SectionMappingError);
+    }
+    let pe = ParsedPe::parse(bytes)?;
+    pe.validate_mapping_at(bytes, 0)?;
+    let size = pe.size_of_image as usize;
+    if size as u64 > crate::memory::DYNAMIC_BUDGET {
+        return Err(PeError::SectionMappingError(MemoryError::AllocationFailed));
+    }
+    let mut image = Vec::new();
+    image
+        .try_reserve_exact(size)
+        .map_err(|_| PeError::SectionMappingError(MemoryError::AllocationFailed))?;
+    image.resize(size, 0);
+    let header_size = pe.size_of_headers as usize;
+    image[..header_size].copy_from_slice(&bytes[..header_size]);
+    for section in &pe.sections {
+        if section.raw_data_ptr == 0 || section.raw_data_size == 0 {
+            continue;
+        }
+        let raw = section.raw_data_ptr as usize;
+        let len = section.raw_data_size as usize;
+        let rva = section.virtual_address as usize;
+        image[rva..rva + len].copy_from_slice(&bytes[raw..raw + len]);
+    }
+    memory
+        .map_module_data(&image)
+        .map_err(PeError::SectionMappingError)
+}
 
 /// Service resolution keys captured while the registry is still outside the
 /// engine. Binding at runtime writes dynamic trampolines through the shared
@@ -96,9 +134,6 @@ pub(crate) enum RuntimeLoadError {
         name: String,
     },
     Graph(ModuleGraphError),
-    CircularDependency {
-        modules: Vec<String>,
-    },
     Pe(PeError),
     Layout(ModuleLayoutError),
     ImageNotPlaced {
@@ -136,6 +171,9 @@ pub(crate) enum RuntimeLoadError {
     TransitioningProvider {
         name: String,
     },
+    SharedCycle {
+        name: String,
+    },
     Memory(crate::memory::MemoryError),
 }
 
@@ -146,9 +184,6 @@ impl fmt::Display for RuntimeLoadError {
                 write!(f, "no provisioned module is named {name:?}")
             }
             Self::Graph(error) => write!(f, "module graph rejected: {error}"),
-            Self::CircularDependency { modules } => {
-                write!(f, "circular module dependency: {}", modules.join(", "))
-            }
             Self::Pe(error) => write!(f, "image parse failed: {error}"),
             Self::Layout(error) => write!(f, "module layout rejected: {error}"),
             Self::ImageNotPlaced {
@@ -183,6 +218,12 @@ impl fmt::Display for RuntimeLoadError {
                 f,
                 "import {module}!{symbol} is structurally unbindable: {detail}"
             ),
+            Self::SharedCycle { name } => {
+                write!(
+                    f,
+                    "module {name:?} belongs to a cyclic load closure that cannot be shared"
+                )
+            }
             Self::TransitioningProvider { name } => {
                 write!(f, "module {name:?} is initializing or unloading")
             }
@@ -211,6 +252,8 @@ pub(crate) struct InitializerCall {
 pub(crate) struct RuntimeLoadPreparation {
     /// Handle of the requested root module: its image base.
     pub root_handle: u64,
+    /// A circular component requires all non-root members to remain batch-owned.
+    pub cyclic_batch: bool,
     /// `(file name, base, size_of_image, parsed export table)` for every
     /// newly mapped module, in graph order.
     pub registrations: Vec<(String, u64, u32, Option<crate::export_table::ExportTable>)>,
@@ -314,16 +357,10 @@ pub(crate) fn prepare_runtime_module_load(
         })
         .collect();
     let graph = ModuleGraph::build(&selected_package).map_err(RuntimeLoadError::Graph)?;
-    for component in graph.dependency_order() {
-        if let DependencyComponent::Circular(indexes) = component {
-            return Err(RuntimeLoadError::CircularDependency {
-                modules: indexes
-                    .iter()
-                    .map(|&index| graph.modules()[index].file_name.clone())
-                    .collect(),
-            });
-        }
-    }
+    let cyclic_batch = graph
+        .dependency_order()
+        .iter()
+        .any(|component| matches!(component, DependencyComponent::Circular(_)));
 
     let parsed: Vec<ParsedPe> = selected_package
         .iter()
@@ -344,12 +381,17 @@ pub(crate) fn prepare_runtime_module_load(
         .map(|node| catalog.handle_for_normalized(&node.canonical_file_name))
         .collect();
     for (index, base) in resident_bases.iter().enumerate() {
-        if let Some(base) = base
-            && !catalog.can_acquire_dynamic_reference(*base)
-        {
-            return Err(RuntimeLoadError::TransitioningProvider {
-                name: graph.modules()[index].file_name.clone(),
-            });
+        if let Some(base) = base {
+            if cyclic_batch || catalog.is_cycle_batch_member(*base) {
+                return Err(RuntimeLoadError::SharedCycle {
+                    name: graph.modules()[index].file_name.clone(),
+                });
+            }
+            if !catalog.can_acquire_dynamic_reference(*base) {
+                return Err(RuntimeLoadError::TransitioningProvider {
+                    name: graph.modules()[index].file_name.clone(),
+                });
+            }
         }
     }
     let fresh: BTreeSet<_> = resident_bases
@@ -399,17 +441,29 @@ pub(crate) fn prepare_runtime_module_load(
     let mut incoming: BTreeMap<u64, usize> = BTreeMap::from([(bases[root_position], 1)]);
     let mut dependencies = BTreeMap::<u64, Vec<u64>>::new();
     let mut resident_refs = Vec::new();
-    for (consumer, provider_index) in import_dependency_edges(&graph) {
-        if fresh.contains(&consumer) {
-            let provider = bases[provider_index];
-            dependencies
-                .entry(bases[consumer])
-                .or_default()
-                .push(provider);
-            if fresh.contains(&provider_index) {
-                *incoming.entry(provider).or_default() += 1;
-            } else {
-                resident_refs.push(provider);
+    if cyclic_batch {
+        // Preserve the bounded fresh-only cyclic batch contract. The root
+        // owns one reference per other member; cyclic edges themselves must
+        // never be counted as independent owners.
+        let members = bases
+            .iter()
+            .copied()
+            .filter(|base| *base != bases[root_position])
+            .collect();
+        dependencies.insert(bases[root_position], members);
+    } else {
+        for (consumer, provider_index) in import_dependency_edges(&graph) {
+            if fresh.contains(&consumer) {
+                let provider = bases[provider_index];
+                dependencies
+                    .entry(bases[consumer])
+                    .or_default()
+                    .push(provider);
+                if fresh.contains(&provider_index) {
+                    *incoming.entry(provider).or_default() += 1;
+                } else {
+                    resident_refs.push(provider);
+                }
             }
         }
     }
@@ -585,6 +639,8 @@ pub(crate) fn prepare_runtime_module_load(
             }
         }
         for &array in other_tls_bases {
+            // All entries are runtime-owned; their allocations are tracked
+            // by image and array, not by the thread's fixed-region list.
             crate::module_tls::initialize_worker_static_tls(
                 memory,
                 array,
@@ -638,28 +694,33 @@ pub(crate) fn prepare_runtime_module_load(
 
     let mut initializers = Vec::new();
     for component in &init_plan.components {
-        let ModuleInitializationComponent::Acyclic(metadata) = component else {
-            // The graph-level circular check above rejects these first, so a
-            // circular component here means the plan disagrees with the graph.
-            return Err(RuntimeLoadError::CircularDependency { modules: vec![] });
+        // Circular strongly connected components initialize in package-index
+        // member order, deterministic per batch. Import binding completes
+        // for the whole batch before any of these initializers runs. The
+        // chosen member order is a Xenora policy.
+        let members: Vec<&crate::module_init::ModuleInitializationMetadata> = match component {
+            ModuleInitializationComponent::Acyclic(metadata) => vec![metadata],
+            ModuleInitializationComponent::Circular(members) => members.iter().collect(),
         };
-        if !fresh.contains(&metadata.image_index) {
-            continue;
-        }
-        let base = bases[metadata.image_index];
-        for &callback in &metadata.tls_callbacks {
-            initializers.push(InitializerCall {
-                entry: callback,
-                args: [base, 1, 0, 0],
-                dll_main: false,
-            });
-        }
-        if let ModuleInitializationEntry::DllMain { address } = metadata.entry {
-            initializers.push(InitializerCall {
-                entry: address,
-                args: [base, 1, 0, 0],
-                dll_main: true,
-            });
+        for metadata in members {
+            if !fresh.contains(&metadata.image_index) {
+                continue;
+            }
+            let base = bases[metadata.image_index];
+            for &callback in &metadata.tls_callbacks {
+                initializers.push(InitializerCall {
+                    entry: callback,
+                    args: [base, 1, 0, 0],
+                    dll_main: false,
+                });
+            }
+            if let ModuleInitializationEntry::DllMain { address } = metadata.entry {
+                initializers.push(InitializerCall {
+                    entry: address,
+                    args: [base, 1, 0, 0],
+                    dll_main: true,
+                });
+            }
         }
     }
 
@@ -676,6 +737,7 @@ pub(crate) fn prepare_runtime_module_load(
         .collect();
     Ok(RuntimeLoadPreparation {
         root_handle: bases[root_position],
+        cyclic_batch,
         registrations,
         initializers,
         tls_templates: crate::module_tls::static_tls_templates_with_owners(&tls, &bases),
@@ -1009,6 +1071,7 @@ pub(crate) fn release_process_modules(
     // tasks as well as their image ownership, including a nested load task.
     memory.callback_frames.clear();
     if let Some(modules) = catalog.get() {
+        modules.release_process_data_mappings(memory);
         for base in modules.runtime_bases() {
             state.remove_static_tls_templates_for(base);
             modules.clean_references(base);
@@ -1301,6 +1364,68 @@ mod tests {
         assert!(!modules.is_dynamic_module(middle));
         assert!(!modules.is_dynamic_module(leaf));
         assert!(memory.read_u64(leaf).is_err());
+    }
+
+    #[test]
+    fn cyclic_load_with_resident_member_refuses_before_mapping() {
+        use crate::services::modules::DynamicModuleRegistration;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+        let mut store = ProvisionedModuleStore::new();
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pe/cycle");
+        for name in ["xenora_cycle_a.dll", "xenora_cycle_b.dll"] {
+            store
+                .insert(
+                    name,
+                    std::fs::read(directory.join(name)).unwrap(),
+                    &registry,
+                )
+                .unwrap();
+        }
+        let keys = RuntimeServiceKeys::capture(&registry);
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let base = 0x180_0000_0000;
+        memory
+            .map_region(base, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(base, 0x1234).unwrap();
+        catalog
+            .register_dynamic_module(DynamicModuleRegistration {
+                name: "xenora_cycle_b.dll".into(),
+                base,
+                size: 0x1000,
+                exports: None,
+                detach: None,
+                batch_members: Vec::new(),
+            })
+            .unwrap();
+        let before = memory.occupied_intervals();
+        assert!(matches!(
+            prepare_runtime_module_load(&store, "xenora_cycle_a.dll", &keys, modules, 0x30000, &[], &mut memory),
+            Err(RuntimeLoadError::SharedCycle { name }) if name == "xenora_cycle_b.dll"
+        ));
+        assert_eq!(memory.occupied_intervals(), before);
+        assert_eq!(memory.read_u64(base).unwrap(), 0x1234);
+        assert!(
+            modules
+                .handle_for_normalized("xenora_cycle_a.dll")
+                .is_none()
+        );
+        assert_eq!(
+            modules.handle_for_normalized("xenora_cycle_b.dll"),
+            Some(base)
+        );
+        assert!(
+            modules.release_dependency_reference(base),
+            "the refusal acquired no reference"
+        );
     }
 
     /// Two modules prepared into one address space while both stay loaded:

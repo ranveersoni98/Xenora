@@ -55,6 +55,7 @@ retired prototype's fixture and coverage record is in
 - [x86-64 instruction registry](cpu/instruction-registry.md) — Shared decoder, generated tables, semantics, native lowering and how to add a verified instruction form.
 - [Static CPU-coverage triage](diagnostics/import-audit/cpu-coverage.md) — Reproduce the frozen PE-byte blocker summary, distinguish first-in-traversal from lowest RVA, and hand observed groups to the right owners.
 - [Runtime service registry](runtime/registry.md), [typed service coverage](runtime/services.md) and the [live inventory](runtime/inventory.md) — Import resolution, typed Win64 adapters, manual registrations, aliases and status metadata.
+- [PE32+ resource inspection](runtime/pe-resources.md) — Checked executable and DLL resource directory indexing, string and version data, identity-only manifests and original fixture readback.
 - [Static import audit](diagnostics/import-audit/README.md), [gap triage](diagnostics/import-audit/gap-triage.md) and [frozen gap classification](diagnostics/import-audit/frozen-gap-classification.md) — Interpretation of the ignored PE-byte census, its evidence boundary, artifact validation, non-runtime follow-up triage and the current disposition of the frozen unresolved import set.
 - [XTRE startup slice](runtime/xtre.md) — Validated application configuration, isolated sessions, scoped synthetic storage, opt-in reference or native Metal graphics startup, bounded persistent authored sessions, ordered milestones, first-failure diagnostics and the original executable acceptance fixtures.
 - [Package entry observation](runtime/package-entry-observer.md) — Root executable entry boundaries and the initial guest thread environment block.
@@ -64,8 +65,7 @@ retired prototype's fixture and coverage record is in
 - [Guest graphics command path](runtime/guest-graphics.md) — The guest-callable graphics ABI, ordered resource destruction, and the path from a guest program to a rendered framebuffer.
 - [Live guest presentation](runtime/live-guest-presentation.md) — The `XPF1` Rust-to-Swift frame transport, pending-frame pacing, Metal surface, input forwarding, statistics and honest limits of showing an authored guest's frames as it renders them.
 - [Packaged scene fixture](../fixtures/pe/package-scene/README.md) — Relocate a guest DLL, render two reference frames and export the guest file through the CLI.
-- [Bounded XAudio2 core](runtime/xaudio2.md) — Engine, mastering voice and source voice lifetimes, the source buffer queue, the sample clock and its events, the wave format rules, and what the model deliberately leaves out.
-- [Bounded XAudio2 core](runtime/xaudio2.md) — Engine, mastering voice and source voice lifetimes, the source buffer queue, the sample clock and its events, the wave format rules, the guest-visible objects of the `xaudio2_9.dll` module, and what the model deliberately leaves out.
+- [Guest audio runtime](runtime/xaudio2.md) — XAudio2 voices and deferred commands, PCM and ADPCM decoding, audio routing, guest callback scheduling, the native CoreAudio sink and the WASAPI render boundary.
 - [Guest CPU research](research/cpu-boundary.md) — Public specifications and unresolved console requirements.
 - [Runtime DLL process shutdown fixture](../fixtures/pe/runtime-process-detach/README.md) — Ordered termination notifications, shared and pinned dependencies, worker initiation and abrupt self-termination.
 - [Synthetic import fixtures](../tests/compat_fixtures/README.md) — Reproducible PE32+ builds and expected service behavior.
@@ -100,7 +100,7 @@ retired prototype's fixture and coverage record is in
 - [Texture format inventory](research/texture-formats.md) — Formats and layouts by stage (decode, layout, native upload, sampling, guest), their public specifications, unknowns and ranked follow-ups.
 - [Xbox Series X|S executable startup](research/xbox-launch.md) — Experimental manifest preflight, PE32+ startup audit, and console research blockers.
 - [Exception and unwind requirements](research/exception-handling.md) — The Windows x64 exception and unwind ABI mapped to missing guest runtime pieces, measured probe results, unknowns, a fixture plan and ranked follow-ups.
-- [Public XAudio2 runtime boundary](research/xaudio2-boundary.md) — Voice roles, buffer semantics, validation limits and unresolved design questions for a future implementation, without mixer or hardware claims.
+- [Public XAudio2 runtime boundary](research/xaudio2-boundary.md) — Initial public-documentation research on voice roles, buffer semantics and validation limits. The current implementation is documented in the guest audio runtime.
 - [Synthetic integration and upstream evidence](research/synthetic-integration.md) — Audited source snapshots and remaining commercial startup prerequisites.
 
 ## Security, licensing, and contributions

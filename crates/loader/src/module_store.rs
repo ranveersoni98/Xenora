@@ -29,8 +29,7 @@ use crate::module_exceptions::{
     ModuleExceptionError, ModuleExceptionReport, register_module_exception_directories,
 };
 use crate::module_graph::{
-    DependencyComponent, FileNameError, ModuleGraph, ModuleGraphError, PackageModule,
-    validate_file_name,
+    FileNameError, ModuleGraph, ModuleGraphError, PackageModule, validate_file_name,
 };
 use crate::module_iat::{ModuleIatError, ModuleIatReport, bind_module_iat};
 use crate::module_layout::{
@@ -55,6 +54,14 @@ pub const MAX_PROVISIONED_MODULES: usize = crate::module_graph::MAX_PACKAGE_MODU
 /// checked before a new snapshot is inserted.
 pub const MAX_PROVISIONED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Caller-assigned synthetic search location. Provisioning never reads a host
+/// system directory; ordinary insertions belong to the application location.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProvisionedModuleLocation {
+    Application,
+    System,
+}
+
 /// One authorized module snapshot. The logical name is the closed-world key;
 /// the exported DLL name inside the image is only PE metadata.
 #[derive(Clone, Debug)]
@@ -62,6 +69,7 @@ pub struct ProvisionedModule {
     name: String,
     canonical_name: String,
     bytes: Arc<[u8]>,
+    location: ProvisionedModuleLocation,
 }
 
 impl ProvisionedModule {
@@ -73,6 +81,10 @@ impl ProvisionedModule {
     /// ASCII-lowercase lookup identity.
     pub fn canonical_name(&self) -> &str {
         &self.canonical_name
+    }
+
+    pub fn location(&self) -> ProvisionedModuleLocation {
+        self.location
     }
 
     /// Immutable image bytes admitted for this module.
@@ -223,6 +235,20 @@ impl ProvisionedModuleStore {
             .map(|index| &self.modules[*index])
     }
 
+    /// Restrict a search to snapshots selected by the caller. Existing
+    /// resident providers may remain eligible independent of location.
+    pub(crate) fn selected(&self, mut include: impl FnMut(&ProvisionedModule) -> bool) -> Self {
+        let mut selected = Self::new();
+        for module in self.modules.iter().filter(|module| include(module)) {
+            selected
+                .index
+                .insert(module.canonical_name.clone(), selected.modules.len());
+            selected.total_bytes += module.bytes.len() as u64;
+            selected.modules.push(module.clone());
+        }
+        selected
+    }
+
     /// Admit one immutable image snapshot under a bounded logical name.
     ///
     /// The registry is consulted only for collision detection. A service name
@@ -230,6 +256,22 @@ impl ProvisionedModuleStore {
     /// deterministic when services are checked before package exports.
     pub fn insert(
         &mut self,
+        name: impl Into<String>,
+        bytes: impl Into<Arc<[u8]>>,
+        services: &ImportRegistry,
+    ) -> Result<(), ModuleStoreError> {
+        self.insert_at(
+            ProvisionedModuleLocation::Application,
+            name,
+            bytes,
+            services,
+        )
+    }
+
+    /// Admit an authorized snapshot at an explicit synthetic search location.
+    pub fn insert_at(
+        &mut self,
+        location: ProvisionedModuleLocation,
         name: impl Into<String>,
         bytes: impl Into<Arc<[u8]>>,
         services: &ImportRegistry,
@@ -297,6 +339,7 @@ impl ProvisionedModuleStore {
             name,
             canonical_name,
             bytes,
+            location,
         });
         self.total_bytes = self.total_bytes.saturating_add(size);
         Ok(())
@@ -315,9 +358,6 @@ pub enum RuntimeLoadPreparationError {
         canonical_name: String,
     },
     Graph(ModuleGraphError),
-    CircularDependency {
-        modules: Vec<String>,
-    },
     Pe(PeError),
     Layout(ModuleLayoutError),
     ImageNotPlaced {
@@ -352,9 +392,6 @@ impl fmt::Display for RuntimeLoadPreparationError {
                 "module name {name:?} collides with active service module {canonical_name:?}"
             ),
             Self::Graph(error) => write!(f, "module graph rejected: {error}"),
-            Self::CircularDependency { modules } => {
-                write!(f, "circular module dependency: {}", modules.join(", "))
-            }
             Self::Pe(error) => write!(f, "image parse failed: {error}"),
             Self::Layout(error) => write!(f, "module layout rejected: {error}"),
             Self::ImageNotPlaced {
@@ -495,16 +532,6 @@ pub fn prepare_runtime_load(
         .collect();
     let graph =
         ModuleGraph::build(&selected_package).map_err(RuntimeLoadPreparationError::Graph)?;
-    for component in graph.dependency_order() {
-        if let DependencyComponent::Circular(indexes) = component {
-            return Err(RuntimeLoadPreparationError::CircularDependency {
-                modules: indexes
-                    .iter()
-                    .map(|&index| graph.modules()[index].file_name.clone())
-                    .collect(),
-            });
-        }
-    }
 
     let parsed: Vec<ParsedPe> = selected_package
         .iter()

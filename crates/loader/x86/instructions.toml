@@ -4415,7 +4415,7 @@ map = "0f"
 prefix = "66"
 opcode = 0xDB
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "v"
 nds = true
 
@@ -4425,7 +4425,7 @@ map = "0f"
 prefix = "66"
 opcode = 0xDF
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "v"
 nds = true
 
@@ -4435,7 +4435,7 @@ map = "0f"
 prefix = "66"
 opcode = 0xEB
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "v"
 nds = true
 
@@ -4445,7 +4445,7 @@ map = "0f"
 prefix = "66"
 opcode = 0xEF
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "v"
 nds = true
 
@@ -4707,8 +4707,8 @@ map = "0f3a"
 prefix = "66"
 opcode = 0x0F
 enc = "xmm_rm_imm"
-length = "128"
-src = "x"
+length = "any"
+src = "v"
 nds = true
 
 [[vex]]
@@ -4960,6 +4960,15 @@ length = "128"
 src = "q"
 
 [[vex]]
+op = "pmovsxbw"
+map = "0f38"
+prefix = "66"
+opcode = 0x20
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
 op = "pmovzxbw"
 map = "0f38"
 prefix = "66"
@@ -4967,6 +4976,15 @@ opcode = 0x30
 enc = "xmm_rm"
 length = "128"
 src = "q"
+
+[[vex]]
+op = "pmovzxbw"
+map = "0f38"
+prefix = "66"
+opcode = 0x30
+enc = "xmm_rm"
+length = "256"
+src = "x"
 
 [[vex]]
 op = "pmovsxbd"
@@ -4978,6 +4996,15 @@ length = "128"
 src = "d"
 
 [[vex]]
+op = "pmovsxbd"
+map = "0f38"
+prefix = "66"
+opcode = 0x21
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+[[vex]]
 op = "pmovzxbd"
 map = "0f38"
 prefix = "66"
@@ -4985,6 +5012,15 @@ opcode = 0x31
 enc = "xmm_rm"
 length = "128"
 src = "d"
+
+[[vex]]
+op = "pmovzxbd"
+map = "0f38"
+prefix = "66"
+opcode = 0x31
+enc = "xmm_rm"
+length = "256"
+src = "q"
 
 [[vex]]
 op = "pmovsxbq"
@@ -4996,6 +5032,15 @@ length = "128"
 src = "w"
 
 [[vex]]
+op = "pmovsxbq"
+map = "0f38"
+prefix = "66"
+opcode = 0x22
+enc = "xmm_rm"
+length = "256"
+src = "d"
+
+[[vex]]
 op = "pmovzxbq"
 map = "0f38"
 prefix = "66"
@@ -5003,6 +5048,15 @@ opcode = 0x32
 enc = "xmm_rm"
 length = "128"
 src = "w"
+
+[[vex]]
+op = "pmovzxbq"
+map = "0f38"
+prefix = "66"
+opcode = 0x32
+enc = "xmm_rm"
+length = "256"
+src = "d"
 
 [[vex]]
 op = "pmovsxwd"
@@ -5014,6 +5068,15 @@ length = "128"
 src = "q"
 
 [[vex]]
+op = "pmovsxwd"
+map = "0f38"
+prefix = "66"
+opcode = 0x23
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
 op = "pmovzxwd"
 map = "0f38"
 prefix = "66"
@@ -5021,6 +5084,15 @@ opcode = 0x33
 enc = "xmm_rm"
 length = "128"
 src = "q"
+
+[[vex]]
+op = "pmovzxwd"
+map = "0f38"
+prefix = "66"
+opcode = 0x33
+enc = "xmm_rm"
+length = "256"
+src = "x"
 
 [[vex]]
 op = "pmovsxwq"
@@ -5032,6 +5104,15 @@ length = "128"
 src = "d"
 
 [[vex]]
+op = "pmovsxwq"
+map = "0f38"
+prefix = "66"
+opcode = 0x24
+enc = "xmm_rm"
+length = "256"
+src = "q"
+
+[[vex]]
 op = "pmovzxwq"
 map = "0f38"
 prefix = "66"
@@ -5039,6 +5120,15 @@ opcode = 0x34
 enc = "xmm_rm"
 length = "128"
 src = "d"
+
+[[vex]]
+op = "pmovzxwq"
+map = "0f38"
+prefix = "66"
+opcode = 0x34
+enc = "xmm_rm"
+length = "256"
+src = "q"
 
 [[vex]]
 op = "pmovsxdq"
@@ -5050,6 +5140,15 @@ length = "128"
 src = "q"
 
 [[vex]]
+op = "pmovsxdq"
+map = "0f38"
+prefix = "66"
+opcode = 0x25
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
 op = "pmovzxdq"
 map = "0f38"
 prefix = "66"
@@ -5059,13 +5158,22 @@ length = "128"
 src = "q"
 
 [[vex]]
+op = "pmovzxdq"
+map = "0f38"
+prefix = "66"
+opcode = 0x35
+enc = "xmm_rm"
+length = "256"
+src = "x"
+
+[[vex]]
 op = "pblendw"
 map = "0f3a"
 prefix = "66"
 opcode = 0x0E
 enc = "xmm_rm_imm"
-length = "128"
-src = "x"
+length = "any"
+src = "v"
 nds = true
 
 [[vex]]
@@ -5074,8 +5182,8 @@ map = "0f3a"
 prefix = "66"
 opcode = 0x42
 enc = "xmm_rm_imm"
-length = "128"
-src = "x"
+length = "any"
+src = "v"
 nds = true
 
 [[vex]]

@@ -237,6 +237,8 @@ exact revision and known limitations.
 
 - Correct the AVX2 registry for 256-bit VMOVNTDQA aligned loads and the fixed 128-bit VINSERTI128 memory source. Six new dual-engine known-answer tests cover widths, lane selection and fault behavior. Existing negative expectations and workspace validation remain pending (#2500).
 
+- Explicit paging-file mapping flushes now reconcile only the checked byte span, with zero length extending to the logical view end (#2496). Disjoint snapshot flushes preserve previously reconciled bytes outside each span; private copies stay isolated. A local 16 MiB mapping probe on Apple M1 Max observed the incremental physical footprint of a one-byte flush fall from 16 MiB to 16 KiB. Full-view unmap/spawn reconciliation remains the existing snapshot approximation.
+
 - Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
 
 - Decode the 67H address-size override on ordinary VEX memory operands, including wrapped 32-bit base/index and EIP-relative addresses with FS/GS handling. Nine new dual-engine tests and the existing CPU regressions passed. VSIB gather, implicit VMASKMOVDQU and reserved nonmemory prefix use remain explicit refusals; feature bits are unchanged (#2509).

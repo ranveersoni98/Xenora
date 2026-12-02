@@ -12,11 +12,11 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1525 |
-| Typed registry services | 1081 |
+| Canonical services | 1526 |
+| Typed registry services | 1082 |
 | Manual code registrations | 444 |
 | Canonical libraries | 39 |
-| Implemented | 338 |
+| Implemented | 339 |
 | Partial | 1180 |
 | Stub | 7 |
 | Data-import services | 20 |
@@ -35,7 +35,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-crt-private-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
-| <code>bcrypt.dll</code> | <code>other</code> | 8 | 8 | 0 | 0 | 3 | 5 | 0 | 0 |
+| <code>bcrypt.dll</code> | <code>other</code> | 9 | 9 | 0 | 0 | 4 | 5 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 51 | 51 | 0 | 0 | 21 | 30 | 0 | 0 |
 | <code>iphlpapi.dll</code> | <code>other</code> | 6 | 6 | 0 | 0 | 4 | 2 | 0 | 0 |
 | <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 319 | 53 | 0 | 20 | 345 | 7 | 4 |

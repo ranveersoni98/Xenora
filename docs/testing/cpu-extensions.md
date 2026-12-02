@@ -389,3 +389,18 @@ all passed (15 arithmetic, 13 conversion, 11 capabilities). PR #2475 is
 addressing the stale reciprocal expectation as well as the format and lint
 failures. No feature advertising or guest x87 instruction execution has
 changed.
+
+The maintainer reconciled #2503 with main `3bf82f8b9` at head `031c3b554`.
+The loader CPU model and test sources were unchanged by that merge. The
+final nine focused tests suites passed 88 tests with zero failures or
+ignored tests. Workspace formatting still reports the same 18 unchanged
+paths, and strict workspace Clippy still stops on the upstream loader
+library and test diagnostics. PR #2475 has been independently verified on
+its own exact head but remains unmerged at this checkpoint. A separate
+original guest feature witness added Microsoft PF60 to the existing
+executed-CPUID comparison on untouched `098efeb4`; the test failed because
+CPUID leaf 7 EBX bit 8 is set in both engines while the current
+`IsProcessorFeaturePresent` service returns zero. The capability model
+returns the expected true value for PF60; actual runtime adapter
+integration remains outside the current issue scope until its owner
+coordinates the change.

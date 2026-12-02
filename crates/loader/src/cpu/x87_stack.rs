@@ -9,6 +9,9 @@
 
 use super::xstate::ExtendedState;
 
+mod guest_memory;
+pub use guest_memory::{X87GuestError, X87GuestOutcome, X87MemoryLoad};
+
 const INVALID: u16 = 1 << 0;
 const DENORMAL: u16 = 1 << 1;
 const EXCEPTION_FLAGS: u16 = 0x003f;

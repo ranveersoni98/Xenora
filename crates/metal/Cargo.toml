@@ -22,6 +22,11 @@ name = "sampler_texture"
 path = "tests/sampler_texture.rs"
 
 [[test]]
+name = "frame"
+path = "tests/frame.rs"
+required-features = ["gpu-tests"]
+
+[[test]]
 name = "heap_resources"
 path = "tests/heap_resources.rs"
 required-features = ["gpu-tests"]
@@ -32,6 +37,7 @@ xenora-shader = { path = "../shader" }
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
 xenora-ref = { path = "../ref" }
 xenora-texture = { path = "../texture" }
+xenora-frame = { path = "../frame" }
 objc2 = "=0.6.5"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSString", "NSURL"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }

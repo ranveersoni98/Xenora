@@ -122,6 +122,9 @@ enum AllocationKind {
     Thread,
     /// Immutable non-executable LoadLibraryEx view.
     ModuleData,
+    /// Persistently mapped upload or readback buffer of the synthetic frame
+    /// pipeline; only `xenora_graphics.dll` frees it.
+    Graphics,
 }
 
 // Demand-backed software pages. Ordinary mappings retain their original Vec.
@@ -866,6 +869,21 @@ impl GuestMemory {
 
     pub(crate) fn release_module_data(&mut self, base: u64) -> bool {
         self.release_dynamic_allocation(base, AllocationKind::ModuleData)
+    }
+
+    /// Commit zeroed read-write pages for a mapped frame-pipeline buffer. The
+    /// guest cannot release or reprotect them with the virtual-memory APIs.
+    pub(crate) fn map_graphics_allocation(&mut self, size: usize) -> Result<u64, MemoryError> {
+        self.map_dynamic_allocation(
+            0,
+            heap_commit(size),
+            MemoryPermissions::READ_WRITE,
+            AllocationKind::Graphics,
+        )
+    }
+
+    pub(crate) fn release_graphics_allocation(&mut self, base: u64) -> bool {
+        self.release_dynamic_allocation(base, AllocationKind::Graphics)
     }
 
     pub(crate) fn map_virtual_allocation(

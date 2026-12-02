@@ -3630,3 +3630,18 @@ are invoked only outside the input-state lock by explicit dispatch. At most 16
 devices, 64 callbacks and 1,024 retained readings exist. COM, vtables, guest
 registration, physical HID capture, XInput shaping/rumble, aggregate devices,
 keyboard-layout translation and commercial-title behavior remain unsupported.
+
+## Synthetic frame pipeline (`xenora_frame`)
+
+`xenora-frame` is the boundary between the guest runtime and its renderers. It
+has no dependencies. `Op` describes a texture upload, a clear, a render pass of
+`Draw`s or a texture readback; a `FrameBackend` owns texture contents and
+executes ops in order, and `validate_op` is the shared admission rule every
+backend applies to the whole submission before executing any of it. Buffers are
+not backend objects: the loader resolves each vertex, index and constant range
+into an immutable `BufferSlice`, and gives default-heap contents a cache key
+that never names two contents. `SoftwareBackend` is the reference;
+`xenora_metal::frame::MetalFrameBackend` is the native implementation and
+shares no rendering code with it. The guest ABI is described in
+[Guest frame pipeline](runtime/guest-frame.md). The programs are authored for
+Xenora; this interface makes no console compatibility claim.

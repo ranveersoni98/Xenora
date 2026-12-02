@@ -2190,75 +2190,89 @@ fn reference_op(instruction: Instruction) -> Op {
             addr,
             dwords: 4,
         },
-        Instruction::ScratchLoadUbyte { data, addr } => Op::ScratchLoad {
+        Instruction::ScratchLoadUbyte { data, addr, imm } => Op::ScratchLoad {
             data,
             addr,
             kind: ScratchLoadKind::U8,
+            imm,
         },
-        Instruction::ScratchLoadSbyte { data, addr } => Op::ScratchLoad {
+        Instruction::ScratchLoadSbyte { data, addr, imm } => Op::ScratchLoad {
             data,
             addr,
             kind: ScratchLoadKind::S8,
+            imm,
         },
-        Instruction::ScratchLoadUshort { data, addr } => Op::ScratchLoad {
+        Instruction::ScratchLoadUshort { data, addr, imm } => Op::ScratchLoad {
             data,
             addr,
             kind: ScratchLoadKind::U16,
+            imm,
         },
-        Instruction::ScratchLoadSshort { data, addr } => Op::ScratchLoad {
+        Instruction::ScratchLoadSshort { data, addr, imm } => Op::ScratchLoad {
             data,
             addr,
             kind: ScratchLoadKind::S16,
+            imm,
         },
-        Instruction::ScratchLoadDword { data, addr } => Op::ScratchLoad {
+        Instruction::ScratchLoadDword { data, addr, imm } => Op::ScratchLoad {
             data,
             addr,
             kind: ScratchLoadKind::Dword,
+            imm,
         },
-        Instruction::ScratchLoadDwordx2 { data, addr } => Op::ScratchLoad {
+        Instruction::ScratchLoadDwordx2 { data, addr, imm } => Op::ScratchLoad {
             data,
             addr,
             kind: ScratchLoadKind::Dwordx2,
+            imm,
         },
-        Instruction::ScratchLoadDwordx3 { data, addr } => Op::ScratchLoad {
+        Instruction::ScratchLoadDwordx3 { data, addr, imm } => Op::ScratchLoad {
             data,
             addr,
             kind: ScratchLoadKind::Dwordx3,
+            imm,
         },
-        Instruction::ScratchLoadDwordx4 { data, addr } => Op::ScratchLoad {
+        Instruction::ScratchLoadDwordx4 { data, addr, imm } => Op::ScratchLoad {
             data,
             addr,
             kind: ScratchLoadKind::Dwordx4,
+            imm,
         },
-        Instruction::ScratchStoreByte { data, addr } => Op::ScratchStore {
+        Instruction::ScratchStoreByte { data, addr, imm } => Op::ScratchStore {
             data,
             addr,
             kind: ScratchStoreKind::Byte,
+            imm,
         },
-        Instruction::ScratchStoreShort { data, addr } => Op::ScratchStore {
+        Instruction::ScratchStoreShort { data, addr, imm } => Op::ScratchStore {
             data,
             addr,
             kind: ScratchStoreKind::Short,
+            imm,
         },
-        Instruction::ScratchStoreDword { data, addr } => Op::ScratchStore {
+        Instruction::ScratchStoreDword { data, addr, imm } => Op::ScratchStore {
             data,
             addr,
             kind: ScratchStoreKind::Dword,
+            imm,
         },
-        Instruction::ScratchStoreDwordx2 { data, addr } => Op::ScratchStore {
+        Instruction::ScratchStoreDwordx2 { data, addr, imm } => Op::ScratchStore {
             data,
             addr,
             kind: ScratchStoreKind::Dwordx2,
+            imm,
         },
-        Instruction::ScratchStoreDwordx3 { data, addr } => Op::ScratchStore {
+        Instruction::ScratchStoreDwordx3 { data, addr, imm } => Op::ScratchStore {
             data,
             addr,
             kind: ScratchStoreKind::Dwordx3,
+            imm,
         },
-        Instruction::ScratchStoreDwordx4 { data, addr } => Op::ScratchStore {
+        Instruction::ScratchStoreDwordx4 { data, addr, imm } => Op::ScratchStore {
             data,
             addr,
             kind: ScratchStoreKind::Dwordx4,
+            imm,
         },
         Instruction::EndProgram => Op::End,
     }
@@ -2463,6 +2477,7 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/scratch-private.bin"),
         include_bytes!("../../../fixtures/rdna2/scratch-private-x3.bin"),
         include_bytes!("../../../fixtures/rdna2/scratch-private-subword.bin"),
+        include_bytes!("../../../fixtures/rdna2/scratch-private-imm.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-compare-f32.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-float-arithmetic.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-unary-conversion.bin"),
@@ -2500,10 +2515,10 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    // Independently disassembling the 69 checked-in fixtures, high-register
+    // Independently disassembling the 70 checked-in fixtures, high-register
     // probe and 758-row assembled matrix with LLVM gfx1030 yields these
     // totals. Each mnemonic is checked against LLVM before it enters forms.
-    assert_eq!(count, 2554, "instructions compared");
+    assert_eq!(count, 2565, "instructions compared");
     assert_eq!(forms.len(), 413, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",

@@ -25,6 +25,9 @@ const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const LOOPBACK_INDEX: u32 = 1;
 const LOOPBACK_LUID: u64 = ((IF_TYPE_SOFTWARE_LOOPBACK as u64) << 48) | LOOPBACK_INDEX as u64;
+const LOOPBACK_GUID: [u8; 16] = [
+    0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x6c, 0x6f, 0x6f, 0x70, 0x00, 0x01,
+];
 const ADAPTER_SIZE: usize = 448;
 
 fn fault(error: MemoryError) -> ExitReason {
@@ -322,11 +325,52 @@ pub(crate) fn convert_interface_luid_to_guid(
     if context.memory.read_u64(luid).map_err(fault)? != LOOPBACK_LUID {
         return Ok(ERROR_FILE_NOT_FOUND);
     }
-    let guid = [
-        0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x6c, 0x6f, 0x6f, 0x70, 0x00,
-        0x01,
-    ];
-    context.memory.write_bytes(guid_out, &guid).map_err(fault)?;
+    context
+        .memory
+        .write_bytes(guid_out, &LOOPBACK_GUID)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// ConvertInterfaceLuidToIndex reverses the loopback LUID conversion.
+pub(crate) fn convert_interface_luid_to_index(
+    context: &mut ServiceContext<'_>,
+    luid: u64,
+    index_out: u64,
+) -> Outcome<u32> {
+    if luid == 0 || index_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if context.memory.read_u64(luid).map_err(fault)? != LOOPBACK_LUID {
+        context.memory.write_u32(index_out, 0).map_err(fault)?;
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    context
+        .memory
+        .write_u32(index_out, LOOPBACK_INDEX)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// ConvertInterfaceGuidToLuid reverses the stable loopback GUID conversion.
+pub(crate) fn convert_interface_guid_to_luid(
+    context: &mut ServiceContext<'_>,
+    guid: u64,
+    luid_out: u64,
+) -> Outcome<u32> {
+    if guid == 0 || luid_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let mut bytes = [0; 16];
+    context.memory.read_bytes(guid, &mut bytes).map_err(fault)?;
+    if bytes != LOOPBACK_GUID {
+        context.memory.write_u64(luid_out, 0).map_err(fault)?;
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    context
+        .memory
+        .write_u64(luid_out, LOOPBACK_LUID)
+        .map_err(fault)?;
     Ok(ERROR_SUCCESS)
 }
 

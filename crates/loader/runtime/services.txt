@@ -8949,6 +8949,20 @@ service iphlpapi.dll ConvertInterfaceLuidToGuid(luid: ptr, guid: ptr) -> u32
     ref iphlpapi.h ConvertInterfaceLuidToGuid
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll ConvertInterfaceLuidToIndex(luid: ptr, index: ptr) -> u32
+    handler convert_interface_luid_to_index
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null pointers or an unknown LUID; failed conversion writes index zero
+    ref iphlpapi.h ConvertInterfaceLuidToIndex
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceGuidToLuid(guid: ptr, luid: ptr) -> u32
+    handler convert_interface_guid_to_luid
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null pointers or an unknown GUID; failed conversion writes LUID zero
+    ref iphlpapi.h ConvertInterfaceGuidToLuid
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll GetExtendedUdpTable(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32
     handler get_extended_udp_table
     status partial

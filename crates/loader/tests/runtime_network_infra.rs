@@ -10,6 +10,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetAdaptersAddresses"),
     ("iphlpapi.dll", "ConvertInterfaceIndexToLuid"),
     ("iphlpapi.dll", "ConvertInterfaceLuidToGuid"),
+    ("iphlpapi.dll", "ConvertInterfaceLuidToIndex"),
+    ("iphlpapi.dll", "ConvertInterfaceGuidToLuid"),
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
@@ -167,6 +169,32 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         g.call("ConvertInterfaceLuidToGuid", &[OUT + 0x60, OUT + 0x68]),
         0
     );
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToIndex", &[OUT + 0x60, OUT + 0x90]),
+        0
+    );
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    assert_eq!(
+        g.call("ConvertInterfaceGuidToLuid", &[OUT + 0x68, OUT + 0x98]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), luid);
+    g.memory.write_u64(OUT + 0x70, luid ^ 1).unwrap();
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToIndex", &[OUT + 0x70, OUT + 0x90]),
+        87
+    );
+    assert_eq!(g.u32_at(OUT + 0x90), 0);
+    g.memory
+        .write_u8(OUT + 0x68, g.memory.read_u8(OUT + 0x68).unwrap() ^ 1)
+        .unwrap();
+    assert_eq!(
+        g.call("ConvertInterfaceGuidToLuid", &[OUT + 0x68, OUT + 0x98]),
+        87
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), 0);
+    assert_eq!(g.call("ConvertInterfaceLuidToIndex", &[0, OUT + 0x90]), 87);
+    assert_eq!(g.call("ConvertInterfaceGuidToLuid", &[OUT + 0x68, 0]), 87);
     assert_eq!(g.call("ConvertInterfaceIndexToLuid", &[2, OUT + 0x70]), 2);
     // IPv4 table has one loopback row.
     g.memory.write_u32(OUT + 0x78, 4).unwrap();

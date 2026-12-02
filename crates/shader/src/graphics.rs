@@ -97,6 +97,9 @@ enum Op {
 struct Export {
     offset: usize,
     values: [Value; 4],
+    /// Whether a color export carries the DONE flag. Position exports always
+    /// carry it and parameter exports never do in the bounded contract.
+    done: bool,
 }
 
 #[derive(Default)]
@@ -104,7 +107,7 @@ struct StageIr {
     values: Vec<(Option<usize>, Op)>,
     position: Option<Export>,
     parameters: [Option<Export>; 8],
-    color: Option<Export>,
+    colors: [Option<Export>; 4],
 }
 
 impl StageIr {
@@ -115,7 +118,8 @@ impl StageIr {
     }
 }
 
-/// Compiles a linked synthetic gfx1030 pipeline with one RGBA8 color attachment.
+/// Compiles a linked synthetic gfx1030 pipeline with one through four
+/// contiguous RGBA8 color attachments.
 ///
 /// Vertex VGPRs 0–3 receive one clip-space position from buffer 0 and VGPRs 4–7
 /// receive one color from buffer 1. Each buffer contains one float4 per
@@ -144,9 +148,37 @@ pub fn compile_graphics(
     let position = vertex.position.as_ref().ok_or(CompileError::GraphicsLink {
         reason: "vertex stage requires a POS0 export",
     })?;
-    let color = pixel.color.as_ref().ok_or(CompileError::GraphicsLink {
-        reason: "pixel stage requires an MRT0 export",
-    })?;
+    let color_mask = pixel
+        .colors
+        .iter()
+        .enumerate()
+        .fold(0u8, |mask, (index, export)| {
+            mask | u8::from(export.is_some()) << index
+        });
+    if color_mask & 1 == 0 {
+        return Err(CompileError::GraphicsLink {
+            reason: "pixel stage requires an MRT0 export",
+        });
+    }
+    if color_mask & (color_mask + 1) != 0 {
+        return Err(CompileError::GraphicsLink {
+            reason: "pixel MRT exports must be contiguous from MRT0",
+        });
+    }
+    let color_count = usize::from(color_mask.count_ones() as u8);
+    let final_color_offset = pixel.colors[..color_count]
+        .iter()
+        .flatten()
+        .map(|export| export.offset)
+        .max()
+        .expect("contiguous color export");
+    for export in pixel.colors[..color_count].iter().flatten() {
+        if export.done != (export.offset == final_color_offset) {
+            return Err(CompileError::GraphicsLink {
+                reason: "pixel DONE must be set only on the final contiguous MRT export",
+            });
+        }
+    }
     let exported_parameters = vertex
         .parameters
         .iter()
@@ -255,9 +287,11 @@ pub fn compile_graphics(
             emit_export(parameter, &target, &field, &mut ir, &mut msl);
         }
     }
-    msl.push_str(
-        "    return output;\n}\n\nstruct PixelOutput {\n    float4 color [[color(0)]];\n};\n\n",
-    );
+    msl.push_str("    return output;\n}\n\nstruct PixelOutput {\n");
+    for index in 0..color_count {
+        let _ = writeln!(msl, "    float4 color{index} [[color({index})]];");
+    }
+    msl.push_str("};\n\n");
     let mut params = Vec::new();
     if interpolates {
         params.push("VertexOutput input [[stage_in]]".to_string());
@@ -281,7 +315,13 @@ pub fn compile_graphics(
     ir.push_str("pixel:\n");
     emit_values(&pixel, &mut ir, &mut msl);
     msl.push_str("    PixelOutput output;\n");
-    emit_export(color, "mrt0", "output.color", &mut ir, &mut msl);
+    for (index, color) in pixel.colors.iter().enumerate() {
+        if let Some(color) = color {
+            let target = format!("mrt{index}");
+            let field = format!("output.color{index}");
+            emit_export(color, &target, &field, &mut ir, &mut msl);
+        }
+    }
     msl.push_str("    return output;\n}\n");
     Ok(CompiledShader {
         disassembly,
@@ -908,7 +948,9 @@ fn lift(
                     (Stage::Vertex, ExportTarget::Parameter(index)) => {
                         &mut ir.parameters[usize::from(index)]
                     }
-                    (Stage::Pixel, ExportTarget::RenderTarget0) => &mut ir.color,
+                    (Stage::Pixel, ExportTarget::RenderTarget { index, .. }) => {
+                        &mut ir.colors[usize::from(index)]
+                    }
                     _ => return Err(error("export target is invalid for this stage")),
                 };
                 if slot.is_some() {
@@ -917,6 +959,10 @@ fn lift(
                 *slot = Some(Export {
                     offset,
                     values: [read(a)?, read(b)?, read(c)?, read(d)?],
+                    done: matches!(
+                        target,
+                        ExportTarget::Position0 | ExportTarget::RenderTarget { done: true, .. }
+                    ),
                 });
                 exporting = true;
             }
@@ -1185,7 +1231,10 @@ mod tests {
                 offset: 16,
                 byte_len: 8,
                 instruction: Instruction::Export {
-                    target: ExportTarget::RenderTarget0,
+                    target: ExportTarget::RenderTarget {
+                        index: 0,
+                        done: true,
+                    },
                     sources: [252, 253, 254, 255],
                 },
             },
@@ -1238,7 +1287,10 @@ mod tests {
             instruction(
                 12,
                 Instruction::Export {
-                    target: ExportTarget::RenderTarget0,
+                    target: ExportTarget::RenderTarget {
+                        index: 0,
+                        done: true,
+                    },
                     sources: [10, 10, 10, 10],
                 },
             ),
@@ -1347,7 +1399,10 @@ mod tests {
             instruction(
                 16,
                 Instruction::Export {
-                    target: ExportTarget::RenderTarget0,
+                    target: ExportTarget::RenderTarget {
+                        index: 0,
+                        done: true,
+                    },
                     sources: [11, 11, 11, 11],
                 },
             ),
@@ -1407,7 +1462,10 @@ mod tests {
             instruction(
                 16,
                 Instruction::Export {
-                    target: ExportTarget::RenderTarget0,
+                    target: ExportTarget::RenderTarget {
+                        index: 0,
+                        done: true,
+                    },
                     sources: [11, 11, 11, 11],
                 },
             ),
@@ -1514,7 +1572,10 @@ mod tests {
     #[test]
     fn samples_with_upper_register_spans() {
         let ir = pixel_sample(252, 254, 0).unwrap();
-        assert_eq!(ir.color.unwrap().values.map(|value| value.0), [3, 4, 5, 6]);
+        assert_eq!(
+            ir.colors[0].as_ref().unwrap().values.map(|value| value.0),
+            [3, 4, 5, 6]
+        );
         assert!(matches!(
             ir.values[2],
             (

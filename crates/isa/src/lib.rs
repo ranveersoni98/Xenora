@@ -344,8 +344,9 @@ pub enum ExportTarget {
     Position0,
     /// Vertex parameter slot 0-7 in Xenora's bounded multi-varying contract.
     Parameter(u8),
-    /// Pixel color attachment zero.
-    RenderTarget0,
+    /// Pixel color attachment 0-3 in Xenora's bounded multi-render-target
+    /// contract. VM is required; `done` distinguishes the final pixel export.
+    RenderTarget { index: u8, done: bool },
 }
 
 /// Phase of a pixel parameter interpolation.
@@ -1603,7 +1604,10 @@ impl fmt::Display for Instruction {
                     ExportTarget::Parameter(index) => {
                         return write!(formatter, " param{index}, v{a}, v{b}, v{c}, v{d}");
                     }
-                    ExportTarget::RenderTarget0 => ("mrt0", " done vm"),
+                    ExportTarget::RenderTarget { index, done } => {
+                        let done = if done { " done" } else { "" };
+                        return write!(formatter, " mrt{index}, v{a}, v{b}, v{c}, v{d}{done} vm");
+                    }
                 };
                 write!(formatter, " {name}, v{a}, v{b}, v{c}, v{d}{flags}")
             }

@@ -237,13 +237,13 @@ enum Insn {
     ScratchLoad {
         data: u8,
         addr: u8,
-        dwords: u8,
+        width: LoadWidth,
     },
     /// SCRATCH private-memory store at a per-lane byte offset.
     ScratchStore {
         data: u8,
         addr: u8,
-        dwords: u8,
+        width: StoreWidth,
     },
     WaitRead,
     WaitWrite,
@@ -563,8 +563,8 @@ impl WriteProof {
             Insn::FlatStore { addr, dwords, .. } => {
                 return self.prove_flat(addr, dwords, true, offset);
             }
-            Insn::ScratchLoad { data, dwords, .. } => {
-                self.clear(data, usize::from(dwords));
+            Insn::ScratchLoad { data, width, .. } => {
+                self.clear(data, usize::from(width.span()));
                 return Ok(());
             }
             Insn::ScratchStore { .. } => return Ok(()),
@@ -3096,58 +3096,90 @@ fn lane_step(
             }
             return Ok(());
         }
-        Insn::ScratchLoad { data, addr, dwords } => {
+        Insn::ScratchLoad { data, addr, width } => {
             if data == 0 || lane.pending_read.is_some() {
                 return Err(format!("{offset:#x}: invalid or overlapping scratch load"));
             }
             if lane.pending_write {
                 return Err(format!("{offset:#x}: scratch load before the store wait"));
             }
-            for component in 0..dwords {
+            for component in 0..width.span() {
                 check_destination(data + component, pending_read, lane.pending_ds, offset)?;
             }
             let byte = u64::from(read_vgpr(lane, addr, offset)?);
-            let width_bytes = u64::from(dwords) * 4;
+            let width_bytes = match width {
+                LoadWidth::U8 | LoadWidth::S8 => 1,
+                LoadWidth::U16 | LoadWidth::S16 => 2,
+                LoadWidth::Dword => 4,
+                LoadWidth::Dwordx2 => 8,
+                LoadWidth::Dwordx3 => 12,
+                LoadWidth::Dwordx4 => 16,
+            };
+            let dword_components = matches!(
+                width,
+                LoadWidth::Dword | LoadWidth::Dwordx2 | LoadWidth::Dwordx3 | LoadWidth::Dwordx4
+            );
             let in_range = byte + width_bytes <= 64;
             let mut values = [0; 4];
             if in_range {
-                for component in 0..u64::from(dwords) {
-                    let base = (byte + component * 4) as usize;
-                    values[component as usize] = u32::from_le_bytes([
-                        lane.scratch[base],
-                        lane.scratch[base + 1],
-                        lane.scratch[base + 2],
-                        lane.scratch[base + 3],
-                    ]);
+                for component in 0..width.span() {
+                    let component_bytes = if dword_components { 4 } else { width_bytes };
+                    let base = byte
+                        + if dword_components {
+                            u64::from(component) * 4
+                        } else {
+                            0
+                        };
+                    let mut raw = 0_u32;
+                    for byte_index in 0..component_bytes {
+                        raw |= u32::from(lane.scratch[(base + byte_index) as usize])
+                            << (byte_index * 8);
+                    }
+                    values[usize::from(component)] = load_part(width, raw);
                 }
             }
             lane.pending_read = Some(PendingRead {
                 base: data,
-                width: match dwords {
-                    2 => LoadWidth::Dwordx2,
-                    3 => LoadWidth::Dwordx3,
-                    4 => LoadWidth::Dwordx4,
-                    _ => LoadWidth::Dword,
-                },
+                width,
                 values,
             });
             return Ok(());
         }
-        Insn::ScratchStore { data, addr, dwords } => {
+        Insn::ScratchStore { data, addr, width } => {
             if lane.pending_read.is_some() {
                 return Err(format!("{offset:#x}: scratch store before the load wait"));
             }
             let byte = u64::from(read_vgpr(lane, addr, offset)?);
-            let width_bytes = u64::from(dwords) * 4;
+            let width_bytes = match width {
+                StoreWidth::Byte => 1,
+                StoreWidth::Short => 2,
+                StoreWidth::Dword => 4,
+                StoreWidth::Dwordx2 => 8,
+                StoreWidth::Dwordx3 => 12,
+                StoreWidth::Dwordx4 => 16,
+            };
+            let dword_components = matches!(
+                width,
+                StoreWidth::Dword | StoreWidth::Dwordx2 | StoreWidth::Dwordx3 | StoreWidth::Dwordx4
+            );
             let in_range = byte + width_bytes <= 64;
             let mut values = Vec::new();
-            for component in 0..dwords {
+            for component in 0..width.span() {
                 values.push(read_vgpr(lane, data + component, offset)?);
             }
             if in_range {
                 for (component, value) in values.into_iter().enumerate() {
-                    let base = (byte + component as u64 * 4) as usize;
-                    lane.scratch[base..base + 4].copy_from_slice(&value.to_le_bytes());
+                    let component_bytes = if dword_components { 4 } else { width_bytes };
+                    let base = byte
+                        + if dword_components {
+                            component as u64 * 4
+                        } else {
+                            0
+                        };
+                    for byte_index in 0..component_bytes {
+                        lane.scratch[(base + byte_index) as usize] =
+                            (value >> (byte_index * 8)) as u8;
+                    }
                 }
             }
             lane.pending_write = true;
@@ -4526,16 +4558,40 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             return Err(fail("scratch operand outside the synthetic space"));
         }
         let op = (first >> 18) & 0x7f;
-        let (load, dwords) = match op {
-            12 => (true, 1_u8),
-            13 => (true, 2),
-            15 => (true, 3),
-            14 => (true, 4),
-            28 => (false, 1),
-            29 => (false, 2),
-            31 => (false, 3),
-            30 => (false, 4),
+        let (load, width) = match op {
+            8 => (true, 0_u8),
+            9 => (true, 1),
+            10 => (true, 2),
+            11 => (true, 3),
+            12 => (true, 4),
+            13 => (true, 5),
+            15 => (true, 6),
+            14 => (true, 7),
+            24 => (false, 0),
+            26 => (false, 1),
+            28 => (false, 4),
+            29 => (false, 5),
+            31 => (false, 6),
+            30 => (false, 7),
             _ => return Err(fail("unsupported scratch opcode")),
+        };
+        let load_width = match width {
+            0 => LoadWidth::U8,
+            1 => LoadWidth::S8,
+            2 => LoadWidth::U16,
+            3 => LoadWidth::S16,
+            4 => LoadWidth::Dword,
+            5 => LoadWidth::Dwordx2,
+            6 => LoadWidth::Dwordx3,
+            _ => LoadWidth::Dwordx4,
+        };
+        let store_width = match width {
+            0 => StoreWidth::Byte,
+            1 => StoreWidth::Short,
+            4 => StoreWidth::Dword,
+            5 => StoreWidth::Dwordx2,
+            6 => StoreWidth::Dwordx3,
+            _ => StoreWidth::Dwordx4,
         };
         let second = word(code, offset + 4)?;
         let bytes = second.to_le_bytes();
@@ -4547,14 +4603,29 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             return Err(fail("malformed scratch memory operands"));
         }
         let data = if load { vdst } else { data_field };
-        if usize::from(data) + usize::from(dwords) > 256 {
+        if usize::from(data)
+            + usize::from(if load {
+                load_width.span()
+            } else {
+                store_width.span()
+            })
+            > 256
+        {
             return Err(fail("scratch register range exceeds the file"));
         }
         return Ok((
             if load {
-                Insn::ScratchLoad { data, addr, dwords }
+                Insn::ScratchLoad {
+                    data,
+                    addr,
+                    width: load_width,
+                }
             } else {
-                Insn::ScratchStore { data, addr, dwords }
+                Insn::ScratchStore {
+                    data,
+                    addr,
+                    width: store_width,
+                }
             },
             8,
         ));
@@ -6318,6 +6389,7 @@ enum StoreWidth {
     Short,
     Dword,
     Dwordx2,
+    Dwordx3,
     Dwordx4,
 }
 
@@ -6326,6 +6398,7 @@ impl StoreWidth {
     fn span(self) -> u8 {
         match self {
             StoreWidth::Dwordx2 => 2,
+            StoreWidth::Dwordx3 => 3,
             StoreWidth::Dwordx4 => 4,
             _ => 1,
         }
@@ -6358,7 +6431,9 @@ fn store_part(width: StoreWidth, old: u32, value: u32) -> u32 {
     match width {
         StoreWidth::Byte => (old / 0x100 * 0x100) + value % 0x100,
         StoreWidth::Short => (old / 0x1_0000 * 0x1_0000) + value % 0x1_0000,
-        StoreWidth::Dword | StoreWidth::Dwordx2 | StoreWidth::Dwordx4 => value,
+        StoreWidth::Dword | StoreWidth::Dwordx2 | StoreWidth::Dwordx3 | StoreWidth::Dwordx4 => {
+            value
+        }
     }
 }
 

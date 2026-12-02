@@ -76,8 +76,12 @@ returns owned words after command completion or a stage-specific error.
 
 Consecutive native 32- or 64-bit register-only ADD, SUB, AND, OR, XOR,
 ADC, SBB, INC and DEC writes to the same guest register retain the computed
-result in an ARM64 scratch register. The final write in each run materializes
-the full guest register, including the zero extension of 32-bit writes.
+result in an ARM64 scratch register. A contiguous run of these forms with
+only two destinations and a return to an earlier destination can instead
+retain both values in caller-saved ARM64 registers. The run spills both
+values at its end, which also occurs before any third destination. The
+final write materializes the full guest registers, including the zero
+extension of 32-bit writes.
 Consecutive legacy 128-bit XMM register-only lane-binary integer operations
 with an exact native NEON rule can similarly retain their destination in V0.
 A source operand that aliases the forwarded destination reads V0, and legacy

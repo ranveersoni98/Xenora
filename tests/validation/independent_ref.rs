@@ -210,6 +210,19 @@ enum Insn {
         index: u8,
         width: StoreWidth,
     },
+    /// Non-D16 MTBUF typed load in the tightly packed 32-bit subset. `index`
+    /// is a record index scaled by `components` dwords.
+    TypedLoad {
+        data: u8,
+        index: u8,
+        components: u8,
+    },
+    /// Non-D16 MTBUF typed store in the tightly packed 32-bit subset.
+    TypedStore {
+        data: u8,
+        index: u8,
+        components: u8,
+    },
     /// Indexed wrapping unsigned buffer add; GLC selects the old-value return.
     AtomicAdd {
         data: u8,
@@ -400,6 +413,8 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
             insn,
             Insn::Load { .. }
                 | Insn::Store { .. }
+                | Insn::TypedLoad { .. }
+                | Insn::TypedStore { .. }
                 | Insn::AtomicAdd { .. }
                 | Insn::AtomicCmpSwap { .. }
         )
@@ -504,6 +519,7 @@ fn uses_indexed_buffer_memory(program: &[(usize, Insn)]) -> bool {
     program.iter().any(|(_, insn)| match insn {
         Insn::Load { index, width, .. } => *index != 0 || width.span() != 1,
         Insn::Store { index, width, .. } => *index != 0 || width.span() != 1,
+        Insn::TypedLoad { .. } | Insn::TypedStore { .. } => true,
         Insn::AtomicAdd { .. } | Insn::AtomicCmpSwap { .. } => true,
         _ => false,
     })
@@ -531,6 +547,21 @@ impl WriteProof {
     fn clear(&mut self, start: u8, width: usize) {
         let start = usize::from(start);
         self.registers[start..start + width].fill(None);
+    }
+
+    fn write_scaled(&mut self, index: u8, width: u8, offset: usize) -> Result<(), String> {
+        let words = self.registers[usize::from(index)].as_ref().ok_or_else(|| {
+            format!("{offset:#x}: output index is not a provably affine lane expression")
+        })?;
+        for record in words {
+            let base = u64::from(*record) * u64::from(width);
+            for component in 0..width {
+                if !self.occupied.insert(base + u64::from(component)) {
+                    return Err(format!("{offset:#x}: overlapping output memory writes"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn write(&mut self, index: u8, width: u8, offset: usize) -> Result<(), String> {
@@ -593,6 +624,8 @@ impl WriteProof {
                 insn,
                 Insn::Load { .. }
                     | Insn::Store { .. }
+                    | Insn::TypedLoad { .. }
+                    | Insn::TypedStore { .. }
                     | Insn::FlatLoad { .. }
                     | Insn::FlatStore { .. }
                     | Insn::ScratchLoad { .. }
@@ -618,6 +651,15 @@ impl WriteProof {
         };
         let (dst, proof) = match insn {
             Insn::Store { index, width, .. } => return self.write(index, width.span(), offset),
+            Insn::TypedStore {
+                index, components, ..
+            } => return self.write_scaled(index, components, offset),
+            Insn::TypedLoad {
+                data, components, ..
+            } => {
+                self.clear(data, usize::from(components));
+                return Ok(());
+            }
             Insn::FlatLoad { data, addr, dwords } => {
                 self.prove_flat(addr, dwords, false, offset)?;
                 self.clear(data, usize::from(dwords));
@@ -3424,6 +3466,8 @@ fn lane_step(
         match insn {
             Insn::Load { .. }
             | Insn::Store { .. }
+            | Insn::TypedLoad { .. }
+            | Insn::TypedStore { .. }
             | Insn::FlatLoad { .. }
             | Insn::FlatStore { .. }
             | Insn::AtomicAdd { .. }
@@ -3562,6 +3606,71 @@ fn lane_step(
     let read_v = |reg: u8| read_vgpr(lane, reg, offset);
     let pending_read = lane.pending_read;
     let value = match insn {
+        Insn::TypedLoad {
+            data,
+            index,
+            components,
+        } => {
+            if data == 0 || pending_read.is_some() {
+                return Err(format!("{offset:#x}: invalid or overlapping load"));
+            }
+            for component in 0..components {
+                check_destination(data + component, pending_read, lane.pending_ds, offset)?;
+            }
+            let record = if index == 0 {
+                (wave_start + lane_index) as u32
+            } else {
+                read_v(index)?
+            };
+            let base = u64::from(record.wrapping_mul(u32::from(components)));
+            let in_range = base + u64::from(components) <= input.len() as u64;
+            let mut values = [0_u32; 4];
+            for component in 0..components {
+                if in_range {
+                    values[usize::from(component)] = input[(base + u64::from(component)) as usize];
+                }
+            }
+            lane.pending_read = Some(PendingRead {
+                base: data,
+                width: match components {
+                    1 => LoadWidth::Dword,
+                    2 => LoadWidth::Dwordx2,
+                    _ => LoadWidth::Dwordx4,
+                },
+                values,
+            });
+            return Ok(());
+        }
+        Insn::TypedStore {
+            data,
+            index,
+            components,
+        } => {
+            if lane.store_executed {
+                return Err(format!("{offset:#x}: multiple output writes"));
+            }
+            let record = if index == 0 {
+                (wave_start + lane_index) as u32
+            } else {
+                read_v(index)?
+            };
+            let base = u64::from(record.wrapping_mul(u32::from(components)));
+            let in_range = base + u64::from(components) <= memory.len() as u64;
+            for component in 0..components {
+                let value = read_v(data + component)?;
+                if in_range {
+                    let word = (base + u64::from(component)) as usize;
+                    if normal_writes[word] || atomic_writes[word] {
+                        return Err(format!("{offset:#x}: overlapping output memory writes"));
+                    }
+                    normal_writes[word] = true;
+                    memory[word] = value;
+                }
+            }
+            lane.pending_write = true;
+            lane.store_executed = true;
+            return Ok(());
+        }
         Insn::Load { data, index, width } => {
             if data == 0 || pending_read.is_some() {
                 return Err(format!("{offset:#x}: invalid or overlapping load"));
@@ -5183,6 +5292,58 @@ fn decode(code: &[u8]) -> Result<Vec<(usize, Insn)>, String> {
 fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
     let first = word(code, offset)?;
     let fail = |detail: &str| format!("{offset:#x}: {detail}");
+
+    // MTBUF encoding 111010: non-D16 x/xy/xyzw typed forms with IDXEN alone,
+    // zero offsets and cache-control bits clear. The initial subset accepts
+    // only component-count-matched 32-bit UINT/SINT/FLOAT formats.
+    if first >> 26 == 0b111010 {
+        let second = word(code, offset + 4)?;
+        let opcode = ((first >> 16) & 7) | (((second >> 21) & 1) << 3);
+        let format = (first >> 19) & 0x7f;
+        let components = match opcode & 3 {
+            0 => 1_u8,
+            1 => 2,
+            3 => 4,
+            _ => 0,
+        };
+        let supported_format = matches!(
+            (components, format),
+            (1, 20..=22) | (2, 62..=64) | (4, 75..=77)
+        );
+        if opcode >= 8
+            || matches!(opcode, 2 | 6)
+            || first & 0xffff != 1 << 13
+            || second & 0xffe0_0000 != 0x8000_0000
+            || !supported_format
+        {
+            return Err(fail("typed buffer operand outside synthetic ABI"));
+        }
+        let index = second as u8;
+        let data = (second >> 8) as u8;
+        let resource = ((second >> 16) & 0x1f) * 4;
+        let load = opcode < 4;
+        if (load && resource != 0)
+            || (!load && resource != 4)
+            || !data.is_multiple_of(components)
+            || data.checked_add(components - 1).is_none()
+        {
+            return Err(fail("typed buffer operand outside synthetic ABI"));
+        }
+        let insn = if load {
+            Insn::TypedLoad {
+                data,
+                index,
+                components,
+            }
+        } else {
+            Insn::TypedStore {
+                data,
+                index,
+                components,
+            }
+        };
+        return Ok((insn, 8));
+    }
 
     // MUBUF: the bounded synthetic ABI uses IDXEN with zero immediate,
     // vector and scalar offsets. Loads and stores require GLC=0; for atomics

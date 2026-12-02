@@ -1130,6 +1130,30 @@ fn reference_op(instruction: Instruction) -> Op {
                 BufferStoreWidth::Dwordx4 => RefStoreWidth::Dwordx4,
             },
         },
+        Instruction::TypedBufferLoad {
+            data,
+            index,
+            resource,
+            width,
+            ..
+        } => Op::TypedLoad {
+            data,
+            index,
+            resource,
+            components: width.components(),
+        },
+        Instruction::TypedBufferStore {
+            data,
+            index,
+            resource,
+            width,
+            ..
+        } => Op::TypedStore {
+            data,
+            index,
+            resource,
+            components: width.components(),
+        },
         Instruction::BufferAtomicAdd {
             data,
             index,
@@ -2728,6 +2752,9 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/mubuf-load-x4.bin"),
         include_bytes!("../../../fixtures/rdna2/mubuf-store-x2.bin"),
         include_bytes!("../../../fixtures/rdna2/mubuf-store-x4.bin"),
+        include_bytes!("../../../fixtures/rdna2/mtbuf32-copy-x.bin"),
+        include_bytes!("../../../fixtures/rdna2/mtbuf32-copy-xy.bin"),
+        include_bytes!("../../../fixtures/rdna2/mtbuf32-copy-xyzw.bin"),
         include_bytes!("../../../fixtures/rdna2/scratch-private.bin"),
         include_bytes!("../../../fixtures/rdna2/scratch-private-x3.bin"),
         include_bytes!("../../../fixtures/rdna2/scratch-private-subword.bin"),
@@ -2769,11 +2796,11 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    // Independently disassembling the 70 checked-in fixtures, high-register
+    // Independently disassembling the 73 checked-in fixtures, high-register
     // probe and 758-row assembled matrix with LLVM gfx1030 yields these
     // totals. Each mnemonic is checked against LLVM before it enters forms.
-    assert_eq!(count, 2565, "instructions compared");
-    assert_eq!(forms.len(), 413, "forms compared: {forms:?}");
+    assert_eq!(count, 2580, "instructions compared");
+    assert_eq!(forms.len(), 419, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()
@@ -2925,6 +2952,32 @@ fn mubuf_multiword_and_atomic_fixtures_match_llvm() {
         assert!(forms.contains(form), "missing {form}");
     }
     eprintln!("{count} three-way MUBUF fixture instruction comparisons");
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn mtbuf32_fixtures_match_llvm() {
+    let mut forms = std::collections::BTreeSet::new();
+    let mut count = 0;
+    for fixture in [
+        include_bytes!("../../../fixtures/rdna2/mtbuf32-copy-x.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/mtbuf32-copy-xy.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/mtbuf32-copy-xyzw.bin").as_slice(),
+    ] {
+        count += compare_against_llvm(fixture, &mut forms);
+    }
+    for form in [
+        "tbuffer_load_format_x",
+        "tbuffer_load_format_xy",
+        "tbuffer_load_format_xyzw",
+        "tbuffer_store_format_x",
+        "tbuffer_store_format_xy",
+        "tbuffer_store_format_xyzw",
+    ] {
+        assert!(forms.contains(form), "missing {form}");
+    }
+    assert_eq!(count, 15);
+    eprintln!("{count} three-way MTBUF fixture instruction comparisons");
 }
 
 #[test]

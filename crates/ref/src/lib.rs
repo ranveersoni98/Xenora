@@ -277,6 +277,21 @@ pub enum Op {
         resource: u8,
         width: BufferStoreWidth,
     },
+    /// Non-D16 typed-buffer load in the tightly packed 32-bit subset. The
+    /// register index is a record index and is scaled by `components` words.
+    TypedLoad {
+        data: u8,
+        index: u8,
+        resource: u8,
+        components: u8,
+    },
+    /// Non-D16 typed-buffer store in the tightly packed 32-bit subset.
+    TypedStore {
+        data: u8,
+        index: u8,
+        resource: u8,
+        components: u8,
+    },
     AtomicAdd {
         data: u8,
         index: u8,
@@ -2978,6 +2993,18 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
                     "store outside synthetic binding ABI",
                 ));
             }
+            Op::TypedLoad { resource, .. } if resource != 0 => {
+                return Err(error(
+                    instruction.offset,
+                    "typed load outside synthetic binding ABI",
+                ));
+            }
+            Op::TypedStore { resource, .. } if resource != 4 => {
+                return Err(error(
+                    instruction.offset,
+                    "typed store outside synthetic binding ABI",
+                ));
+            }
             Op::AtomicAdd { resource, .. } | Op::AtomicCmpSwap { resource, .. }
                 if resource != 4 =>
             {
@@ -3010,7 +3037,12 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
     let uses_mubuf = program.iter().any(|instruction| {
         matches!(
             instruction.op,
-            Op::Load { .. } | Op::Store { .. } | Op::AtomicAdd { .. } | Op::AtomicCmpSwap { .. }
+            Op::Load { .. }
+                | Op::Store { .. }
+                | Op::TypedLoad { .. }
+                | Op::TypedStore { .. }
+                | Op::AtomicAdd { .. }
+                | Op::AtomicCmpSwap { .. }
         )
     });
     if uses_flat
@@ -3169,19 +3201,77 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
     while let Some(bytes) = code.get(offset..).filter(|bytes| !bytes.is_empty()) {
         if bytes.len() < 8
             && bytes.len() >= 4
-            && matches!(
-                u32::from_le_bytes(bytes[..4].try_into().unwrap()) & 0xfffc_0000,
-                0xe020_0000
-                    | 0xe024_0000
-                    | 0xe028_0000
-                    | 0xe02c_0000
-                    | 0xe030_0000
-                    | 0xe060_0000
-                    | 0xe068_0000
-                    | 0xe070_0000
-            )
+            && (((u32::from_le_bytes(bytes[..4].try_into().unwrap()) & 0xfc00_0000) == 0xe800_0000)
+                || matches!(
+                    u32::from_le_bytes(bytes[..4].try_into().unwrap()) & 0xfffc_0000,
+                    0xe020_0000
+                        | 0xe024_0000
+                        | 0xe028_0000
+                        | 0xe02c_0000
+                        | 0xe030_0000
+                        | 0xe060_0000
+                        | 0xe068_0000
+                        | 0xe070_0000
+                ))
         {
             return Err(error(offset, "truncated buffer instruction"));
+        }
+        if bytes.len() >= 8 {
+            let first = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            if first & 0xfc00_0000 == 0xe800_0000 {
+                let second = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                let opcode = ((first >> 16) & 7) | (((second >> 21) & 1) << 3);
+                let format = (first >> 19) & 0x7f;
+                let components = match opcode & 3 {
+                    0 => 1,
+                    1 => 2,
+                    3 => 4,
+                    _ => 0,
+                };
+                let supported_format = matches!(
+                    (components, format),
+                    (1, 20..=22) | (2, 62..=64) | (4, 75..=77)
+                );
+                if opcode >= 8
+                    || matches!(opcode, 2 | 6)
+                    || first & 0xffff != 1 << 13
+                    || second & 0xffe0_0000 != 0x8000_0000
+                    || !supported_format
+                {
+                    return Err(error(offset, "unsupported MTBUF typed-buffer form"));
+                }
+                let index = bytes[4];
+                let data = bytes[5];
+                let resource = bytes[6] * 4;
+                if resource > 102
+                    || !data.is_multiple_of(components)
+                    || data.checked_add(components - 1).is_none()
+                {
+                    return Err(error(offset, "unsupported MTBUF register operands"));
+                }
+                let op = if opcode < 4 {
+                    Op::TypedLoad {
+                        data,
+                        index,
+                        resource,
+                        components,
+                    }
+                } else {
+                    Op::TypedStore {
+                        data,
+                        index,
+                        resource,
+                        components,
+                    }
+                };
+                program.push(DecodedInstruction {
+                    offset,
+                    byte_len: 8,
+                    op,
+                });
+                offset += 8;
+                continue;
+            }
         }
         let (op, length) = match bytes {
             [
@@ -5165,6 +5255,7 @@ fn uses_indexed_buffer_memory(program: &[DecodedInstruction]) -> bool {
     program.iter().any(|instruction| match instruction.op {
         Op::Load { index, width, .. } if index != 0 || load_dword_span(width) != 1 => true,
         Op::Store { index, width, .. } if index != 0 || store_dword_span(width) != 1 => true,
+        Op::TypedLoad { .. } | Op::TypedStore { .. } => true,
         Op::AtomicAdd { .. } | Op::AtomicCmpSwap { .. } => true,
         _ => false,
     })
@@ -5246,6 +5337,36 @@ impl OutputProof {
         Ok(())
     }
 
+    fn write_scaled(
+        &mut self,
+        index: u8,
+        components: u8,
+        offset: usize,
+    ) -> Result<(), ReferenceError> {
+        let range = self.registers[usize::from(index)].ok_or_else(|| {
+            error(
+                offset,
+                "output index is not a provably affine lane expression",
+            )
+        })?;
+        let step = u64::from(range.last - range.first) / (MAX_INPUT_WORDS as u64 - 1)
+            * u64::from(components);
+        if step < u64::from(components) {
+            return Err(error(offset, "output lanes are not statically disjoint"));
+        }
+        for lane in 0..MAX_INPUT_WORDS as u64 {
+            let start = (u64::from(range.first)
+                + lane * u64::from(range.last - range.first) / (MAX_INPUT_WORDS as u64 - 1))
+                * u64::from(components);
+            for component in 0..u64::from(components) {
+                if !self.written.insert(start + component) {
+                    return Err(error(offset, "overlapping output memory writes"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn prove_flat(
         &self,
         addr: u8,
@@ -5306,6 +5427,8 @@ impl OutputProof {
                 op,
                 Op::Load { .. }
                     | Op::Store { .. }
+                    | Op::TypedLoad { .. }
+                    | Op::TypedStore { .. }
                     | Op::FlatLoad { .. }
                     | Op::FlatStore { .. }
                     | Op::ScratchLoad { .. }
@@ -5326,6 +5449,17 @@ impl OutputProof {
         let (dst, proven) = match op {
             Op::Store { index, width, .. } => {
                 return self.write(index, store_dword_span(width), offset);
+            }
+            Op::TypedStore {
+                index, components, ..
+            } => {
+                return self.write_scaled(index, components, offset);
+            }
+            Op::TypedLoad {
+                data, components, ..
+            } => {
+                self.clear(data, usize::from(components));
+                return Ok(());
             }
             Op::FlatLoad { data, addr, dwords } => {
                 self.prove_flat(addr, dwords, false, offset)?;
@@ -6050,6 +6184,38 @@ fn execute_wave(
                 }
                 pending_read = Some(PendingVmem { writes });
             }
+            Op::TypedLoad {
+                data: dst,
+                index,
+                components,
+                ..
+            } => {
+                if dst == 0 || pending_read.is_some() {
+                    return Err(error(
+                        offset,
+                        "invalid load destination or overlapping load",
+                    ));
+                }
+                let mut writes = Vec::new();
+                for lane in 0..lanes {
+                    let index_value = if index == 0 {
+                        (wave_start + lane) as u32
+                    } else {
+                        read(lane, index)?
+                    };
+                    let base = u64::from(index_value.wrapping_mul(u32::from(components)));
+                    let in_range = base + u64::from(components) <= buffer.len() as u64;
+                    for component in 0..components {
+                        let raw = if in_range {
+                            buffer[(base + u64::from(component)) as usize]
+                        } else {
+                            0
+                        };
+                        writes.push((lane, dst + component, raw));
+                    }
+                }
+                pending_read = Some(PendingVmem { writes });
+            }
             Op::ScratchLoad {
                 data: dst,
                 addr,
@@ -6264,6 +6430,38 @@ fn execute_wave(
                             }
                             normal_writes[word] = true;
                             memory[word] = store_subword(width, memory[word], value);
+                        }
+                    }
+                    pending_write[lane] = true;
+                    store_executed[lane] = true;
+                }
+            }
+            Op::TypedStore {
+                data: src,
+                index,
+                components,
+                ..
+            } => {
+                for lane in 0..lanes {
+                    if store_executed[lane] {
+                        return Err(error(offset, "multiple writes to the output"));
+                    }
+                    let index_value = if index == 0 {
+                        (wave_start + lane) as u32
+                    } else {
+                        read(lane, index)?
+                    };
+                    let base = u64::from(index_value.wrapping_mul(u32::from(components)));
+                    let in_range = base + u64::from(components) <= memory.len() as u64;
+                    for component in 0..components {
+                        let value = read(lane, src + component)?;
+                        if in_range {
+                            let word = (base + u64::from(component)) as usize;
+                            if normal_writes[word] || atomic_writes[word] {
+                                return Err(error(offset, "overlapping output memory writes"));
+                            }
+                            normal_writes[word] = true;
+                            memory[word] = value;
                         }
                     }
                     pending_write[lane] = true;

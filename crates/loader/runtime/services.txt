@@ -8998,6 +8998,13 @@ service ntdll.dll RtlIpv6StringToAddressW(text: ptr, terminator: ptr, address: p
     ref ip2string.h RtlIpv6StringToAddressW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service ntdll.dll RtlIpv6StringToAddressExW(text: ptr, address: ptr, scope: ptr, port: ptr) -> u32
+    handler rtl_ipv6_string_to_address_ex_w
+    status partial
+    fails STATUS_INVALID_PARAMETER for malformed input; numeric scope identifiers and bracketed numeric ports are supported, but interface-name scopes are not resolved
+    ref ip2string.h RtlIpv6StringToAddressExW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service advapi32.dll EventRegister(provider_id: ptr, callback: ptr, context_value: ptr, output: ptr) -> u32
     handler event_register
     status partial

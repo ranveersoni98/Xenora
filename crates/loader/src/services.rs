@@ -2611,7 +2611,7 @@ pub(crate) mod handlers {
         free_mib_table, get_adapters_addresses, get_addr_info_w, get_extended_udp_table,
         get_ip_addr_table, get_name_info_w, rtl_ipv4_address_to_string_w,
         rtl_ipv4_string_to_address_ex_w, rtl_ipv6_address_to_string_w,
-        rtl_ipv6_string_to_address_w,
+        rtl_ipv6_string_to_address_ex_w, rtl_ipv6_string_to_address_w,
     };
 
     // OLE Automation string services.

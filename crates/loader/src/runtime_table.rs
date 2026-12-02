@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1095] = [
+pub static SERVICES: [ServiceMetadata; 1096] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11878,6 +11878,17 @@ pub static SERVICES: [ServiceMetadata; 1095] = [
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
     ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv6StringToAddressExW",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "scope", kind: "ptr" }, Parameter { name: "port", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed input; numeric scope identifiers and bracketed numeric ports are supported, but interface-name scopes are not resolved",
+        reference: "ip2string.h RtlIpv6StringToAddressExW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
         library: "advapi32.dll",
         symbol: "EventRegister",
         parameters: &[Parameter { name: "provider_id", kind: "ptr" }, Parameter { name: "callback", kind: "ptr" }, Parameter { name: "context_value", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
@@ -21733,6 +21744,17 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::rtl_ipv6_string_to_address_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6StringToAddressExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv6_string_to_address_ex_w(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

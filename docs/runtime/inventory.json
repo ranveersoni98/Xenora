@@ -20431,6 +20431,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "RtlIpv6StringToAddressExW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "RtlIpv6StringToAddressW"
     },
     {
@@ -27507,7 +27517,7 @@
   "summary": {
     "aliases": 1192,
     "api_set_aliases": 975,
-    "canonical_services": 1539,
+    "canonical_services": 1540,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 343,
@@ -27515,11 +27525,11 @@
     "libraries": 39,
     "manual_services": 444,
     "ordinal_aliases": 35,
-    "partial": 1189,
+    "partial": 1190,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1095,
-    "typed_services": 1095,
+    "typed_registry_entries": 1096,
+    "typed_services": 1096,
     "wanted_imports": null,
     "wanted_missing": null
   },

@@ -16,6 +16,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("ntdll.dll", "RtlIpv4AddressToStringW"),
     ("ntdll.dll", "RtlIpv4StringToAddressExW"),
     ("ntdll.dll", "RtlIpv6AddressToStringW"),
+    ("ntdll.dll", "RtlIpv6StringToAddressExW"),
     ("ntdll.dll", "RtlIpv6StringToAddressW"),
 ];
 const OUT: u64 = SCRATCH;
@@ -69,6 +70,26 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     wide(&mut g, TEXT, "2001:::1");
     assert_eq!(
         g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
+        0xC000_000D
+    );
+    wide(&mut g, TEXT, "[fe80::1%7]:443");
+    assert_eq!(
+        g.call(
+            "RtlIpv6StringToAddressExW",
+            &[TEXT, OUT + 0x30, OUT + 0x40, OUT + 0x44]
+        ),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT + 0x30).unwrap(), 0xfe);
+    assert_eq!(g.memory.read_u8(OUT + 0x3f).unwrap(), 1);
+    assert_eq!(g.u32_at(OUT + 0x40), 7);
+    assert_eq!(g.u16_at(OUT + 0x44), 443u16.to_be());
+    wide(&mut g, TEXT, "[fe80::1%eth0]:443");
+    assert_eq!(
+        g.call(
+            "RtlIpv6StringToAddressExW",
+            &[TEXT, OUT + 0x30, OUT + 0x40, OUT + 0x44]
+        ),
         0xC000_000D
     );
     // Numeric IPv6 getaddrinfo serializes AF_INET6 and sockaddr_in6.

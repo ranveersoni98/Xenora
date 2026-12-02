@@ -316,6 +316,128 @@ fn translated_packed_integer_shader() {
 }
 
 #[test]
+fn translated_mrt0_to_mrt2_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-constant-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-mrt-ps.bin"),
+    )
+    .expect("compile MRT graphics fixture");
+    let targets = context()
+        .render_rgba8_mrt(
+            &compiled.msl,
+            ENTRIES,
+            &POSITIONS,
+            &[[0.0; 4]; 3],
+            [4, 4],
+            CLEAR,
+            3,
+        )
+        .expect("draw translated MRT pixel shader");
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0], [255, 0, 0, 255].repeat(16));
+    assert_eq!(targets[1], [0, 255, 0, 255].repeat(16));
+    assert_eq!(targets[2], [0, 0, 255, 255].repeat(16));
+
+    for count in [0, 5] {
+        let error = context()
+            .render_rgba8_mrt(
+                &compiled.msl,
+                ENTRIES,
+                &POSITIONS,
+                &[[0.0; 4]; 3],
+                [4, 4],
+                CLEAR,
+                count,
+            )
+            .expect_err("target count outside the bounded contract");
+        assert!(error.to_string().contains("1..=4"), "{error}");
+    }
+}
+
+#[test]
+fn translated_depth_export_pixel_shader() {
+    use xenora_metal::{
+        ConstantBufferBinding, DepthCompare, DepthState, GraphicsColorFormat, GraphicsColorTarget,
+        GraphicsPass, GraphicsPassDraw,
+    };
+
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-constant-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-depth-ps.bin"),
+    )
+    .expect("compile depth graphics fixture");
+    let mut colors = Vec::new();
+    for value in [0.0f32; 12] {
+        colors.extend_from_slice(&value.to_le_bytes());
+    }
+    let output = context()
+        .render_graphics_pass(&GraphicsPass {
+            source: &compiled.msl,
+            entries: ENTRIES,
+            width: 4,
+            height: 4,
+            color_targets: &[GraphicsColorTarget {
+                format: GraphicsColorFormat::Rgba8Unorm,
+                clear: [0.0, 0.0, 0.0, 1.0],
+            }],
+            clear_depth: Some(0.0),
+            draws: &[GraphicsPassDraw {
+                positions: POSITIONS,
+                depth: DepthState {
+                    compare: DepthCompare::Always,
+                    write: true,
+                },
+            }],
+            vertex_constants: &[ConstantBufferBinding {
+                slot: 1,
+                bytes: &colors,
+            }],
+            fragment_constants: &[],
+        })
+        .expect("draw translated depth export shader");
+    assert_eq!(output.colors[0], [255, 0, 0, 255].repeat(16));
+    assert_eq!(output.depth.expect("depth readback"), [1.0f32; 16]);
+}
+
+#[test]
+fn translated_multivarying_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-multivarying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-multivarying-ps.bin"),
+    )
+    .expect("compile multivarying graphics fixture");
+    let mut positions = POSITIONS;
+    positions[1] = positions[1].map(|component| 2.0 * component);
+    let colors = [
+        [0.0, 0.0, 0.0, 1.0],
+        [128.0 / 255.0, 0.0, 64.0 / 255.0, 1.0],
+        [0.0, 128.0 / 255.0, 64.0 / 255.0, 1.0],
+    ];
+    let actual = context()
+        .render_rgba8(&compiled.msl, ENTRIES, &positions, &colors, [4, 4], CLEAR)
+        .expect("draw translated multivarying pixel shader");
+
+    // Red/green are PARAM0 and match the single-varying proof. Blue and
+    // alpha come from PARAM1, whose vertex shader halves the source color;
+    // uniform alpha therefore becomes exactly one half.
+    let expected: Vec<u8> = (0..4)
+        .flat_map(|y| {
+            (0..4).flat_map(move |x| {
+                let u = 2 * x + 1;
+                let v = 2 * (7 - 2 * y);
+                let sum = 32 - u;
+                let byte = |value| ((value + sum / 2) / sum) as u8;
+                [byte(128 * u), byte(128 * v), byte(32 * (u + v)), 128]
+            })
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn translated_integer_pixel_shader() {
     let compiled = compile_graphics(
         Architecture::Gfx1030,

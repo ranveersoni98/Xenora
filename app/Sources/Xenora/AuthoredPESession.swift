@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import Combine
 import CoreGraphics
 import CryptoKit
 import Darwin
@@ -515,26 +514,27 @@ private final class AuthoredPESessionProcess {
 }
 
 @MainActor
-final class AuthoredPESessionModel: ObservableObject {
+@Observable
+final class AuthoredPESessionModel {
     enum Phase: Equatable {
         case idle, starting, ready, rendering, replaying, stopping, finished, failed, cancelled
     }
 
-    @Published private(set) var phase = Phase.idle
-    @Published private(set) var launchConfiguration: AuthoredPESessionConfiguration?
-    @Published private(set) var frame: AuthoredPESessionFrame?
-    @Published private(set) var frames = 0
-    @Published private(set) var statusText = ""
-    @Published private(set) var completedReplayPlan: AuthoredPEReplayPlan?
+    private(set) var phase = Phase.idle
+    private(set) var launchConfiguration: AuthoredPESessionConfiguration?
+    private(set) var frame: AuthoredPESessionFrame?
+    private(set) var frames = 0
+    private(set) var statusText = ""
+    private(set) var completedReplayPlan: AuthoredPEReplayPlan?
 
     private let executable: URL?
     private let shutdownGrace: TimeInterval
-    private var process: AuthoredPESessionProcess?
-    private var receivedDone = false
-    private var cancelled = false
-    private var failure: String?
-    private var pendingReplayInput: UInt32?
-    private var recordedReplayInputs: [UInt32] = []
+    @ObservationIgnored private var process: AuthoredPESessionProcess?
+    @ObservationIgnored private var receivedDone = false
+    @ObservationIgnored private var cancelled = false
+    @ObservationIgnored private var failure: String?
+    @ObservationIgnored private var pendingReplayInput: UInt32?
+    @ObservationIgnored private var recordedReplayInputs: [UInt32] = []
 
     init(executable: URL? = AuthoredPESessionModel.workerURL(), shutdownGrace: TimeInterval = 17) {
         self.executable = executable

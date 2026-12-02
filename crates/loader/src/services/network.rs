@@ -426,8 +426,10 @@ pub(crate) fn get_adapters_addresses(
         return Ok(ERROR_INVALID_PARAMETER);
     }
     let include_unicast = family != 23 && flags & 1 == 0;
+    let include_prefix = family != 23 && flags & 0x10 != 0;
+    let prefix_bytes = if include_prefix { 56 } else { 0 };
     let unicast_bytes = if include_unicast { 80 } else { 0 };
-    let required = ADAPTER_SIZE + unicast_bytes + 64;
+    let required = ADAPTER_SIZE + prefix_bytes + unicast_bytes + 64;
     if output == 0 || context.memory.read_u32(size).map_err(fault)? < required as u32 {
         context
             .memory
@@ -438,12 +440,25 @@ pub(crate) fn get_adapters_addresses(
     let mut packed = vec![0u8; required];
     packed[0..4].copy_from_slice(&(ADAPTER_SIZE as u32).to_le_bytes());
     packed[4..8].copy_from_slice(&LOOPBACK_INDEX.to_le_bytes());
-    let strings = output + (ADAPTER_SIZE + unicast_bytes) as u64;
+    let strings = output + (ADAPTER_SIZE + prefix_bytes + unicast_bytes) as u64;
+    if include_prefix {
+        let prefix = output + ADAPTER_SIZE as u64;
+        let prefix_sa = prefix + 40;
+        packed[176..184].copy_from_slice(&prefix.to_le_bytes());
+        let p = ADAPTER_SIZE;
+        packed[p..p + 4].copy_from_slice(&40u32.to_le_bytes());
+        packed[p + 16..p + 24].copy_from_slice(&prefix_sa.to_le_bytes());
+        packed[p + 24..p + 28].copy_from_slice(&16u32.to_le_bytes());
+        packed[p + 32..p + 36].copy_from_slice(&8u32.to_le_bytes());
+        let sa = p + 40;
+        packed[sa..sa + 2].copy_from_slice(&2u16.to_le_bytes());
+        packed[sa + 4..sa + 8].copy_from_slice(&[127, 0, 0, 0]);
+    }
     if include_unicast {
-        let unicast = output + ADAPTER_SIZE as u64;
+        let unicast = output + (ADAPTER_SIZE + prefix_bytes) as u64;
         let sockaddr = unicast + 64;
         packed[24..32].copy_from_slice(&unicast.to_le_bytes());
-        let u = ADAPTER_SIZE;
+        let u = ADAPTER_SIZE + prefix_bytes;
         packed[u..u + 4].copy_from_slice(&64u32.to_le_bytes());
         packed[u + 16..u + 24].copy_from_slice(&sockaddr.to_le_bytes());
         packed[u + 24..u + 28].copy_from_slice(&16u32.to_le_bytes());

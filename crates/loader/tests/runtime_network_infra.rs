@@ -144,6 +144,41 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
             .collect::<Vec<_>>(),
         vec![127, 0, 0, 1]
     );
+    assert_eq!(
+        g.u64_at(OUT + 0x200 + 176),
+        0,
+        "prefixes are omitted unless GAA_FLAG_INCLUDE_PREFIX is set"
+    );
+    g.memory.write_u32(OUT + 0x78, 0).unwrap();
+    assert_eq!(
+        g.call(
+            "GetAdaptersAddresses",
+            &[0, 0x10, 0, OUT + 0x200, OUT + 0x78]
+        ),
+        122
+    );
+    let prefix_need = g.u32_at(OUT + 0x78);
+    assert_eq!(prefix_need, 648);
+    g.memory.write_u32(OUT + 0x78, prefix_need).unwrap();
+    assert_eq!(
+        g.call(
+            "GetAdaptersAddresses",
+            &[0, 0x10, 0, OUT + 0x200, OUT + 0x78]
+        ),
+        0
+    );
+    let prefix = g.u64_at(OUT + 0x200 + 176);
+    assert_ne!(prefix, 0);
+    assert_eq!(g.u32_at(prefix), 40);
+    assert_eq!(g.u32_at(prefix + 32), 8);
+    let prefix_sa = g.u64_at(prefix + 16);
+    assert_eq!(g.u16_at(prefix_sa), 2);
+    assert_eq!(
+        (0..4)
+            .map(|i| g.memory.read_u8(prefix_sa + 4 + i).unwrap())
+            .collect::<Vec<_>>(),
+        vec![127, 0, 0, 0]
+    );
     g.memory.write_u32(OUT + 0x78, need).unwrap();
     assert_eq!(
         g.call("GetAdaptersAddresses", &[0, 1, 0, OUT + 0x200, OUT + 0x78]),

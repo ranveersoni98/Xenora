@@ -316,6 +316,46 @@ fn translated_packed_integer_shader() {
 }
 
 #[test]
+fn translated_mrt0_to_mrt2_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-constant-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-mrt-ps.bin"),
+    )
+    .expect("compile MRT graphics fixture");
+    let targets = context()
+        .render_rgba8_mrt(
+            &compiled.msl,
+            ENTRIES,
+            &POSITIONS,
+            &[[0.0; 4]; 3],
+            [4, 4],
+            CLEAR,
+            3,
+        )
+        .expect("draw translated MRT pixel shader");
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0], [255, 0, 0, 255].repeat(16));
+    assert_eq!(targets[1], [0, 255, 0, 255].repeat(16));
+    assert_eq!(targets[2], [0, 0, 255, 255].repeat(16));
+
+    for count in [0, 5] {
+        let error = context()
+            .render_rgba8_mrt(
+                &compiled.msl,
+                ENTRIES,
+                &POSITIONS,
+                &[[0.0; 4]; 3],
+                [4, 4],
+                CLEAR,
+                count,
+            )
+            .expect_err("target count outside the bounded contract");
+        assert!(error.to_string().contains("1..=4"), "{error}");
+    }
+}
+
+#[test]
 fn translated_multivarying_pixel_shader() {
     let compiled = compile_graphics(
         Architecture::Gfx1030,

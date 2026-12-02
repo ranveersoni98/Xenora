@@ -2475,6 +2475,7 @@ fn multivarying_graphics_fixtures_match_llvm() {
     for fixture in [
         include_bytes!("../../../fixtures/rdna2/x9-multivarying-vs.bin").as_slice(),
         include_bytes!("../../../fixtures/rdna2/x9-multivarying-ps.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/x9-mrt-ps.bin").as_slice(),
     ] {
         compare_graphics_fixture_against_llvm(fixture);
     }

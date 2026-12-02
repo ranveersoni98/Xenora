@@ -169,6 +169,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Restore the workspace formatting and clippy gates on the current `main` after the Rust 1.100 toolchain upgrade. Run `rustfmt` over the drifted files and apply the compiler-suggested `needless_borrow`, `collapsible_if`, `manual_div_ceil`, `chunks_exact_to_as_chunks`, `is_multiple_of` and `useless_vec` corrections. Keep the `process_queue` getter available to the queue tests only, exempt three unwinder/callback helpers whose parameters mirror their ABI shapes from `too_many_arguments`, and restore the missing `#[test]` attributes on three dormant AVX translation tests (they pass once activated). No production behaviour, API or test-expectation change (#2465).
+
 - Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
 
 - Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.

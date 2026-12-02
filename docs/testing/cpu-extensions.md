@@ -1,0 +1,302 @@
+# Compiled SIMD guests and CPU capability discovery
+
+The Xenora guest is a synthetic x86-64 processor executed by an interpreter or
+an ARM64 dynamic binary translator (DBT). A guest feature bit is a commitment
+to its complete architectural contract. Individual implemented instructions
+may be exercised by original test programs independently of feature discovery.
+
+## Compiler-emitted witnesses
+
+The three freestanding PE32+ programs in
+[`fixtures/pe/cpu-extensions`](../../fixtures/pe/cpu-extensions) use native
+ARM64 LLVM Clang and LLD with the `x86_64-pc-windows-msvc` **guest** target.
+The AVX2 program is C++17, with an `extern "C"` entry and no exceptions or
+RTTI. The SSE2 and AVX programs are C17. They have no imports or CRT. The
+entry receives two guest pointers through the Win64 RCX and RDX argument
+registers and returns zero after writing its results.
+
+| Fixture | Compiler-emitted instructions witnessed |
+| --- | --- |
+| `sse.exe` (`-msse2`) | Unaligned MOVDQU, packed PADDD with wrapping, signed PCMPGTD, PSHUFD and MOVMSKPS |
+| `avx.exe` (`-mavx`) | VMOVUPS and VMASKMOVPS loads/stores at 128 and 256 bits, VPERM2F128 across 128-bit halves, VZEROUPPER |
+| `avx2.exe` (`-mavx2`) | VMOVDQU and VPMASKMOVD loads/stores at 128 and 256 bits, VPERMD across all eight dwords, VZEROUPPER |
+
+The Rust test constructs a scalar result from the original input lane values,
+mask sign bits and immediate or variable permutation indices. It does not call
+Xenora's vector semantics to compute expected data. Eight datasets cover
+wraparound and signed boundaries, a mixed mask with noncanonical positive and
+negative mask words, an all-zero mask, an all-one mask and out-of-range index
+bits. The input page is read-only. Both buffers start four bytes into their
+page, exercising unaligned accesses. Full-page comparison verifies inactive
+stores and the surrounding sentinel bytes. The interpreter, cold DBT, warm
+DBT and DBT with block linking disabled each execute every dataset. An exact
+architectural-state comparison includes Win64 nonvolatile XMM registers.
+
+The separate `cpu_simd_state` test alternates the interpreter and DBT at each
+instruction boundary, and runs the same mixed program in complete native
+blocks twice. It checks all sixteen low and upper vector halves, legacy SSE
+writes that preserve YMM high bits, VEX.128 writes that clear them, VEX.256
+writes and MXCSR load/store. Its guest scheduler witness uses `CreateThread`
+to overlap two distinct SIMD environments, then checks their separate XMM,
+YMM and MXCSR outputs at instruction quanta 1, 7 and 64.
+
+## Current refusals and feature coordination
+
+The refusal tests cross-assemble legal instruction encodings using LLVM and
+check unchanged CPU and save-area state on both engines. These results
+establish coverage gaps; they do not establish successful instruction
+semantics. A witness must be replaced with a semantic test when promoted.
+
+| Family | Locally reproduced gaps at `b113b5bac` |
+| --- | --- |
+| Extended state | FXSAVE/FXSAVE64, FXRSTOR/FXRSTOR64, XSAVE/XSAVE64, XRSTOR/XRSTOR64, XGETBV |
+| x87 | FLD1, FNSTCW, FLDCW, FNCLEX, FWAIT, FLD/FSTP/FILD/FISTP, FADD/FSUB/FMUL/FDIV |
+| MMX and mixed SSE/MMX | EMMS, MOVQ, PADDB, CVTPI2PS, CVTPS2PI, CVTTPD2PI, PSHUFB |
+| AVX reciprocal and reciprocal-square-root | VRCPPS and VRSQRTPS at both vector widths, VRCPSS and VRSQRTSS |
+
+This is a targeted inventory of 35 refused encodings, with exact bytes in
+`cpu_extensions.rs`. An independent comparison against the Intel SDM Vol. 1
+AVX/AVX2 instruction tables identifies four wholly absent AVX mnemonics (six
+canonical VEX width/form rows), and 20 absent AVX2 VEX.256 registry rows at
+`7dcd9317`.
+
+| AVX2 missing group | VEX.256 forms |
+| --- | --- |
+| Integer logic | VPAND, VPANDN, VPOR, VPXOR |
+| Packed alignment and blends | VPALIGNR, VPBLENDW, VMPSADBW |
+| Widening | VPMOVSXBW/BD/BQ/WD/WQ/DQ and VPMOVZXBW/BD/BQ/WD/WQ/DQ |
+| Non-temporal load | VMOVNTDQA ymm, m256 |
+
+The existing [issue #1602](https://github.com/ranveersoni98/Xenora/issues/1602)
+and [PR #1964](https://github.com/ranveersoni98/Xenora/pull/1964) covered the
+first 19 rows and merged at `9f91c6501`. VMOVNTDQA ymm, m256 remains refused.
+The open [PR #2069](https://github.com/ranveersoni98/Xenora/pull/2069) also
+proposes the four VEX reciprocal mnemonics in its registry at `f50b6d6d`.
+Independent probe compilation on that exact head failed before instruction
+execution. The generated `Op` lacked the `Rdtscp` variant referenced by
+`crates/loader/src/x86_exec.rs` at lines 1050 and 1060. These reciprocal forms
+remain candidate-level until independently accepted. The other AVX and AVX2
+instruction families are represented in the registry, but
+operand/prefix coverage and correct execution require separate verification.
+Reserved encodings are not evidence that legal instructions are missing.
+
+### Independent review of PR #1964
+
+Five original known-answer probes tested the exact proposed head `076658431`
+on Apple M1 Max. The instruction bytes were cross-assembled with native LLVM,
+and both engines were run before comparing results with independently derived
+Intel SDM expectations. All five tests failed, zero passed or ignored. The
+candidate branch and its production files were not modified.
+
+| Probe | Expected | Observed in both engines |
+| --- | --- | --- |
+| VPMOVZXBW ymm2, [rsi] (`c4 e2 7d 30 16`) | Widen all 16 memory bytes 0x78..0x87 into 16 words | Only the first 8 widened, upper half zero |
+| VPMOVSXBW ymm2, [rsi] (`c4 e2 7d 20 16`) | Sign-extend all 16 bytes, including negative 0x80..0x87 | Only the first 8 widened, upper half zero |
+| VPALIGNR ymm2, ymm0, [rsi], 0 (`c4 e3 7d 0f 16 00`) | Copy all 32 source bytes 1..32 | Bytes 1..16 followed by 16 zeros |
+| VPBLENDW ymm2, ymm0, [rsi], 255 (`c4 e3 7d 0e 16 ff`) | Select all 32 memory bytes | Bytes 1..16 followed by 16 zeros |
+| VMPSADBW ymm2, ymm0, ymm1, 0x38 (`c4 e3 7d 42 d1 38`) | Upper words [18, 14, 10, 6, 4, 4, 6, 10] | [6, 10, 14, 18, 22, 26, 30, 34] |
+
+For the VMPSADBW case, source1 upper bytes were 0..15, source2 upper bytes
+were zero except its final four bytes of value 10, and both lower halves
+were zero. The instruction's upper lane uses immediate bits 5:3. The
+observed result instead repeats the lower control bits. Static inspection
+also finds unchanged fixed memory widths for the remaining VPMOVSX/ZX
+forms and for VMPSADBW. The correct 256-bit widening memory sources are
+128 bits for BW/WD/DQ, 64 for BD/WQ, and 32 for BQ. These additional widths
+were not each exercised in the five-probe review. The owner subsequently
+corrected the registry source widths and separate VMPSADBW immediate control
+in `f7022b99f` and merged #1964. Repeating the exact five original probes on
+`9f91c6501` passed all five on both engines, with zero failures or ignored
+tests. This independently confirms those specific corrections.
+
+### Additional operand and fault gaps
+
+Seven independent known-answer probes ran against untouched archives of
+`7dcd9317` and, after #1964 merged, `9f91c6501`. On each base, all seven
+failed, zero passed or ignored, with both engines agreeing on the incorrect
+behavior. These are observed baseline defects,
+separate from the passing regression suite and the PR #1964 review.
+
+| Probe | Expected | Observed in both engines |
+| --- | --- | --- |
+| VMOVNTDQA ymm2,[rsi] (`c4 e2 7d 2a 16`), aligned 32 bytes at RSI | Read 32 bytes | IllegalInstruction |
+| VINSERTI128 ymm2,ymm0,[rsi],0 (`c4 e3 7d 38 16 00`), only 16 bytes mapped | Insert the 16-byte source, preserve upper source1 | UnmappedAddress at RSI + 16 |
+| VMOVUPS ymm2,[esi] (`67 c5 fc 10 16`), nonzero RSI high bits | Use zero-extended 32-bit effective address | IllegalInstruction |
+| FS VMASKMOVDQU (`64 c5 f9 f7 c1`), all mask signs set, FS=0x3000, RDI=0x2000 | Write 16 bytes at 0x5000 | Fault at 0x2000 |
+| FS VPGATHERDD (`64 c4 e2 69 90 04 8e`), one enabled lane, FS=0x3000, RSI=0x2000 | Read mapped dword at 0x5000 | Fault at 0x2000 |
+| VPGATHERDD with destination/mask, destination/index and mask/index aliases | IllegalInstruction for each reserved encoding | All three retired |
+| VPGATHERDD partial fault (`c4 e2 69 90 04 8e`) | First lane loaded, mask normalized to [0, ffffffff, 0, ffffffff] | First lane loaded, mask [0, ffffffff, 1, 80000000] |
+
+The partial-fault case uses indices [0, 1, 0, 2], mask lanes
+[80000001, ffffffff, 1, 80000000], and only the first dword mapped. Intel's
+gather operation requires distinct destination, mask and VSIB index registers
+and normalizes mask lanes before collecting data. The observed failures also
+show that decoding or executing a 256-bit form does not by itself establish
+correct full-width memory operands, address-size handling or restart state.
+The ordinary tests remain intact. Packed VRCPPS and VRSQRTPS have reserved
+VEX.vvvv and m128/m256 register or memory sources. Scalar VRCPSS and
+VRSQRTSS use the VEX.vvvv register as the upper 96-bit merge source and a
+register or m32 low source, clear YMM high bits, and ignore VEX.L/W. The
+Intel approximation contract ignores MXCSR rounding and does not raise SIMD
+floating-point exceptions. Integration ownership is being coordinated
+in #2377. The review code and run logs are retained locally under ignored
+`artifacts/cpu-extensions/review/`.
+
+The CPUID instruction is executed in both engines. The test compares
+Microsoft `IsProcessorFeaturePresent` answers with the returned leaf 1 and 7
+feature bits, checks OSXSAVE and AVX dependencies, and attempts XGETBV on both
+engines. If OSXSAVE is advertised, the test requires an enabled XCR0 that is
+consistent with CPUID leaf `0xD`; AVX/AVX2 runtime availability also requires
+XCR0 bits 1 and 2. Today XSAVE, OSXSAVE, AVX, AVX2, x87 and MMX remain
+unadvertised, and SSE/SSE2 remain unadvertised despite implemented subsets.
+No feature bit is promoted by these tests. Invalid gather encodings in the
+existing capability test cannot stand in for missing valid AVX2 forms. The
+verified legal-form and restart gaps above provide concrete reasons to
+withhold AVX/AVX2. The system-information adapter
+currently returns fixed answers for three reported features. Future promotion
+must derive those answers from the guest's actual capability policy.
+
+## Isolated extended-state model
+
+The `xenora_loader::cpu::xstate::ExtendedState` model is an independently
+exercisable serialization prerequisite for the guest instructions. Its state
+includes eight physical 80-bit x87 register payloads, control/status/tag words,
+last instruction and data pointers, segment selectors, the last opcode,
+sixteen XMM and YMM upper halves, and MXCSR. It has raw MMX register inspection,
+MMX instruction-state entry, destination writes and EMMS/FNINIT operations.
+MMX aliases the physical x87 register file. Its destination writes set the
+upper sixteen payload bits to ones. FNINIT resets the x87 environment while
+preserving the 80-bit payloads. EMMS marks the register file empty and clears
+TOP under the documented AMD policy and Intel Vol. 3A table 14-2. Other Intel
+instruction descriptions differ or omit the TOP effect.
+
+The model's `fxsave` and `fxrstor` methods operate on a 16-byte-aligned,
+512-byte legacy image. They preserve YMM upper halves and the final 48
+software-owned bytes are untouched on save. The abridged save tag word is in
+physical register order while the x87 payload slots are in TOP-relative
+logical order. Restore reconstructs valid, zero, special and empty tags from
+those bits and the stored 80-bit values. The 32-bit pointer format retains
+selectors under a non-deprecated synthetic selector policy. The 64-bit
+pointer-format restore loads full pointers and clears selectors. The model
+rejects MXCSR bits outside the existing virtual CPU writable mask `0xffff`.
+
+Standard `xsave` and `xrstor` methods use a 64-byte-aligned 832-byte area.
+The requested mask is intersected with the provided XCR0, whose permitted
+values are 1, 3 and 7. Component 0 holds x87, component 1 XMM, and component 2
+YMM upper halves beginning at byte 576. MXCSR is saved or restored when either
+component 1 or 2 is selected. The model uses the conservative always-in-use
+XINUSE policy that Intel SDM sections 13.6 and 13.8.3 allow. Standard XSAVE
+sets each selected XSTATE_BV bit while preserving all unrequested bits and
+other header bytes. XRSTOR initializes selected components when their saved
+XSTATE_BV bit is clear. It validates the standard header and selected MXCSR
+before changing state. Invalid alignment, XCR0, header and MXCSR input leave
+the model and buffers unchanged.
+
+The model is deliberately separate from `CpuState` while decoder, DBT and
+runtime file ownership is coordinated. It has no guest-memory permission or
+partial-write model, no x87 arithmetic or exception delivery, no compacted
+save area, and no instruction decoding. The guest still refuses the instruction
+encodings listed above, and CPUID/XCR0 advertising is unchanged. Guest
+integration must attach the register file to `CpuState`, route FNINIT and the
+save/restore instructions together, enforce memory permissions and fault
+behavior, and independently accept the result before promoting feature bits.
+
+Eight model tests use independent saved-image bytes and architectural fields,
+including nonzero TOP, MMX aliasing, both pointer formats, invalid restores,
+selected and unselected component masks, initialization effects and conservative
+XINUSE immediately after restore. An independent primary-source code review
+identified the XINUSE case. The implementation was corrected to the permitted
+conservative policy, and the regression test covers all masks under the three
+allowed XCR0 values.
+
+## Isolated x87 stack and exact conversions
+
+The `cpu::x87_stack` model extends the same `ExtendedState`. It handles
+FLD of binary32 and binary64 bit patterns, exact signed FILD input, raw
+80-bit FSTP and FNCLEX using integer operations. Widening preserves signed
+zero, finite payload precision, infinities and quiet NaN payloads. A
+narrower denormal is normalized into an exact 80-bit value and raises the
+sticky denormal flag. An input signaling NaN raises invalid, and when masked
+is quieted with its sign and payload retained. FILD is exact through the
+signed 64-bit endpoints independently of x87 precision-control settings.
+
+Stack push and pop update TOP and the physical tag word. A push examines
+the next physical slot, including noncontiguous occupied tags. A stack fault
+takes priority over input FP exceptions, raises invalid and the sticky
+stack-fault flag, and sets C1 for overflow or clears it for underflow.
+Masked stack faults transfer the documented indefinite payload. Unmasked
+stack faults and signaling-NaN loads preserve the register file and TOP.
+Intel's FLD instruction description explicitly completes the push for
+an unmasked denormal source. The model returns `UnmaskedException` for
+both situations but the caller must distinguish the completed push and
+defer guest exception delivery to the next waiting instruction. Existing
+pending exception flags and control masks stop waiting operations. FNCLEX
+clears exception flags, stack fault, summary and busy while preserving TOP,
+control and payloads. Undefined condition-code bits are retained as a
+synthetic policy.
+
+FSTP of an 80-bit destination copies the stored payload under the Intel
+instruction-specific contract, which excludes the invalid exception for a
+signaling NaN or unsupported encoding when storing extended precision.
+Equivalent AMD hardware behavior for raw noncanonical restored operands
+is unresolved. Narrowing stores, arithmetic, FWAIT, instruction and data
+pointer updates, memory access ordering and actual guest exception delivery
+remain separate work. The 14 model tests cover literal expected 80-bit
+encodings, stack and tag wraparound, exception priority, masked and unmasked
+behavior, pending flags, FNCLEX and an Intel-policy raw restored signaling
+NaN. Two independent source reviews checked the candidate before execution.
+
+Public architectural sources (class B specification evidence):
+
+- [Intel Software Developer's Manual](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html), Volumes 1 and 2 (CPUID, XGETBV, FXSAVE/FXRSTOR, XSAVE/XRSTOR and the individual SIMD/x87/MMX instruction entries).
+- [AMD64 Architecture Programmer’s Manual, Vol. 1, §5.5](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=317) for MMX/x87 alias and EMMS state effects.
+- [Microsoft IsProcessorFeaturePresent](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocessorfeaturepresent) for feature identifiers and runtime availability.
+
+## Reproduce and local evidence
+
+Run on native Apple Silicon:
+
+```sh
+fixtures/pe/cpu-extensions/build.sh --check
+CARGO_BUILD_JOBS=2 cargo test --locked --target aarch64-apple-darwin -p xenora-loader \
+  --test cpu_extensions --test cpu_simd_state --test cpu_xstate_model --test cpu_x87_stack \
+  --test cpu_features \
+  --test x86_avx --test x86_avx2 --test x86_avx_forms --test runtime_sysinfo \
+  --test guest_msvc_wide_ostream_insert
+```
+
+On 2026-12-01, Apple M1 Max, macOS 27.2.1, Rust 1.100.0 and native Clang
+23.1.6, the initial run used `origin/main` at `b113b5bac`. After rebasing
+onto `7dcd9317`, the fixture rebuild compared all three guest images byte for
+byte and the focused test suite was repeated. The next focused run rebased
+onto `9f91c6501`, where the prior wide-ostream regression also passed. `file`, `lipo -archs` and `otool -L`
+identified the compiler, linker and Rust tools as ARM64 host executables.
+The earlier focused suite passed 84 tests and the subsequent suite passed
+86 tests, both with zero failures and zero ignored. The latter total includes
+the upstream-added AVX2 width test, the wide-ostream baseline control and 31
+new tests. On the latest base `590631df7`, the nine CPU-focused integration
+suites passed 85 tests with zero failures and zero ignored; the wide-ostream
+control was left to the full workspace run. Eight exercise the isolated state-image model, and 14 exercise
+the x87 stack and conversion model. This is class A local execution evidence for these synthetic
+cases and this host. Independent feature acceptance and comparison with x86
+hardware remain pending. Xbox hardware and commercial game execution are
+unsupported.
+
+On the earlier base `7dcd9317`, full workspace testing reported 3,371 passed,
+one failed and 135 ignored. The one failure was the existing wide-ostream
+fixture unresolved import, reproduced on an untouched base archive. Workspace
+format and strict Clippy also failed on unchanged source warnings on that
+base. The rebased candidate at `9f91c6501` passed workspace format, strict
+workspace Clippy, generated x86/status/runtime inventory checks, claims and
+dependency audits, and both fixture reproduction checks. The wide-ostream
+control also passed locally. The full workspace run at `9f91c6501` reported
+3,300 passed, 142 failed and 139 ignored. All 142 failures were in the unchanged
+`runtime_services` suite, whose fixtures exceeded the import descriptor limit.
+Upstream commit `d59e4f0e8` grouped fixture imports by module, preserving the
+descriptor limit. On the latest base `590631df7`, workspace formatting and
+strict Clippy passed, along with the generated x86 table, status, runtime
+inventory, claims and dependency audits and all three fixture reproduction
+checks. The full native workspace command then succeeded on `590631df7`
+with 3,483 passed, zero failed and 139 ignored tests. All 174 runtime-service
+tests passed, as did the wide-ostream control. No ignored GPU test is counted
+as native GPU verification.

@@ -10,8 +10,14 @@
 //! for them.
 //!
 //! Set `XENORA_DBT_BENCH_WORKLOAD` to `add-chain` (the default),
-//! `branch-loop` or `checked-memory` to select the original synthetic guest
-//! workload. Set `XENORA_DBT_BENCH_COMPARE=<baseline.json>,<candidate.json>` to compare
+//! `branch-loop`, `call-return-loop` or `checked-memory` to select an original
+//! synthetic guest workload. Set `XENORA_DBT_BENCH_LINKING=off` to disable block
+//! links (the default is `on`). Use `paired` to run both link modes each round,
+//! alternating their order. Paired JSON exports append `.off.json` and
+//! `.on.json` to the supplied path. The JSON comparison reports both link modes.
+//! Set `XENORA_DBT_BENCH_PROFILE=1` to collect separate, checked cold and warm
+//! timing snapshots with runtime instrumentation outside the measured samples.
+//! Set `XENORA_DBT_BENCH_COMPARE=<baseline.json>,<candidate.json>` to compare
 //! two such documents instead of running the benchmark. The comparison is
 //! refused, with exit status 1, unless both runs used the same host, workload,
 //! build settings and sample counts.
@@ -24,8 +30,8 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 use xenora_loader::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, Register};
-use xenora_loader::dbt::{DbtEngine, DbtMetrics};
-use xenora_loader::memory::MemoryPermissions;
+use xenora_loader::dbt::{DbtEngine, DbtMetrics, DbtProfileSnapshot, LinkMetrics};
+use xenora_loader::memory::{GuestMemory, MemoryPermissions};
 use xenora_loader::pe::{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, PE32_PLUS_MAGIC, ParsedPe,
 };
@@ -101,6 +107,7 @@ fn build_pe(code: &[u8]) -> Vec<u8> {
 const ADDS: usize = 10_000;
 const BRANCH_ITERATIONS: usize = 5_000;
 const MEMORY_ITERATIONS: usize = 2_000;
+const CALL_ITERATIONS: usize = 3_000;
 const BUDGET: usize = 20_000;
 const STACK_TOP: u64 = 0x2000_8000;
 const DATA_BASE: u64 = 0x2000_4000;
@@ -145,6 +152,23 @@ fn branch_loop() -> Workload {
     }
 }
 
+fn call_return_loop() -> Workload {
+    // mov ecx, N; xor eax, eax
+    let mut code = vec![0xB9];
+    code.extend_from_slice(&(CALL_ITERATIONS as u32).to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xC0]);
+    // loop: call helper; sub ecx, 1; jnz loop; hlt
+    code.extend_from_slice(&[0xE8, 6, 0, 0, 0, 0x83, 0xE9, 1, 0x75, 0xF6, 0xF4]);
+    // helper: add rax, 1; ret
+    code.extend_from_slice(&[0x48, 0x83, 0xC0, 1, 0xC3]);
+    Workload {
+        name: "call-return-loop",
+        code,
+        instructions: 2 + CALL_ITERATIONS * 5 + 1,
+        final_rax: CALL_ITERATIONS as u64,
+    }
+}
+
 fn checked_memory() -> Workload {
     let mut code = vec![0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0]; // mov rax, 0
     code.extend_from_slice(&[0x48, 0xB9]); // mov rcx, DATA_BASE
@@ -168,17 +192,210 @@ fn workload(name: Option<&str>) -> Result<Workload, String> {
     match name.unwrap_or("add-chain") {
         "add-chain" => Ok(add_chain()),
         "branch-loop" => Ok(branch_loop()),
+        "call-return-loop" => Ok(call_return_loop()),
         "checked-memory" => Ok(checked_memory()),
         other => Err(format!(
-            "unknown workload `{other}`; expected add-chain, branch-loop or checked-memory"
+            "unknown workload `{other}`; expected add-chain, branch-loop, call-return-loop or checked-memory"
         )),
     }
 }
 
-fn check(result: ExecutionResult, workload: &Workload) {
+fn prepare(workload: &Workload, memory: &mut GuestMemory) {
+    if workload.name == "checked-memory" {
+        // Make every run prove that it wrote the buffer, even on a warm cache.
+        memory
+            .write_bytes(DATA_BASE, &[0xCC; MEMORY_ITERATIONS * 4])
+            .unwrap();
+    }
+}
+
+fn check(result: ExecutionResult, workload: &Workload, memory: &GuestMemory) {
     assert_eq!(result.exit_reason, ExitReason::Halt);
     assert_eq!(result.instructions_executed, workload.instructions);
     assert_eq!(result.final_state.get(Register::Rax), workload.final_rax);
+    assert_eq!(result.final_state.get(Register::Rsp), STACK_TOP);
+    if workload.name == "call-return-loop" {
+        assert_eq!(result.final_state.get(Register::Rcx), 0);
+    }
+    if workload.name == "checked-memory" {
+        for index in 0..MEMORY_ITERATIONS {
+            assert_eq!(
+                memory.read_u32(DATA_BASE + 4 * index as u64).unwrap(),
+                index as u32
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DispatchSample {
+    cache_hits: usize,
+    cache_misses: usize,
+    blocks_invalidated: usize,
+    dbt_dispatches: usize,
+    links_followed: usize,
+    link_fallbacks: usize,
+    service_calls: usize,
+    interpreter_fallbacks: usize,
+}
+
+impl DispatchSample {
+    fn between(old: (DbtMetrics, LinkMetrics), new: (DbtMetrics, LinkMetrics)) -> Self {
+        Self {
+            cache_hits: new.0.cache_hits - old.0.cache_hits,
+            cache_misses: new.0.cache_misses - old.0.cache_misses,
+            blocks_invalidated: new.0.blocks_invalidated - old.0.blocks_invalidated,
+            dbt_dispatches: new.0.dbt_dispatches - old.0.dbt_dispatches,
+            links_followed: new.1.links_followed - old.1.links_followed,
+            link_fallbacks: new.1.link_fallbacks - old.1.link_fallbacks,
+            service_calls: new.0.service_calls - old.0.service_calls,
+            interpreter_fallbacks: new.0.interpreter_fallbacks - old.0.interpreter_fallbacks,
+        }
+    }
+
+    fn cache_hit_rate(self) -> Option<f64> {
+        let lookups = self.cache_hits + self.cache_misses;
+        (lookups != 0).then(|| self.cache_hits as f64 / lookups as f64)
+    }
+
+    fn report(self, label: &str) {
+        let rate = self
+            .cache_hit_rate()
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{:.2}%", 100.0 * v));
+        println!(
+            "{label}: dispatcher cache hit rate {rate} ({}/{}), {} native dispatches, {} native links followed, {} link fallbacks, {} invalidations, {} services, {} shared-semantics instructions",
+            self.cache_hits,
+            self.cache_hits + self.cache_misses,
+            self.dbt_dispatches,
+            self.links_followed,
+            self.link_fallbacks,
+            self.blocks_invalidated,
+            self.service_calls,
+            self.interpreter_fallbacks
+        );
+    }
+
+    fn json(self) -> String {
+        json_object(&[
+            ("cache_hits", self.cache_hits.to_string()),
+            ("cache_misses", self.cache_misses.to_string()),
+            (
+                "cache_hit_rate",
+                json_option(self.cache_hit_rate(), json_f64),
+            ),
+            ("blocks_invalidated", self.blocks_invalidated.to_string()),
+            ("dbt_dispatches", self.dbt_dispatches.to_string()),
+            ("links_followed", self.links_followed.to_string()),
+            ("link_fallbacks", self.link_fallbacks.to_string()),
+            ("service_calls", self.service_calls.to_string()),
+            (
+                "interpreter_fallbacks",
+                self.interpreter_fallbacks.to_string(),
+            ),
+        ])
+    }
+}
+
+/// One separate instrumented execution, with nested translation timing kept
+/// distinct from the enclosing selection time. Native dispatch includes helpers.
+fn profile_json(before: DbtProfileSnapshot, after: DbtProfileSnapshot) -> String {
+    json_object(&[
+        (
+            "block_selection_ns",
+            (after.block_selection_ns - before.block_selection_ns).to_string(),
+        ),
+        (
+            "translation_ns",
+            (after.translation_ns - before.translation_ns).to_string(),
+        ),
+        (
+            "decode_ns",
+            (after.decode_ns - before.decode_ns).to_string(),
+        ),
+        (
+            "codegen_ns",
+            (after.codegen_ns - before.codegen_ns).to_string(),
+        ),
+        (
+            "jit_publish_ns",
+            (after.jit_publish_ns - before.jit_publish_ns).to_string(),
+        ),
+        (
+            "native_dispatch_ns",
+            (after.dispatch_ns - before.dispatch_ns).to_string(),
+        ),
+        (
+            "guest_memory_helper_calls",
+            (after.guest_memory_helper_calls - before.guest_memory_helper_calls).to_string(),
+        ),
+        (
+            "verified_cache_bytes",
+            (after.verified_cache_bytes - before.verified_cache_bytes).to_string(),
+        ),
+        (
+            "code_cache_used_bytes",
+            after.code_cache_used_bytes.to_string(),
+        ),
+        (
+            "code_cache_capacity_bytes",
+            after.code_cache_capacity_bytes.to_string(),
+        ),
+    ])
+}
+
+struct RunDetails {
+    linking: bool,
+    paired: bool,
+    cold: DispatchSample,
+    warm: DispatchSample,
+    profile: Option<String>,
+}
+
+impl RunDetails {
+    fn json(&self) -> String {
+        json_object(&[
+            ("block_linking", self.linking.to_string()),
+            ("paired_sampling", self.paired.to_string()),
+            ("cold", self.cold.json()),
+            ("warm", self.warm.json()),
+            (
+                "profile",
+                self.profile.clone().unwrap_or_else(|| "null".to_owned()),
+            ),
+        ])
+    }
+}
+
+fn profile_workload(
+    workload: &Workload,
+    memory: &mut GuestMemory,
+    initial_cpu: &CpuState,
+    linking: bool,
+) -> String {
+    let mut dbt = DbtEngine::new(4 * 1024 * 1024).unwrap();
+    dbt.set_block_linking(linking);
+    dbt.set_profiling(true);
+    let initial = dbt.profile();
+    prepare(workload, memory);
+    let result = dbt.run(&mut initial_cpu.clone(), memory, BUDGET);
+    check(result, workload, memory);
+    let cold = dbt.profile();
+    assert!(cold.translations > 0);
+    assert_eq!(dbt.metrics.blocks_invalidated, 0);
+    prepare(workload, memory);
+    let result = dbt.run(&mut initial_cpu.clone(), memory, BUDGET);
+    check(result, workload, memory);
+    let warm = dbt.profile();
+    assert_eq!(warm.translations, cold.translations);
+    assert_eq!(dbt.metrics.blocks_invalidated, 0);
+    assert_eq!(dbt.metrics.service_calls, 0);
+    if !linking {
+        assert_eq!(dbt.link_metrics.links_followed, 0);
+    }
+    json_object(&[
+        ("cold", profile_json(initial, cold)),
+        ("warm", profile_json(cold, warm)),
+    ])
 }
 
 // This compares all bytes emitted during the cold run with the complete input
@@ -349,9 +566,10 @@ fn json_document(
     cold: &Summary,
     warm: &Summary,
     metrics: &DbtMetrics,
+    details: Option<&RunDetails>,
 ) -> String {
     let string = |value: &String| json_string(value);
-    json_object(&[
+    let mut fields = vec![
         ("format_version", "1".to_owned()),
         ("benchmark", json_string("dbt_bench")),
         ("unix_time", json_option(info.unix_time, |t| t.to_string())),
@@ -418,7 +636,11 @@ fn json_document(
                 ("service_calls", metrics.service_calls.to_string()),
             ]),
         ),
-    ])
+    ];
+    if let Some(details) = details {
+        fields.push(("dispatch_details", details.json()));
+    }
+    json_object(&fields)
 }
 
 /// A parsed JSON value. Numbers keep their source text, so integers compare exactly.
@@ -820,6 +1042,32 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
             text(baseline, "build.label"),
         ),
     ];
+    let link_mode = |doc: &Json| match doc.get("dispatch_details.block_linking") {
+        Some(Json::Bool(true)) => "on",
+        Some(Json::Bool(false)) => "off",
+        _ => "unknown",
+    };
+    if baseline.get("dispatch_details").is_some() || candidate.get("dispatch_details").is_some() {
+        lines.push(format!(
+            "Block linking: {} -> {}",
+            link_mode(baseline),
+            link_mode(candidate)
+        ));
+    }
+    let sampling = |doc: &Json| match doc.get("dispatch_details.paired_sampling") {
+        Some(Json::Bool(true)) => "paired-alternating",
+        Some(Json::Bool(false)) => "single-mode",
+        _ => "unknown",
+    };
+    if baseline.get("dispatch_details.paired_sampling").is_some()
+        || candidate.get("dispatch_details.paired_sampling").is_some()
+    {
+        lines.push(format!(
+            "Sampling: {} -> {}",
+            sampling(baseline),
+            sampling(candidate)
+        ));
+    }
     if field(baseline, "host.os_version")? != field(candidate, "host.os_version")? {
         lines.push(format!(
             "Note: OS version differs: baseline {}, candidate {}",
@@ -860,6 +1108,31 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
     if !counters_changed {
         lines.push("Cold DBT counters are identical".to_owned());
     }
+    if baseline.get("dispatch_details").is_some() && candidate.get("dispatch_details").is_some() {
+        let warm =
+            |doc: &Json, counter: &str| integer(doc, &format!("dispatch_details.warm.{counter}"));
+        let hits_before = warm(baseline, "cache_hits")?;
+        let hits_after = warm(candidate, "cache_hits")?;
+        let lookups_before = hits_before
+            .checked_add(warm(baseline, "cache_misses")?)
+            .ok_or("warm cache lookup count overflow")?;
+        let lookups_after = hits_after
+            .checked_add(warm(candidate, "cache_misses")?)
+            .ok_or("warm cache lookup count overflow")?;
+        lines.push(format!("Warm dispatcher cache hits / lookups: {hits_before}/{lookups_before} -> {hits_after}/{lookups_after}"));
+        for counter in [
+            "dbt_dispatches",
+            "links_followed",
+            "link_fallbacks",
+            "blocks_invalidated",
+            "service_calls",
+            "interpreter_fallbacks",
+        ] {
+            let before = warm(baseline, counter)?;
+            let after = warm(candidate, counter)?;
+            lines.push(format!("Warm DBT {counter}: {before} -> {after}"));
+        }
+    }
     Ok(lines)
 }
 
@@ -872,6 +1145,194 @@ fn compare_files(spec: &str) -> Result<Vec<String>, String> {
         parse_json(&text).map_err(|e| format!("{path}: {e}"))
     };
     compare_documents(&read(baseline)?, &read(candidate)?)
+}
+
+struct BenchSamples {
+    paired: bool,
+    interpreter: Vec<Duration>,
+    cold: Vec<Duration>,
+    warm: Vec<Duration>,
+    last_metrics: Option<(DbtMetrics, DispatchSample, DispatchSample)>,
+}
+
+impl BenchSamples {
+    fn new(sample_count: usize, paired: bool) -> Self {
+        Self {
+            paired,
+            interpreter: Vec::with_capacity(sample_count),
+            cold: Vec::with_capacity(sample_count),
+            warm: Vec::with_capacity(sample_count),
+            last_metrics: None,
+        }
+    }
+}
+
+fn bench_dbt_hot_loop(
+    workload: &Workload,
+    memory: &mut GuestMemory,
+    initial_cpu: &CpuState,
+    linking: bool,
+    record: bool,
+    samples: &mut BenchSamples,
+) {
+    prepare(workload, memory);
+    let mut interp = Interpreter::new(initial_cpu.clone(), memory, BUDGET);
+    let start = Instant::now();
+    let result = black_box(interp.run());
+    let interpreter_time = start.elapsed();
+    check(result, workload, memory);
+
+    let mut dbt = DbtEngine::new(4 * 1024 * 1024).unwrap();
+    dbt.set_block_linking(linking);
+    prepare(workload, memory);
+    let mut cpu = initial_cpu.clone();
+    let start = Instant::now();
+    let result = black_box(dbt.run(&mut cpu, memory, BUDGET));
+    let cold_time = start.elapsed();
+    check(result, workload, memory);
+    assert!(dbt.metrics.blocks_compiled > 0);
+    assert_eq!(dbt.metrics.blocks_invalidated, 0);
+    assert_eq!(dbt.metrics.instructions_executed, workload.instructions);
+    assert_eq!(dbt.metrics.cache_misses, dbt.metrics.blocks_compiled);
+    let metrics = dbt.metrics;
+    let cold_counts = (metrics, dbt.link_metrics);
+
+    prepare(workload, memory);
+    let mut cpu = initial_cpu.clone();
+    let start = Instant::now();
+    let result = black_box(dbt.run(&mut cpu, memory, BUDGET));
+    let warm_time = start.elapsed();
+    check(result, workload, memory);
+    assert_eq!(dbt.metrics.blocks_compiled, metrics.blocks_compiled);
+    assert_eq!(
+        dbt.metrics.instructions_executed - metrics.instructions_executed,
+        workload.instructions
+    );
+    assert_eq!(dbt.metrics.blocks_invalidated, 0);
+    assert_eq!(dbt.metrics.service_calls, 0);
+    if !linking {
+        assert_eq!(dbt.link_metrics.links_followed, 0);
+    }
+    if matches!(workload.name, "call-return-loop" | "branch-loop") {
+        assert_eq!(dbt.metrics.interpreter_fallbacks, 0);
+        if linking {
+            assert!(dbt.link_metrics.links_followed > cold_counts.1.links_followed);
+        }
+    }
+    assert!(dbt.metrics.cache_hits > metrics.cache_hits);
+    assert_eq!(dbt.metrics.cache_misses, metrics.cache_misses);
+
+    if record {
+        samples.interpreter.push(interpreter_time);
+        samples.cold.push(cold_time);
+        samples.warm.push(warm_time);
+        samples.last_metrics = Some((
+            metrics,
+            DispatchSample::between(Default::default(), cold_counts),
+            DispatchSample::between(cold_counts, (dbt.metrics, dbt.link_metrics)),
+        ));
+    }
+}
+
+/// Both modes run the complete round before advancing to the next round.
+fn linking_order(linking: Option<bool>, round: usize) -> &'static [bool] {
+    match linking {
+        Some(false) => &[false],
+        Some(true) => &[true],
+        None if round.is_multiple_of(2) => &[false, true],
+        None => &[true, false],
+    }
+}
+
+fn bench_dispatch_chaining(
+    workload: &Workload,
+    memory: &mut GuestMemory,
+    initial_cpu: &CpuState,
+    linking: Option<bool>,
+    warmup_count: usize,
+    sample_count: usize,
+) -> [BenchSamples; 2] {
+    let mut samples = std::array::from_fn(|_| BenchSamples::new(sample_count, linking.is_none()));
+    for (round, record) in std::iter::repeat_n(false, warmup_count)
+        .chain(std::iter::repeat_n(true, sample_count))
+        .enumerate()
+    {
+        for &mode in linking_order(linking, round) {
+            bench_dbt_hot_loop(
+                workload,
+                memory,
+                initial_cpu,
+                mode,
+                record,
+                &mut samples[usize::from(mode)],
+            );
+        }
+    }
+    samples
+}
+
+fn export_path(path: &std::ffi::OsStr, paired: bool, linking: bool) -> std::ffi::OsString {
+    let mut path = path.to_os_string();
+    if paired {
+        path.push(if linking { ".on.json" } else { ".off.json" });
+    }
+    path
+}
+
+fn report_samples(
+    samples: &mut BenchSamples,
+    workload: &Workload,
+    memory: &mut GuestMemory,
+    initial_cpu: &CpuState,
+    linking: bool,
+    profiling: bool,
+    export: Option<(&RunInfo, &std::ffi::OsStr)>,
+) {
+    println!("Block linking: {}", if linking { "on" } else { "off" });
+    let interpreter = summarize(&mut samples.interpreter, workload.instructions);
+    let cold = summarize(&mut samples.cold, workload.instructions);
+    let warm = summarize(&mut samples.warm, workload.instructions);
+    println!("{}", report_line("Interpreter", &interpreter));
+    println!("{}", report_line("Cold DBT", &cold));
+    println!("{}", report_line("Warm DBT", &warm));
+    let (metrics, cold_counts, warm_counts) = samples.last_metrics.unwrap();
+    cold_counts.report("Last cold sample");
+    warm_counts.report("Last warm sample");
+    let profile = profiling.then(|| profile_workload(workload, memory, initial_cpu, linking));
+    if let Some(profile) = &profile {
+        println!(
+            "Separate instrumented pass (translation is within selection; native dispatch includes helpers): {profile}"
+        );
+    }
+    let details = RunDetails {
+        linking,
+        paired: samples.paired,
+        cold: cold_counts,
+        warm: warm_counts,
+        profile,
+    };
+    println!(
+        "Cold DBT compiled {} blocks and emitted {} native bytes in {} dispatches",
+        metrics.blocks_compiled, metrics.native_bytes_emitted, metrics.dbt_dispatches
+    );
+    println!(
+        "{}",
+        code_size_line(workload.code.len(), metrics.native_bytes_emitted)
+    );
+
+    if let Some((info, path)) = export {
+        let document = json_document(
+            info,
+            workload,
+            &interpreter,
+            &cold,
+            &warm,
+            &metrics,
+            Some(&details),
+        );
+        std::fs::write(path, document + "\n").expect("write XENORA_DBT_BENCH_JSON");
+        println!("JSON results written to {}", path.to_string_lossy());
+    }
 }
 
 fn main() {
@@ -900,6 +1361,18 @@ fn main() {
         }
     };
 
+    let linking = match std::env::var("XENORA_DBT_BENCH_LINKING").as_deref() {
+        Ok("off") => Some(false),
+        Ok("on") | Err(std::env::VarError::NotPresent) => Some(true),
+        Ok("paired") => None,
+        _ => panic!("XENORA_DBT_BENCH_LINKING must be on, off or paired"),
+    };
+    let profiling = match std::env::var("XENORA_DBT_BENCH_PROFILE").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => panic!("XENORA_DBT_BENCH_PROFILE must be 0 or 1"),
+    };
+
     let pe_bytes = build_pe(&workload.code);
     let parsed = ParsedPe::parse(&pe_bytes).unwrap();
     let mut loaded = parsed.load_into_memory(&pe_bytes).unwrap();
@@ -908,46 +1381,14 @@ fn main() {
         .map_region(0x2000_0000, 0x10000, MemoryPermissions::READ_WRITE)
         .unwrap();
     let initial_cpu = CpuState::new(loaded.entry_point, STACK_TOP);
-    let mut interpreter = Vec::with_capacity(sample_count);
-    let mut cold = Vec::with_capacity(sample_count);
-    let mut warm = Vec::with_capacity(sample_count);
-    let mut cold_metrics = None;
-
-    for record in
-        std::iter::repeat_n(false, warmup_count).chain(std::iter::repeat_n(true, sample_count))
-    {
-        let mut interp = Interpreter::new(initial_cpu.clone(), &mut loaded.memory, BUDGET);
-        let start = Instant::now();
-        let result = black_box(interp.run());
-        let interpreter_time = start.elapsed();
-        check(result, &workload);
-
-        let mut dbt = DbtEngine::new(4 * 1024 * 1024).unwrap();
-        let mut cpu = initial_cpu.clone();
-        let start = Instant::now();
-        let result = black_box(dbt.run(&mut cpu, &mut loaded.memory, BUDGET));
-        let cold_time = start.elapsed();
-        check(result, &workload);
-        assert!(dbt.metrics.blocks_compiled > 0);
-        assert_eq!(dbt.metrics.cache_misses, dbt.metrics.blocks_compiled);
-        let metrics = dbt.metrics;
-
-        let mut cpu = initial_cpu.clone();
-        let start = Instant::now();
-        let result = black_box(dbt.run(&mut cpu, &mut loaded.memory, BUDGET));
-        let warm_time = start.elapsed();
-        check(result, &workload);
-        assert_eq!(dbt.metrics.blocks_compiled, metrics.blocks_compiled);
-        assert!(dbt.metrics.cache_hits > metrics.cache_hits);
-        assert_eq!(dbt.metrics.cache_misses, metrics.cache_misses);
-
-        if record {
-            interpreter.push(interpreter_time);
-            cold.push(cold_time);
-            warm.push(warm_time);
-            cold_metrics = Some(metrics);
-        }
-    }
+    let mut samples = bench_dispatch_chaining(
+        &workload,
+        &mut loaded.memory,
+        &initial_cpu,
+        linking,
+        warmup_count,
+        sample_count,
+    );
 
     println!(
         "{} workload: {} guest instructions per sample, final RAX={}",
@@ -961,32 +1402,53 @@ fn main() {
         "Percentiles describe this synthetic workload on this host; tail estimates vary with sample count."
     );
     println!("Even sample counts use the midpoint of the two middle values for the median.");
-    let interpreter = summarize(&mut interpreter, workload.instructions);
-    let cold = summarize(&mut cold, workload.instructions);
-    let warm = summarize(&mut warm, workload.instructions);
-    println!("{}", report_line("Interpreter", &interpreter));
-    println!("{}", report_line("Cold DBT", &cold));
-    println!("{}", report_line("Warm DBT", &warm));
-    let metrics = cold_metrics.unwrap();
-    println!(
-        "Cold DBT compiled {} blocks and emitted {} native bytes in {} dispatches",
-        metrics.blocks_compiled, metrics.native_bytes_emitted, metrics.dbt_dispatches
-    );
-    println!(
-        "{}",
-        code_size_line(workload.code.len(), metrics.native_bytes_emitted)
-    );
-
-    if let Some(path) = std::env::var_os("XENORA_DBT_BENCH_JSON") {
-        let info = run_info(workload.code.len(), warmup_count);
-        let document = json_document(&info, &workload, &interpreter, &cold, &warm, &metrics);
-        std::fs::write(&path, document + "\n").expect("write XENORA_DBT_BENCH_JSON");
-        println!("JSON results written to {}", path.to_string_lossy());
+    if linking.is_none() {
+        println!("Paired block linking comparison (alternating off/on order each round)");
+    }
+    let path = std::env::var_os("XENORA_DBT_BENCH_JSON");
+    let info = path
+        .as_ref()
+        .map(|_| run_info(workload.code.len(), warmup_count));
+    for &mode in linking_order(linking, 0) {
+        let output = path
+            .as_ref()
+            .map(|path| export_path(path, linking.is_none(), mode));
+        report_samples(
+            &mut samples[usize::from(mode)],
+            &workload,
+            &mut loaded.memory,
+            &initial_cpu,
+            mode,
+            profiling,
+            info.as_ref().zip(output.as_deref()),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paired_order_alternates_without_changing_single_modes() {
+        use super::linking_order;
+
+        assert_eq!(linking_order(None, 0), &[false, true]);
+        assert_eq!(linking_order(None, 1), &[true, false]);
+        assert_eq!(linking_order(None, 2), &[false, true]);
+        assert_eq!(linking_order(Some(false), 1), &[false]);
+        assert_eq!(linking_order(Some(true), 1), &[true]);
+    }
+
+    #[test]
+    fn paired_exports_append_mode_to_supplied_path() {
+        use super::export_path;
+        use std::ffi::OsStr;
+
+        let path = OsStr::new("results/run.json");
+        assert_eq!(export_path(path, false, true), path);
+        assert_eq!(export_path(path, true, false), "results/run.json.off.json");
+        assert_eq!(export_path(path, true, true), "results/run.json.on.json");
+    }
+
     #[test]
     fn code_size_report_compares_fixture_and_emitted_bytes() {
         use super::code_size_line;
@@ -1109,6 +1571,7 @@ mod tests {
             &fixed_summary(30),
             &fixed_summary(40),
             &metrics,
+            None,
         );
         let summary = |median: &str| {
             format!(
@@ -1309,7 +1772,7 @@ mod tests {
         };
         let workload = super::branch_loop();
         let doc = parse_json(&json_document(
-            &info, &workload, &summary, &summary, &summary, &metrics,
+            &info, &workload, &summary, &summary, &summary, &metrics, None,
         ))
         .unwrap();
         let string = |s: &str| Some(Json::String(s.to_owned()));
@@ -1505,11 +1968,129 @@ mod tests {
     }
 
     #[test]
+    fn call_return_loop_has_balanced_calls_and_exact_budget() {
+        let workload = super::call_return_loop();
+        // CALL's next address is byte 12; its helper starts at byte 18.
+        assert_eq!(&workload.code[7..12], &[0xE8, 6, 0, 0, 0]);
+        // JNZ's next address is byte 17; the loop starts at byte 7.
+        assert_eq!(&workload.code[15..18], &[0x75, 0xF6, 0xF4]);
+        assert_eq!(&workload.code[18..], &[0x48, 0x83, 0xC0, 1, 0xC3]);
+        assert_eq!(workload.instructions, 15_003);
+        assert_eq!(workload.final_rax, 3_000);
+    }
+
+    #[test]
+    fn dispatch_samples_measure_per_run_lookups_and_native_links() {
+        use super::{DbtMetrics, DispatchSample, LinkMetrics};
+        let before = (
+            DbtMetrics {
+                cache_hits: 10,
+                cache_misses: 3,
+                ..Default::default()
+            },
+            LinkMetrics {
+                links_followed: 14,
+                ..Default::default()
+            },
+        );
+        let after = (
+            DbtMetrics {
+                cache_hits: 16,
+                cache_misses: 5,
+                ..Default::default()
+            },
+            LinkMetrics {
+                links_followed: 20,
+                ..Default::default()
+            },
+        );
+        let sample = DispatchSample::between(before, after);
+        assert_eq!(sample.cache_hits, 6);
+        assert_eq!(sample.cache_misses, 2);
+        assert_eq!(sample.cache_hit_rate(), Some(0.75));
+        assert_eq!(sample.links_followed, 6);
+        assert_eq!(DispatchSample::default().cache_hit_rate(), None);
+    }
+
+    #[test]
+    fn linking_comparison_labels_explicit_and_legacy_modes() {
+        use super::{DispatchSample, Json, RunDetails, compare_documents, parse_json};
+        let legacy = comparable_document();
+        let with_mode = |linking| {
+            let details = RunDetails {
+                linking,
+                paired: true,
+                cold: DispatchSample::default(),
+                warm: DispatchSample {
+                    cache_hits: 8,
+                    ..Default::default()
+                },
+                profile: None,
+            };
+            let mut doc = legacy.clone();
+            let Json::Object(fields) = &mut doc else {
+                unreachable!()
+            };
+            fields.push((
+                "dispatch_details".to_owned(),
+                parse_json(&details.json()).unwrap(),
+            ));
+            doc
+        };
+        let on = with_mode(true);
+        let off = with_mode(false);
+        assert_eq!(
+            on.get("dispatch_details.warm.cache_hits"),
+            Some(&Json::Number("8".to_owned()))
+        );
+        assert_eq!(
+            on.get("dispatch_details.warm.cache_hit_rate"),
+            Some(&Json::Number("1".to_owned()))
+        );
+        assert_eq!(
+            on.get("dispatch_details.paired_sampling"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(on.get("dispatch_details.profile"), Some(&Json::Null));
+        let comparison = compare_documents(&off, &on).unwrap();
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Sampling: paired-alternating -> paired-alternating")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Block linking: off -> on")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Warm dispatcher cache hits / lookups: 8/8 -> 8/8")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Warm DBT links_followed: 0 -> 0")
+        );
+        assert!(
+            compare_documents(&legacy, &on)
+                .unwrap()
+                .iter()
+                .any(|line| line == "Block linking: unknown -> on")
+        );
+    }
+
+    #[test]
     fn workload_selection_is_exact_and_reports_unknown_names() {
         use super::workload;
 
         assert_eq!(workload(None).unwrap().name, "add-chain");
         assert_eq!(workload(Some("branch-loop")).unwrap().name, "branch-loop");
+        assert_eq!(
+            workload(Some("call-return-loop")).unwrap().name,
+            "call-return-loop"
+        );
         assert_eq!(
             workload(Some("checked-memory")).unwrap().name,
             "checked-memory"

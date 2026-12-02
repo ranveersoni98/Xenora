@@ -712,7 +712,6 @@ fn a_vector_length_without_a_form_is_invalid() {
         "vmovhpd",
         "vmovhlps",
         "vmovlhps",
-        "vmovntdqa",
         "vldmxcsr",
         "vstmxcsr",
         "vinsertps",
@@ -826,7 +825,7 @@ fn undeclared_vex_encodings_are_rejected() {
         &[0xC5, 0xFC, 0xAE, 0x11],             // vldmxcsr with VEX.L
         &[0xC5, 0xF9, 0x77],                   // 66 0F 77
         &[0xC4, 0xE2, 0x7D, 0x1A, 0xC1],       // vbroadcastf128 from a register
-        &[0xC4, 0xE2, 0x7D, 0x2A, 0x01],       // vmovntdqa ymm (AVX2)
+        &[0xC4, 0xE2, 0x7D, 0x2A, 0xC1],       // vmovntdqa ymm with a register
         &[0xC4, 0xE2, 0x37, 0xF5, 0xD9],       // reserved VEX.L=1 pdep
         &[0x62, 0xF1, 0x7C, 0x48, 0x28, 0xC1], // EVEX
         &[0x8F, 0xE8, 0x78, 0xC2, 0xC1, 0x00], // XOP

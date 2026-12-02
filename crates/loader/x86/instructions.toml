@@ -4033,7 +4033,7 @@ map = "0f38"
 prefix = "66"
 opcode = 0x2A
 enc = "xmm_rm"
-length = "128"
+length = "any"
 src = "v"
 memory_only = true
 aligned = true
@@ -7721,7 +7721,7 @@ opcode = 0x38
 enc = "xmm_rm_imm"
 length = "256"
 w = "0"
-src = "v"
+src = "x"
 nds = true
 
 [[vex]]

@@ -3418,6 +3418,9 @@ pub(crate) mod handlers {
                 .state
                 .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
+        if pipe_mode & 0x6 != 0 {
+            return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
+        }
         if !(1..=255).contains(&instances) {
             return context
                 .state
@@ -3513,6 +3516,9 @@ pub(crate) mod handlers {
                 .map_err(ExitReason::MemoryFault)?;
             if value & !0x3 != 0 || value == 0x3 {
                 return context.state.fail(teb, ERROR_INVALID_PARAMETER, false);
+            }
+            if value & 0x2 != 0 {
+                return context.state.fail(teb, ERROR_NOT_SUPPORTED, false);
             }
             let mut pipe = state.lock().expect("pipe state");
             pipe.read_mode = value & 0x2;

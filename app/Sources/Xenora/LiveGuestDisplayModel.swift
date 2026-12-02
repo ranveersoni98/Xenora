@@ -27,6 +27,9 @@ final class LiveGuestSessionModel {
     static let maxFrames = 64
 
     private(set) var phase = Phase.idle
+    /// Monotonic identity of the latest start attempt. A restart receives a
+    /// new identity even when it runs the same executable.
+    private(set) var sessionGeneration = 0
     private(set) var frame: LiveGuestFrame?
     private(set) var stats = LiveGuestSessionStats()
     private(set) var statusText = ""
@@ -39,12 +42,13 @@ final class LiveGuestSessionModel {
     private let shutdownGrace: TimeInterval
     @ObservationIgnored private var process: LiveGuestProcess?
     @ObservationIgnored private var controllerWord: UInt32 = 0
-    @ObservationIgnored private var inputsSent: UInt64 = 0
+    private(set) var inputsSent: UInt64 = 0
     @ObservationIgnored private var awaitingFrame = false
     @ObservationIgnored private var inputDirty = false
     @ObservationIgnored private var receivedFirstFrame = false
     @ObservationIgnored private var receivedDone = false
     @ObservationIgnored private var failure: String?
+    @ObservationIgnored private var pendingRestart: AuthoredPESessionConfiguration?
     @ObservationIgnored private var controllerTask: Task<Void, Never>?
     @ObservationIgnored private var cancelled = false
     /// Distinguishes this launch's events from a finished launch's late events.
@@ -86,6 +90,7 @@ final class LiveGuestSessionModel {
     func start(_ configuration: AuthoredPESessionConfiguration) {
         guard process == nil else { return }
         reset()
+        sessionGeneration += 1
         resourcePolicy = .current()
         guard resourcePolicy.canRetainLargestFrame else {
             setPhase(.failed, "The Metal working-set budget cannot hold a 256 by 256 frame.")
@@ -158,8 +163,26 @@ final class LiveGuestSessionModel {
         }
     }
 
+    /// Starts the same configuration again. An active session is cancelled
+    /// first; the replacement starts only after that process has been reaped,
+    /// so two guests can never share this window or run at once.
+    func restart(_ configuration: AuthoredPESessionConfiguration) {
+        pendingRestart = configuration
+        guard process != nil else {
+            pendingRestart = nil
+            start(configuration)
+            return
+        }
+        cancelProcess()
+    }
+
     /// Abandons the session without waiting for guest cleanup.
     func cancel() {
+        pendingRestart = nil
+        cancelProcess()
+    }
+
+    private func cancelProcess() {
         guard process != nil else { return }
         cancelled = true
         setPhase(.stopping, "Cancelling the session…")
@@ -215,6 +238,11 @@ final class LiveGuestSessionModel {
         process = nil
         stopControllerPolling()
         diagnostics = exit.diagnostics
+        if let restart = pendingRestart {
+            pendingRestart = nil
+            start(restart)
+            return
+        }
         if let failure {
             setPhase(.failed, failure)
             return
@@ -302,6 +330,7 @@ final class LiveGuestSessionModel {
         receivedDone = false
         failure = nil
         cancelled = false
+        pendingRestart = nil
         frame = nil
         stats.reset()
         diagnostics = ""

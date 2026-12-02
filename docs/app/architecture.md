@@ -28,8 +28,10 @@ Otherwise it calls `XenoraApp.main()`.
 | --- | --- | --- |
 | Xenora (main window) | `WindowGroup` | `ContentView`: inspection, program runs, authored PE sessions, fixtures, the persistent frame loop and the runtime check. |
 | Guest Presentation (Shift-Command-G) | `Window` | `LiveGuestDisplayView`: frames from an authored PE guest in a Metal view. See [Live guest presentation](../runtime/live-guest-presentation.md). |
+| MetalFX Temporal Fixture | `Window` | `TemporalFixtureView`: Xenora's own animated test scene, rendered at a reduced resolution and enlarged with bilinear, MetalFX spatial or MetalFX temporal scaling. See [MetalFX temporal upscaling](metalfx-temporal.md). |
 
-The File menu adds Open Executable… (Command-O) and Open Guest Presentation.
+The File menu adds Open Executable… (Command-O), Open Guest Presentation and
+Open MetalFX Temporal Fixture.
 The View menu adds Show Metal HUD (Shift-Command-H).
 
 ## State ownership
@@ -52,7 +54,9 @@ its models from there; the app has no singletons for these models.
 | `AudioVfsPlaybackModel` | `AppModel` | The audio and virtual file system fixture. | No |
 | `AuthoredPESessionModel` | each main window | The authored PE session panel. Closing the window cancels its session. | No |
 | `LiveGuestSessionModel` | the Guest Presentation window | The live session. Closing the window cancels it. | No |
+| `TemporalFixtureModel` | the MetalFX Temporal Fixture window | Scaling mode, quality, pause and camera cut, and the latest report. | No |
 | `GuestSurfaceRenderer` | the Metal view in the Guest Presentation window | Metal device objects, upload textures and the MetalFX stage. | No |
+| `TemporalFixturePresenter` | the Metal view in the MetalFX Temporal Fixture window | The fixture renderer, its render targets and the MetalFX stages. | No |
 
 Rules for app state:
 

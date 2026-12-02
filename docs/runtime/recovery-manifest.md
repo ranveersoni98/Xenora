@@ -76,7 +76,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/gdk_queue.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/graphics.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/heap.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/http_request.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/http_request.rs` | Recovered bounded offline request and response objects; actual network transport is unsupported and completion reports network unreachable. Tests: runtime_file_types wave6 and wave14. |
 | `crates/loader/src/services/iocp.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/mapped_section.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/media_foundation.rs` | Pending source and contract review; no recovery or verification claim. |
@@ -89,7 +89,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/msvc_locale.rs` | Partially recovered: category queries, locale copies and bounded ownership; facet construction remains unsupported. Tests: runtime_file_types wave5c, wave10 and wave24; msvc_locale_lifetime. |
 | `crates/loader/src/services/msvc_ostream_insert.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/msvc_rtti.rs` | Restored non-virtual primary single-inheritance RTTI; other forms are refused. Test: runtime_file_types wave14. |
-| `crates/loader/src/services/msvc_stl.rs` | Partially recovered: locale data and codecvt guest virtual dispatch. Tests: runtime_file_types wave5b, wave10 and wave11. |
+| `crates/loader/src/services/msvc_stl.rs` | Partially recovered: locale data, codecvt guest virtual dispatch, stream prefix/read/sentry, and seek/tell callbacks. Tests: runtime_file_types wave5b, wave9, wave10 and wave11. |
 | `crates/loader/src/services/msvc_streambuf.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/msvc_yarn.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/platform_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
@@ -105,7 +105,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/wasapi.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/winsock.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/xapu_queue.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/xasync.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xasync.rs` | Recovered offline native completion against current queue signaling. Test: runtime_file_types wave14; broader async changes still require review. |
 | `crates/loader/src/services/xaudio2.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/xaudio2_audio.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/xaudio2_engine.rs` | Pending source and contract review; no recovery or verification claim. |

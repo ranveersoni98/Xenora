@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1097] = [
+pub static SERVICES: [ServiceMetadata; 1099] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12044,6 +12044,28 @@ pub static SERVICES: [ServiceMetadata; 1097] = [
     },
     ServiceMetadata {
         library: "oleaut32.dll",
+        symbol: "SystemTimeToVariantTime",
+        parameters: &[Parameter { name: "system_time", kind: "ptr" }, Parameter { name: "variant_time", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "false for null pointers, invalid month/day/time fields or dates outside years 100-9999; implements documented day repair but ignores input milliseconds because variant time resolves to seconds",
+        reference: "oleauto.h SystemTimeToVariantTime",
+        tests: &["runtime_eventing_ole::variant_time_system_time_round_trip_and_validation"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantTimeToSystemTime",
+        parameters: &[Parameter { name: "variant_time", kind: "f64" }, Parameter { name: "system_time", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "false for nonfinite or out-of-range values; output is rounded to whole seconds with zero milliseconds, matching the documented resolution boundary",
+        reference: "oleauto.h VariantTimeToSystemTime",
+        tests: &["runtime_eventing_ole::variant_time_system_time_round_trip_and_validation"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
         symbol: "VariantChangeType",
         parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "target", kind: "u32" }],
         result: "i32",
@@ -21900,6 +21922,24 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::variant_clear(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SystemTimeToVariantTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::system_time_to_variant_time(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantTimeToSystemTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_time_to_system_time(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

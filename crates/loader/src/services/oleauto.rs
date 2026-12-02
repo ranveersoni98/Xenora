@@ -6,7 +6,7 @@
 use super::ServicesState;
 use crate::cpu::ExitReason;
 use crate::memory::{GuestMemory, MemoryError};
-use crate::runtime::ServiceContext;
+use crate::runtime::{Float64, ServiceContext};
 use std::collections::BTreeMap;
 
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
@@ -708,6 +708,175 @@ pub(crate) fn variant_change_type_ex(
         return Ok(DISP_E_TYPEMISMATCH);
     }
     variant_change_type(context, output, input, flags, target)
+}
+
+fn leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn month_days(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn normalize_variant_date(year: i64, month: i64, day: i64) -> Option<(i64, i64, i64)> {
+    if !(100..=9999).contains(&year) || !(1..=12).contains(&month) || !(0..=31).contains(&day) {
+        return None;
+    }
+    let (mut year, mut month, mut day) = (year, month, day);
+    if day == 0 {
+        month -= 1;
+        if month == 0 {
+            month = 12;
+            year -= 1;
+        }
+        if year < 100 {
+            return None;
+        }
+        day = month_days(year, month);
+    }
+    while day > month_days(year, month) {
+        day -= month_days(year, month);
+        month += 1;
+        if month == 13 {
+            month = 1;
+            year += 1;
+        }
+        if year > 9999 {
+            return None;
+        }
+    }
+    Some((year, month, day))
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    // Gregorian proleptic calendar, relative to 1970-01-01.
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (year + i64::from(month <= 2), month, day)
+}
+
+fn read_system_time(memory: &GuestMemory, address: u64) -> Outcome<[u16; 8]> {
+    let mut out = [0; 8];
+    for (index, value) in out.iter_mut().enumerate() {
+        *value = memory.read_u16(address + 2 * index as u64).map_err(fault)?;
+    }
+    Ok(out)
+}
+
+fn write_system_time(memory: &mut GuestMemory, address: u64, parts: [u16; 8]) -> Outcome<()> {
+    for (index, value) in parts.iter().enumerate() {
+        memory
+            .write_u16(address + 2 * index as u64, *value)
+            .map_err(fault)?;
+    }
+    Ok(())
+}
+
+/// SystemTimeToVariantTime converts a validated Gregorian SYSTEMTIME to an OLE DATE.
+pub(crate) fn system_time_to_variant_time(
+    context: &mut ServiceContext<'_>,
+    system_time: u64,
+    variant_time: u64,
+) -> Outcome<i32> {
+    if system_time == 0 || variant_time == 0 {
+        return Ok(0);
+    }
+    let st = read_system_time(context.memory, system_time)?;
+    let year = i64::from(st[0]);
+    let month = i64::from(st[1]);
+    let day = i64::from(st[3]);
+    if st[4] >= 24 || st[5] >= 60 || st[6] >= 60 || st[7] >= 1000 {
+        return Ok(0);
+    }
+    let Some((year, month, day)) = normalize_variant_date(year, month, day) else {
+        return Ok(0);
+    };
+    let serial_day = days_from_civil(year, month, day) + 25_569;
+    // Variant time resolves to whole seconds; input milliseconds are ignored.
+    let milliseconds =
+        u64::from(st[4]) * 3_600_000 + u64::from(st[5]) * 60_000 + u64::from(st[6]) * 1000;
+    let fraction = milliseconds as f64 / 86_400_000.0;
+    let value = if serial_day < 0 {
+        serial_day as f64 - fraction
+    } else {
+        serial_day as f64 + fraction
+    };
+    context
+        .memory
+        .write_bytes(variant_time, &value.to_le_bytes())
+        .map_err(fault)?;
+    Ok(1)
+}
+
+/// VariantTimeToSystemTime converts a finite in-range OLE DATE to SYSTEMTIME.
+pub(crate) fn variant_time_to_system_time(
+    context: &mut ServiceContext<'_>,
+    variant_time: Float64,
+    system_time: u64,
+) -> Outcome<i32> {
+    if system_time == 0 {
+        return Ok(0);
+    }
+    let value = f64::from_bits(variant_time.0);
+    if !value.is_finite() || !(-657_435.0..=2_958_466.0).contains(&value) {
+        return Ok(0);
+    }
+    let serial_day = value.trunc() as i64;
+    let fraction = (value - serial_day as f64).abs();
+    let mut total_ms = (fraction * 86_400.0).round() as i64 * 1000;
+    let mut day = serial_day;
+    if total_ms == 86_400_000 {
+        day += if day < 0 { -1 } else { 1 };
+        total_ms = 0;
+    }
+    let unix_day = day - 25_569;
+    let (year, month, month_day) = civil_from_days(unix_day);
+    if !(100..=9999).contains(&year) {
+        return Ok(0);
+    }
+    let hour = total_ms / 3_600_000;
+    let minute = total_ms % 3_600_000 / 60_000;
+    let second = total_ms % 60_000 / 1000;
+    let millisecond = total_ms % 1000;
+    let weekday = (unix_day + 4).rem_euclid(7);
+    write_system_time(
+        context.memory,
+        system_time,
+        [
+            year as u16,
+            month as u16,
+            weekday as u16,
+            month_day as u16,
+            hour as u16,
+            minute as u16,
+            second as u16,
+            millisecond as u16,
+        ],
+    )?;
+    Ok(1)
 }
 
 /// SysAddRefString increments the documented pinning count for an owned BSTR.

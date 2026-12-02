@@ -59,9 +59,11 @@ concurrent readers either see the old complete snapshot or the new complete
 snapshot.
 
 The original `XNSAVE01` snapshot format contains a version, generation, entry
-lengths and a CRC-32 over the entries. The CRC detects accidental corruption of
-this original host format; it is not authentication, not a security signature
-and not a console checksum. Corrupt snapshots fail closed and are not silently
+lengths and a CRC-32 over the version, generation, blob count, entry-byte length
+and entries. The checksum deliberately covers the generation and structural
+header fields as well as blob data. It detects accidental corruption of this
+original host format; it is not authentication, not a security signature and
+not a console checksum. Corrupt snapshots fail closed and are not silently
 overwritten by a later update.
 
 ## Bounds and host approximations
@@ -110,5 +112,7 @@ deferred container publication, exact persistence across provider reopening,
 multi-blob updates, duplicate actions, missing deletes, size and quota rollback,
 corruption fail-closed behavior, nested logical names, deletion with open
 handles, provider and container expiry, concurrent readers and serialized
-writers, distinct empty path segments, symlinked storage refusal, and malformed/truncated snapshot inputs. Evidence is local Apple
-Silicon host evidence only.
+writers, distinct empty path segments, symlinked storage refusal, exhaustive
+single-bit corruption of every byte in a small snapshot, every truncated prefix
+of that snapshot, and 10,000 container-handle churn cycles. Evidence is local
+Apple Silicon host evidence only.

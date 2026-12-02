@@ -152,7 +152,7 @@ impl Snapshot {
     }
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     const fn table() -> [u32; 256] {
         let mut table = [0u32; 256];
         let mut index = 0;
@@ -173,11 +173,15 @@ fn crc32(bytes: &[u8]) -> u32 {
         table
     }
     const TABLE: [u32; 256] = table();
-    let mut crc = !0u32;
     for &byte in bytes {
         crc = TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+fn snapshot_checksum(header_fields: &[u8], entries: &[u8]) -> u32 {
+    let crc = crc32_update(!0, header_fields);
+    !crc32_update(crc, entries)
 }
 
 fn serialize_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>> {
@@ -208,13 +212,15 @@ fn serialize_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>> {
         entries.extend_from_slice(name.as_bytes());
         entries.extend_from_slice(data);
     }
+    let mut header_fields = Vec::with_capacity(24);
+    header_fields.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    header_fields.extend_from_slice(&snapshot.generation.to_le_bytes());
+    header_fields.extend_from_slice(&(snapshot.blobs.len() as u32).to_le_bytes());
+    header_fields.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     let mut out = Vec::with_capacity(total_bytes as usize);
     out.extend_from_slice(SNAPSHOT_MAGIC);
-    out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    out.extend_from_slice(&snapshot.generation.to_le_bytes());
-    out.extend_from_slice(&(snapshot.blobs.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    out.extend_from_slice(&crc32(&entries).to_le_bytes());
+    out.extend_from_slice(&header_fields);
+    out.extend_from_slice(&snapshot_checksum(&header_fields, &entries).to_le_bytes());
     out.extend_from_slice(&entries);
     Ok(out)
 }
@@ -244,7 +250,7 @@ fn parse_snapshot(name: &str, bytes: &[u8]) -> Result<Snapshot> {
     let expected_crc = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
     if blob_count > MAX_BLOBS_PER_CONTAINER
         || entry_len != bytes.len() - SNAPSHOT_HEADER_BYTES
-        || crc32(&bytes[SNAPSHOT_HEADER_BYTES..]) != expected_crc
+        || snapshot_checksum(&bytes[8..32], &bytes[SNAPSHOT_HEADER_BYTES..]) != expected_crc
     {
         return Err(corrupt());
     }

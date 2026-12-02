@@ -3045,9 +3045,10 @@ documented container-name grammar, publishes containers after their first
 submitted update, supports multi-blob writes and deletes in one atomic update,
 and enforces a 16 MiB per-blob and per-update payload bound plus a default
 256 MiB provider quota. Committed containers use an original integrity-checked
-snapshot file replaced atomically; failures leave the prior committed snapshot
-unchanged and corrupt snapshots fail closed. Concurrent commits for one provider
-are serialized.
+snapshot file replaced atomically. Its checksum covers the structural header
+fields as well as blob entries; failures leave the prior committed snapshot
+unchanged and corrupt snapshots fail closed. Concurrent commits for one
+provider are serialized.
 
 The host API additionally caps one serialized container at 64 MiB, each
 container at 1024 blobs and one provider at 1024 committed containers. Blob

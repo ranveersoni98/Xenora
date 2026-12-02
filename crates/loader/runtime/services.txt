@@ -8991,6 +8991,13 @@ service advapi32.dll EventWrite(handle: u64, descriptor: ptr, count: u32, data: 
     ref evntprov.h EventWrite
     test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
 
+service advapi32.dll EventWriteString(handle: u64, level: u32, keyword: u64, string: ptr) -> u32
+    handler event_write_string
+    status partial
+    fails ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER for a null string or ERROR_ARITHMETIC_OVERFLOW beyond Xenora's documented 64 KiB event boundary; validated events are discarded because Xenora has no ETW session/listener model
+    ref evntprov.h EventWriteString
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
 service advapi32.dll EventWriteTransfer(handle: u64, descriptor: ptr, activity: ptr, related: ptr, count: u32, data: ptr) -> u32
     handler event_write_transfer
     status partial

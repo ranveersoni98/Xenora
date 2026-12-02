@@ -84,9 +84,9 @@ substructures. No external route or network hardware is claimed.
 
 ## Eventing, UUIDs and OLE Automation
 
-ETW provider registration validates provider GUIDs and handles. `EventWrite` and
-`EventWriteTransfer` validate event descriptors and payload descriptors using the
-documented x64 `EVENT_DATA_DESCRIPTOR` layout. Xenora has no ETW controller session or listener model, so
+ETW provider registration validates provider GUIDs and handles. `EventWrite`, `EventWriteString` and
+`EventWriteTransfer` validate event descriptors, strings and payload descriptors,
+including the documented x64 `EVENT_DATA_DESCRIPTOR` layout. Xenora has no ETW controller session or listener model, so
 validated events are discarded rather than represented as collected traces.
 Thread activity-ID get/set/create operations are implemented. `UuidCreate`
 writes locally generated RFC-compatible version/variant identifiers.

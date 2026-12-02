@@ -7,6 +7,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("advapi32.dll", "EventRegister"),
     ("advapi32.dll", "EventUnregister"),
     ("advapi32.dll", "EventWrite"),
+    ("advapi32.dll", "EventWriteString"),
     ("advapi32.dll", "EventWriteTransfer"),
     ("advapi32.dll", "EventActivityIdControl"),
     ("advapi32.dll", "EventSetInformation"),
@@ -63,6 +64,16 @@ fn event_registration_activity_transfer_and_uuid_lifecycle() {
             &[provider, OUT + 0x20, 0, 0, 2, OUT + 0x100]
         ),
         0
+    );
+    wide(&mut g, OUT + 0x180, "event text");
+    assert_eq!(
+        g.call("EventWriteString", &[provider, 4, 0x20, OUT + 0x180]),
+        0
+    );
+    assert_eq!(g.call("EventWriteString", &[provider, 4, 0x20, 0]), 87);
+    assert_eq!(
+        g.call("EventWriteString", &[0xdead, 4, 0x20, OUT + 0x180]),
+        6
     );
     assert_eq!(
         g.call("EventWriteTransfer", &[0xdead, OUT + 0x20, 0, 0, 0, 0]),

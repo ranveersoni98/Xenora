@@ -98,11 +98,30 @@ OPERATIONS = {
     # and MSL lowering implement.
     "image_sample_lz": "ImageSampleLz",
     "image_sample_l": "ImageSampleL",
+    "image_sample_b": "ImageSampleB",
+    "image_sample_d": "ImageSampleD",
+    "image_gather4": "ImageGather4",
+    "image_load": "ImageLoad",
+    "image_load_mip": "ImageLoadMip",
+    "image_store": "ImageStore",
+    "image_store_mip": "ImageStoreMip",
+    "image_get_resinfo": "ImageGetResInfo",
     "ds_write": "DataShareWrite",
     "ds_write2": "DataShareWrite2",
     "ds_read": "DataShareRead",
     "ds_read2": "DataShareRead2",
     "ds_atomic_add": "DataShareAtomicAdd",
+    "ds_atomic_bitwise": "DataShareAtomicBitwise",
+    "ds_atomic_min": "DataShareAtomicMin",
+    "ds_atomic_max": "DataShareAtomicMax",
+    "ds_atomic_sub": "DataShareAtomicSub",
+    "ds_atomic_rsub": "DataShareAtomicRsub",
+    "ds_atomic_inc": "DataShareAtomicInc",
+    "ds_atomic_dec": "DataShareAtomicDec",
+    "ds_atomic_mskor": "DataShareAtomicMskor",
+    "ds_atomic_cmpst": "DataShareAtomicCmpst",
+    "ds_atomic_exchange": "DataShareAtomicExchange",
+    "ds_atomic_exchange2": "DataShareAtomicExchange2",
     # VOP1 integer to binary32 conversions (#785, coordination note on #215).
     **CONVERSIONS,
     # VOP1 half-precision conversions (#2201).
@@ -150,7 +169,11 @@ OPERATIONS = {
 }
 # MIMG image operations. Their operand rule has kind "image"; behaviour comes
 # from the MIMG contract (docs/shaders/mimg.md), not from a primitive function.
-IMAGE_OPERATIONS = {"image_sample_lz", "image_sample_l"}
+IMAGE_OPERATIONS = {
+    "image_sample_lz", "image_sample_l", "image_load", "image_load_mip",
+    "image_store", "image_store_mip", "image_get_resinfo", "image_sample_b",
+        "image_gather4", "image_sample_d",
+}
 # Unary operations read one source; they need an operand rule of the unary kind.
 UNARY = {
     "not", "brev", "bcnt0", "bcnt1", "ff0", "ff1", "flbit", "sext", "abs",
@@ -352,7 +375,16 @@ EXEC_COMBINE = {"and", "or", "xor", "andn2", "orn2", "nand", "nor", "xnor", "and
 WAVE = {"any": "Any", "wave32": "Wave32"}
 # The synthetic compute fixture ABI fixes the wave size for these operand-rule
 # kinds and for the VCC-reading VOP2 rule. Other forms declare "any".
-DS_OPERATIONS = {"ds_write", "ds_write2", "ds_read", "ds_read2", "ds_atomic_add"}
+DS_NARROW_READS = {"DS_READ_I8": (8, "signed"), "DS_READ_U8": (8, "unsigned"), "DS_READ_I16": (16, "signed"), "DS_READ_U16": (16, "unsigned")}
+DS_NARROW_WRITES = {"DS_WRITE_B8": 8, "DS_WRITE_B16": 16}
+DS_ATOMIC_DUAL = {"ds_atomic_mskor", "ds_atomic_cmpst"}
+DS_ATOMIC_PAIR = "ds_atomic_exchange2"
+DS_ATOMIC_BITWISE = {"ds_atomic_bitwise", "ds_atomic_exchange", DS_ATOMIC_PAIR} | DS_ATOMIC_DUAL
+DS_ATOMIC_OPERATIONS = {
+    "ds_atomic_add", "ds_atomic_sub", "ds_atomic_rsub", "ds_atomic_inc", "ds_atomic_dec",
+    "ds_atomic_min", "ds_atomic_max",
+} | DS_ATOMIC_BITWISE
+DS_OPERATIONS = {"ds_write", "ds_write2", "ds_read", "ds_read2"} | DS_ATOMIC_OPERATIONS
 
 WAVE_BY_KIND = {
     "control": "wave32",
@@ -1502,9 +1534,59 @@ OPERAND_RULES = {
         "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
         "unsupported": set(), "kind": "data_share",
     },
+    "ds_read_b64": {
+        "rust": "DsReadB64", "enum": "DataShareOp", "width": 64,
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 254}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_read_b96": {
+        "rust": "DsReadB96", "enum": "DataShareOp", "width": 96,
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 253}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_read_b128": {
+        "rust": "DsReadB128", "enum": "DataShareOp", "width": 128,
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 252}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_write_b64": {
+        "rust": "DsWriteB64", "enum": "DataShareOp", "width": 64,
+        "shape": {"family": "DS", "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_write_b96": {
+        "rust": "DsWriteB96", "enum": "DataShareOp", "width": 96,
+        "shape": {"family": "DS", "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_write_b128": {
+        "rust": "DsWriteB128", "enum": "DataShareOp", "width": 128,
+        "shape": {"family": "DS", "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
     "ds_read2": {
         "rust": "DsRead2", "enum": "DataShareOp",
         "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 254}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_write2_b64": {
+        "rust": "DsWrite2B64", "enum": "DataShareOp", "width": 64,
+        "shape": {"family": "DS", "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}, {"field": "DATA1", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_read2_b64": {
+        "rust": "DsRead2B64", "enum": "DataShareOp", "width": 64,
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 252}, "src": [{"field": "ADDR", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_atomic_pair_return": {
+        "rust": "DsAtomicPairReturn", "enum": "DataShareOp",
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 254}, "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}, {"field": "DATA1", "class": "vgpr"}], "max_literals": 0},
+        "unsupported": set(), "kind": "data_share",
+    },
+    "ds_atomic_dual_return": {
+        "rust": "DsAtomicDualReturn", "enum": "DataShareOp",
+        "shape": {"family": "DS", "dst": {"field": "VDST", "class": "vgpr", "min": 0, "max": 255}, "src": [{"field": "ADDR", "class": "vgpr"}, {"field": "DATA0", "class": "vgpr"}, {"field": "DATA1", "class": "vgpr"}], "max_literals": 0},
         "unsupported": set(), "kind": "data_share",
     },
     "ds_atomic_return": {
@@ -1708,7 +1790,7 @@ def _check_xml(form, rule, snapshot, errors):
             # and a write for the forms that update it.
             exec_operands.append((is_input, is_output))
         elif kind == "OPR_DSMEM" and _rule_kind(form) == "data_share":
-            dsmem.append((is_input, is_output))
+            dsmem.append((data_format, size, is_input, is_output))
         else:
             implicit.add(kind)
     def exact_vcc(field):
@@ -1770,24 +1852,102 @@ def _check_xml(form, rule, snapshot, errors):
             f"{label}: exec {form['exec']} needs one implicit EXEC read and one implicit EXEC write"
         )
     if _rule_kind(form) == "data_share":
-        expected_memory = {
-            "ds_write": [(False, True)], "ds_write2": [(False, True)],
-            "ds_read": [(True, False)], "ds_read2": [(True, False)],
-            "ds_atomic_add": [(False, True), (True, False)],
-        }[form["operation"]]
-        if sorted(dsmem) != sorted(expected_memory):
+        dsmem_directions = [(is_input, is_output) for _, _, is_input, is_output in dsmem]
+        atomic = form["operation"] in DS_ATOMIC_OPERATIONS
+        if atomic:
+            expected_memory = [(False, True), (True, False)]
+        else:
+            expected_memory = {
+                "ds_write": [(False, True)], "ds_write2": [(False, True)],
+                "ds_read": [(True, False)], "ds_read2": [(True, False)],
+            }[form["operation"]]
+        if sorted(dsmem_directions) != sorted(expected_memory):
             errors.append(f"{label}: XML DSMEM direction does not match {form['operation']}")
         def vgpr(fmt, size, direction):
             return (fmt, "OPR_VGPR", size, *direction)
+        narrow_read = form["operation"] == "ds_read" and form.get("name") in DS_NARROW_READS
+        if narrow_read:
+            width, _ = DS_NARROW_READS[form["name"]]
+            expected_dsmem_fmt = {8: "FMT_NUM_B8", 16: "FMT_NUM_B16"}[width]
+            for fmt, size, is_input, is_output in dsmem:
+                if (is_input, is_output) == (True, False):
+                    if fmt != expected_dsmem_fmt or size != width:
+                        errors.append(f"{label}: XML DSMEM implicit read must be {expected_dsmem_fmt} at exact transfer width {width}")
+            addr = operands.get("ADDR")
+            if addr != vgpr("FMT_NUM_B32", 32, (True, False)):
+                errors.append(f"{label}: XML explicit operands do not match the DS operand rule")
+            vdst = operands.get("VDST")
+            expected_vdst_fmt = "FMT_NUM_I32" if form.get("signedness") == "signed" else "FMT_NUM_U32"
+            if vdst != vgpr(expected_vdst_fmt, 32, (False, True)):
+                errors.append(f"{label}: XML explicit operands do not match the DS operand rule")
+            if set(operands) != {"ADDR", "VDST"}:
+                errors.append(f"{label}: XML explicit operands do not match the DS operand rule")
+            return
+        if form["operation"] == "ds_write" and form.get("name") in DS_NARROW_WRITES:
+            narrow_width = DS_NARROW_WRITES[form["name"]]
+            narrow_fmt = "FMT_NUM_B8" if narrow_width == 8 else "FMT_NUM_B16"
+            expected_dsmem = [(narrow_fmt, narrow_width, False, True)]
+            if dsmem != expected_dsmem:
+                errors.append(f"{label}: XML implicit dsmem does not match the narrow DS write rule")
+            expected_operands = {
+                "ADDR": vgpr("FMT_NUM_B32", 32, (True, False)),
+                "DATA0": vgpr(narrow_fmt, narrow_width, (True, False)),
+            }
+            if operands != expected_operands:
+                errors.append(f"{label}: XML explicit operands do not match the DS operand rule")
+            return
+        if form["operation"] in {"ds_read", "ds_write"} and form["width"] in (64, 96, 128):
+            width = form["width"]
+            fmt = f"FMT_NUM_B{width}"
+            read = form["operation"] == "ds_read"
+            if dsmem != [(fmt, width, read, not read)]:
+                errors.append(f"{label}: XML DSMEM does not match the wide transfer")
+            field = "VDST" if read else "DATA0"
+            expected_operands = {
+                "ADDR": vgpr("FMT_NUM_B32", 32, (True, False)),
+                field: vgpr(fmt, width, (not read, read)),
+            }
+            if operands != expected_operands:
+                errors.append(f"{label}: XML explicit operands do not match the wide DS operand rule")
+            return
+        if form["operation"] in {"ds_read2", "ds_write2"} and form["width"] == 64:
+            read = form["operation"] == "ds_read2"
+            if dsmem != [("FMT_NUM_B64", 64, read, not read)]:
+                errors.append(f"{label}: XML DSMEM does not match the qword pair")
+            expected_operands = {"ADDR": vgpr("FMT_NUM_B32", 32, (True, False))}
+            if read:
+                expected_operands["VDST"] = vgpr("FMT_NUM_PK2_B64", 128, (False, True))
+            else:
+                expected_operands.update((field, vgpr("FMT_NUM_B64", 64, (True, False))) for field in ("DATA0", "DATA1"))
+            if operands != expected_operands:
+                errors.append(f"{label}: XML explicit operands do not match the qword pair rule")
+            return
+        if atomic:
+            fmt = {"signed": "FMT_NUM_I32", "unsigned": "FMT_NUM_U32", "bitwise": "FMT_NUM_B32"}.get(form["signedness"])
+            if fmt is None:
+                errors.append(f"{label}: LDS atomic requires a 32-bit integer or bitwise word")
+                return
+            if any(memory_fmt != fmt or size != 32 for memory_fmt, size, _, _ in dsmem):
+                errors.append(f"{label}: XML DSMEM read and write must be {fmt} at width 32")
+            expected_operands = {
+                "ADDR": vgpr("FMT_NUM_B32", 32, (True, False)),
+                "DATA0": vgpr(fmt, 32, (True, False)),
+            }
+            if form["operation"] in DS_ATOMIC_DUAL or form["operation"] == DS_ATOMIC_PAIR:
+                expected_operands["DATA1"] = vgpr(fmt, 32, (True, False))
+            if form["operation"] == DS_ATOMIC_PAIR:
+                expected_operands["VDST"] = vgpr("FMT_NUM_PK2_B32", 64, (False, True))
+            elif "dst" in rule:
+                expected_operands["VDST"] = vgpr(fmt, 32, (False, True))
+            if operands != expected_operands:
+                errors.append(f"{label}: XML explicit operands do not match the DS atomic rule")
+            return
         expected_operands = {
             "ds_write": {"ADDR": vgpr("FMT_NUM_B32", 32, (True, False)), "DATA0": vgpr("FMT_NUM_B32", 32, (True, False))},
             "ds_write2": {"ADDR": vgpr("FMT_NUM_B32", 32, (True, False)), "DATA0": vgpr("FMT_NUM_B32", 32, (True, False)), "DATA1": vgpr("FMT_NUM_B32", 32, (True, False))},
             "ds_read": {"VDST": vgpr("FMT_NUM_B32", 32, (False, True)), "ADDR": vgpr("FMT_NUM_B32", 32, (True, False))},
             "ds_read2": {"VDST": vgpr("FMT_NUM_PK2_B32", 64, (False, True)), "ADDR": vgpr("FMT_NUM_B32", 32, (True, False))},
-            "ds_atomic_add": {"ADDR": vgpr("FMT_NUM_B32", 32, (True, False)), "DATA0": vgpr("FMT_NUM_U32", 32, (True, False))},
         }[form["operation"]]
-        if form["operation"] == "ds_atomic_add" and "dst" in rule:
-            expected_operands["VDST"] = vgpr("FMT_NUM_U32", 32, (False, True))
         if operands != expected_operands:
             errors.append(f"{label}: XML explicit operands do not match the DS operand rule")
         return
@@ -1797,16 +1957,17 @@ def _check_xml(form, rule, snapshot, errors):
         # Their variable widths (VADDR is 2 or 3 f32 components, SRSRC 4 or 8
         # SGPRs) are validated by the decoder, not through the ALU field rules.
         actual = set(operands)
-        if actual != {"VDATA", "VADDR", "SRSRC", "SSAMP"}:
-            errors.append(f"{label}: XML image operands {sorted(actual)} are not VDATA/VADDR/SRSRC/SSAMP")
+        if actual not in ({"VDATA", "VADDR", "SRSRC"}, {"VDATA", "VADDR", "SRSRC", "SSAMP"}):
+            errors.append(f"{label}: XML image operands {sorted(actual)} are not VDATA/VADDR/SRSRC with an optional SSAMP")
         else:
-            if operands["VDATA"][:3] != ("FMT_ANY", "OPR_VGPR", 128) or operands["VDATA"][3:] != (False, True):
-                errors.append(f"{label}: VDATA must be a written 128-bit VGPR")
+            vdata_direction = (True, False) if form["operation"] in {"image_store", "image_store_mip"} else (False, True)
+            if operands["VDATA"][:3] != ("FMT_ANY", "OPR_VGPR", 128) or operands["VDATA"][3:] != vdata_direction:
+                errors.append(f"{label}: VDATA direction does not match {form['operation']}")
             if operands["VADDR"][3:] != (True, False):
                 errors.append(f"{label}: VADDR must be a read address input")
             if operands["SRSRC"][1:] != ("OPR_SREG_NONULL", 256, True, False):
                 errors.append(f"{label}: SRSRC must be a read 256-bit aligned SGPR")
-            if operands["SSAMP"][1:] != ("OPR_SREG_NONULL", 128, True, False):
+            if "SSAMP" in operands and operands["SSAMP"][1:] != ("OPR_SREG_NONULL", 128, True, False):
                 errors.append(f"{label}: SSAMP must be a read 128-bit aligned SGPR")
         return
     if rule is None:
@@ -2016,9 +2177,18 @@ def validate(registry, snapshot):
                 )
             elif form["scc"] != "nonzero":
                 errors.append(f"{label}: exec {form['exec']} requires the nonzero SCC effect")
-        expected_width = (_implemented_rule(form) or {}).get("width", 32)
-        if type(form["width"]) is not int or form["width"] != expected_width:
-            errors.append(f"{label}: width {form['width']} is not supported")
+        if form["operation"] == "ds_read" and form.get("name") in DS_NARROW_READS:
+            expected_width = DS_NARROW_READS[form["name"]][0]
+            if type(form["width"]) is not int or form["width"] != expected_width:
+                errors.append(f"{label}: width {form['width']} is not supported for narrow ds_read {form['name']}")
+        elif form["operation"] == "ds_write" and form.get("name") in DS_NARROW_WRITES:
+            expected_width = DS_NARROW_WRITES[form["name"]]
+            if type(form["width"]) is not int or form["width"] != expected_width:
+                errors.append(f"{label}: width {form['width']} is not supported for narrow ds_write {form['name']}")
+        else:
+            expected_width = (_implemented_rule(form) or {}).get("width", 32)
+            if type(form["width"]) is not int or form["width"] != expected_width:
+                errors.append(f"{label}: width {form['width']} is not supported")
         for key, value in (
             ("name", form["name"]),
             ("opcode", (form["family"], form["opcode"])),
@@ -2179,26 +2349,28 @@ def validate(registry, snapshot):
                 errors.append(f"{label}: {RELATION_KEY} on a data-share operation")
             if form["operation"] not in DS_OPERATIONS:
                 errors.append(f"{label}: data-share rule requires a DS memory operation")
-            expected_signedness = "unsigned" if form["operation"] == "ds_atomic_add" else "bitwise"
-            if form["signedness"] != expected_signedness:
-                errors.append(f"{label}: data-share operation requires {expected_signedness} signedness")
-            primitive = ("unchanged", None, False)
-        elif _rule_kind(form) == "data_share":
-            if RELATION_KEY in form:
-                errors.append(f"{label}: {RELATION_KEY} on a data-share operation")
-            if form["operation"] not in DS_OPERATIONS:
-                errors.append(f"{label}: data-share rule requires a DS memory operation")
-            expected_signedness = "unsigned" if form["operation"] == "ds_atomic_add" else "bitwise"
-            if form["signedness"] != expected_signedness:
-                errors.append(f"{label}: data-share operation requires {expected_signedness} signedness")
+            if form["operation"] == "ds_read" and form.get("name") in DS_NARROW_READS:
+                expected_signedness = DS_NARROW_READS[form["name"]][1]
+                if form["signedness"] != expected_signedness:
+                    errors.append(f"{label}: data-share ds_read operation requires {expected_signedness} signedness for narrow form {form['name']}")
+            else:
+                if form["operation"] in {"ds_atomic_min", "ds_atomic_max"}:
+                    expected_signedness = "signed" if form["name"].endswith("_I32") else "unsigned"
+                elif form["operation"] in DS_ATOMIC_OPERATIONS - DS_ATOMIC_BITWISE:
+                    expected_signedness = "unsigned"
+                else:
+                    expected_signedness = "bitwise"
+                if form["signedness"] != expected_signedness:
+                    errors.append(f"{label}: data-share operation requires {expected_signedness} signedness")
             primitive = ("unchanged", None, False)
         elif _rule_kind(form) == "image":
             if RELATION_KEY in form:
                 errors.append(f"{label}: {RELATION_KEY} on an image sample operation")
             if form["operation"] not in IMAGE_OPERATIONS:
                 errors.append(f"{label}: image rule requires an image sample operation")
-            if form["signedness"] != "float":
-                errors.append(f"{label}: image sample requires float signedness")
+            expected_signedness = "unsigned" if form["operation"] == "image_get_resinfo" else "float"
+            if form["signedness"] != expected_signedness:
+                errors.append(f"{label}: image operation requires {expected_signedness} signedness")
             # Image samples write no SCC, VCC or EXEC and have no primitive.rs
             # function; behaviour is the MIMG contract, not a shared primitive.
             primitive = ("unchanged", None, False)

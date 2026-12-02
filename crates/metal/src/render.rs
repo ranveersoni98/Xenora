@@ -8,13 +8,14 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType, MTLLoadAction, MTLOrigin,
+    MTLAutoreleasedRenderPipelineReflection, MTLBinding, MTLBindingType, MTLBlendFactor,
+    MTLBlendOperation, MTLClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompareFunction, MTLDepthStencilDescriptor, MTLDepthStencilState,
+    MTLDevice, MTLFunction, MTLIndexType, MTLLoadAction, MTLOrigin, MTLPipelineOption,
     MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLShaderValidation, MTLSharedEvent,
-    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
-    MTLViewport,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet, MTLSamplerState,
+    MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 
 use xenora_texture::{Bc1Subresource, Bc1Upload};
@@ -254,7 +255,10 @@ impl NativeCompute {
         extent: [usize; 2],
         clear: [u8; 4],
     ) -> Result<(Vec<u8>, Option<f64>), MetalError> {
-        self.render_rgba8_internal(source, entries, vertices, colors, extent, clear, None)
+        self.render_rgba8_internal(
+            source, entries, vertices, colors, extent, clear, None, None, 1,
+        )
+        .map(|(mut pixels, gpu_time)| (pixels.remove(0), gpu_time))
     }
 
     /// Draw one triangle with trusted MSL and optional bound sampled texture into a cleared RGBA8Unorm target.
@@ -288,8 +292,45 @@ impl NativeCompute {
             [width, height],
             clear,
             sampled.map(|(texture, sampler)| (texture.raw(), sampler)),
+            None,
+            1,
         )
-        .map(|(pixels, _)| pixels)
+        .map(|(mut pixels, _)| pixels.remove(0))
+    }
+
+    /// Draw using a live placement texture without a staging copy. The owning
+    /// heap's residency set is attached to this draw before encoding begins.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba8_sampled_heap(
+        &self,
+        source: &str,
+        entries: [&str; 2],
+        vertices: &[[f32; 4]; 3],
+        colors: &[[f32; 4]; 3],
+        extent: [usize; 2],
+        clear: [u8; 4],
+        texture: &crate::HeapTexture,
+        sampler: &crate::MetalSampler,
+    ) -> Result<Vec<u8>, MetalError> {
+        let binding = texture.sample_on(self.device())?;
+        if !std::ptr::eq(Retained::as_ptr(&sampler.raw().device()), self.device()) {
+            return Err(MetalError::new(
+                "device mismatch",
+                "sampler belongs to a different Metal device",
+            ));
+        }
+        self.render_rgba8_internal(
+            source,
+            entries,
+            vertices,
+            colors,
+            extent,
+            clear,
+            Some((binding.texture, sampler)),
+            Some(&binding.residency),
+            1,
+        )
+        .map(|(mut pixels, _)| pixels.remove(0))
     }
 
     /// As [`Self::render_rgba8_sampled`], with level 0 of a BC1 upload bound
@@ -324,6 +365,42 @@ impl NativeCompute {
             extent,
             clear,
             Some((&bc1, sampler)),
+            None,
+            1,
+        )
+        .map(|(mut pixels, _)| pixels.remove(0))
+    }
+
+    /// Draw one triangle into one through four contiguous RGBA8 color
+    /// attachments and return each tightly packed readback in attachment order.
+    /// The shader and vertex-input contract is the same as
+    /// [`Self::render_rgba8`]; only the number of enabled color targets differs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::render_rgba8`], plus an error when `target_count` is outside
+    /// the bounded 1..=4 range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba8_mrt(
+        &self,
+        source: &str,
+        entries: [&str; 2],
+        vertices: &[[f32; 4]; 3],
+        colors: &[[f32; 4]; 3],
+        extent: [usize; 2],
+        clear: [u8; 4],
+        target_count: usize,
+    ) -> Result<Vec<Vec<u8>>, MetalError> {
+        self.render_rgba8_internal(
+            source,
+            entries,
+            vertices,
+            colors,
+            extent,
+            clear,
+            None,
+            None,
+            target_count,
         )
         .map(|(pixels, _)| pixels)
     }
@@ -341,11 +418,19 @@ impl NativeCompute {
             &ProtocolObject<dyn MTLTexture>,
             &crate::sampler::MetalSampler,
         )>,
-    ) -> Result<(Vec<u8>, Option<f64>), MetalError> {
+        residency: Option<&ProtocolObject<dyn MTLResidencySet>>,
+        target_count: usize,
+    ) -> Result<(Vec<Vec<u8>>, Option<f64>), MetalError> {
         let pixels = width
             .checked_mul(height)
             .filter(|&count| (1..=MAX_PIXELS).contains(&count))
             .ok_or_else(|| MetalError::new("render bounds", "expected 1..=4096 pixels"))?;
+        if !(1..=4).contains(&target_count) {
+            return Err(MetalError::new(
+                "render bounds",
+                "expected 1..=4 contiguous color targets",
+            ));
+        }
         validate_source(source, &entries)?;
         if vertices
             .iter()
@@ -367,18 +452,36 @@ impl NativeCompute {
             let descriptor = MTLRenderPipelineDescriptor::new();
             descriptor.setVertexFunction(Some(&vertex));
             descriptor.setFragmentFunction(Some(&fragment));
-            // SAFETY: Slot zero is the only color attachment for this pipeline.
-            unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }
+            for index in 0..target_count {
+                // SAFETY: target_count is bounded at four contiguous slots.
+                unsafe {
+                    descriptor
+                        .colorAttachments()
+                        .objectAtIndexedSubscript(index)
+                }
                 .setPixelFormat(PIXEL_FORMAT);
+            }
+            let mut reflection: Option<Retained<MTLAutoreleasedRenderPipelineReflection>> = None;
             let pipeline = self
                 .device
-                .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                    &descriptor,
+                    MTLPipelineOption::BindingInfo,
+                    Some(&mut reflection),
+                )
                 .map_err(|error| {
                     MetalError::new(
                         "newRenderPipelineStateWithDescriptor",
                         error.localizedDescription().to_string(),
                     )
                 })?;
+            let reflection = reflection.ok_or_else(|| {
+                MetalError::new(
+                    "newRenderPipelineStateWithDescriptor",
+                    "pipeline reflection was unavailable",
+                )
+            })?;
+            validate_sampled_render_bindings(&reflection, sampled.is_some())?;
             verify_render_validation(&pipeline)?;
 
             // SAFETY: The nonzero dimensions are bounded by MAX_PIXELS, and
@@ -393,28 +496,33 @@ impl NativeCompute {
             };
             texture_descriptor.setStorageMode(MTLStorageMode::Shared);
             texture_descriptor.setUsage(MTLTextureUsage::RenderTarget);
-            let texture = self
-                .device
-                .newTextureWithDescriptor(&texture_descriptor)
-                .ok_or_else(|| {
-                    MetalError::new(
-                        "newTextureWithDescriptor",
-                        "render target allocation failed",
-                    )
-                })?;
+            let textures = (0..target_count)
+                .map(|_| {
+                    self.device
+                        .newTextureWithDescriptor(&texture_descriptor)
+                        .ok_or_else(|| {
+                            MetalError::new(
+                                "newTextureWithDescriptor",
+                                "render target allocation failed",
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let pass = MTLRenderPassDescriptor::renderPassDescriptor();
-            // SAFETY: Slot zero is the only color attachment for this pass.
-            let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            attachment.setTexture(Some(&texture));
-            attachment.setLoadAction(MTLLoadAction::Clear);
             let [red, green, blue, alpha] = clear.map(|value| f64::from(value) / 255.0);
-            attachment.setClearColor(MTLClearColor {
-                red,
-                green,
-                blue,
-                alpha,
-            });
-            attachment.setStoreAction(MTLStoreAction::Store);
+            for (index, texture) in textures.iter().enumerate() {
+                // SAFETY: target_count is bounded at four contiguous slots.
+                let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
+                attachment.setTexture(Some(texture));
+                attachment.setLoadAction(MTLLoadAction::Clear);
+                attachment.setClearColor(MTLClearColor {
+                    red,
+                    green,
+                    blue,
+                    alpha,
+                });
+                attachment.setStoreAction(MTLStoreAction::Store);
+            }
 
             let positions = self.new_buffer(
                 vertices
@@ -426,6 +534,15 @@ impl NativeCompute {
             let command = self.queue.commandBuffer().ok_or_else(|| {
                 MetalError::new("commandBuffer", "render command buffer creation failed")
             })?;
+            if let Some(set) = residency {
+                if !command.respondsToSelector(sel!(useResidencySet:)) {
+                    return Err(MetalError::new(
+                        MetalError::RESIDENCY_UNAVAILABLE,
+                        "MTLCommandBuffer lacks useResidencySet:",
+                    ));
+                }
+                command.useResidencySet(set);
+            }
             let encoder = command
                 .renderCommandEncoderWithDescriptor(&pass)
                 .ok_or_else(|| {
@@ -466,16 +583,20 @@ impl NativeCompute {
                     depth: 1,
                 },
             };
-            let mut output = vec![0; pixels * 4];
-            // SAFETY: GPU writes have completed, and the initialized output
-            // allocation fits the entire shared texture with tightly packed rows.
-            unsafe {
-                texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                    NonNull::from(output.as_mut_slice()).cast(),
-                    width * 4,
-                    region,
-                    0,
-                );
+            let mut output = Vec::with_capacity(target_count);
+            for texture in &textures {
+                let mut target = vec![0; pixels * 4];
+                // SAFETY: GPU writes have completed, and the initialized output
+                // allocation fits the entire shared texture with tightly packed rows.
+                unsafe {
+                    texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                        NonNull::from(target.as_mut_slice()).cast(),
+                        width * 4,
+                        region,
+                        0,
+                    );
+                }
+                output.push(target);
             }
             let gpu_start = command.GPUStartTime();
             let gpu_seconds = command.GPUEndTime() - gpu_start;
@@ -484,6 +605,66 @@ impl NativeCompute {
             Ok((output, gpu_time))
         })
     }
+}
+
+/// Validate the fixed binding contract of the bounded textured render
+/// primitive against the shader reflection emitted by Metal. Vertex buffer 0
+/// is positions and vertex buffer 1 is colors; fragment texture/sampler 0 are
+/// available only when the caller bound them. Any other used resource is
+/// rejected before encoding instead of relying on Metal validation to fault
+/// or silently dropping the mismatch.
+fn validate_sampled_render_bindings(
+    reflection: &MTLAutoreleasedRenderPipelineReflection,
+    sampled: bool,
+) -> Result<(), MetalError> {
+    validate_render_vertex_bindings(&reflection.vertexBindings())?;
+    validate_render_fragment_bindings(&reflection.fragmentBindings(), sampled)
+}
+
+fn validate_render_vertex_bindings(
+    bindings: &objc2_foundation::NSArray<ProtocolObject<dyn MTLBinding>>,
+) -> Result<(), MetalError> {
+    for index in 0..bindings.count() {
+        let binding = bindings.objectAtIndex(index);
+        if !binding.isUsed() {
+            continue;
+        }
+        if binding.r#type() != MTLBindingType::Buffer || binding.index() > 1 {
+            return Err(MetalError::new(
+                "validate render reflection",
+                format!(
+                    "vertex binding {} is outside the position/color buffer contract",
+                    binding.index()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_render_fragment_bindings(
+    bindings: &objc2_foundation::NSArray<ProtocolObject<dyn MTLBinding>>,
+    sampled: bool,
+) -> Result<(), MetalError> {
+    for index in 0..bindings.count() {
+        let binding = bindings.objectAtIndex(index);
+        if !binding.isUsed() {
+            continue;
+        }
+        let slot = binding.index();
+        let supported = match binding.r#type() {
+            MTLBindingType::Texture => sampled && slot == 0,
+            MTLBindingType::Sampler => sampled && slot == 0,
+            _ => false,
+        };
+        if !supported {
+            return Err(MetalError::new(
+                "validate render reflection",
+                format!("fragment binding {slot} is outside the bound texture/sampler contract"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_render_validation(

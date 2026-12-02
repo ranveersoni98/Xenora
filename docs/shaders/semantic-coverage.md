@@ -26,8 +26,8 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | SMEM | 14 | 3 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |
 | SOP1 | 65 | 24 | 24 | 24 | 24 | 24 | 1 | 1 | 11 |
 | SOP2 | 51 | 33 | 33 | 33 | 33 | 33 | 0 | 0 | 12 |
-| SOPC | 18 | 18 | 18 | 18 | 18 | 18 | 1 | 1 | 9 |
-| SOPK | 27 | 17 | 16 | 17 | 17 | 17 | 1 | 1 | 5 |
+| SOPC | 18 | 18 | 18 | 18 | 18 | 18 | 18 | 18 | 9 |
+| SOPK | 27 | 17 | 16 | 17 | 17 | 17 | 2 | 2 | 5 |
 | SOPP | 36 | 8 | 8 | 8 | 8 | 8 | 4 | 4 | 0 |
 | VINTRP | 3 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 1 | 1 | 12 |
@@ -36,7 +36,7 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 0 | 0 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 0 | 0 | 10 |
-| **Total** | 1465 | 431 | 420 | 450 | 447 | 447 | 34 | 34 | 116 |
+| **Total** | 1465 | 431 | 420 | 450 | 447 | 447 | 52 | 52 | 116 |
 
 ## Unsupported operand variants
 

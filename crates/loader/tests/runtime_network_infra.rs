@@ -18,6 +18,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "ConvertInterfaceNameToLuidA"),
     ("iphlpapi.dll", "ConvertLengthToIpv4Mask"),
     ("iphlpapi.dll", "ConvertIpv4MaskToLength"),
+    ("iphlpapi.dll", "if_indextoname"),
+    ("iphlpapi.dll", "if_nametoindex"),
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
@@ -247,6 +249,14 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         8
     );
     assert_eq!(g.call("ConvertInterfaceNameToLuidA", &[0, OUT + 0x98]), 123);
+
+    // RFC 2553 compatibility helpers expose the same loopback identity
+    // without exposing error detail on failure.
+    assert_eq!(g.call("if_indextoname", &[1, TEXT]), TEXT);
+    assert_eq!(g.call("if_nametoindex", &[TEXT]), 1);
+    assert_eq!(g.call("if_indextoname", &[2, TEXT]), 0);
+    wide(&mut g, TEXT, "Loopback");
+    assert_eq!(g.call("if_nametoindex", &[TEXT]), 0);
 
     // IPv4 prefix lengths convert to network-order contiguous masks and back.
     assert_eq!(g.call("ConvertLengthToIpv4Mask", &[24, OUT + 0x90]), 0);

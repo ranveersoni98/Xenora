@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1009] = [
+pub static SERVICES: [ServiceMetadata; 1007] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11096,28 +11096,6 @@ pub static SERVICES: [ServiceMetadata; 1009] = [
         reference: "libloaderapi.h GetProcAddress",
         tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
     },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "LoadLibraryExA",
-        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "reserved_file", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }],
-        result: "handle",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-core-kernel32-legacy-l1-1-6.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a nonzero file handle, ERROR_MOD_NOT_FOUND when the module is neither built in nor already loaded, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault",
-        reference: "libloaderapi.h LoadLibraryExA; the catalog is not a search path, so the flags do not alter resolution here",
-        tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
-    },
-    ServiceMetadata {
-        library: "kernel32.dll",
-        symbol: "LoadLibraryExW",
-        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "reserved_file", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }],
-        result: "handle",
-        status: ServiceStatus::Partial,
-        aliases: &["api-ms-win-core-libraryloader-l1-2-0.dll", "api-ms-win-core-libraryloader-l1-2-1.dll", "api-ms-win-core-libraryloader-l1-2-2.dll", "api-ms-win-core-libraryloader-l1-2-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-0.dll", "api-ms-win-core-kernel32-legacy-l1-1-1.dll", "api-ms-win-core-kernel32-legacy-l1-1-2.dll", "api-ms-win-core-kernel32-legacy-l1-1-3.dll", "api-ms-win-core-kernel32-legacy-l1-1-4.dll", "api-ms-win-core-kernel32-legacy-l1-1-5.dll", "api-ms-win-core-kernel32-legacy-l1-1-6.dll", "api-ms-win-downlevel-kernel32-l2-1-0.dll", "kernelbase.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for a nonzero file handle, ERROR_MOD_NOT_FOUND when the module is neither built in nor already loaded, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault",
-        reference: "libloaderapi.h LoadLibraryExW; the catalog is not a search path, so the flags do not alter resolution here",
-        tests: &["modules::a_c_program_finds_itself_and_the_built_in_modules"],
-    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -20101,28 +20079,6 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::get_proc_address(&mut context, &module_context, a0, a1)?;
-        Ok(result.place(cpu))
-    });
-    let module_context = crate::services::modules::ModuleServiceContext::new(registry);
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "LoadLibraryExA", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::load_library_ex_a(&mut context, &module_context, a0, a1, a2)?;
-        Ok(result.place(cpu))
-    });
-    let module_context = crate::services::modules::ModuleServiceContext::new(registry);
-    let s = state.clone();
-    registry.register_with_status("kernel32.dll", "LoadLibraryExW", ServiceStatus::Partial, move |args, cpu, memory| {
-        let call = Call::new(args, cpu, memory);
-        let a0 = call.u64(0)?;
-        let a1 = call.u64(1)?;
-        let a2 = call.u32(2)?;
-        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::load_library_ex_w(&mut context, &module_context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

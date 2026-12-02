@@ -10,9 +10,21 @@ exact revision and known limitations.
 
 - Add an opt-in guest COM class registry with class-specific factories and interface lifetimes, bounded Windows Runtime activation and HSTRING/IInspectable services, and OLE Automation BSTR, VARIANT numeric conversions and one-dimensional SAFEARRAY operations. Original C++ guests exercise activation, ownership, shared COM/WinRT apartment generations, same-MTA reference transfer, refusal of direct cross-apartment calls and retirement through the local ARM64 DBT. Standard runtime registration and general cross-apartment COM dispatch remain pending (#2374, #2385). See the [fixture contract](fixtures/pe/com-extensions/README.md).
 
+- `LoadLibraryExA/W` now uses the ordinary provisioned DLL lifecycle for zero flags, supports synthetic application and system search locations, and maps immutable data-file or image-resource snapshots independently without executing or registering their code. `FreeLibrary` releases each non-executable mapping separately and unsupported flags produce explicit errors. Independent source review accepted the bounded behavior (#2406).
+
+- Reserve a static TLS pointer array for every scheduled worker, including workers created before any DLL has been loaded. Runtime-loaded PE DLLs initialize independent static TLS storage for every current worker and the main thread before process attach, including suspended workers. Unloading, refused initialization and thread termination release the corresponding runtime TLS storage. The source-built C++ fixture exercises worker-initiated loading, isolation, refusal and repeated reloads at several scheduler quanta on Apple Silicon. Thread attach and detach notifications and independent acceptance are pending (#2369, #2370).
+
+- Runtime module loading shares already-resident provisioned dependencies across independent acyclic load roots. Import binding uses the provider's existing address, and each consumer owns its direct dependency references until its own detach completes. Failed initialization releases the fresh images and their acquired references while retaining providers still used by another root. An original C++ fixture checks identity, attach/detach counts, both release orders, forwarded imports, transition refusal and reload. Circular batches retain root-owned lifetime and reject resident sharing. Independent acceptance remains pending (#2079).
+
+- Added an original LLVM-linked PE32+ delay-import witness for named and ordinal exports through the existing provisioned-module runtime. The guest-owned helper checks first-use loading and import address table caching, with unused and missing dependency controls and a missing-export control. The synthetic fixture runs under scheduled DBT and interpreter execution at three quanta. Stock Microsoft helper compatibility, Windows and Xbox execution, and independent acceptance remain unverified (#2368).
+
+- The cooperative guest scheduler exposes an interpreter entry point using the same import registry, thread lifecycle, wait handling and scheduler reports as the ARM64 dynamic binary translator. Interpreted turns have exact instruction budgets and require no native translation cache (#2375).
+
 - Extend the dependency-chain fixture with guest-observed unload ordering and exact-once release. The original load checksum remains required, and both module handles must disappear after the root cascade. A second consumer verifies that a separately referenced dependency stays callable after root release and unloads after its own final release (#2066).
 
 - Generate the module-query, procedure-address and `LoadLibraryExA/W` services from the typed runtime catalog. The adapters retain each import registry’s module catalog and dynamic service trampolines, preserving module-reference behavior, existing API-set aliases and independent registry instances. The callback-based `LoadLibraryA/W` and `FreeLibrary` retain guest attach and detach handling. The QA inventory identifies module-service entries separately from callback tasks.
+
+- Shared Metal placement textures can read back a selected RGBA8 mip as tightly packed rows. The existing level-zero call is preserved; readback refuses a foreign arena before staging allocation (#2422). Eight targeted heap-resource tests passed locally on Apple M1 Max with Metal API and shader validation, including mip ownership and staging accounting. Independent acceptance remains pending.
 
 - Microsoft x64 EH3 supports scalar rethrows through direct and helper calls with one active catch, preserving reference identity, mutations and deterministic cleanup ordering on the original compiler-linked witnesses. Canonical heap ownership transfers between catches and retires when the catch ends (#2064).
 
@@ -33,6 +45,8 @@ exact revision and known limitations.
 - `kernel32.dll` now generates the copy and temporary-name services from the typed runtime-service catalog: `CopyFileW`, `CopyFileA` and `GetTempFileNameA`. The contracts are unchanged: the copy honors the fail-if-exists flag through the shared drive helper, and the temporary name materializes the empty file it reserves with the lowercased three-byte prefix, the guest-or-allocated unique number and the documented refusal ordering. Local Apple Silicon verification only: no Windows, Xbox, game-execution or independent-acceptance claim is made.
 
 - The kernel32 yield service `SwitchToThread` now generates from the typed runtime-service catalog alongside the rest of the thread query family, with `crates/loader/tests/runtime_thread_queries.rs` witnessing the one-thread case (`#2142`).
+
+- Add an isolated native worker dispatch policy with bounded guest admission, priority and FIFO selection, logical affinity, one running lease per guest, wake-safe blocking, deadlines and cancellation. Native ARM64 worker tests exercise the policy. Production guest scheduling remains cooperative (#2379).
 
 - The kernel32 file-mapping and virtual-query services `CreateFileMappingA/W`, `MapViewOfFile/Ex`, `FlushViewOfFile`, `UnmapViewOfFile` and `VirtualQueryEx` now generate from the typed runtime-service catalog while preserving `PAGE_WRITECOPY`/`FILE_MAP_COPY` view semantics (`#2141`).
 
@@ -105,6 +119,12 @@ exact revision and known limitations.
 - An original freestanding streaming-archive guest now exercises multi-megabyte chunked I/O end to end: explicit-offset overlapped writes and reads, FIFO completion packets, a paging-backed shared memory view, four cooperative guest threads decompressing disjoint chunks, and independently derived RFC 9923 64-bit FNV-1a checksum validation at scheduler quanta 1 and 64. The reader validates the archive header before using its chunk lengths and checks for extra completion packets after each transfer batch. Both quanta passed locally on Apple Silicon, along with the file, completion-port, mapping and thread regressions. The current overlapped service completes transfers immediately before queueing packets, so this is API/completion integration evidence rather than deferred device-I/O or host-parallel proof (#2331).
 
 ### Fixed
+
+- A runtime DLL that refuses process attachment receives the documented process-detach notification before unload. The failure status remains `ERROR_DLL_INIT_FAILED` after unwind callbacks.
+
+- Temporary heap readback buffers no longer claim a synthetic guest address. A caller may use that address without breaking texture readback; temporary placements still consume the heap’s byte and resource limits (#2423).
+
+- Heap-backed RGBA8 textures now reserve guest addresses for every declared mip level, not just level zero. An overlapping buffer or an address range that wraps in a smaller mip is refused without changing heap accounting; Metal placement padding does not claim guest addresses (#2417).
 
 - Restore the wide MSVC ostream insertion registrations left outside the typed catalog, remove redundant registrations and stale imports from migrated services, and restore missing test annotations and exact LLVM oracle coverage, recognize both LLVM assembly comment styles in fixture metadata, include the checked-in RGB565 fixture in reproducibility checks, teach the QA inventory to read callback-task declarations, update the x86 mask/table tests to cover the admitted encodings, and repair formatting and generated semantic coverage reports affected by parallel catalog merges (#2346).
 
@@ -183,6 +203,8 @@ exact revision and known limitations.
 
 ### Added
 - An original freestanding message-passing litmus guest now stress-tests ordinary payload accesses ordered by locked publication and acknowledgement flags across four threads and 64 rounds at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2278).
+
+- Add an original native-built C++ PE32+ workload distributing 65,536 items across 1, 2, 4 and 8 guest workers. It checks each worker and aggregate sum, thread identities, finite event handoffs, joins and handle cleanup; a correctness-gated optional timing test measures the existing cooperative scheduler. Native parallel performance is unmeasured (#2380).
 - An original freestanding single-producer/single-consumer ring-buffer litmus guest now stress-tests ordinary payload accesses ordered by locked head and tail publications across 1,024 messages at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2289).
 - An original freestanding bounded multi-producer/multi-consumer ring-buffer litmus guest now stress-tests ordinary payload accesses ordered by per-cell sequence publication and locked position claims across 1,024 messages at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2291).
 
@@ -196,6 +218,8 @@ exact revision and known limitations.
 - Bounded RDNA 2 tiled BC mip-chain/array composition and Metal compute detiling (#2180): `TiledBcTextureLayout` covers independently tiled BC1-BC7 subresources, while `NativeCompute::detile_tiled_bc` copies logical 8/16-byte blocks on the GPU without tile-padding leakage and `upload_tiled_bc` populates matching native compressed mip chains and texture arrays. The bounds, synthetic layout model and non-zero-copy upload path are documented in `docs/interfaces.md`.
 - A freestanding locked-read-modify-write guest fixture now stresses byte/word/dword/qword increments, locked OR/AND/XOR bit state, XCHG spin-lock exclusion and CMPXCHG retries through four contending scheduler threads at multiple deterministic quanta. The evidence remains limited to Xenora's one-host-thread interleaving model (#2253).
 - A freestanding XADD guest fixture now stresses byte/word/dword/qword locked fetch-add operations with variable addends and exact returned-value totals through four contending scheduler threads at multiple deterministic quanta. The evidence remains limited to Xenora's one-host-thread interleaving model (#2268).
+
+- Add an isolated checked shared-memory boundary for future native guest workers. One mutex orders guest accesses and interpreter steps, including locked integer read-modify-write operations. Native ARM64 contention tests cover exact atomic results, the conservative ordering contract, access faults and poisoned-state refusal. Production scheduler and DBT integration remain pending (#2378).
 
 - Bounded Apple Silicon UMA zero-copy buffers in `xenora-metal::uma` (#2163): `UmaSharedBuffer`, `APPLE_VM_PAGE_SIZE` (`16 KiB`), `MAX_UMA_BUFFER_BYTES` (`64 MiB`), `NativeCompute::allocate_uma_buffer`, `NativeCompute::allocate_uma_exact_pages`, and synchronous `NativeCompute::dispatch_uma_words` backed by `newBufferWithBytesNoCopy:length:options:deallocator:`.
 
@@ -1009,6 +1033,8 @@ exact revision and known limitations.
 - A V1 instruction form is now promoted by changing its table entry, which keeps the case running and widens it from one input set to all four. The acceptance guide states when a fix's author may remove a blocker marker. Removing a form fails the tests.
 - The x86 instruction registry now carries generated lane-wise packed integer execution rules for 44 operations. The interpreter and ARM64 DBT consume one table for lane arithmetic, bitwise logic, comparisons, min/max, averaging and low multiplication, replacing duplicate handwritten registration while leaving complex operations handwritten until their rule families exist. CPU coverage reports consume the rows as authoritative interpreter and NEON-lowering evidence (#1786).
 - V8 adds a release-only, correctness-gated performance harness for CPU engines, translation and dispatch, startup, service calls, persistent sessions and Metal submission and readback, with per-group process isolation. Local Apple M4 measurements only; they found that a reused DBT engine runs call-heavy code slower than a new one (#1666). The persistent translation cache stores no block for any V1 workload, so no warm-cache figure is reported (#1779).
+
+- Add an isolated in-process translation cache with checked source capture, epoch-guarded publication, concurrent read-only execution leases and exclusive code-range retirement. Synthetic ARM64 JIT tests cover simultaneous leases, stale candidates, mapping-boundary changes and explicit failures. The production DBT and direct links are not yet integrated (#2382).
 - The typed service catalog is authoritative again for the merged pipe-trigger and `_fdopen` resolution: the generator validates and emits the stream-level `run_pending_writer_for_stream` hook, services carry repeatable `note` documentation lines, and `services.txt` records the fread pipe trigger plus the math API-set `_fdopen` alias that the merged table already bound. The Python inventory validator accepts the same hook grammar, so `xenora-runtime-gen --check` passes on a clean checkout again (#1715).
 
 - Microsoft STL timed mutex service `_Mtx_timedlock` stacked on the mutex
@@ -1447,6 +1473,15 @@ exact revision and known limitations.
   fixtures exercise parsing and native ARM64 DBT payload readback from a
   mapped EXE and rebased provisioned DLL. Local tests pass. Independent
   acceptance and guest Win32 integration remain pending (#2371, #2372).
+- Dedicated, explicitly registered PE resource services now implement
+  Find/Load/Lock/SizeofResource, A/W string and resource enumeration,
+  version.dll queries, and bounded per-thread manifest activation contexts.
+  Original x64 import calls and five-argument language callbacks run through
+  native ARM64 DBT with exact guest payload, handle and lifetime checks.
+  A compiled EXE/DLL package additionally binds real PE imports, rebases
+  both images and detects a changed French resource byte at guest exit.
+  Automatic registry and loader lifecycle integration remain pending
+  (#2376, #2372).
 - An original freestanding C PE32+ guest, `fixtures/pe/xinput-poll.exe` (#951, Campaign F #942), reads routed host input through its own `XInputGetState` calls under the ARM64 DBT. A deterministic, headless acceptance test drives keyboard, mouse and two virtual DualSense-profile controllers through the `xenora-input` router and the public XInput slots, frame by frame. It compares the guest's output with hand-written literals for automatic and physical-only routing. The controllers are virtual devices, no physical controller has been tested, and the app does not use this path yet.
 - Physical controller profiles in `xenora-input` (#948, Campaign F #942). Controllers are recognized from the documented GameController product categories, with Elite paddles and the Series X|S Share button told apart. Positional element translation gives PlayStation and Nintendo controllers the Xbox logical layout without keyboard emulation. Profiles support remapping, radial dead zones, response curves, drift calibration, inversion, sensitivity, stick swap, trigger thresholds, vibration intensity and a versioned, bounded text format. The default profile is an exact passthrough of the host values. Only virtual-device tests exist: no controller model has been tested on hardware, and the Switch Pro and DualSense Edge are not recognized automatically.
 - A host input router crate, `xenora-input` (#944, Campaign F #942), turns keyboard, mouse and physical-controller events into up to four XInput-unit gamepad snapshots. It maps physical macOS key codes to the default Xbox layout, with normalized diagonals, optional analog ramping and full release on focus loss. Mouse motion drives the right stick, with sensitivity, inversion, a dead zone, smoothing, a maximum magnitude and a decay to neutral. Six routing modes combine sources so that one source never releases a button another still holds, and analog conflicts resolve deterministically. The crate is deterministic and host-agnostic, with unit tests only. It is not yet wired into the FFI, the app or any guest, and no physical hardware has been tested.

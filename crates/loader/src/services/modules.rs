@@ -8,8 +8,7 @@
 //! image behind them. Kernel32 and KernelBase, like the program, are never
 //! unloaded; the UCRT is when its last reference is released. Prepared guest
 //! modules admitted through the crate-internal catalog hook use their image
-//! base as their handle and are process-resident because unloading does not
-//! exist yet.
+//! base as their handle and retain direct dependency references until unload.
 //!
 //! Documented (Microsoft Learn): the meaning of a null name, the appended `.dll`,
 //! case-insensitive comparison, the `GetModuleHandleEx` flags and the exclusion
@@ -89,6 +88,41 @@ const PIN: u32 = 1;
 const UNCHANGED_REFCOUNT: u32 = 2;
 const FROM_ADDRESS: u32 = 4;
 
+// Public LoadLibraryEx flags. Other flags, including DONT_RESOLVE_DLL_REFERENCES
+// and flags that alter authorization or trust checks, are outside this model.
+const AS_DATAFILE: u32 = 0x0002;
+const AS_IMAGE_RESOURCE: u32 = 0x0020;
+const AS_DATAFILE_EXCLUSIVE: u32 = 0x0040;
+const SEARCH_APPLICATION_DIR: u32 = 0x0200;
+const SEARCH_SYSTEM32: u32 = 0x0800;
+const SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+const DATA_FLAGS: u32 = AS_DATAFILE | AS_IMAGE_RESOURCE | AS_DATAFILE_EXCLUSIVE;
+const SEARCH_FLAGS: u32 = SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32 | SEARCH_DEFAULT_DIRS;
+
+fn matches_search(location: crate::module_store::ProvisionedModuleLocation, flags: u32) -> bool {
+    use crate::module_store::ProvisionedModuleLocation::{Application, System};
+    let search = flags & SEARCH_FLAGS;
+    search == 0
+        || search & SEARCH_DEFAULT_DIRS != 0
+        || match location {
+            Application => search & SEARCH_APPLICATION_DIR != 0,
+            System => search & SEARCH_SYSTEM32 != 0,
+        }
+}
+
+// Handles are synthetic opaque identities, distinct from executable bases.
+// A released mapping's handle is never reassigned.
+const MAX_DATA_MAPPINGS: usize = 1024;
+const DATA_HANDLE_BASE: u64 = 0x0000_7ff0_0000_0000;
+const DATA_HANDLE_END: u64 = DATA_HANDLE_BASE + (u32::MAX as u64) * 4 + 3;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
+
+#[derive(Default)]
+struct DataModules {
+    serial: u32,
+    mappings: BTreeMap<u64, u64>,
+}
+
 /// Size of `MODULEINFO` on x64: a pointer, a DWORD and a pointer.
 const MODULE_INFO_SIZE: usize = 24;
 /// Maximum number of forwarder edges followed by a dynamic export lookup.
@@ -101,6 +135,7 @@ pub(crate) struct Modules {
     exports: BTreeMap<u64, HashMap<ImportName, usize>>,
     references: Mutex<References>,
     dynamic: Mutex<DynamicModules>,
+    data: Mutex<DataModules>,
     /// Service resolution keys captured at registration time, for runtime
     /// module loading after the registry has moved into the engine.
     runtime_keys: Option<crate::module_runtime::RuntimeServiceKeys>,
@@ -153,11 +188,9 @@ pub(crate) struct DynamicModuleRegistration {
     /// TLS callbacks and its `DllMain`, captured at load time. `None` for a
     /// module without detach initializers.
     pub detach: Option<DetachInit>,
-    /// Bases of the other members of this module's load batch, in
-    /// registration order, recorded only on the batch root. The closure is
-    /// batch-private because sharing a resident dependency across independent
-    /// roots is refused before mutation, so the root's unload cascades
-    /// through exactly this list in reverse order.
+    /// Bases of the direct dependencies this module owns a reference to.
+    /// The dependency's own edges remain live while any reference keeps it
+    /// resident.
     pub batch_members: Vec<u64>,
 }
 
@@ -222,7 +255,15 @@ struct DynamicModules {
     cycle_batch_members: BTreeSet<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ModulePhase {
+    Initializing,
+    Ready,
+    Unloading,
+}
+
 struct DynamicModule {
+    phase: ModulePhase,
     /// Logical closed-world file name, with its original ASCII casing.
     name: String,
     base: u64,
@@ -300,7 +341,7 @@ impl Modules {
     /// Handle of a module a normalized closed-world reference names. Built-in
     /// identities are checked first because provisioned stores refuse a module
     /// identity already owned by the service registry.
-    fn handle_for_normalized(&self, normalized: &str) -> Option<u64> {
+    pub(crate) fn handle_for_normalized(&self, normalized: &str) -> Option<u64> {
         if let Some(handle) = self.names.get(normalized) {
             return Some(*handle);
         }
@@ -423,7 +464,9 @@ impl Modules {
         let Some(end) = base.checked_add(u64::from(size)) else {
             return Err(DynamicModuleRegistrationError::InvalidRange { base, size });
         };
-        if self.names.values().any(|&handle| handle == base) {
+        if (DATA_HANDLE_BASE..=DATA_HANDLE_END).contains(&base)
+            || self.names.values().any(|&handle| handle == base)
+        {
             return Err(DynamicModuleRegistrationError::BaseCollision { base });
         }
         if self.names.contains_key(&canonical_name) {
@@ -500,6 +543,7 @@ impl Modules {
         dynamic.by_name.insert(canonical_name.clone(), index);
         dynamic.by_base.insert(base, index);
         dynamic.modules.push(DynamicModule {
+            phase: ModulePhase::Ready,
             name: registration.name,
             base,
             size,
@@ -507,8 +551,8 @@ impl Modules {
             detach: registration.detach,
             batch_members: registration.batch_members,
         });
-        // One count is the batch's own reference, matching Windows per-load
-        // counting; batch modules are no longer pinned process-resident.
+        // The first incoming dependency or explicit load owns this count.
+        // Further incoming edges are published by the runtime load service.
         references.counts.insert(base, 1);
         Ok(base)
     }
@@ -522,6 +566,24 @@ impl Modules {
             .contains_key(&base)
     }
 
+    /// Transitioning modules remain visible to their own callbacks, but may
+    /// not acquire a new owning reference from a nested load or pin.
+    pub(crate) fn can_acquire_dynamic_reference(&self, base: u64) -> bool {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        !dynamic.cycle_batch_members.contains(&base)
+            && dynamic
+                .by_base
+                .get(&base)
+                .is_none_or(|&index| dynamic.modules[index].phase == ModulePhase::Ready)
+    }
+
+    pub(crate) fn set_dynamic_phase(&self, base: u64, phase: ModulePhase) {
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        if let Some(&index) = dynamic.by_base.get(&base) {
+            dynamic.modules[index].phase = phase;
+        }
+    }
+
     fn restrict_cycle_batch_members(&self, bases: &[u64], root: u64) {
         self.dynamic
             .lock()
@@ -530,7 +592,7 @@ impl Modules {
             .extend(bases.iter().copied().filter(|base| *base != root));
     }
 
-    fn is_cycle_batch_member(&self, base: u64) -> bool {
+    pub(crate) fn is_cycle_batch_member(&self, base: u64) -> bool {
         self.dynamic
             .lock()
             .expect("dynamic module catalog")
@@ -538,7 +600,8 @@ impl Modules {
             .contains(&base)
     }
 
-    /// Batch members recorded on a batch root, in registration order.
+    /// Direct dependency references owned by a module, or the root-owned
+    /// member references of a fresh circular batch.
     pub(crate) fn batch_members(&self, base: u64) -> Vec<u64> {
         let dynamic = self.dynamic.lock().expect("dynamic module catalog");
         dynamic
@@ -575,17 +638,36 @@ impl Modules {
         references.add(base)
     }
 
-    /// Drop one reference of a live module and report the remaining count.
-    /// Used by the unload cascade, which owns the only batch reference.
-    pub(crate) fn decrement_count(&self, base: u64) -> Option<u32> {
-        let mut references = self.references.lock().expect("module references");
-        let count = references.counts.get_mut(&base)?;
-        *count -= 1;
-        let remaining = *count;
-        if remaining == 0 {
-            references.counts.remove(&base);
+    /// Preflight all reference increases before mapping or publishing a
+    /// fresh batch. A shared provider may have more than one incoming edge.
+    pub(crate) fn can_add_resident_references(&self, bases: &[u64]) -> bool {
+        let references = self.references.lock().expect("module references");
+        let mut counts = BTreeMap::<u64, u32>::new();
+        for &base in bases {
+            let current = counts
+                .entry(base)
+                .or_insert_with(|| references.counts.get(&base).copied().unwrap_or(0));
+            let Some(next) = current.checked_add(1) else {
+                return false;
+            };
+            *current = next;
         }
-        Some(remaining)
+        true
+    }
+
+    /// Drop the reference owned by one dependency edge. Return true when
+    /// the module reaches zero and is not pinned.
+    pub(crate) fn release_dependency_reference(&self, base: u64) -> bool {
+        let mut references = self.references.lock().expect("module references");
+        let Some(count) = references.counts.get_mut(&base) else {
+            return false;
+        };
+        *count -= 1;
+        if *count != 0 {
+            return false;
+        }
+        references.counts.remove(&base);
+        !references.pinned.contains(&base)
     }
 
     /// Remove one dynamic module from the catalog, returning its logical
@@ -884,7 +966,7 @@ fn module_handle_ex(
     let Some(handle) = handle else {
         return state.fail(teb, MODULE_NOT_FOUND, false);
     };
-    if flags & UNCHANGED_REFCOUNT == 0 && modules.is_cycle_batch_member(handle) {
+    if flags & UNCHANGED_REFCOUNT == 0 && !modules.can_acquire_dynamic_reference(handle) {
         return state.fail(teb, ERROR_NOT_SUPPORTED, false);
     }
     let mut references = modules.references.lock().expect("module references");
@@ -1032,64 +1114,16 @@ pub fn get_proc_address(
     }
 }
 
-fn load_library_ex(
-    context: &mut ServiceContext<'_>,
-    registry: &ModuleServiceContext,
-    name: u64,
-    reserved_file: u64,
-    wide: bool,
-) -> Result<u64, ExitReason> {
-    let state = context.state;
-    let memory = &mut *context.memory;
-    let teb = context.teb;
-    if reserved_file != 0 {
-        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
-    }
-    let modules = registry.catalog.get().expect("built-in module catalog");
-    let handle = match name {
-        0 => None,
-        name => modules
-            .named(memory, name, wide)
-            .map_err(ExitReason::MemoryFault)?,
-    };
-    let Some(handle) = handle else {
-        return state.fail(teb, MODULE_NOT_FOUND, 0);
-    };
-    if modules.is_cycle_batch_member(handle) {
-        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
-    }
-    let mut references = modules.references.lock().expect("module references");
-    if !references.add(handle) {
-        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
-    }
-    Ok(handle)
-}
-
-pub fn load_library_ex_a(
-    context: &mut ServiceContext<'_>,
-    registry: &ModuleServiceContext,
-    name: u64,
-    reserved_file: u64,
-    _flags: u32,
-) -> Result<u64, ExitReason> {
-    load_library_ex(context, registry, name, reserved_file, false)
-}
-
-pub fn load_library_ex_w(
-    context: &mut ServiceContext<'_>,
-    registry: &ModuleServiceContext,
-    name: u64,
-    reserved_file: u64,
-    _flags: u32,
-) -> Result<u64, ExitReason> {
-    load_library_ex(context, registry, name, reserved_file, true)
-}
-
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let modules = registry.module_catalog.clone();
     let catalog = |modules: &ModuleCatalog| modules.clone();
 
-    for (symbol, wide) in [("LoadLibraryA", false), ("LoadLibraryW", true)] {
+    for (symbol, wide, extended) in [
+        ("LoadLibraryA", false, false),
+        ("LoadLibraryW", true, false),
+        ("LoadLibraryExA", false, true),
+        ("LoadLibraryExW", true, true),
+    ] {
         let state = Arc::clone(state);
         let load_state = Arc::clone(&state);
         let modules = catalog(&modules);
@@ -1100,17 +1134,39 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             move |args, teb, memory, _scratch| {
                 let catalog_handle = modules.clone();
                 let modules = modules.get().expect("built-in module catalog");
-                // Already-loaded built-in or dynamic module: count one more reference.
+                let flags = if extended { args.r8 as u32 } else { 0 };
+                if extended
+                    && (args.rdx != 0
+                        || flags & (AS_DATAFILE | AS_DATAFILE_EXCLUSIVE)
+                            == AS_DATAFILE | AS_DATAFILE_EXCLUSIVE)
+                {
+                    return state.fail(teb, ERROR_INVALID_PARAMETER, CallbackStart::Return(0));
+                }
+                if flags & !(DATA_FLAGS | SEARCH_FLAGS) != 0 {
+                    return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
+                }
+                let data_load = flags & DATA_FLAGS != 0;
+                // Already-loaded executable module: count one more reference.
                 let existing = match args.rcx {
                     0 => None,
                     name => modules
                         .named(memory, name, wide)
                         .map_err(ExitReason::MemoryFault)?,
                 };
+                // A transitioning dynamic module remains named even when
+                // the last counted reference has already been removed.
+                if existing.is_some_and(|handle| !modules.can_acquire_dynamic_reference(handle)) {
+                    return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
+                }
+                let existing = existing.filter(|handle| {
+                    !data_load
+                        || modules
+                            .references
+                            .lock()
+                            .expect("module references")
+                            .is_loaded(memory, *handle)
+                });
                 if let Some(handle) = existing {
-                    if modules.is_cycle_batch_member(handle) {
-                        return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
-                    }
                     let mut references = modules.references.lock().expect("module references");
                     if !references.add(handle) {
                         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
@@ -1130,35 +1186,67 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 let Some(store) = load_state.provisioned_modules() else {
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                 };
-                if store.get(&canonical).is_none() {
+                let Some(snapshot) = store
+                    .get(&canonical)
+                    .filter(|module| matches_search(module.location(), flags))
+                else {
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
-                }
-                // A dependency that is already resident cannot be re-loaded or
-                // shared in this iteration; fail honestly before any mutation.
-                let closure =
-                    match crate::module_runtime::runtime_dependency_names(&store, &canonical) {
-                        Ok(closure) => closure,
-                        Err(_) => {
-                            return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
+                };
+                if data_load {
+                    let mut data = modules.data.lock().expect("data module mappings");
+                    if data.mappings.len() >= MAX_DATA_MAPPINGS {
+                        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
+                    }
+                    let Some(serial) = data.serial.checked_add(1) else {
+                        return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
+                    };
+                    let base = match crate::module_runtime::map_module_data(
+                        snapshot.bytes(),
+                        flags & AS_IMAGE_RESOURCE != 0,
+                        memory,
+                    ) {
+                        Ok(base) => base,
+                        Err(error) => {
+                            let code = match error {
+                                crate::pe::PeError::SectionMappingError(
+                                    MemoryError::AllocationFailed,
+                                ) => ERROR_NOT_ENOUGH_MEMORY,
+                                _ => ERROR_BAD_EXE_FORMAT,
+                            };
+                            return state.fail(teb, code, CallbackStart::Return(0));
                         }
                     };
-                // The closure order is unspecified, so exclude the root by
-                // name rather than by position: a dependency already resident
-                // means the unsupported sharing is refused before mutation.
-                let overlaps_resident = closure
-                    .iter()
-                    .filter(|dependency| dependency.as_str() != canonical.as_str())
-                    .any(|dependency| modules.handle_for_normalized(dependency).is_some());
-                if overlaps_resident {
-                    return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
+                    let tag = if flags & AS_IMAGE_RESOURCE != 0 { 2 } else { 1 };
+                    let handle = DATA_HANDLE_BASE + u64::from(serial) * 4 + tag;
+                    data.serial = serial;
+                    data.mappings.insert(handle, base);
+                    return Ok(CallbackStart::Return(handle));
                 }
+                let selected_store = store.selected(|module| {
+                    matches_search(module.location(), flags)
+                        || modules
+                            .handle_for_normalized(module.canonical_name())
+                            .is_some()
+                });
                 let tls_base = memory
                     .read_u64(teb + crate::startup::TEB_TLS_POINTER)
                     .map_err(ExitReason::MemoryFault)?;
+                let other_tls_bases = match state.other_static_tls_arrays(teb, tls_base, memory) {
+                    Ok(arrays) => arrays,
+                    Err(_) => {
+                        return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
+                    }
+                };
                 let keys = modules.runtime_keys.as_ref().expect("runtime service keys");
                 let preparation =
                     match crate::module_runtime::prepare_runtime_module_load(
-                        &store, &canonical, keys, modules, tls_base, memory,
+                        &selected_store,
+                        &canonical,
+                        keys,
+                        modules,
+                        tls_base,
+                        &other_tls_bases,
+                        memory,
                     ) {
                         Ok(preparation) => preparation,
                         Err(error) => {
@@ -1167,7 +1255,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             MODULE_NOT_FOUND
                         }
                         crate::module_runtime::RuntimeLoadError::UnsupportedDataImport { .. }
-                        | crate::module_runtime::RuntimeLoadError::StubService { .. } => {
+                        | crate::module_runtime::RuntimeLoadError::StubService { .. }
+                        | crate::module_runtime::RuntimeLoadError::SharedCycle { .. }
+                        | crate::module_runtime::RuntimeLoadError::TransitioningProvider { .. } => {
                             ERROR_NOT_SUPPORTED
                         }
                         _ => ERROR_DLL_INIT_FAILED,
@@ -1177,8 +1267,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     };
                 // Registration publishes each image in the catalog before its
                 // initializer runs, matching the visibility a `DllMain` expects
-                // of its own module. Registration pins the module process-resident;
-                // unloading does not exist.
+                // of its own module. The initializing phase prevents new
+                // owning references until this entire fresh batch completes.
                 let bases: Vec<u64> = preparation
                     .registrations
                     .iter()
@@ -1206,30 +1296,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         init.tls_callbacks.push(call.entry);
                     }
                 }
-                let all_bases: Vec<u64> = preparation
-                    .registrations
-                    .iter()
-                    .map(|(_, base, _, _)| *base)
-                    .collect();
                 for (name, base, size, exports) in preparation.registrations {
-                    let detach = detach_inits
+                    let detach = detach_inits.get(&base).cloned();
+                    let batch_members = preparation
+                        .dependencies
                         .get(&base)
-                        .filter(|init| init.dll_main != 0)
-                        .cloned();
-                    // The root records the batch membership in registration
-                    // order — dependency-first — so its unload cascades in a
-                    // valid reverse topological order. The closure is
-                    // batch-private because resident-dependency sharing is
-                    // refused before mutation.
-                    let batch_members = if base == preparation.root_handle {
-                        all_bases
-                            .iter()
-                            .copied()
-                            .filter(|member| *member != base)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                        .cloned()
+                        .unwrap_or_default();
                     if modules
                         .register_dynamic(crate::services::modules::DynamicModuleRegistration {
                             name,
@@ -1243,6 +1316,19 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     {
                         return state.fail(teb, ERROR_DLL_INIT_FAILED, CallbackStart::Return(0));
                     }
+                    modules.set_dynamic_phase(base, ModulePhase::Initializing);
+                }
+                // Publish each incoming edge only after the whole fresh
+                // batch has been registered, before any guest initializer.
+                for &base in preparation
+                    .additional_refs
+                    .iter()
+                    .chain(&preparation.resident_refs)
+                {
+                    assert!(
+                        modules.increment_count(base),
+                        "reference increase was preflighted"
+                    );
                 }
                 if preparation.cyclic_batch {
                     modules.restrict_cycle_batch_members(&bases, preparation.root_handle);
@@ -1251,13 +1337,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 // created afterwards initialize correct storage for the
                 // runtime-loaded modules through the shared template list.
                 state.append_static_tls_templates(preparation.tls_templates.clone());
-                // Batch modules carry no process-resident pin: one count is
-                // the batch's own reference, so the root unloads when the
-                // guest's count reaches zero and the cascade then drops the
-                // batch reference of every member in reverse order.
+                // The fresh batch owns each direct incoming dependency edge.
+                // Unload releases a consumer's outgoing references only when
+                // its own last reference goes away.
                 let mut calls: std::collections::VecDeque<_> = preparation.initializers.into();
                 match calls.pop_front() {
-                    None => Ok(CallbackStart::Return(preparation.root_handle)),
+                    None => {
+                        for &base in &bases {
+                            modules.set_dynamic_phase(base, ModulePhase::Ready);
+                        }
+                        Ok(CallbackStart::Return(preparation.root_handle))
+                    }
                     Some(first) => {
                         let task = crate::module_runtime::RuntimeLoadTask {
                             calls,
@@ -1267,6 +1357,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                             catalog: catalog_handle,
                             tls_templates: state.static_tls_templates_shared(),
                             bases,
+                            resident_refs: preparation.resident_refs,
+                            failure_unload: None,
                             initialized: Vec::new(),
                             in_flight: first.args[0],
                             unwinding: false,
@@ -1282,11 +1374,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         );
     }
 
-    // The Ex forms add flags. hFile must be null as documented, and the
-    // flags do not alter built-in resolution: the catalog is not a search
-    // path, there are no DLL references to defer, and a data-file load of a
-    // built-in module is the same module. That is documented in the module
-    // rather than hidden.
     let release = catalog(&modules);
     let release_state = Arc::clone(state);
     let release_trampolines = registry.dynamic_trampolines();
@@ -1297,12 +1384,22 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, teb, memory, _scratch| {
             let catalog_handle = release.clone();
             let modules = release.get().expect("built-in module catalog");
-            if modules.is_cycle_batch_member(args.rcx) {
-                return release_state.fail(
-                    teb,
-                    ERROR_NOT_SUPPORTED,
-                    crate::imports::CallbackStart::Return(0),
-                );
+            {
+                let mut data = modules.data.lock().expect("data module mappings");
+                if let Some(&base) = data.mappings.get(&args.rcx) {
+                    if !memory.release_module_data(base) {
+                        return release_state.fail(
+                            teb,
+                            ERROR_INVALID_HANDLE,
+                            CallbackStart::Return(0),
+                        );
+                    }
+                    data.mappings.remove(&args.rcx);
+                    return Ok(CallbackStart::Return(1));
+                }
+            }
+            if !modules.can_acquire_dynamic_reference(args.rcx) {
+                return release_state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
             }
             let unload_dynamic = {
                 let mut references = modules.references.lock().expect("module references");
@@ -1330,111 +1427,23 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             if !unload_dynamic {
                 return Ok(crate::imports::CallbackStart::Return(1));
             }
-            // A dynamic module whose last reference is gone unloads for real.
-            // Its detach sequence runs first — TLS callbacks, then DllMain,
-            // each with the detach reason — and the teardown happens only
-            // when the sequence completes. Batch members carry no pin: the
-            // cascade drops their batch references as the walk reaches them.
-            let mut calls: std::collections::VecDeque<crate::module_runtime::InitializerCall> =
-                std::collections::VecDeque::new();
-            if let Some(init) = modules.detach_init(args.rcx) {
-                for callback in init.tls_callbacks {
-                    calls.push_back(crate::module_runtime::InitializerCall {
-                        entry: callback,
-                        args: [args.rcx, 0, 0, 0],
-                        dll_main: false,
-                    });
+            // Drive the same dependency task whether or not the root has
+            // callbacks. A zero-reference dependency releases its own edges
+            // only once its detach sequence finishes.
+            let mut task = crate::module_runtime::RuntimeUnloadTask::new(
+                args.rcx,
+                catalog_handle,
+                Arc::clone(&release_state),
+            );
+            match crate::imports::CallbackTask::resume(&mut task, 0, teb, memory)? {
+                crate::imports::CallbackStep::Return(value) => {
+                    Ok(crate::imports::CallbackStart::Return(value))
                 }
-                if init.dll_main != 0 {
-                    calls.push_back(crate::module_runtime::InitializerCall {
-                        entry: init.dll_main,
-                        args: [args.rcx, 0, 0, 0],
-                        dll_main: true,
-                    });
-                }
-            }
-            let cascade = modules.batch_members(args.rcx);
-            match calls.pop_front() {
-                None => {
-                    // The root has no detach initializers: its teardown is
-                    // immediate. Withdraw its static TLS templates and walk
-                    // batch members in reverse topological order, dropping one
-                    // batch reference per member. Members reaching zero without
-                    // detach initializers tear down synchronously — unobservable,
-                    // since no guest code runs; the first zeroed member that
-                    // bears detach initializers takes over as the callback
-                    // task, and the members after it keep their counts for
-                    // the task's own cascade walk.
-                    release_state.remove_static_tls_templates_for(args.rcx);
-                    let _name = modules.remove_dynamic(args.rcx);
-                    memory.release_module_image(args.rcx);
-                    let mut remaining = cascade;
-                    let mut task_base = None;
-                    let mut queue: std::collections::VecDeque<
-                        crate::module_runtime::InitializerCall,
-                    > = std::collections::VecDeque::new();
-                    while let Some(member) = remaining.pop() {
-                        if modules.decrement_count(member) != Some(0) {
-                            continue;
-                        }
-                        let init = modules.detach_init(member);
-                        let has_detach = init.as_ref().is_some_and(|init| {
-                            init.dll_main != 0 || !init.tls_callbacks.is_empty()
-                        });
-                        if !has_detach {
-                            release_state.remove_static_tls_templates_for(member);
-                            let _name = modules.remove_dynamic(member);
-                            memory.release_module_image(member);
-                            continue;
-                        }
-                        let init = init.expect("detach initializers present");
-                        for callback in &init.tls_callbacks {
-                            queue.push_back(crate::module_runtime::InitializerCall {
-                                entry: *callback,
-                                args: [member, 0, 0, 0],
-                                dll_main: false,
-                            });
-                        }
-                        if init.dll_main != 0 {
-                            queue.push_back(crate::module_runtime::InitializerCall {
-                                entry: init.dll_main,
-                                args: [member, 0, 0, 0],
-                                dll_main: true,
-                            });
-                        }
-                        task_base = Some(member);
-                        break;
-                    }
-                    match (task_base, queue.pop_front()) {
-                        (Some(base), Some(first)) => {
-                            let task = crate::module_runtime::RuntimeUnloadTask {
-                                calls: queue,
-                                base,
-                                catalog: catalog_handle,
-                                tls_templates: release_state.static_tls_templates_shared(),
-                                cascade: remaining,
-                            };
-                            Ok(crate::imports::CallbackStart::Call {
-                                task: Box::new(task),
-                                entry: first.entry,
-                                args: first.args,
-                            })
-                        }
-                        _ => Ok(crate::imports::CallbackStart::Return(1)),
-                    }
-                }
-                Some(first) => {
-                    let task = crate::module_runtime::RuntimeUnloadTask {
-                        calls,
-                        base: args.rcx,
-                        catalog: catalog_handle,
-                        tls_templates: release_state.static_tls_templates_shared(),
-                        cascade,
-                    };
+                crate::imports::CallbackStep::Call { entry, args } => {
                     Ok(crate::imports::CallbackStart::Call {
                         task: Box::new(task),
-                        entry: first.entry,
-                        args: first.args,
+                        entry,
+                        args,
                     })
                 }
             }
@@ -1447,7 +1456,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         }
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
-    for symbol in ["LoadLibraryA", "LoadLibraryW"] {
+    for symbol in [
+        "LoadLibraryA",
+        "LoadLibraryW",
+        "LoadLibraryExA",
+        "LoadLibraryExW",
+    ] {
         for module in LOAD_LIBRARY_APIS {
             registry.alias(module, KERNEL32, symbol);
         }
@@ -2223,6 +2237,309 @@ mod tests {
             0,
         );
         assert_eq!(beyond_bound, 0);
+    }
+
+    #[test]
+    fn load_library_ex_uses_independent_readonly_data_and_image_mappings() {
+        // Microsoft LoadLibraryEx: resource/data views are separate mappings,
+        // invisible to executable lookup and individually released by FreeLibrary.
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "payload.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        // Fill bytes at file offsets different from their virtual addresses.
+        bytes[0x200] = 0xc3;
+        bytes[DATA_RAW + 0x1200] = 0x5a;
+        store.insert("payload.dll", bytes, &registry).unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x10000, b"PAYLOAD\0").unwrap();
+        memory.write_bytes(0x10100, b"Example\0").unwrap();
+        for (index, unit) in "payload.dll".encode_utf16().chain([0]).enumerate() {
+            memory
+                .write_u16(0x10200 + (index as u64) * 2, unit)
+                .unwrap();
+        }
+
+        let load = |memory: &mut GuestMemory, symbol: &str, name, file, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, name);
+            cpu.set(Register::Rdx, file);
+            cpu.set(Register::R8, flags);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name(symbol.to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("data mapping must not run an initializer"),
+            }
+        };
+        let modules = registry.module_catalog.get().unwrap();
+        let handle = load(&mut memory, "LoadLibraryExA", 0x10000, 0, 0x2);
+        let exclusive = load(&mut memory, "LoadLibraryExW", 0x10200, 0, 0x40);
+        let image = load(&mut memory, "LoadLibraryExW", 0x10200, 0, 0x20 | 0x40);
+        assert_ne!(handle, exclusive);
+        assert_eq!(handle & 3, 1);
+        assert_eq!(exclusive & 3, 1);
+        assert_eq!(image & 3, 2);
+        let raw_base = modules.data.lock().unwrap().mappings[&handle];
+        let exclusive_base = modules.data.lock().unwrap().mappings[&exclusive];
+        let image_base = modules.data.lock().unwrap().mappings[&image];
+        assert_ne!(raw_base, exclusive_base);
+        assert_ne!(raw_base, image_base);
+        assert_eq!(memory.read_u8(raw_base + 0x200), Ok(0xc3));
+        assert_eq!(memory.read_u8(image_base + 0x1000), Ok(0xc3));
+        assert_eq!(
+            memory.read_u8(raw_base + DATA_RAW as u64 + 0x1200),
+            Ok(0x5a)
+        );
+        assert_eq!(
+            memory.read_u8(image_base + u64::from(DATA_RVA) + 0x1200),
+            Ok(0x5a)
+        );
+        assert!(memory.write_u8(raw_base, 0).is_err());
+        assert!(memory.fetch_instruction_byte(image_base + 0x1000).is_err());
+        assert!(
+            memory
+                .protect_committed_range(
+                    image_base,
+                    image_base + 0x1000,
+                    MemoryPermissions::READ_WRITE_EXECUTE
+                )
+                .is_err()
+        );
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0),
+            0
+        );
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetProcAddress", image, 0x10100, 0),
+            0
+        );
+        assert_eq!(
+            call_service(
+                &registry,
+                &mut memory,
+                "GetModuleHandleExA",
+                4,
+                image_base,
+                0x10300
+            ),
+            0
+        );
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 1);
+        assert!(memory.read_u8(raw_base).is_err());
+        assert_eq!(memory.read_u8(exclusive_base), Ok(b'M'));
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 0);
+        assert_eq!(free_library_service(&registry, &mut memory, image), 1);
+        assert!(memory.read_u8(image_base).is_err());
+        assert_eq!(free_library_service(&registry, &mut memory, exclusive), 1);
+        assert!(modules.data.lock().unwrap().mappings.is_empty());
+        let later = load(&mut memory, "LoadLibraryExA", 0x10000, 0, 0x2);
+        assert_ne!(handle, later);
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 0);
+        assert_eq!(free_library_service(&registry, &mut memory, later), 1);
+        for (file, flags, error) in [
+            (1, 0, 87),
+            (0, 0x42, 87),
+            (0, 0x1, 50),
+            (0, 0x10, 50),
+            (0, 0x80, 50),
+            (0, 0x8000_0000, 50),
+        ] {
+            assert_eq!(load(&mut memory, "LoadLibraryExA", 0x10000, file, flags), 0);
+            assert_eq!(state.last_error(0), error);
+        }
+    }
+
+    #[test]
+    fn load_library_ex_cannot_create_data_mapping_during_detach() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "transition.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred_base = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred_base.to_le_bytes());
+        put32(&mut bytes, OPTIONAL + 16, CODE_RVA);
+        store.insert("transition.dll", bytes, &registry).unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+            .unwrap();
+        memory.write_bytes(0x10000, b"transition.dll\0").unwrap();
+        let start = |memory: &mut GuestMemory, symbol: &str, first, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, first);
+            cpu.set(Register::R8, flags);
+            registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name(symbol.to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+        };
+        let modules = registry.module_catalog.get().unwrap();
+        let CallbackStart::Call {
+            mut task, entry, ..
+        } = start(&mut memory, "LoadLibraryExA", 0x10000, 0)
+        else {
+            panic!("fixture has an attach callback");
+        };
+        assert_eq!(entry, preferred_base + u64::from(CODE_RVA));
+        // Simulate the callback dispatcher's reentrant service call before
+        // delivering the guest's TRUE attach result.
+        assert!(matches!(
+            start(&mut memory, "LoadLibraryExA", 0x10000, 0x2),
+            CallbackStart::Return(0)
+        ));
+        assert_eq!(state.last_error(0), ERROR_NOT_SUPPORTED);
+        assert!(matches!(task.resume(1, 0, &mut memory).unwrap(),
+            crate::imports::CallbackStep::Return(handle) if handle == preferred_base));
+
+        let CallbackStart::Call {
+            mut task, entry, ..
+        } = start(&mut memory, "FreeLibrary", preferred_base, 0)
+        else {
+            panic!("fixture has a detach callback");
+        };
+        assert_eq!(entry, preferred_base + u64::from(CODE_RVA));
+        assert!(
+            !modules
+                .references
+                .lock()
+                .unwrap()
+                .is_loaded(&memory, preferred_base)
+        );
+        for flags in [0, 0x2, 0x20, 0x40] {
+            assert!(matches!(
+                start(&mut memory, "LoadLibraryExA", 0x10000, flags),
+                CallbackStart::Return(0)
+            ));
+            assert_eq!(state.last_error(0), ERROR_NOT_SUPPORTED);
+        }
+        assert!(modules.data.lock().unwrap().mappings.is_empty());
+        assert!(matches!(
+            task.resume(1, 0, &mut memory).unwrap(),
+            crate::imports::CallbackStep::Return(1)
+        ));
+        assert!(modules.handle_for_normalized("transition.dll").is_none());
+
+        // The same authorized snapshot is available once detach completes.
+        let CallbackStart::Return(handle) = start(&mut memory, "LoadLibraryExA", 0x10000, 0x2)
+        else {
+            panic!("data view must not start an initializer");
+        };
+        assert_eq!(handle & 3, 1);
+        assert_eq!(free_library_service(&registry, &mut memory, handle), 1);
+    }
+
+    #[test]
+    fn load_library_ex_searches_only_selected_provisioned_locations() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "scope.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred_base = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred_base.to_le_bytes());
+        store
+            .insert_at(
+                crate::module_store::ProvisionedModuleLocation::System,
+                "scope.dll",
+                bytes,
+                &registry,
+            )
+            .unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+            .unwrap();
+        memory.write_bytes(0x10000, b"scope.dll\0").unwrap();
+        let load = |memory: &mut GuestMemory, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, 0x10000);
+            cpu.set(Register::R8, flags);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name("LoadLibraryExA".to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("fixture has no entry point"),
+            }
+        };
+        assert_eq!(load(&mut memory, 0x200), 0);
+        assert_eq!(state.last_error(0), 126);
+        assert_eq!(load(&mut memory, 0x200 | 0x2), 0);
+        assert_eq!(state.last_error(0), 126);
+        let data = load(&mut memory, 0x800 | 0x2);
+        assert_ne!(data, 0);
+        let executable = load(&mut memory, 0);
+        assert_eq!(executable, preferred_base);
+        // Existing executable reference takes precedence over search filters
+        // and data mappings, even if the requested search location differs.
+        assert_eq!(load(&mut memory, 0x200 | 0x40), executable);
+        assert_eq!(free_library_service(&registry, &mut memory, data), 1);
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0),
+            executable
+        );
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0),
+            0
+        );
+        assert_eq!(load(&mut memory, 0x1000), preferred_base);
+        assert_eq!(
+            free_library_service(&registry, &mut memory, preferred_base),
+            1
+        );
     }
 
     #[test]

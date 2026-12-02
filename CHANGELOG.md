@@ -139,6 +139,8 @@ exact revision and known limitations.
 
 - Add an isolated x87/MMX and standard FXSAVE/FXRSTOR/XSAVE/XRSTOR state-image model with physical register aliasing, independent layout and component-mask tests, and transactional invalid-input handling. The guest CPU dispatch and capability bits remain unchanged pending coordinated integration and acceptance (#2383).
 
+- Add the 44 baseline MMX packed-integer compute semantics using the existing vector primitives, with exact 64-bit pack/unpack layout and physical x87/MMX alias transitions. Independent tests cover all operations and memory-width metadata. Guest decoder, moves and capability reporting remain pending (#2553).
+
 - Add three original compiler-emitted SSE2, AVX and AVX2 guest fixtures and exact dual-engine checks, including masked memory and cross-lane permutations. Document the independent AVX2 candidate review, its verified merged corrections, and remaining operand/address/fault gaps. New tests verify XMM/YMM and MXCSR state across engine handoffs and scheduled threads, inventory valid refused instructions, and compare runtime feature discovery with executed guest CPUID/XGETBV. Feature advertising is unchanged pending independent acceptance (#124, #2377).
 
 - Add bounded FLAT/GLOBAL dword and dwordx4 compute memory forms with separate input and output apertures, static alignment and lane-disjoint bounds checks, and a synthetic copy fixture.

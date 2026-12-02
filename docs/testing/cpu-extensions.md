@@ -468,6 +468,47 @@ Public architectural sources (class B specification evidence):
 - [AMD64 Architecture Programmer’s Manual, Vol. 1, §5.5](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=317) for MMX/x87 alias and EMMS state effects.
 - [Microsoft IsProcessorFeaturePresent](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocessorfeaturepresent) for feature identifiers and runtime availability.
 
+## Baseline MMX packed integer operations
+
+Intel SDM Vol. 1 Table 9-2 lists 47 original MMX mnemonic names. MOVD,
+MOVQ and EMMS are the move and state-control forms; the remaining 44 are
+packed integer operations. The `x86_mmx::MmxPackedOp` core admits these
+44 compute operations only, covering wrapping and saturating addition and
+subtraction, signed multiply and multiply-add, comparisons, bitwise logic,
+packing, low/high unpacking and uniform shifts. Eight shift names also
+have an unsigned immediate-count form. The memory-source metadata is four
+bytes for the three low-unpack operations and eight bytes for the other
+baseline register/memory forms. High unpack reads the full eight-byte
+source even though it uses the high four bytes.
+
+The core reuses the existing SSE lane-local semantics for its low 64-bit
+result. Packing places the two 64-bit sources together before the SSE
+narrowing primitive so that the old destination lanes precede the source
+lanes. High unpack moves the high 32 bits into the SSE high-half input
+positions before interleaving. The register adapters read physical MMX
+payloads before committing the destination, set the upper sixteen alias
+bits to ones, reset TOP and mark the x87 tag file full using the existing
+state model. Invalid physical indices leave the state unchanged. The
+adapter expects pending-exception, encoding and checked-memory admission
+by its eventual instruction caller.
+
+Two independent Intel and AMD public source reviews confirmed the baseline
+family, operand widths, layout and alias effects. On Apple M1 Max at
+`3bf82f8b`, the eleven new tests and existing eight extended-state and
+25 vector tests passed (44 total, zero failures or ignored tests). The
+new known-answer tests cover every baseline compute mnemonic and reject
+other registry operations, with explicit saturation, signed-product and
+multiply-add overflow, count boundaries, lane ordering, both physical
+register alias modes and invalid-register preservation. Expected values
+are literal independent lane calculations; no SSE production helper
+produces the expected result.
+
+Actual MMX instruction decoding remains absent. The baseline move forms,
+pending #MF and memory dispatch require coordinated CPU/decoder integration.
+The later SSE and SSE2 MMX-register and mixed conversion forms and all
+sixteen SSSE3 MMX forms remain separate work, as do AMD-specific extensions.
+No guest capability bit has been promoted.
+
 ## Reproduce and local evidence
 
 Run on native Apple Silicon:

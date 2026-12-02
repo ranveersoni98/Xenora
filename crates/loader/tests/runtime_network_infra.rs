@@ -25,6 +25,9 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
+    ("iphlpapi.dll", "GetAdapterIndex"),
+    ("iphlpapi.dll", "GetFriendlyIfIndex"),
+    ("iphlpapi.dll", "GetNumberOfInterfaces"),
     ("iphlpapi.dll", "GetBestInterface"),
     ("iphlpapi.dll", "GetBestInterfaceEx"),
     ("iphlpapi.dll", "GetIfTable"),
@@ -593,6 +596,36 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         vec![127, 0, 0, 1]
     );
     assert_eq!(g.u16_at(OUT + 0x80 + 26), 1, "MIB_IPADDR_PRIMARY row type");
+
+    // Legacy interface queries expose the same one-interface machine.
+    wide(
+        &mut g,
+        TEXT,
+        r"\DEVICE\TCPIP_{58713751-7490-414E-A058-6C6F6F700001}",
+    );
+    assert_eq!(g.call("GetAdapterIndex", &[TEXT, OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    wide(
+        &mut g,
+        TEXT,
+        r"\DEVICE\TCPIP_{58713751-7490-414e-a058-6c6f6f700001}",
+    );
+    assert_eq!(
+        g.call("GetAdapterIndex", &[TEXT, OUT + 0x90]),
+        0,
+        "GUID hexadecimal digits are case-insensitive"
+    );
+    wide(
+        &mut g,
+        TEXT,
+        r"\DEVICE\TCPIP_{58713751-7490-414E-A058-6C6F6F700002}",
+    );
+    assert_eq!(g.call("GetAdapterIndex", &[TEXT, OUT + 0x90]), 55);
+    wide(&mut g, TEXT, "loopback");
+    assert_eq!(g.call("GetAdapterIndex", &[TEXT, OUT + 0x90]), 87);
+    assert_eq!(g.call("GetFriendlyIfIndex", &[0x1234_5678]), 0x0034_5678);
+    assert_eq!(g.call("GetNumberOfInterfaces", &[OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
 
     // Best-interface selection is honest about Xenora's loopback-only route machine.
     let loopback_ipaddr = u32::from_le_bytes([127, 0, 0, 1]);

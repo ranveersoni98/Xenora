@@ -16,6 +16,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_DEV_NOT_EXIST: u32 = 55;
 const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -39,6 +40,7 @@ const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
 const IF_MAX_STRING_SIZE: usize = 256;
 const LOOPBACK_NAME: &str = "loopback";
 const LOOPBACK_ALIAS: &str = "Xenora loopback";
+const LOOPBACK_DEVICE_NAME: &str = "\\DEVICE\\TCPIP_{58713751-7490-414E-A058-6C6F6F700001}";
 
 fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
@@ -1206,7 +1208,7 @@ pub(crate) fn get_ip_addr_table(
 
 fn loopback_if_row() -> Vec<u8> {
     let mut row = vec![0u8; MIB_IFROW_SIZE];
-    let name = r"\DEVICE\TCPIP_{58713751-7490-414E-A058-6C6F6F700001}";
+    let name = LOOPBACK_DEVICE_NAME;
     for (index, unit) in name.encode_utf16().enumerate() {
         row[2 * index..2 * index + 2].copy_from_slice(&unit.to_le_bytes());
     }
@@ -1223,6 +1225,87 @@ fn loopback_if_row() -> Vec<u8> {
     put32(&mut row, 600, description.len() as u32);
     row[604..604 + description.len()].copy_from_slice(description);
     row
+}
+
+fn valid_guid_text(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+    for (index, byte) in bytes[1..37].iter().enumerate() {
+        let hyphen = matches!(index, 8 | 13 | 18 | 23);
+        if hyphen {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_bounded_wide_text(
+    memory: &GuestMemory,
+    address: u64,
+    maximum: usize,
+) -> Outcome<Option<String>> {
+    let mut units = Vec::new();
+    for index in 0..maximum {
+        let unit = memory.read_u16(address + 2 * index as u64).map_err(fault)?;
+        if unit == 0 {
+            return Ok(String::from_utf16(&units).ok());
+        }
+        units.push(unit);
+    }
+    Ok(None)
+}
+
+/// GetAdapterIndex resolves the canonical device name of Xenora's one loopback adapter.
+pub(crate) fn get_adapter_index(
+    context: &mut ServiceContext<'_>,
+    name: u64,
+    index_out: u64,
+) -> Outcome<u32> {
+    if name == 0 || index_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let Some(text) = read_bounded_wide_text(context.memory, name, 128)? else {
+        return Ok(ERROR_INVALID_PARAMETER);
+    };
+    let prefix = r"\DEVICE\TCPIP_";
+    if !text.starts_with(prefix) {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let guid = &text[prefix.len()..];
+    if !valid_guid_text(guid) {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if !text.eq_ignore_ascii_case(LOOPBACK_DEVICE_NAME) {
+        return Ok(ERROR_DEV_NOT_EXIST);
+    }
+    context
+        .memory
+        .write_u32(index_out, LOOPBACK_INDEX)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// GetFriendlyIfIndex returns the backward-compatible lower 24 interface-index bits.
+pub(crate) fn get_friendly_if_index(_context: &mut ServiceContext<'_>, index: u32) -> Outcome<u32> {
+    Ok(index & 0x00ff_ffff)
+}
+
+/// GetNumberOfInterfaces reports Xenora's one loopback interface.
+pub(crate) fn get_number_of_interfaces(
+    context: &mut ServiceContext<'_>,
+    count: u64,
+) -> Outcome<u32> {
+    if count == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    context.memory.write_u32(count, 1).map_err(fault)?;
+    Ok(ERROR_SUCCESS)
 }
 
 fn loopback_route_result(

@@ -521,10 +521,10 @@ pub(super) fn release_object(
         {
             memory.release_heap_allocation(PROCESS_HEAP, *base);
         }
-        if let Data::Buffer { base, .. } = object.data {
-            if base != 0 {
-                memory.release_heap_allocation(PROCESS_HEAP, base);
-            }
+        if let Data::Buffer { base, .. } = object.data
+            && base != 0
+        {
+            memory.release_heap_allocation(PROCESS_HEAP, base);
         }
         let heap = ext.heap.ok_or(ExitReason::IllegalInstruction(0xfe))?;
         for allocation in views.iter().chain([canonical].iter()) {
@@ -888,7 +888,7 @@ pub(crate) fn co_get_marshal_size_max(
     if iid_address == 0 || reserved != 0 {
         return Ok(E_INVALIDARG);
     }
-    if !context.state.com().apartment_type(context.teb).is_some() {
+    if context.state.com().apartment_type(context.teb).is_none() {
         return Ok(CO_E_NOTINITIALIZED);
     }
     if destination != MSHCTX_INPROC || flags != MSHLFLAGS_NORMAL {
@@ -927,7 +927,7 @@ pub(crate) fn co_marshal_interface(
     if stream == 0 || iid_address == 0 || object == 0 || reserved != 0 {
         return Ok(E_INVALIDARG);
     }
-    if !context.state.com().apartment_type(context.teb).is_some() {
+    if context.state.com().apartment_type(context.teb).is_none() {
         return Ok(CO_E_NOTINITIALIZED);
     }
     if destination != MSHCTX_INPROC || flags != MSHLFLAGS_NORMAL {

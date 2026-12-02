@@ -13,6 +13,9 @@ const LZ_DMASK5: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample
 const LZ_DMASKF: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-lz-dmaskf.bin");
 const L_LOD0: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-l-lod0.bin");
 const L_LOD1: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-l-lod1.bin");
+const SAMPLE_B: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-b.bin");
+const SAMPLE_D: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-d.bin");
+const GATHER4: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-gather4.bin");
 
 /// The 20 per-lane (u, v) cases, in the same order as the CPU-oracle test. Every
 /// value has a zero low 16-bit half so the fixture can pack both into one word.
@@ -139,6 +142,42 @@ fn expected(input: &[u32], mip: u32, component: usize) -> Vec<u32> {
         .collect()
 }
 
+/// One gather result in the documented Metal order `(-,+)`, `(+,+)`, `(+,-)`,
+/// `(-,-)`, using the same independent nearest-sample arithmetic as the CPU
+/// oracle. The gathered texture channel is fixed by DMASK.
+fn gather_expected(input: &[u32], component: usize, result: usize) -> Vec<u32> {
+    input
+        .iter()
+        .map(|&word| {
+            let u = f32::from_bits((word & 0xffff) << 16);
+            let v = f32::from_bits(word & 0xffff_0000);
+            let delta = 0.5 / 4.0;
+            let (x, y) = match result {
+                0 => (u - delta, v + delta),
+                1 => (u + delta, v + delta),
+                2 => (u + delta, v - delta),
+                3 => (u - delta, v - delta),
+                _ => unreachable!(),
+            };
+            let (x, y) = texel_index(x, y, 0);
+            (f32::from(texel_byte(0, x, y, component)) / 255.0).to_bits()
+        })
+        .collect()
+}
+
+/// Replace the gather DMASK nibble in the first MIMG word. The checked-in
+/// fixture uses red; bit position 1, 2 or 3 selects green, blue or alpha while
+/// the rest of the bounded encoding is unchanged.
+fn gather_dmask(code: &[u8], dmask: u8) -> Vec<u8> {
+    assert!(dmask.is_power_of_two() && dmask <= 8);
+    let mut code = code.to_vec();
+    let mimg = code.len() - 24;
+    assert_eq!(code[mimg], 0x08, "gather MIMG first byte");
+    assert_eq!(code[mimg + 1], 0x01, "checked-in gather DMASK");
+    code[mimg + 1] = dmask;
+    code
+}
+
 /// The destination VGPR of every DMASK-selected component, in R, G, B, A order
 /// of the set bits. VDATA is v5.
 fn destinations(dmask: u8) -> Vec<(u8, usize)> {
@@ -225,6 +264,98 @@ fn translated_image_sample_l_lod_matrix() {
     check_fixture(L_LOD1, 0xf, 1, true);
     println!(
         "device={} verified IMAGE_SAMPLE_L at LOD 0 and 1",
+        context().device_name()
+    );
+}
+
+#[test]
+fn translated_image_gather4_red_positions_and_selected_channels() {
+    let input = input();
+    let texture = bound_texture();
+    let sampler = bound_sampler();
+    // First verify every destination position of the checked-in red gather.
+    for result in 0..4usize {
+        let code = store_destination(GATHER4, 5 + result as u8);
+        let compiled = compile(Architecture::Gfx1030, &code).expect("compile image_gather4");
+        assert!(compiled.ir.contains("gather4.2d.f32"), "{}", compiled.ir);
+        assert!(compiled.msl.contains(".gather(samp0"), "{}", compiled.msl);
+        let wanted = gather_expected(&input, 0, result);
+        let oracle = xenora_ref::execute(&code, &input).expect("CPU reference");
+        assert_eq!(oracle, wanted, "CPU gather result v{}", 5 + result);
+        let actual = context()
+            .run_words_sampled(&compiled.msl, ENTRY_POINT, &input, &texture, &sampler)
+            .expect("compiled and completed native Metal gather dispatch");
+        assert_eq!(actual, wanted, "GPU gather result v{}", 5 + result);
+    }
+    // Then verify that the single DMASK bit selects green, blue and alpha. The
+    // first destination is enough to exercise the selected-channel lowering;
+    // the position order was already covered for red.
+    for (dmask, component) in [(2u8, 1usize), (4, 2), (8, 3)] {
+        let fixture = gather_dmask(GATHER4, dmask);
+        let code = store_destination(&fixture, 5);
+        let compiled =
+            compile(Architecture::Gfx1030, &code).expect("compile selected-channel gather");
+        let wanted = gather_expected(&input, component, 0);
+        let oracle = xenora_ref::execute(&code, &input).expect("CPU reference");
+        assert_eq!(oracle, wanted, "CPU gather dmask 0x{dmask:x}");
+        let actual = context()
+            .run_words_sampled(&compiled.msl, ENTRY_POINT, &input, &texture, &sampler)
+            .expect("compiled and completed native Metal selected-channel gather");
+        assert_eq!(actual, wanted, "GPU gather dmask 0x{dmask:x}");
+    }
+    println!(
+        "device={} verified IMAGE_GATHER4 positions and R/G/B/A selection",
+        context().device_name()
+    );
+}
+
+#[test]
+fn translated_image_sample_b_uniform_bias_one() {
+    let input = input();
+    let texture = bound_texture();
+    let sampler = bound_sampler();
+    for (destination, component) in destinations(0xf) {
+        let code = store_destination(SAMPLE_B, destination);
+        let compiled = compile(Architecture::Gfx1030, &code).expect("compile image_sample_b");
+        assert!(compiled.ir.contains("sample_b.2d.f32"), "{}", compiled.ir);
+        let wanted = vec![(f32::from(0x50 + component as u8) / 255.0).to_bits(); input.len()];
+        let oracle = xenora_ref::execute(&code, &input).expect("CPU reference");
+        assert_eq!(oracle, wanted, "CPU destination v{destination}");
+        let actual = context()
+            .run_words_sampled(&compiled.msl, ENTRY_POINT, &input, &texture, &sampler)
+            .expect("compiled and completed native Metal biased-sample dispatch");
+        assert_eq!(actual, wanted, "GPU destination v{destination}");
+    }
+    println!(
+        "device={} verified bounded IMAGE_SAMPLE_B bias 1",
+        context().device_name()
+    );
+}
+
+#[test]
+fn translated_image_sample_d_derivative_mip_one() {
+    let input = input();
+    let texture = bound_texture();
+    let sampler = bound_sampler();
+    for (destination, component) in [(8, 0), (9, 1), (10, 2), (11, 3)] {
+        let code = store_destination(SAMPLE_D, destination);
+        let compiled = compile(Architecture::Gfx1030, &code).expect("compile image_sample_d");
+        assert!(compiled.ir.contains("sample_d.2d.f32"), "{}", compiled.ir);
+        assert!(
+            compiled.msl.contains("sample_d_mip = xenora_power2_mip"),
+            "{}",
+            compiled.msl
+        );
+        let wanted = expected(&input, 1, component);
+        let oracle = xenora_ref::execute(&code, &input).expect("CPU reference");
+        assert_eq!(oracle, wanted, "CPU destination v{destination}");
+        let actual = context()
+            .run_words_sampled(&compiled.msl, ENTRY_POINT, &input, &texture, &sampler)
+            .expect("compiled and completed native Metal derivative-sample dispatch");
+        assert_eq!(actual, wanted, "GPU destination v{destination}");
+    }
+    println!(
+        "device={} verified bounded IMAGE_SAMPLE_D derivative mip 1",
         context().device_name()
     );
 }

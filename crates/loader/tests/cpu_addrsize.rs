@@ -264,18 +264,18 @@ fn offset_forms_refuse_the_override() {
     }
 }
 
-/// A VEX prefix after the override is invalid, as after the other legacy
-/// prefixes the decoder rejects there.
+/// Ordinary VEX memory forms also use the zero-extended 32-bit address.
 #[test]
-fn vex_after_the_override_is_rejected() {
-    let code = [0x67, 0xC5, 0xFA, 0x10, 0x03, 0xF4]; // vmovss xmm0, [rbx]
+fn vex_after_the_override_truncates_the_address() {
+    let code = [0x67, 0xC5, 0xFA, 0x10, 0x03, 0xF4]; // vmovss xmm0, [ebx]
     let memory = machine(&code);
-    let [interpreted, translated] = run_both(&cpu_with(0), &memory);
+    let mut cpu = cpu_with(0x1_0000_0000 | LOW);
+    cpu.xmm[0] = u128::MAX;
+    cpu.ymm_high[0] = u128::MAX;
+    let [interpreted, translated] = run_both(&cpu, &memory);
     for result in [interpreted, translated] {
-        assert!(
-            matches!(result.exit_reason, ExitReason::IllegalInstruction(_)),
-            "the VEX combination must be rejected: {:?}",
-            result.exit_reason
-        );
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state.xmm[0], 0xC3C3_C3C3);
+        assert_eq!(result.final_state.ymm_high[0], 0);
     }
 }

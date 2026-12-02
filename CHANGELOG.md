@@ -18,6 +18,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Add isolated exact binary80 FSQRT and FRNDINT semantics to the x87 arithmetic model. Square root honors register precision and rounding control; integral rounding uses rounding control only. Guest opcode dispatch and feature admission remain separate (#2590).
+
 - Add Wave32 Local Data Share reads and writes of two separately addressed
   64-bit words. Both offset scales and equal-offset behavior passed synthetic
   tests against the CPU references and native Metal readback on an Apple M1

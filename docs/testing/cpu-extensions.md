@@ -426,6 +426,30 @@ are rejected explicitly. The model follows the AMD interpretation of
 arithmetic pseudo-denormal operands as exponent-one values with the denormal
 exception. It uses exact integer products and quotient remainder bits.
 
+The same integer-only arithmetic model now computes FSQRT and FRNDINT.
+FSQRT keeps the extended exponent range and obeys the three valid precision
+controls and all four rounding modes. The normalized square-root radicand
+fits in 128 bits; an extra guard bit and a sticky remainder distinguish exact
+roots, halfway values at reduced precision and inexact rounding without host
+floating-point arithmetic. FRNDINT rounds to an integral binary80 value with
+rounding control alone, including when PC contains the reserved encoding.
+It preserves signed zero and existing integral values throughout the extended
+range. Operand invalid exceptions take precedence over denormal input, and
+unmasked invalid or denormal exceptions suppress the result. Precision
+exceptions deliver the rounded register result even when unmasked. C1 is
+represented by the magnitude increment from truncation. Guest dispatch owns
+stack updates and deferred exception delivery.
+
+On 2026-12-02, native ARM64 tests at base `32a086c0a` passed 57 focused
+cases across the unary, binary, conversion, stack and state-image suites
+with zero failures or ignored cases. Seven independent unary tests checked
+exact extreme roots, all PC/RC combinations, reduced-precision ties and
+adjacent inputs, exponent carry, signed zero and special operands, exception
+priority and delivery, and signed FRNDINT ties. Workspace format and strict
+loader Clippy passed. Independent Intel and AMD specification review verified
+the rounding and exception contracts. This is class A local model evidence;
+actual guest opcode execution and x86 hardware behavior remain unverified.
+
 The separate `cpu::x87_conversion` module computes binary32 and binary64
 store bits and signed 16/32/64-bit integer store bits, including truncating
 FISTTP. The destination precision controls floating-point rounding,

@@ -3,15 +3,15 @@
 //! Guest heap services backed by owned guest memory regions.
 
 use super::{
-    ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    ERROR_NOT_SUPPORTED, ServicesState,
+    ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
+    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, KERNEL32, ServicesState,
 };
 use crate::cpu::ExitReason;
-use crate::imports::ImportRegistry;
+use crate::imports::{ImportRegistry, ServiceStatus};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::memory::PROCESS_HEAP;
+use crate::memory::{GuestMemory, PROCESS_HEAP};
 
 mod local;
 
@@ -224,11 +224,130 @@ pub(super) fn global_free_typed(
     }
 }
 
+// The public Win64 PROCESS_HEAP_ENTRY layout (minwinbase.h).
+const HEAP_ENTRY_BYTES: usize = 40;
+const PROCESS_HEAP_ENTRY_BUSY: u16 = 4;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+/// Find the next distinct live address owned by this heap. The region scan
+/// cannot assume that every committed region belongs to a heap or that every
+/// heap block has nonzero length. Exact ownership and size come from the
+/// existing heap metadata, even when several region markers share a base.
+fn next_heap_block(memory: &GuestMemory, heap: u64, previous: u64) -> Option<(u64, usize)> {
+    let mut search = if previous == 0 {
+        0
+    } else {
+        previous.checked_add(1)?
+    };
+    while let Some((base, end)) = memory.first_region_overlap(search, u64::MAX) {
+        if base >= search
+            && let Some(size) = memory.heap_allocation_size(heap, base)
+        {
+            return Some((base, size));
+        }
+        // The sorted region table has no distinct base strictly inside a
+        // region. Empty markers can share a base with other mappings, so
+        // advance at least one byte even when the returned region is empty.
+        search = end.max(base.checked_add(1)?);
+    }
+    None
+}
+
+/// A stateless walk of live fixed blocks in the existing synthetic heap model.
+/// Only busy entries exist: there are no native heap arenas or free blocks to
+/// report. Callers must keep the selected heap stable between successive calls.
+fn heap_walk(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    heap: u64,
+    entry: u64,
+) -> Result<u64, ExitReason> {
+    if !is_public_heap(state, memory, heap) {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if entry == 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    if !memory.can_write(entry, HEAP_ENTRY_BYTES) {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    let Ok(previous) = memory.read_u64(entry) else {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    };
+    if previous != 0 {
+        // A continuation uses the busy entry returned for the same heap.
+        // A resized or freed block no longer describes that entry.
+        let (Ok(size), Ok(flags)) = (memory.read_u32(entry + 8), memory.read_u16(entry + 14))
+        else {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        };
+        if flags != PROCESS_HEAP_ENTRY_BUSY
+            || memory.heap_allocation_size(heap, previous) != Some(size as usize)
+        {
+            return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+        }
+    }
+    let Some((address, size)) = next_heap_block(memory, heap, previous) else {
+        return state.fail(teb, ERROR_NO_MORE_ITEMS, 0);
+    };
+    let Ok(size) = u32::try_from(size) else {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    };
+    // The model has no heap header overhead or arena indices. Only the
+    // busy fixed-block fields are meaningful; the unused union stays zero.
+    let mut bytes = [0; HEAP_ENTRY_BYTES];
+    bytes[0..8].copy_from_slice(&address.to_le_bytes());
+    bytes[8..12].copy_from_slice(&size.to_le_bytes());
+    bytes[14..16].copy_from_slice(&PROCESS_HEAP_ENTRY_BUSY.to_le_bytes());
+    if memory.write_bytes(entry, &bytes).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    Ok(1)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     // The movable local-memory machinery stays handwritten; it shares its
     // hidden backing heap with the cataloged public heap services through
     // the state cell so neither side ever accepts the other's handles.
     local::register(registry, state, Arc::clone(&state.local_heap_backing));
+
+    let walk_state = Arc::clone(state);
+    registry.register_with_status(
+        KERNEL32,
+        "HeapWalk",
+        ServiceStatus::Partial,
+        move |args, cpu, memory| heap_walk(&walk_state, memory, cpu.gs_base, args.rcx, args.rdx),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn walk_uses_owner_metadata_at_shared_region_bases() {
+    use crate::memory::MemoryPermissions;
+
+    const BASE: u64 = 0x3_0000_0000;
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(BASE, 4, MemoryPermissions::READ_ONLY)
+        .unwrap();
+    let private = memory.create_private_heap(0).unwrap();
+    assert_eq!(memory.map_heap_allocation(PROCESS_HEAP, 0), Ok(BASE));
+    assert_eq!(memory.map_heap_allocation(private, 0), Ok(BASE));
+    assert_eq!(
+        memory.resize_heap_allocation(private, BASE, 8, true),
+        Ok(BASE)
+    );
+    let next = memory.map_heap_allocation(private, 17).unwrap();
+    assert!(next > BASE);
+
+    // The static mapping and empty process-heap marker precede the live
+    // private region at BASE. Only exact-owner metadata selects each one.
+    assert_eq!(next_heap_block(&memory, PROCESS_HEAP, 0), Some((BASE, 0)));
+    assert_eq!(next_heap_block(&memory, PROCESS_HEAP, BASE), None);
+    assert_eq!(next_heap_block(&memory, private, 0), Some((BASE, 8)));
+    assert_eq!(next_heap_block(&memory, private, BASE), Some((next, 17)));
+    assert_eq!(next_heap_block(&memory, private, next), None);
 }
 
 #[cfg(test)]
@@ -280,6 +399,12 @@ fn public_heap_calls_cannot_access_movable_local_backing() {
     assert_eq!(call(&mut memory, "HeapReAlloc", [hidden, 0, address, 8]), 0);
     assert_eq!(call(&mut memory, "HeapFree", [hidden, 0, address, 0]), 0);
     assert_eq!(call(&mut memory, "HeapDestroy", [hidden, 0, 0, 0]), 0);
+    let walk_entry = call(&mut memory, "HeapAlloc", [public, 0, 40, 0]);
+    assert_ne!(walk_entry, 0);
+    assert_eq!(call(&mut memory, "HeapWalk", [hidden, walk_entry, 0, 0]), 0);
+    assert_eq!(memory.read_u64(walk_entry).unwrap(), 0);
+    assert_eq!(call(&mut memory, "HeapWalk", [public, walk_entry, 0, 0]), 1);
+    assert_eq!(memory.read_u64(walk_entry).unwrap(), walk_entry);
     assert_eq!(call(&mut memory, "LocalFree", [address, 0, 0, 0]), address);
     assert_eq!(call(&mut memory, "LocalSize", [local, 0, 0, 0]), 16);
     assert_eq!(call(&mut memory, "LocalFree", [local, 0, 0, 0]), 0);

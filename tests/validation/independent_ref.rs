@@ -287,6 +287,15 @@ enum Insn {
         explicit_lod: bool,
         biased: bool,
     },
+    /// MIMG 2D image sample with user derivatives. The bounded oracle derives
+    /// an exact integer mip from the maximum scaled derivative component.
+    ImageSampleD {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
     /// MIMG 2D gather of one component from four texels; unlike ordinary
     /// samples the result is always four consecutive VGPRs.
     ImageGather4 {
@@ -563,7 +572,9 @@ impl WriteProof {
                 self.clear(dst, if shape == 3 { 2 } else { 1 });
                 return Ok(());
             }
-            Insn::ImageSample { dst, dmask, .. } | Insn::ImageLoad { dst, dmask, .. } => {
+            Insn::ImageSample { dst, dmask, .. }
+            | Insn::ImageSampleD { dst, dmask, .. }
+            | Insn::ImageLoad { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
                 return Ok(());
             }
@@ -1499,6 +1510,26 @@ fn run_wave(
                 )
                 .map(|()| None)
             }
+            Insn::ImageSampleD {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            } => {
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                image_sample_d(
+                    &mut lanes,
+                    &sgpr,
+                    execution_mask,
+                    buffer,
+                    (dst, coord, resource, sampler, dmask),
+                    offset,
+                )
+                .map(|()| None)
+            }
             Insn::ImageSample {
                 dst,
                 coord,
@@ -1994,6 +2025,100 @@ fn image_sample(
             0
         };
         let texel = sample_texel(buffer, base, width, height, mip, u, v)?;
+        let mut slot = dst;
+        for component in 0..4u8 {
+            if dmask & (1 << component) == 0 {
+                continue;
+            }
+            check_destination(slot, lane.pending_read, lane.pending_ds, offset)?;
+            lane.vgpr[usize::from(slot)] =
+                Some((f32::from(texel[usize::from(component)]) / 255.0).to_bits());
+            slot += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Execute one explicit-derivative sample. The oracle independently evaluates
+/// Xenora's bounded power-of-two maximum-footprint contract with binary32
+/// arithmetic and integer exponent inspection.
+#[allow(clippy::too_many_arguments)]
+fn image_sample_d(
+    lanes: &mut [Lane],
+    sgpr: &[Option<u32>; 128],
+    exec: u32,
+    buffer: &[u32],
+    (dst, coord, resource, sampler, dmask): (u8, u8, u8, u8, u8),
+    offset: usize,
+) -> Result<(), String> {
+    let (width, height, base_word, mips) = image_resource(sgpr, resource, offset)?;
+    let r = resource_words(sgpr, resource, 8, offset)?;
+    let s = resource_words(sgpr, sampler, 4, offset)?;
+    let last_level = (r[3] >> 16) & 0xf;
+    let clamp = (s[0] & 0x3f) == 0x12 && (s[0] >> 6) & 0x7 == 2;
+    let point = ((s[2] >> 20) & 0xf) == 0 && (s[2] >> 24) & 0x3 == 0;
+    let mip_filter = (s[2] >> 26) & 0x3 == 1;
+    let bias = (s[2] & 0xfff) == 0 && (s[2] >> 12) & 0x3 == 0;
+    let min_lod = s[1] & 0xfff;
+    let max_lod = (s[1] >> 12) & 0xfff;
+    if !clamp || !point || !mip_filter || !bias || min_lod != 0 || max_lod < last_level << 8 {
+        return Err(format!(
+            "{offset:#x}: sampler is not point filtering with clamp addressing and an explicit mip level"
+        ));
+    }
+    if lanes.iter().any(|lane| lane.pending_write) {
+        return Err(format!("{offset:#x}: image sample before the store wait"));
+    }
+    for (lane_index, lane) in lanes.iter_mut().enumerate() {
+        if exec & (1 << lane_index) == 0 {
+            continue;
+        }
+        let derivatives = [
+            read_vgpr(lane, coord, offset)?,
+            read_vgpr(lane, coord + 1, offset)?,
+            read_vgpr(lane, coord + 2, offset)?,
+            read_vgpr(lane, coord + 3, offset)?,
+        ];
+        if derivatives
+            .iter()
+            .any(|bits| !f32::from_bits(*bits).is_finite())
+        {
+            return Err(format!(
+                "{offset:#x}: explicit derivative sample has a non-finite derivative"
+            ));
+        }
+        let width_f = width as f32;
+        let height_f = height as f32;
+        let x0 = f32::from_bits(derivatives[0]).abs() * width_f;
+        let y0 = f32::from_bits(derivatives[1]).abs() * height_f;
+        let x1 = f32::from_bits(derivatives[2]).abs() * width_f;
+        let y1 = f32::from_bits(derivatives[3]).abs() * height_f;
+        let footprint = x0.max(y0).max(x1).max(y1).to_bits();
+        if footprint & 0x8000_0000 != 0
+            || footprint & 0x7f80_0000 == 0x7f80_0000
+            || footprint & 0x7fff_ffff == 0
+            || footprint & 0x007f_ffff != 0
+        {
+            return Err(format!(
+                "{offset:#x}: derivative footprint is not a positive exact power of two"
+            ));
+        }
+        let exponent = ((footprint >> 23) & 0xff) as i32 - 127;
+        let mip = if exponent < 0 { 0 } else { exponent as u32 };
+        if mip >= mips {
+            return Err(format!(
+                "{offset:#x}: derivative-selected mip outside the resource"
+            ));
+        }
+        let texel = sample_texel(
+            buffer,
+            base_word * 4,
+            width,
+            height,
+            mip,
+            read_vgpr(lane, coord + 4, offset)?,
+            read_vgpr(lane, coord + 5, offset)?,
+        )?;
         let mut slot = dst;
         for component in 0..4u8 {
             if dmask & (1 << component) == 0 {
@@ -5223,6 +5348,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             Store { explicit_mip: bool },
             ResInfo,
             Sample { explicit_lod: bool, biased: bool },
+            SampleD,
             Gather4,
         }
         let kind = match opcode {
@@ -5239,6 +5365,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 explicit_lod: true,
                 biased: false,
             },
+            34 => MimgKind::SampleD,
             37 => MimgKind::Sample {
                 explicit_lod: true,
                 biased: true,
@@ -5290,6 +5417,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             MimgKind::Store { .. } => 2,
             MimgKind::ResInfo => 1,
             MimgKind::Gather4 => 2,
+            MimgKind::SampleD => 6,
             MimgKind::Sample { explicit_lod, .. } if explicit_lod => 3,
             MimgKind::Sample { .. } => 2,
         };
@@ -5316,6 +5444,13 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                     dst,
                     coord,
                     resource,
+                    dmask,
+                },
+                MimgKind::SampleD => Insn::ImageSampleD {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
                     dmask,
                 },
                 MimgKind::Gather4 => Insn::ImageGather4 {

@@ -405,6 +405,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Paging-file-backed mappings now reserve backing capacity fallibly, defer initialization of untouched bytes, enforce a machine-wide section budget derived from host RAM, and reconcile views without a full-size temporary copy (#2411). `MapViewOfFile` and `MapViewOfFileEx` also accept 64 KiB-aligned nonzero offsets for private `FILE_MAP_COPY` snapshots. Five new guest-service tests and five backing unit tests passed locally, along with the five existing mapping tests. A 16 MiB native synthetic mapping probe on Apple M1 Max observed a roughly 16 MiB smaller physical-footprint increase at mapping and flush. Shared offset views, placed views, true per-page copy-on-write and persistent files remain outside this production slice.
+
 - Move seven winpthreads key and default-mutex services into the typed runtime catalog, preserving per-thread key values, bounded key allocation and the existing mutex ownership rules.
 
 - Move eight registry services into the typed runtime catalog, retaining the process-local synthetic registry, DWORD-only value storage and existing registry API-set aliases.

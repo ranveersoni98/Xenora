@@ -93,9 +93,9 @@ length semantics, embedded-NUL storage, byte-oriented binary allocation,
 reallocation and deterministic free.
 `VariantInit`, `VariantClear`, `VariantCopy` and `VariantCopyInd` support scalar
 layouts and deep-copy BSTR payloads; `VariantCopyInd` recursively removes
-supported VT_BYREF indirection. Interface-valued, array, vector and by-reference
-variants return explicit bad-type failures because Xenora cannot prove their
-ownership.
+supported VT_BYREF indirection. Xenora-owned interface-valued variants use COM reference counting; foreign
+interface values, arrays, vectors and by-reference variants return explicit
+bad-type failures because Xenora cannot prove their ownership.
 
 ## Verification boundary
 

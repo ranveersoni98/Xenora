@@ -605,6 +605,30 @@ fn stream_read_bytes(
     Some(bytes)
 }
 
+pub(super) fn addref_object(state: &ServicesState, address: u64) -> Outcome<bool> {
+    let mut ext = ext(state);
+    if !ext.objects.contains_key(&address) {
+        return Ok(false);
+    }
+    let object = canonical_object_mut(&mut ext, address)?;
+    object.references = object
+        .references
+        .checked_add(1)
+        .ok_or(ExitReason::IllegalInstruction(0xfe))?;
+    Ok(true)
+}
+
+pub(super) fn release_known_object(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Outcome<Option<u32>> {
+    if !ext(state).objects.contains_key(&address) {
+        return Ok(None);
+    }
+    release_object(state, memory, address).map(Some)
+}
+
 pub(super) fn object_data(state: &ServicesState, address: u64) -> Option<(Kind, Data)> {
     let ext = ext(state);
     let canonical = ext

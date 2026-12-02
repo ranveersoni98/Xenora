@@ -3,6 +3,7 @@
 mod support;
 use support::{Guest, SCRATCH};
 const IMPORTS: &[(&str, &str)] = &[
+    ("combase.dll", "CreateStreamOnHGlobal"),
     ("advapi32.dll", "EventRegister"),
     ("advapi32.dll", "EventUnregister"),
     ("advapi32.dll", "EventWriteTransfer"),
@@ -184,6 +185,23 @@ fn oleautomation_bstr_variant_copy_clear_lifecycle() {
     assert_eq!(g.call("SysStringLen", &[g.u64_at(OUT + 0xa8)]), 8);
     assert_eq!(g.call("VariantClear", &[OUT + 0xa0]), 0);
     g.call("SysFreeString", &[indirect_bstr]);
+
+    // Xenora-owned interface variants use normal COM reference lifetime.
+    assert_eq!(g.call("CreateStreamOnHGlobal", &[0, 1, OUT + 0x20]), 0);
+    let stream = g.u64_at(OUT + 0x20);
+    g.memory.write_bytes(OUT + 0x40, &[0; 24]).unwrap();
+    g.memory.write_u16(OUT + 0x40, 13).unwrap();
+    g.memory.write_u64(OUT + 0x48, stream).unwrap();
+    assert_eq!(g.call("VariantCopy", &[OUT + 0x60, OUT + 0x40]), 0);
+    assert_eq!(g.u16_at(OUT + 0x60), 13);
+    assert_eq!(g.u64_at(OUT + 0x68), stream);
+    assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0);
+    assert!(g.memory.read_u64(stream).is_ok(), "copied interface retains object");
+    assert_eq!(g.call("VariantClear", &[OUT + 0x60]), 0);
+    assert!(g.memory.read_u64(stream).is_err(), "final interface release destroys object");
+    g.memory.write_u16(OUT + 0x40, 13).unwrap();
+    g.memory.write_u64(OUT + 0x48, 0xdead_beef).unwrap();
+    assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0x8002_0008);
 
     // Unsupported array/byref forms fail explicitly rather than fabricating ownership.
     g.memory.write_u16(OUT + 0x80, 0x2000 | 3).unwrap();

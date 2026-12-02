@@ -1097,6 +1097,6 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `oleaut32.dll!SysAddRefString` | `(text: ptr) -> i32` | partial | E_INVALIDARG for null and faults foreign memory; Xenora BSTRs are immutable owner-tracked allocations so reference increment is a documented no-op boundary |
 | `oleaut32.dll!SysReAllocString` | `(text: ptr, input: ptr) -> i32` | implemented | E_INVALIDARG for null text pointer or allocation failure |
 | `oleaut32.dll!VariantInit` | `(variant: ptr) -> void` | implemented | never for writable memory; null memory faults as an invalid raw output pointer |
-| `oleaut32.dll!VariantClear` | `(variant: ptr) -> i32` | partial | E_INVALIDARG for null input or DISP_E_BADVARTYPE for interface, array, vector, or by-reference forms whose ownership Xenora cannot prove |
-| `oleaut32.dll!VariantCopy` | `(output: ptr, input: ptr) -> i32` | partial | E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for interface, array, vector, or by-reference forms; scalar payloads are copied bitwise and BSTRs deeply |
+| `oleaut32.dll!VariantClear` | `(variant: ptr) -> i32` | partial | E_INVALIDARG for null input or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms whose ownership Xenora cannot prove |
+| `oleaut32.dll!VariantCopy` | `(output: ptr, input: ptr) -> i32` | partial | E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms; scalar payloads are copied bitwise, BSTRs deeply, and Xenora interfaces by reference count |
 | `oleaut32.dll!SysReleaseString` | `(text: ptr) -> void` | implemented | never for null or owned strings; foreign non-null memory faults because ownership cannot be honored |

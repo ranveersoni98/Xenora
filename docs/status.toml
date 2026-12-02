@@ -5543,3 +5543,39 @@ gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
+
+[[instruction]]
+form = "exp"
+encoding = "EXP, Wave32 graphics stages; full uncompressed EN 0xf exports only: POS0 with DONE, PARAM0-7 without DONE/VM, or contiguous MRT0-3 with VM and DONE only on the final pixel export in program order; compressed exports, MRT4-7, depth/mask and other targets refused"
+representation = "8 B"
+lowering = "MSL vertex position, center-perspective user varying and contiguous color attachment output fields"
+reference = "not implemented for graphics stages"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "assembled fixture matched"
+
+[[instruction]]
+form = "v_interp_p1_f32"
+encoding = "VINTRP, Wave32 pixel stage; attr0-7 and x/y/z/w only, paired adjacently with the matching v_interp_p2_f32 form under Xenora's synthetic graphics ABI; center-perspective interpolation only"
+representation = "4 B"
+lowering = "MSL center-perspective parameter input for the first interpolation phase pair"
+reference = "not implemented for graphics stages"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "assembled fixture matched"
+
+[[instruction]]
+form = "v_interp_p2_f32"
+encoding = "VINTRP, Wave32 pixel stage; attr0-7 and x/y/z/w only, required immediately after the matching v_interp_p1_f32 form under Xenora's synthetic graphics ABI; center-perspective interpolation only"
+representation = "4 B"
+lowering = "MSL center-perspective parameter input completing the interpolation pair"
+reference = "not implemented for graphics stages"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "assembled fixture matched"

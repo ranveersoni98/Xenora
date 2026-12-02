@@ -400,20 +400,33 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
     if EXP.matches(first) {
         let len = EXP.byte_len();
         let sources = word(bytes, len)?.to_le_bytes();
-        // RDNA 2 ISA Table 56. Match all operand and reserved bits, including
-        // the four enable bits, compression, DONE and valid-mask flags.
-        let low = first & 0x03ff_ffff;
-        let target = if low == 0x08cf {
-            ExportTarget::Position0
-        } else if low == 0x180f {
-            ExportTarget::RenderTarget0
-        } else if (0x020f..=0x027f).contains(&low) && low & 0xf == 0xf {
-            // TARGET 32-39 (PARAM0-7) at bits 9:4, EN 0xf, COMPR/DONE/VM clear.
-            ExportTarget::Parameter(((low >> 4) & 0x3f) as u8 - 32)
+        // RDNA 2 ISA Table 56. Match the four enable bits, compression,
+        // reserved bits and the bounded target/DONE/VM combinations. DONE is
+        // meaningful on pixel color exports: earlier MRT exports clear it and
+        // the final export sets it.
+        let enable = first & 0xf;
+        let target_index = ((first >> 4) & 0x3f) as u8;
+        let compressed = first & (1 << 10) != 0;
+        let done = first & (1 << 11) != 0;
+        let valid_mask = first & (1 << 12) != 0;
+        let reserved = first & 0x03ff_e000 != 0;
+        let target = if enable != 0xf || compressed || reserved {
+            None
         } else {
+            match target_index {
+                0..=3 if valid_mask => Some(ExportTarget::RenderTarget {
+                    index: target_index,
+                    done,
+                }),
+                12 if done && !valid_mask => Some(ExportTarget::Position0),
+                32..=39 if !done && !valid_mask => Some(ExportTarget::Parameter(target_index - 32)),
+                _ => None,
+            }
+        };
+        let Some(target) = target else {
             return Err(unsupported(
                 "exp",
-                "expected full uncompressed POS0 done, PARAM0-7, or MRT0 done vm",
+                "expected full uncompressed POS0 done, PARAM0-7, or MRT0-3 vm with DONE on the final export",
             ));
         };
         return Ok((Instruction::Export { target, sources }, len));

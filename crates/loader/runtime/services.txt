@@ -8844,6 +8844,13 @@ service oleaut32.dll SysReAllocStringLen(text: ptr, input: ptr, length: u32) -> 
     ref oleauto.h SysReAllocStringLen
     test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
 
+service oleaut32.dll VariantCopyInd(output: ptr, input: ptr) -> i32
+    handler variant_copy_ind
+    status partial
+    fails E_INVALIDARG for null or invalid by-reference input, DISP_E_BADVARTYPE for unsupported arrays/interface values, or E_OUTOFMEMORY; scalar and BSTR indirection is dereferenced recursively
+    ref oleauto.h VariantCopyInd
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
 service ws2_32.dll GetAddrInfoW(node: ptr, service: ptr, hints: ptr, result: ptr) -> u32
     handler get_addr_info_w
     status partial

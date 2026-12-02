@@ -1181,6 +1181,141 @@ pub(super) fn scan(
 }
 
 /// `__stdio_common_vsscanf`: scan the string at `buffer`, at most `count`
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_wide_string(
+    memory: &mut GuestMemory,
+    options: u64,
+    buffer: u64,
+    count: u64,
+    format: u64,
+    locale: u64,
+    arguments: u64,
+) -> Outcome<i32> {
+    if buffer == 0 || format == 0 {
+        return Ok(Err(Failed(EOF, EINVAL)));
+    }
+
+    if options & !(SECURE_CRT | LEGACY_WIDE_SPECIFIERS) != 0 || locale != 0 {
+        return Err(RUNTIME_LIMIT);
+    }
+
+    let mut text = Vec::new();
+    let mut terminated = false;
+
+    for offset in 0..=MAX_FORMAT {
+        let address = format
+            .checked_add(offset * 2)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+
+        let unit = memory.read_u16(address).map_err(ExitReason::MemoryFault)?;
+
+        if unit == 0 {
+            terminated = true;
+            break;
+        }
+
+        if unit > 127 {
+            return Err(RUNTIME_LIMIT);
+        }
+
+        text.push(unit as u8);
+    }
+
+    if !terminated {
+        return Err(RUNTIME_LIMIT);
+    }
+
+    // Only conversions whose destination layout is independent
+    // of the narrow or wide input character type are supported.
+    let mut at = 0;
+    while at < text.len() {
+        let ch = text[at];
+        at += 1;
+
+        if ch == b'%' {
+            let spec = parse_spec(&text, &mut at).map_err(|_| RUNTIME_LIMIT)?;
+
+            if !matches!(
+                spec.kind,
+                b'%' | b'd'
+                    | b'i'
+                    | b'o'
+                    | b'u'
+                    | b'x'
+                    | b'X'
+                    | b'f'
+                    | b'F'
+                    | b'e'
+                    | b'E'
+                    | b'g'
+                    | b'G'
+                    | b'a'
+                    | b'A'
+                    | b'p'
+                    | b'n'
+            ) {
+                return Err(RUNTIME_LIMIT);
+            }
+        }
+    }
+
+    struct WideString<'m> {
+        memory: &'m GuestMemory,
+        address: u64,
+        at: u64,
+        limit: u64,
+    }
+
+    impl Source for WideString<'_> {
+        fn peek(&mut self) -> Result<Option<u8>, MemoryError> {
+            if self.at == self.limit {
+                return Ok(None);
+            }
+
+            let address = self
+                .address
+                .checked_add(self.at * 2)
+                .ok_or(MemoryError::Overflow)?;
+
+            match self.memory.read_u16(address)? {
+                0 => {
+                    self.limit = self.at;
+                    Ok(None)
+                }
+                unit if unit <= 127 => Ok(Some(unit as u8)),
+                // Non-ASCII input cannot match the supported
+                // ASCII numeric conversions or format literals.
+                _ => Ok(Some(0xFF)),
+            }
+        }
+
+        fn take(&mut self) {
+            self.at += 1;
+        }
+    }
+
+    let request = Request {
+        format: text,
+        secure: options & SECURE_CRT != 0,
+    };
+
+    let shared: &GuestMemory = memory;
+
+    let mut source = WideString {
+        memory: shared,
+        address: buffer,
+        at: 0,
+        limit: if count == u64::MAX {
+            MAX_STRING_INPUT + 1
+        } else {
+            count.min(MAX_STRING_INPUT)
+        },
+    };
+
+    let pending = request.scan(shared, &mut source, arguments);
+    Ok(Ok(pending.finish(memory)?.result))
+}
+
 /// characters; mingw-w64's `sscanf` passes `SIZE_MAX`. A null buffer or
 /// format returns `EOF` with `EINVAL`, as Microsoft's `sscanf_s` page says
 /// for when execution continues after the invalid parameter handler.

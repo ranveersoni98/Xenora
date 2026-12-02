@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bit-exact x87 memory-store conversions, independent of host FP and PC.
+//! Bit-exact x87 memory conversions, independent of host FP and PC.
 //!
 //! Intel SDM vol. 1 (December 2024), §§4.8.3–4.9.1, 8.1.5, 8.2, 8.5.1–8.5.6
 //! (https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf) and
-//! vol. 2, FST/FSTP, FIST/FISTP, FISTTP
+//! vol. 2, FST/FSTP, FIST/FISTP, FISTTP, FBLD and FBSTP
 //! (https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf).
 //! Only newly raised exception bits are returned. The caller owns stack tags,
 //! memory access, sticky status, pending exception handling and popping.
@@ -32,6 +32,14 @@ pub struct StoreResult {
     pub value: Option<u64>,
     pub exceptions: u16,
     /// C1 round-up indication (increased magnitude).
+    pub rounded_up: bool,
+}
+
+/// A packed 18-digit decimal store, or None for a suppressed invalid store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BcdStoreResult {
+    pub value: Option<[u8; 10]>,
+    pub exceptions: u16,
     pub rounded_up: bool,
 }
 
@@ -317,4 +325,87 @@ pub fn store_integer(
             Ok(invalid(control, indefinite))
         }
     }
+}
+
+const BCD_LIMIT: u64 = 999_999_999_999_999_999;
+const BCD_INDEFINITE: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff];
+
+/// FBLD converts eighteen decimal digits exactly, independently of PC/RC.
+/// The sign byte's low seven bits are ignored. Invalid digits have an
+/// architecturally undefined result; the bounded model refuses them.
+pub fn load_bcd(source: [u8; 10]) -> Result<[u8; 10], ConversionError> {
+    let mut magnitude = 0u64;
+    for byte in source[..9].iter().rev() {
+        let high = byte >> 4;
+        let low = byte & 0xf;
+        if high > 9 || low > 9 {
+            return Err(ConversionError::UnsupportedCase);
+        }
+        magnitude = magnitude * 100 + u64::from(high) * 10 + u64::from(low);
+    }
+    let mut raw = [0; 10];
+    if magnitude != 0 {
+        let shift = magnitude.leading_zeros();
+        let exponent = (EXT_BIAS + 63 - shift as i32) as u16;
+        raw[..8].copy_from_slice(&(magnitude << shift).to_le_bytes());
+        raw[8..].copy_from_slice(&exponent.to_le_bytes());
+    }
+    raw[9] |= source[9] & 0x80;
+    Ok(raw)
+}
+
+fn bcd_invalid(control: u16) -> BcdStoreResult {
+    BcdStoreResult {
+        value: (control & INVALID != 0).then_some(BCD_INDEFINITE),
+        exceptions: INVALID,
+        rounded_up: false,
+    }
+}
+
+/// FBSTP conversion only. The caller owns the guest store and stack pop.
+/// The specific instruction exception list excludes a denormal exception.
+pub fn store_bcd(mut source: [u8; 10], control: u16) -> Result<BcdStoreResult, ConversionError> {
+    // For FBSTP the documented AMD effective exponent-one interpretation
+    // of a raw pseudo-denormal is used with the instruction's no-DE list.
+    // The older floating-point/integer store policies remain unchanged.
+    let exponent = u16::from_le_bytes([source[8], source[9]]) & 0x7fff;
+    if exponent == 0 && source[7] & 0x80 != 0 {
+        source[8] = 1;
+    }
+    let (negative, class) = decode(source)?;
+    let rounded = match class {
+        Class::Zero => Rounded {
+            magnitude: 0,
+            inexact: false,
+            increment: false,
+        },
+        Class::Finite {
+            significand,
+            exponent,
+        } if exponent < 60 => round_right(
+            significand,
+            63 - exponent,
+            Rounding::from_control(control),
+            negative,
+        ),
+        _ => return Ok(bcd_invalid(control)),
+    };
+    if rounded.magnitude > BCD_LIMIT {
+        // Invalid takes priority over precision when rounding crosses the
+        // 18-digit limit, even if the original operand was fractional.
+        return Ok(bcd_invalid(control));
+    }
+    let mut magnitude = rounded.magnitude;
+    let mut packed = [0; 10];
+    for byte in &mut packed[..9] {
+        let pair = (magnitude % 100) as u8;
+        *byte = (pair / 10) << 4 | (pair % 10);
+        magnitude /= 100;
+    }
+    packed[9] = u8::from(negative) << 7;
+    Ok(BcdStoreResult {
+        value: Some(packed),
+        exceptions: if rounded.inexact { PRECISION } else { 0 },
+        rounded_up: rounded.increment,
+    })
 }

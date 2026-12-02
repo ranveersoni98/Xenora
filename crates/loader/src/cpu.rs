@@ -93,9 +93,7 @@ impl Default for Mxcsr {
 
 /// x87 FPU control, status and tag words.
 ///
-/// FNINIT is the only instruction that writes them and nothing reads them yet.
-/// The x87 data registers and every other x87 instruction are not modelled.
-/// The host's floating-point state is never involved.
+/// The guest state is independent of the host floating-point environment.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct X87State {
@@ -146,6 +144,13 @@ pub struct CpuState {
     /// step of its own, so this is not architectural state. It is kept here so
     /// that where a step budget splits a repeat cannot change its result.
     pub repeat_flags: Option<(u64, RFlags)>,
+    /// Physical x87/MMX register order R0–R7, as little-endian binary80.
+    pub x87_st: [[u8; 10]; 8],
+    pub x87_fip: u64,
+    pub x87_fdp: u64,
+    pub x87_fop: u16,
+    pub x87_fcs: u16,
+    pub x87_fds: u16,
 }
 
 impl CpuState {
@@ -164,7 +169,44 @@ impl CpuState {
             x87: X87State::INIT,
             ymm_high: [0; 16],
             repeat_flags: None,
+            x87_st: [[0; 10]; 8],
+            x87_fip: 0,
+            x87_fdp: 0,
+            x87_fop: 0,
+            x87_fcs: 0,
+            x87_fds: 0,
         }
+    }
+
+    /// Scratch image for the checked extended-state model. CpuState remains
+    /// the authoritative live register bank for both execution engines.
+    pub(crate) fn extended_state(&self) -> xstate::ExtendedState {
+        xstate::ExtendedState {
+            x87: self.x87,
+            st: self.x87_st,
+            fip: self.x87_fip,
+            fdp: self.x87_fdp,
+            fop: self.x87_fop,
+            fcs: self.x87_fcs,
+            fds: self.x87_fds,
+            xmm: self.xmm,
+            ymm_high: self.ymm_high,
+            mxcsr: self.mxcsr,
+        }
+    }
+
+    /// Commit a fully validated scratch image without touching integer state.
+    pub(crate) fn restore_extended_state(&mut self, state: xstate::ExtendedState) {
+        self.x87 = state.x87;
+        self.x87_st = state.st;
+        self.x87_fip = state.fip;
+        self.x87_fdp = state.fdp;
+        self.x87_fop = state.fop;
+        self.x87_fcs = state.fcs;
+        self.x87_fds = state.fds;
+        self.xmm = state.xmm;
+        self.ymm_high = state.ymm_high;
+        self.mxcsr = state.mxcsr;
     }
 
     pub fn get(&self, reg: Register) -> u64 {

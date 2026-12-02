@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Recover the graphics and input boundary: `D3D12ConfigureVirtualMemoryX`, `D3D12XboxCreateDevice`, versioned root-signature serialization, seven `XboxBvhBuilder` methods including batched build/rehydrate, `XGCreateTextureComputer` and the GameInput v0 ordinal-1 factory. Device objects, the common root-signature blob subset, the CPU BVH reference builder, linear texture-computer layout and an empty GameInput device set are bounded; GPU execution, console BVH hardware, tiled resource layouts and real input devices remain unsupported. Tests: module units and runtime_file_types wave19/20/32/34/40/42/45.
+
 - Recover the audio/APU subsystem: nine `AcpHal.dll` memory and SHAPE-context imports, five `chad.dll` DSP commands and five `xapu.dll` tagged-queue imports, plus the synthetic audio fixture. HEAP and SHAPE ownership, tagged FIFO queues and DSP stream limits are bounded; real APU hardware, audio decode and console DSP execution remain unsupported. Tests: services::apu_memory/chad_dsp/xapu_queue/audio_hal_fixture units and runtime_file_types wave26/39/41/43/44.
 
 - Recover the Bink2Scarlett playback surface: 23 native imports covering the container/cursor model, packet bridge, frame buffers, guest file callbacks, volume/seek/pause controls, allocator callbacks and the multi-worker lifecycle. The implementation parses synthetic Bink containers and serves compressed packets only; it does not decode video or audio. Honest bounds: native `HBINK` layouts, real media decoding, GPU presentation and console-specific worker affinity remain unsupported. Tests: services::bink_* unit tests and runtime_file_types wave28/35/36/37/38/46/47.

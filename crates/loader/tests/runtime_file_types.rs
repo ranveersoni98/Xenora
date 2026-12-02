@@ -3481,3 +3481,506 @@ fn wave44_shape_reject_generic_free() {
     let p = g.u64_at(o);
     assert_eq!(g.fails("ApuFree", &[p]), support::RUNTIME_LIMIT);
 }
+#[test]
+fn wave19_gameinput_empty_device_lifetime() {
+    const D: &str = "gameinput.dll";
+    const P: &str = "xenora_gameinput_v0.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        (D, "GameInputCreate"),
+        (P, "InputQueryInterface"),
+        (P, "InputAddRef"),
+        (P, "InputRelease"),
+        (P, "InputGetCurrentTimestamp"),
+        (P, "InputGetCurrentReading"),
+        (P, "InputFindDeviceFromId"),
+        (P, "InputCreateAggregateDevice"),
+        (P, "InputSetFocusPolicy"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let out = SCRATCH + 0x100;
+    let iid = out + 32;
+    g.memory
+        .write_bytes(
+            iid,
+            &[
+                0x7e, 0x2a, 0xbe, 0x11, 0x54, 0x42, 0x5a, 0x44, 0x9c, 0x09, 0xff, 0xc4, 0x0f, 0,
+                0x69, 0x18,
+            ],
+        )
+        .unwrap();
+    assert_eq!(g.call("GameInputCreate", &[0]), 0x80004003);
+    assert_eq!(g.call("GameInputCreate", &[out]), 0);
+    let p = g.u64_at(out);
+    assert_ne!(p, 0);
+    let table = g.u64_at(p);
+    for i in 0..22 {
+        assert_ne!(g.u64_at(table + 8 * i), 0);
+    }
+    assert_eq!(g.call("InputQueryInterface", &[p, iid, out]), 0);
+    assert_eq!(g.u64_at(out), p);
+    assert_eq!(
+        g.call("InputGetCurrentReading", &[p, 0x40000, 0, out]),
+        0x838a0003
+    );
+    assert_eq!(g.u64_at(out), 0);
+    assert_eq!(g.call("InputFindDeviceFromId", &[p, iid, out]), 0x838a0002);
+    assert_eq!(g.u64_at(out), 0);
+    assert_eq!(
+        g.call("InputCreateAggregateDevice", &[p, 0x40000, out]),
+        0x80004001
+    );
+    let first = g.call("InputGetCurrentTimestamp", &[p]);
+    assert!(g.call("InputGetCurrentTimestamp", &[p]) >= first);
+    assert_eq!(g.call("InputSetFocusPolicy", &[p, 1]), 0);
+    assert_eq!(g.call("InputAddRef", &[p]), 3);
+    for n in (0..3).rev() {
+        assert_eq!(g.call("InputRelease", &[p]), n);
+    }
+    assert_eq!(g.call("GameInputCreate", &[out]), 0);
+    assert_eq!(g.u64_at(out), p);
+    assert_eq!(g.call("InputRelease", &[p]), 0);
+}
+
+#[test]
+fn wave19_gameinput_empty_callback_lifecycle() {
+    const D: &str = "gameinput.dll";
+    const P: &str = "xenora_gameinput_v0.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        (D, "GameInputCreate"),
+        (P, "InputRegisterDeviceCallback"),
+        (P, "InputStopCallback"),
+        (P, "InputUnregisterCallback"),
+        (P, "InputRelease"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[vec![0xc3]]);
+    let out = SCRATCH + 0x100;
+    let token = out + 8;
+    assert_eq!(g.call("GameInputCreate", &[out]), 0);
+    let p = g.u64_at(out);
+    assert_eq!(
+        g.call(
+            "InputRegisterDeviceCallback",
+            &[p, 0, 0x40000, 1, 2, 0, support::routine(0), token]
+        ),
+        0
+    );
+    let t = g.u64_at(token);
+    assert_ne!(t, 0);
+    assert_eq!(g.call("InputStopCallback", &[p, t]), 0);
+    assert_eq!(g.call("InputUnregisterCallback", &[p, t, 0]), 1);
+    assert_eq!(g.call("InputUnregisterCallback", &[p, t, 0]), 0);
+    assert_eq!(
+        g.call(
+            "InputRegisterDeviceCallback",
+            &[p, 0, 0x40000, 1, 2, 0, 0, token]
+        ),
+        0x80070057
+    );
+    assert_eq!(g.u64_at(token), 0);
+    assert_eq!(g.call("InputRelease", &[p]), 0);
+}
+
+#[test]
+fn wave20_desktop_signature_blob_lifetime() {
+    const D: &str = "d3d12.dll";
+    const P: &str = "xenora_d3d_blob.dll";
+    const S: &str = "D3D12SerializeVersionedRootSignature";
+    const IMPORTS: &[(&str, &str)] = &[
+        (D, S),
+        (P, "BlobQueryInterface"),
+        (P, "BlobAddRef"),
+        (P, "BlobRelease"),
+        (P, "BlobGetBufferPointer"),
+        (P, "BlobGetBufferSize"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let desc = SCRATCH + 0x100;
+    let out = desc + 64;
+    let err = out + 8;
+    let iid = out + 32;
+    g.memory.write_bytes(desc, &[0; 48]).unwrap();
+    g.memory.write_u32(desc, 1).unwrap();
+    assert_eq!(g.call(S, &[desc, out, err]), 0);
+    let blob = g.u64_at(out);
+    assert_ne!(blob, 0);
+    assert_eq!(g.u64_at(err), 0);
+    assert_eq!(g.call("BlobGetBufferSize", &[blob]), 68);
+    let data = g.call("BlobGetBufferPointer", &[blob]);
+    assert_eq!(g.u32_at(data), 0x43425844);
+    assert_eq!(g.u32_at(data + 36), 0x30535452);
+    g.memory
+        .write_bytes(
+            iid,
+            &[
+                0x08, 0xfb, 0xa5, 0x8b, 0x95, 0x51, 0xe2, 0x40, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a,
+                0x01, 0x02,
+            ],
+        )
+        .unwrap();
+    assert_eq!(g.call("BlobQueryInterface", &[blob, iid, out]), 0);
+    assert_eq!(g.u64_at(out), blob);
+    assert_eq!(g.call("BlobRelease", &[blob]), 1);
+    assert_eq!(g.call("BlobRelease", &[blob]), 0);
+    g.memory.write_u32(desc, 99).unwrap();
+    assert_eq!(g.call(S, &[desc, out, err]), 0x80070057);
+    assert_eq!(g.u64_at(out), 0);
+    let e = g.u64_at(err);
+    assert_ne!(e, 0);
+    assert!(g.call("BlobGetBufferSize", &[e]) > 1);
+    assert_eq!(g.call("BlobRelease", &[e]), 0);
+}
+
+#[test]
+fn wave32_native_xg_linear_and_aliasing() {
+    let mut g = Guest::new(&[("xg_xs.dll", "XGSuggestSwizzleMode")], &[]);
+    let p = SCRATCH;
+    let mut bytes = [0u8; 56];
+    bytes[0..4].copy_from_slice(&2u32.to_le_bytes());
+    bytes[16..24].copy_from_slice(&256u64.to_le_bytes());
+    bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
+    bytes[28..30].copy_from_slice(&1u16.to_le_bytes());
+    bytes[30..32].copy_from_slice(&1u16.to_le_bytes());
+    bytes[32..36].copy_from_slice(&28u32.to_le_bytes());
+    bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
+    g.memory.write_bytes(p, &bytes).unwrap();
+    assert_eq!(g.call("XGSuggestSwizzleMode", &[p, 0, p + 44]), 0);
+    assert_eq!(g.memory.read_u32(p + 44).unwrap(), 0x100);
+    g.memory.write_u32(p, 3).unwrap();
+    assert_eq!(g.call("XGSuggestSwizzleMode", &[p, 0, p + 44]), 0x80004001);
+    assert_eq!(g.memory.read_u32(p + 44).unwrap(), 0x100);
+    assert_eq!(g.call("XGSuggestSwizzleMode", &[0, 0, p + 44]), 0x80004003);
+}
+
+#[test]
+fn wave32_missing_imports_fail_closed_without_iat_writes() {
+    use xenora_loader::{ImportRegistry, ParsedPe};
+    let (bytes, slots) = support::build_image(
+        &[
+            ("first-fixture.dll", "MissingFirst"),
+            ("second-fixture.dll", "MissingSecond"),
+            ("known-fixture.dll", "Known"),
+        ],
+        &[],
+    );
+    let pe = ParsedPe::parse(&bytes).unwrap();
+    let mut memory = pe.load_into_memory(&bytes).unwrap().memory;
+    let base = pe.image_base;
+    let before: Vec<_> = slots
+        .iter()
+        .map(|rva| memory.read_u64(base + u64::from(*rva)).unwrap())
+        .collect();
+    let mut registry = ImportRegistry::new();
+    registry.register("known-fixture.dll", "Known", |_, _, _| Ok(7));
+    assert!(
+        registry
+            .bind_imports(&pe, &bytes, base, &mut memory)
+            .is_err()
+    );
+    // Resolution is fail-closed: the first unresolved import stops the bind
+    // and is reported, and no later slot is inspected or written.
+    let missing = registry.diagnostics();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0].symbol, "MissingFirst");
+    let after: Vec<_> = slots
+        .iter()
+        .map(|rva| memory.read_u64(base + u64::from(*rva)).unwrap())
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn wave34_xg_computer_lifetime() {
+    const X: &str = "xg_xs.dll";
+    const P: &str = "xenora_xg_linear_computer.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        (X, "XGCreateTextureComputer"),
+        (P, "AddRef"),
+        (P, "Release"),
+        (P, "GetSize"),
+        (P, "GetAlignment"),
+        (P, "GetMipOffset"),
+        (P, "GetTexelOffset"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let d = SCRATCH + 0x100;
+    let out = d + 64;
+    let mut b = [0; 56];
+    b[..4].copy_from_slice(&2u32.to_le_bytes());
+    b[16..24].copy_from_slice(&65u64.to_le_bytes());
+    b[24..28].copy_from_slice(&1u32.to_le_bytes());
+    b[28..30].copy_from_slice(&1u16.to_le_bytes());
+    b[30..32].copy_from_slice(&1u16.to_le_bytes());
+    b[32..36].copy_from_slice(&28u32.to_le_bytes());
+    b[36..40].copy_from_slice(&1u32.to_le_bytes());
+    b[44..48].copy_from_slice(&0x100u32.to_le_bytes());
+    g.memory.write_bytes(d, &b).unwrap();
+    assert_eq!(g.call("XGCreateTextureComputer", &[d, out]), 0);
+    let object = g.u64_at(out);
+    assert_ne!(object, 0);
+    assert_eq!(g.u64_at(object), object + 8);
+    assert_eq!(g.call("GetSize", &[object]), 512);
+    assert_eq!(g.call("GetAlignment", &[object]), 256);
+    assert_eq!(g.call("GetMipOffset", &[object, 0, 0]), 0);
+    assert_eq!(
+        g.call("GetTexelOffset", &[object, 0, 0, 64, 0, 0, 0, 0]),
+        256
+    );
+    assert_eq!(g.call("AddRef", &[object]), 2);
+    assert_eq!(g.call("Release", &[object]), 1);
+    assert_eq!(g.call("Release", &[object]), 0);
+    g.memory.write_u32(d + 44, 0x105).unwrap();
+    assert_eq!(g.call("XGCreateTextureComputer", &[d, out]), 0x80004001);
+    assert_eq!(g.u64_at(out), 0);
+}
+
+#[test]
+fn wave34_console_root_blob_common_subset() {
+    const S: &str = "D3D12SerializeVersionedRootSignature";
+    const P: &str = "xenora_d3d_blob.dll";
+    let mut g = Guest::new(
+        &[
+            ("d3d12_xs.dll", S),
+            (P, "BlobGetBufferSize"),
+            (P, "BlobGetBufferPointer"),
+            (P, "BlobRelease"),
+        ],
+        &[],
+    );
+    let d = SCRATCH + 0x100;
+    let out = d + 64;
+    let err = out + 8;
+    g.memory.write_bytes(d, &[0; 48]).unwrap();
+    g.memory.write_u32(d, 1).unwrap();
+    assert_eq!(g.call(S, &[d, out, err]), 0);
+    let obj = g.u64_at(out);
+    assert_eq!(g.u64_at(err), 0);
+    assert_eq!(g.call("BlobGetBufferSize", &[obj]), 68);
+    let data = g.call("BlobGetBufferPointer", &[obj]);
+    assert_eq!(g.u32_at(data), 0x43425844);
+    assert_eq!(g.call("BlobRelease", &[obj]), 0);
+    g.memory.write_u32(d + 40, 0x03000000).unwrap();
+    assert_eq!(g.call(S, &[d, out, err]), 0x80070057);
+    assert_eq!(g.u64_at(out), 0);
+    let error = g.u64_at(err);
+    if error != 0 {
+        assert_eq!(g.call("BlobRelease", &[error]), 0);
+    }
+}
+
+#[test]
+fn wave40_bvh_fixture_bridge() {
+    const N: &str = "XboxBvhBuilder.dll";
+    const F: &str = "xenora_bvh_fixture.dll";
+    const C: &str = "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z";
+    const D: &str = "??1XboxBvhBuilder@@QEAA@XZ";
+    const W: &str = "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z";
+    let mut g = Guest::new(
+        &[
+            (N, C),
+            (N, D),
+            (N, W),
+            (F, "Reserve"),
+            (F, "Release"),
+            (F, "Prebuild"),
+            (F, "Build"),
+            (F, "ValidateCopy"),
+        ],
+        &[],
+    );
+    let o = SCRATCH;
+    let input = o + 64;
+    let blob = o + 128;
+    let copy = o + 256;
+    assert_eq!(g.call("Reserve", &[o]), 0);
+    let h = g.u64_at(o);
+    assert_ne!(h, 0);
+    assert_eq!(g.call(C, &[h, 0, 0]), h);
+    assert_eq!(g.call("Release", &[h]), 0x800700aa);
+    g.call(W, &[h, 1]);
+    assert_eq!(g.call("Prebuild", &[1, o]), 0);
+    assert_eq!(g.u64_at(o), 1);
+    assert_eq!(g.u64_at(o + 8), 44);
+    let mut bytes = [0; 28];
+    bytes[..4].copy_from_slice(&7u32.to_le_bytes());
+    g.memory.write_bytes(input, &bytes).unwrap();
+    assert_eq!(g.call("Build", &[h, input, 1, blob, 43]), 0x8007007a);
+    assert_eq!(g.call("Build", &[h, input, 1, blob, 44]), 0);
+    assert_eq!(g.u64_at(blob + 8), 1 | (1u64 << 32));
+    assert_eq!(g.call("ValidateCopy", &[blob, 44, copy, 44]), 0);
+    let mut a = [0; 44];
+    let mut b = [0; 44];
+    g.memory.read_bytes(blob, &mut a).unwrap();
+    g.memory.read_bytes(copy, &mut b).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(&a[..4], b"XBVH");
+    g.call(D, &[h]);
+    assert_eq!(g.call("Release", &[h]), 0);
+}
+
+#[test]
+fn wave42_gameinput_ordinal_alias() {
+    use std::sync::Arc;
+    use xenora_loader::import_table::ImportName;
+    use xenora_loader::imports::ImportRegistry;
+    use xenora_loader::pe::ParsedPe;
+    use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
+    let mut r = ImportRegistry::new();
+    register_standard_services(
+        &mut r,
+        Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+    );
+    let named = r
+        .resolve("gameinput.dll", &ImportName::Name("GameInputCreate".into()))
+        .unwrap();
+    let ordinal = r.resolve("GameInput.dll", &ImportName::Ordinal(1)).unwrap();
+    assert!(std::ptr::eq(named, ordinal));
+    let (bytes, slots) = support::build_ordinal_image(&[("GameInput.dll", 1)]);
+    let pe = ParsedPe::parse(&bytes).unwrap();
+    let mut m = pe.load_into_memory(&bytes).unwrap().memory;
+    assert_eq!(
+        r.bind_imports(&pe, &bytes, support::BASE, &mut m).unwrap(),
+        1
+    );
+    assert_ne!(m.read_u64(support::BASE + u64::from(slots[0])).unwrap(), 0);
+}
+
+#[test]
+fn wave42_d3d_device_fixture() {
+    const D: &str = "d3d12_xs.dll";
+    const F: &str = "xenora_d3d12_xs_fixture.dll";
+    let mut g = Guest::new(
+        &[
+            (D, "D3D12ConfigureVirtualMemoryX"),
+            (D, "D3D12XboxCreateDevice"),
+            (F, "GetGraphicsHandle"),
+            (F, "GetLogicalVa"),
+            (F, "Release"),
+        ],
+        &[],
+    );
+    let cfg = SCRATCH;
+    let params = SCRATCH + 64;
+    let iid = SCRATCH + 128;
+    let out = SCRATCH + 192;
+    let mut w = [0; 24];
+    w[..4].copy_from_slice(&0x314d5658u32.to_le_bytes());
+    w[8..16].copy_from_slice(&0x10000000u64.to_le_bytes());
+    w[16..24].copy_from_slice(&65536u64.to_le_bytes());
+    g.memory.write_bytes(cfg, &w).unwrap();
+    g.memory.write_u32(params, 0x31445658).unwrap();
+    g.memory
+        .write_bytes(iid, &[0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46])
+        .unwrap();
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[cfg]), 0);
+    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid, out]), 0);
+    let object = g.u64_at(out);
+    assert_ne!(object, 0);
+    assert_eq!(g.u64_at(object), object + 8);
+    assert_eq!(g.call("GetGraphicsHandle", &[object, out]), 0);
+    assert_ne!(g.u64_at(out), 0);
+    assert_eq!(g.call("GetLogicalVa", &[object, out]), 0);
+    assert_eq!(g.u64_at(out), 0x10000000);
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid, out]),
+        0x8007000e
+    );
+    assert_eq!(g.u64_at(out), 0);
+    assert_eq!(g.call("Release", &[object]), 0);
+    assert_eq!(g.call("D3D12XboxCreateDevice", &[0, params, iid, out]), 0);
+    let second = g.u64_at(out);
+    assert_eq!(g.call("Release", &[second]), 0);
+    g.memory.write_u32(params, 0).unwrap();
+    assert_eq!(
+        g.call("D3D12XboxCreateDevice", &[0, params, iid, out]),
+        0x80004001
+    );
+    g.memory.write_u32(cfg, 0).unwrap();
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[cfg]), 0x80004001);
+}
+
+#[test]
+fn wave45_bvh_batch_bridge() {
+    const N: &str = "XboxBvhBuilder.dll";
+    const F: &str = "xenora_bvh_fixture.dll";
+    const C: &str = "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z";
+    const D: &str = "??1XboxBvhBuilder@@QEAA@XZ";
+    const B: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z";
+    const P: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z";
+    const K: &str = "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z";
+    const R: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z";
+    const TAG: u64 = 0x5842_5648_3435_0001;
+    let mut g = Guest::new(
+        &[
+            (N, C),
+            (N, D),
+            (N, B),
+            (N, P),
+            (N, K),
+            (N, R),
+            (F, "Reserve"),
+            (F, "Release"),
+        ],
+        &[],
+    );
+    let o = SCRATCH;
+    let input = o + 64;
+    let desc = o + 128;
+    let dst = o + 256;
+    let dst2 = o + 320;
+    let copy = o + 384;
+    let restored = o + 448;
+    assert_eq!(g.call("Reserve", &[o]), 0);
+    let h = g.u64_at(o);
+    assert_eq!(g.call(C, &[h, 0, 0]), h);
+    g.memory.write_u64(o + 16, 1).unwrap();
+    g.call(P, &[h, o + 16, TAG, o + 24]);
+    assert_eq!(g.u64_at(o + 24), 1);
+    assert_eq!(g.u64_at(o + 32), 44);
+    let mut primitive = [0; 28];
+    primitive[..4].copy_from_slice(&5u32.to_le_bytes());
+    g.memory.write_bytes(input, &primitive).unwrap();
+    let rec = |src: u64, n: u64, d: u64, cap: u64| {
+        [src, n, d, cap]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<u8>>()
+    };
+    g.memory.write_bytes(desc, &rec(input, 1, dst, 44)).unwrap();
+    g.memory
+        .write_bytes(desc + 32, &rec(input, 1, dst2, 43))
+        .unwrap();
+    // A bad second record must not write the first result.
+    g.fails(B, &[h, TAG, 2, desc]);
+    assert_eq!(g.u64_at(dst), 0);
+    g.memory
+        .write_bytes(desc + 32, &rec(input, 1, dst, 44))
+        .unwrap();
+    g.fails(B, &[h, TAG, 2, desc]);
+    assert_eq!(g.u64_at(dst), 0);
+    g.memory
+        .write_bytes(desc + 32, &rec(input, 1, dst2, 44))
+        .unwrap();
+    g.fails(B, &[h, 0, 2, desc]);
+    assert_eq!(g.u64_at(dst), 0);
+    g.call(B, &[h, TAG, 2, desc]);
+    g.call(K, &[h, TAG, copy, dst, 0x5842_3435]);
+    g.memory
+        .write_bytes(desc, &rec(copy, 44, restored, 44))
+        .unwrap();
+    assert_eq!(g.call(R, &[h, TAG, 1, desc, 0]), 0);
+    let mut expected = [0; 44];
+    g.memory.read_bytes(dst, &mut expected).unwrap();
+    assert_eq!(&expected[..4], b"XBVH");
+    for p in [dst2, copy, restored] {
+        let mut actual = [0; 44];
+        g.memory.read_bytes(p, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+    g.memory.write_bytes(copy, b"BAD!").unwrap();
+    assert_eq!(g.call(R, &[h, TAG, 1, desc, 0]), 0x80070057);
+    let mut actual = [0; 44];
+    g.memory.read_bytes(restored, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+    g.call(D, &[h]);
+    assert_eq!(g.call("Release", &[h]), 0);
+}

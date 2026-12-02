@@ -422,6 +422,22 @@ pub enum Instruction {
         resource: u8,
         width: BufferStoreWidth,
     },
+    /// Typed-buffer formatted read in the tightly packed 32-bit synthetic subset.
+    TypedBufferLoad {
+        data: u8,
+        index: u8,
+        resource: u8,
+        width: TypedBufferWidth,
+        format: TypedBufferFormat,
+    },
+    /// Typed-buffer formatted write in the tightly packed 32-bit synthetic subset.
+    TypedBufferStore {
+        data: u8,
+        index: u8,
+        resource: u8,
+        width: TypedBufferWidth,
+        format: TypedBufferFormat,
+    },
     /// Indexed wrapping unsigned buffer add. `data` is the addend and, when
     /// `returning`, also receives the previous memory value.
     BufferAtomicAdd {
@@ -749,8 +765,29 @@ pub enum Instruction {
     },
     /// DS indexed dword write. `offset` is the combined 16-bit byte offset.
     DataShareWrite { addr: u8, data0: u8, offset: u16 },
+    /// Gather a word within the wave using a 16-bit swizzle control.
+    DataShareSwizzle { dst: u8, data: u8, pattern: u16 },
+    /// DS scatter or gather within the Wave32 wave, with a byte selector.
+    DataSharePermute {
+        dst: u8,
+        addr: u8,
+        data0: u8,
+        offset: u16,
+        scatter: bool,
+    },
+    /// DS dword write addressed by the lane ID and low 16 bits of M0.
+    DataShareWriteAddTid { data0: u8, offset: u16 },
+    /// DS dword read addressed by the lane ID and low 16 bits of M0.
+    DataShareReadAddTid { dst: u8, offset: u16 },
     /// DS indexed narrow write. `offset` is the combined 16-bit byte offset.
     DataShareWriteNarrow {
+        addr: u8,
+        data0: u8,
+        offset: u16,
+        width: DataShareWriteWidth,
+    },
+    /// Store a byte or halfword starting at DATA0 bit 16.
+    DataShareWriteD16High {
         addr: u8,
         data0: u8,
         offset: u16,
@@ -791,6 +828,14 @@ pub enum Instruction {
         offset: u16,
         width: DataShareReadWidth,
     },
+    /// Load into one half of VDST and preserve the other half.
+    DataShareReadD16 {
+        dst: u8,
+        addr: u8,
+        offset: u16,
+        width: DataShareD16ReadWidth,
+        high: bool,
+    },
     /// Load contiguous LDS dwords into consecutive VGPRs.
     DataShareReadWide {
         dst: u8,
@@ -819,6 +864,13 @@ pub enum Instruction {
     /// DS indexed wrapping unsigned dword add returning the previous memory value.
     DataShareAtomicAddReturn {
         dst: u8,
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
+    /// DS indexed binary32 add, optionally returning the original memory bits.
+    DataShareAtomicAddF32 {
+        dst: Option<u8>,
         addr: u8,
         data0: u8,
         offset: u16,
@@ -1023,7 +1075,7 @@ pub enum Instruction {
     EndProgram,
 }
 
-/// Formats an SGPR destination with LLVM's names for the EXEC and VCC halves.
+/// Formats an SGPR destination with LLVM's names for special registers.
 struct ScalarDestination(u8);
 
 impl fmt::Display for ScalarDestination {
@@ -1031,6 +1083,7 @@ impl fmt::Display for ScalarDestination {
         match self.0 {
             106 => formatter.write_str("vcc_lo"),
             107 => formatter.write_str("vcc_hi"),
+            124 => formatter.write_str("m0"),
             126 => formatter.write_str("exec_lo"),
             127 => formatter.write_str("exec_hi"),
             register => write!(formatter, "s{register}"),
@@ -1096,6 +1149,16 @@ impl Instruction {
                 BufferStoreWidth::Dwordx2 => "buffer_store_dwordx2",
                 BufferStoreWidth::Dwordx4 => "buffer_store_dwordx4",
             },
+            Self::TypedBufferLoad { width, .. } => match width {
+                TypedBufferWidth::X => "tbuffer_load_format_x",
+                TypedBufferWidth::XY => "tbuffer_load_format_xy",
+                TypedBufferWidth::XYZW => "tbuffer_load_format_xyzw",
+            },
+            Self::TypedBufferStore { width, .. } => match width {
+                TypedBufferWidth::X => "tbuffer_store_format_x",
+                TypedBufferWidth::XY => "tbuffer_store_format_xy",
+                TypedBufferWidth::XYZW => "tbuffer_store_format_xyzw",
+            },
             Self::BufferAtomicAdd { .. } => "buffer_atomic_add",
             Self::BufferAtomicCmpSwap { .. } => "buffer_atomic_cmpswap",
             Self::FlatLoadDword { .. } => "flat_load_dword",
@@ -1156,6 +1219,11 @@ impl Instruction {
             Self::VectorCompareVop3Pair { op, .. } => op.assembly_name(),
             Self::VectorAlu { op, .. } => op.assembly_name(),
             Self::DataShareWrite { .. } => "ds_write_b32",
+            Self::DataShareWriteAddTid { .. } => "ds_write_addtid_b32",
+            Self::DataShareSwizzle { .. } => "ds_swizzle_b32",
+            Self::DataSharePermute { scatter: true, .. } => "ds_permute_b32",
+            Self::DataSharePermute { scatter: false, .. } => "ds_bpermute_b32",
+            Self::DataShareReadAddTid { .. } => "ds_read_addtid_b32",
             Self::DataShareWriteNarrow {
                 width: DataShareWriteWidth::Byte,
                 ..
@@ -1164,6 +1232,10 @@ impl Instruction {
                 width: DataShareWriteWidth::Halfword,
                 ..
             } => "ds_write_b16",
+            Self::DataShareWriteD16High { width, .. } => match width {
+                DataShareWriteWidth::Byte => "ds_write_b8_d16_hi",
+                DataShareWriteWidth::Halfword => "ds_write_b16_d16_hi",
+            },
             Self::DataShareWriteWide { width, .. } => match width {
                 DataShareWideWidth::B64 => "ds_write_b64",
                 DataShareWideWidth::B96 => "ds_write_b96",
@@ -1184,6 +1256,14 @@ impl Instruction {
                 DataShareReadWidth::U16 => "ds_read_u16",
                 DataShareReadWidth::I16 => "ds_read_i16",
             },
+            Self::DataShareReadD16 { width, high, .. } => match (width, high) {
+                (DataShareD16ReadWidth::U8, false) => "ds_read_u8_d16",
+                (DataShareD16ReadWidth::U8, true) => "ds_read_u8_d16_hi",
+                (DataShareD16ReadWidth::I8, false) => "ds_read_i8_d16",
+                (DataShareD16ReadWidth::I8, true) => "ds_read_i8_d16_hi",
+                (DataShareD16ReadWidth::U16, false) => "ds_read_u16_d16",
+                (DataShareD16ReadWidth::U16, true) => "ds_read_u16_d16_hi",
+            },
             Self::DataShareReadWide { width, .. } => match width {
                 DataShareWideWidth::B64 => "ds_read_b64",
                 DataShareWideWidth::B96 => "ds_read_b96",
@@ -1199,6 +1279,8 @@ impl Instruction {
             },
             Self::DataShareAtomicAdd { .. } => "ds_add_u32",
             Self::DataShareAtomicAddReturn { .. } => "ds_add_rtn_u32",
+            Self::DataShareAtomicAddF32 { dst: None, .. } => "ds_add_f32",
+            Self::DataShareAtomicAddF32 { dst: Some(_), .. } => "ds_add_rtn_f32",
             Self::DataShareAtomicBitwise { op, dst, .. } => match (op, dst.is_some()) {
                 (DataShareBitwiseOp::And, false) => "ds_and_b32",
                 (DataShareBitwiseOp::Or, false) => "ds_or_b32",
@@ -1232,6 +1314,8 @@ impl Instruction {
                 (DataShareExchangeOp::MaskedOr, true) => "ds_mskor_rtn_b32",
                 (DataShareExchangeOp::CompareStore, false) => "ds_cmpst_b32",
                 (DataShareExchangeOp::CompareStore, true) => "ds_cmpst_rtn_b32",
+                (DataShareExchangeOp::CompareStoreF32, false) => "ds_cmpst_f32",
+                (DataShareExchangeOp::CompareStoreF32, true) => "ds_cmpst_rtn_f32",
                 (DataShareExchangeOp::Exchange, _) => "ds_wrxchg_rtn_b32",
             },
             Self::DataShareAtomicExchange2 { stride, .. } => match stride {
@@ -1344,6 +1428,33 @@ impl fmt::Display for Instruction {
                     )
                 }
             }
+            Self::TypedBufferLoad {
+                data,
+                index,
+                resource,
+                width,
+                format,
+            }
+            | Self::TypedBufferStore {
+                data,
+                index,
+                resource,
+                width,
+                format,
+            } => {
+                let last = u16::from(resource) + 3;
+                let span = width.components() - 1;
+                let register = if span == 0 {
+                    format!("v{data}")
+                } else {
+                    format!("v[{data}:{}]", u16::from(data) + u16::from(span))
+                };
+                write!(
+                    formatter,
+                    " {register}, v{index}, s[{resource}:{last}], 0 format:[{}] idxen",
+                    format.llvm_name()
+                )
+            }
             Self::BufferAtomicAdd {
                 data,
                 index,
@@ -1381,8 +1492,42 @@ impl fmt::Display for Instruction {
                 data0,
                 offset,
                 ..
+            }
+            | Self::DataShareWriteD16High {
+                addr,
+                data0,
+                offset,
+                ..
             } => {
                 write!(formatter, " v{addr}, v{data0}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareSwizzle { dst, data, pattern } => {
+                write!(formatter, " v{dst}, v{data}")?;
+                if pattern != 0 {
+                    write!(formatter, " offset:{pattern}")?;
+                }
+                Ok(())
+            }
+            Self::DataSharePermute {
+                dst,
+                addr,
+                data0,
+                offset,
+                ..
+            } => {
+                write!(formatter, " v{dst}, v{addr}, v{data0}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareWriteAddTid { data0, offset }
+            | Self::DataShareReadAddTid { dst: data0, offset } => {
+                write!(formatter, " v{data0}")?;
                 if offset != 0 {
                     write!(formatter, " offset:{offset}")?;
                 }
@@ -1442,6 +1587,9 @@ impl fmt::Display for Instruction {
             }
             Self::DataShareRead { dst, addr, offset }
             | Self::DataShareReadNarrow {
+                dst, addr, offset, ..
+            }
+            | Self::DataShareReadD16 {
                 dst, addr, offset, ..
             } => {
                 write!(formatter, " v{dst}, v{addr}")?;
@@ -1518,7 +1666,13 @@ impl fmt::Display for Instruction {
                 }
                 Ok(())
             }
-            Self::DataShareAtomicBitwise {
+            Self::DataShareAtomicAddF32 {
+                dst,
+                addr,
+                data0,
+                offset,
+            }
+            | Self::DataShareAtomicBitwise {
                 dst,
                 addr,
                 data0,
@@ -2234,6 +2388,8 @@ pub enum DataShareExchangeOp {
     MaskedOr,
     /// Replace the word with DATA1 if the word equals DATA0.
     CompareStore,
+    /// Replace the word with DATA1 on binary32 ordered equality with DATA0.
+    CompareStoreF32,
     /// Unconditionally replace the word with DATA0.
     Exchange,
 }
@@ -2299,6 +2455,127 @@ pub enum DataShareReadWidth {
     U16,
     /// Signed 16-bit read, sign-extended to 32 bits.
     I16,
+}
+
+/// Component count of a supported non-D16 MTBUF typed-buffer access.
+///
+/// AMD RDNA 2 ISA guide §12.15 and §13.6.1. The bounded decoder does not yet
+/// accept the XYZ form; this enum is the x, xy and xyzw subset claimed for the
+/// first typed-buffer batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TypedBufferWidth {
+    /// One 32-bit register component.
+    X,
+    /// Two consecutive 32-bit register components.
+    XY,
+    /// Four consecutive 32-bit register components.
+    XYZW,
+}
+
+impl TypedBufferWidth {
+    /// Number of 32-bit register components transferred by the instruction.
+    pub const fn components(self) -> u8 {
+        match self {
+            Self::X => 1,
+            Self::XY => 2,
+            Self::XYZW => 4,
+        }
+    }
+
+    /// Payload size in bytes for the tightly packed 32-bit formats in the
+    /// initial typed-buffer subset.
+    pub const fn payload_bytes(self) -> u8 {
+        self.components() * 4
+    }
+}
+
+/// A supported 32-bit typed-buffer memory format (AMD RDNA 2 ISA guide §8.2.8
+/// Table 47). FLOAT, UINT and SINT are bit-preserving for non-D16 32-bit
+/// memory elements; the distinction is still validated because it is part of
+/// the instruction contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TypedBufferFormat {
+    /// `BUF_FMT_32_UINT` (format 20).
+    Uint32,
+    /// `BUF_FMT_32_SINT` (format 21).
+    Sint32,
+    /// `BUF_FMT_32_FLOAT` (format 22).
+    Float32,
+    /// `BUF_FMT_32_32_UINT` (format 62).
+    Uint32x2,
+    /// `BUF_FMT_32_32_SINT` (format 63).
+    Sint32x2,
+    /// `BUF_FMT_32_32_FLOAT` (format 64).
+    Float32x2,
+    /// `BUF_FMT_32_32_32_32_UINT` (format 75).
+    Uint32x4,
+    /// `BUF_FMT_32_32_32_32_SINT` (format 76).
+    Sint32x4,
+    /// `BUF_FMT_32_32_32_32_FLOAT` (format 77).
+    Float32x4,
+}
+
+impl TypedBufferFormat {
+    /// Decode the seven-bit MTBUF FORMAT field for the supported 32-bit subset.
+    pub const fn from_field(field: u8) -> Option<Self> {
+        match field {
+            20 => Some(Self::Uint32),
+            21 => Some(Self::Sint32),
+            22 => Some(Self::Float32),
+            62 => Some(Self::Uint32x2),
+            63 => Some(Self::Sint32x2),
+            64 => Some(Self::Float32x2),
+            75 => Some(Self::Uint32x4),
+            76 => Some(Self::Sint32x4),
+            77 => Some(Self::Float32x4),
+            _ => None,
+        }
+    }
+
+    /// Number of memory components in the format.
+    pub const fn components(self) -> u8 {
+        match self {
+            Self::Uint32 | Self::Sint32 | Self::Float32 => 1,
+            Self::Uint32x2 | Self::Sint32x2 | Self::Float32x2 => 2,
+            Self::Uint32x4 | Self::Sint32x4 | Self::Float32x4 => 4,
+        }
+    }
+
+    /// LLVM/AMD buffer-format name.
+    pub const fn llvm_name(self) -> &'static str {
+        match self {
+            Self::Uint32 => "BUF_FMT_32_UINT",
+            Self::Sint32 => "BUF_FMT_32_SINT",
+            Self::Float32 => "BUF_FMT_32_FLOAT",
+            Self::Uint32x2 => "BUF_FMT_32_32_UINT",
+            Self::Sint32x2 => "BUF_FMT_32_32_SINT",
+            Self::Float32x2 => "BUF_FMT_32_32_FLOAT",
+            Self::Uint32x4 => "BUF_FMT_32_32_32_32_UINT",
+            Self::Sint32x4 => "BUF_FMT_32_32_32_32_SINT",
+            Self::Float32x4 => "BUF_FMT_32_32_32_32_FLOAT",
+        }
+    }
+}
+
+/// Width and extension behavior of an LDS read into a 16-bit register half.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DataShareD16ReadWidth {
+    /// Unsigned 8-bit read, zero-extended to 16 bits.
+    U8,
+    /// Signed 8-bit read, sign-extended to 16 bits.
+    I8,
+    /// Unsigned 16-bit read.
+    U16,
+}
+
+impl From<DataShareD16ReadWidth> for DataShareReadWidth {
+    fn from(width: DataShareD16ReadWidth) -> Self {
+        match width {
+            DataShareD16ReadWidth::U8 => Self::U8,
+            DataShareD16ReadWidth::I8 => Self::I8,
+            DataShareD16ReadWidth::U16 => Self::U16,
+        }
+    }
 }
 
 /// Width and extension behavior of a MUBUF load in the narrowed synthetic ABI.

@@ -2216,12 +2216,14 @@ fn register_adapters(registry: &mut ImportRegistry, state: &Arc<ServicesState>) 
             ServiceStatus::Partial,
             move |args, cpu, memory| {
                 let result = (|| {
+                    // GROUP and dwFlags are 32-bit values in eight-byte
+                    // Win64 stack slots. The protocol-info pointer is 64-bit.
                     if args.get(3, memory).map_err(|_| WSAEFAULT)? != 0
-                        || args.get(4, memory).map_err(|_| WSAEFAULT)? != 0
+                        || args.get(4, memory).map_err(|_| WSAEFAULT)? as u32 != 0
                     {
                         return Err(WSAEINVAL);
                     }
-                    if args.get(5, memory).map_err(|_| WSAEFAULT)? != 0 {
+                    if args.get(5, memory).map_err(|_| WSAEFAULT)? as u32 != 0 {
                         return Err(WSAEOPNOTSUPP);
                     }
                     let mut net = wsasocket.winsock.lock().expect("guest Winsock state");
@@ -4942,12 +4944,28 @@ fn wsasocket_widths_create_bounded_loopback_sockets() {
         assert_ne!(udp, INVALID_SOCKET);
         assert_ne!(tcp, INVALID_SOCKET);
         assert_ne!(udp, tcp);
+        const GROUP_PADDING: u64 = 0xa5a5_a5a5_0000_0000;
+        const FLAGS_PADDING: u64 = 0x5a5a_5a5a_0000_0000;
+        for args in [
+            [2, 2, 17, 0, GROUP_PADDING, 0],
+            [2, 1, 6, 0, 0, FLAGS_PADDING],
+            [2, 2, 17, 0, GROUP_PADDING, FLAGS_PADDING],
+        ] {
+            let socket = call(&mut memory, symbol, &args);
+            assert_ne!(socket, INVALID_SOCKET);
+            assert_ne!(socket, udp);
+            assert_ne!(socket, tcp);
+            assert_eq!(call(&mut memory, "closesocket", &[socket]), 0);
+        }
         for (args, error) in [
             ([3, 2, 17, 0, 0, 0], WSAEAFNOSUPPORT),
             ([2, 2, 6, 0, 0, 0], WSAEPROTONOSUPPORT),
             ([2, 2, 17, 1, 0, 0], WSAEINVAL),
             ([2, 2, 17, 0, 1, 0], WSAEINVAL),
             ([2, 2, 17, 0, 0, 1], WSAEOPNOTSUPP),
+            ([2, 2, 17, 1 << 32, 0, 0], WSAEINVAL),
+            ([2, 2, 17, 0, GROUP_PADDING | 1, 0], WSAEINVAL),
+            ([2, 2, 17, 0, 0, FLAGS_PADDING | 1], WSAEOPNOTSUPP),
         ] {
             assert_eq!(call(&mut memory, symbol, &args), INVALID_SOCKET);
             assert_eq!(call(&mut memory, "WSAGetLastError", &[]), u64::from(error));

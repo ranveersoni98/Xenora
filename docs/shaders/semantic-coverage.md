@@ -15,12 +15,12 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 
 | Family | Identified | Encoding-validated | Declared | Decoder-supported | IR | MSL | Reference-verified | Metal-verified | Unsupported operand variants |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| DS | 123 | 53 | 53 | 53 | 53 | 53 | 39 | 39 | 0 |
+| DS | 123 | 70 | 70 | 70 | 70 | 70 | 41 | 41 | 0 |
 | EXP | 1 | 0 | 0 | 1 | 1 | 1 | 0 | 0 | 0 |
 | FLAT | 54 | 4 | 0 | 4 | 4 | 4 | 4 | 4 | 0 |
 | GLOBAL | 57 | 4 | 0 | 4 | 4 | 4 | 4 | 4 | 0 |
 | MIMG | 130 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 |
-| MTBUF | 16 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| MTBUF | 16 | 6 | 0 | 6 | 6 | 6 | 6 | 0 | 0 |
 | MUBUF | 75 | 14 | 0 | 14 | 14 | 14 | 8 | 8 | 0 |
 | SCRATCH | 22 | 14 | 0 | 14 | 14 | 14 | 14 | 14 | 0 |
 | SMEM | 14 | 3 | 0 | 3 | 3 | 3 | 3 | 3 | 0 |
@@ -32,11 +32,11 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | VINTRP | 3 | 0 | 0 | 2 | 2 | 2 | 0 | 0 | 0 |
 | VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 10 | 10 | 12 |
 | VOP2 | 47 | 37 | 37 | 37 | 37 | 37 | 7 | 7 | 12 |
-| VOP3 | 416 | 150 | 150 | 150 | 150 | 150 | 77 | 77 | 21 |
+| VOP3 | 416 | 150 | 150 | 150 | 150 | 150 | 84 | 84 | 21 |
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 20 | 20 | 14 |
-| VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
+| VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 60 | 60 | 10 |
-| **Total** | 1465 | 500 | 475 | 519 | 519 | 519 | 324 | 324 | 116 |
+| **Total** | 1465 | 523 | 492 | 542 | 542 | 542 | 342 | 336 | 116 |
 
 ## Unsupported operand variants
 
@@ -47,20 +47,24 @@ The table counts distinct variant names per family across registry operand rules
 | DS | `ds_atomic_dual_return` | None listed |
 | DS | `ds_atomic_pair_return` | None listed |
 | DS | `ds_atomic_return` | None listed |
+| DS | `ds_permute` | None listed |
 | DS | `ds_read` | None listed |
 | DS | `ds_read2` | None listed |
 | DS | `ds_read2_b64` | None listed |
+| DS | `ds_read_addtid` | None listed |
 | DS | `ds_read_b128` | None listed |
 | DS | `ds_read_b64` | None listed |
 | DS | `ds_read_b96` | None listed |
+| DS | `ds_swizzle` | None listed |
 | DS | `ds_write` | None listed |
 | DS | `ds_write2` | None listed |
 | DS | `ds_write2_b64` | None listed |
+| DS | `ds_write_addtid` | None listed |
 | DS | `ds_write_b128` | None listed |
 | DS | `ds_write_b64` | None listed |
 | DS | `ds_write_b96` | None listed |
 | MIMG | `mimg_2d` | None listed |
-| SOP1 | `sop1_move` | `dst_m0`, `dst_null`, `dst_ttmp`, `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |
+| SOP1 | `sop1_move` | `dst_null`, `dst_ttmp`, `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |
 | SOP1 | `sop1_saveexec` | `dst_exec`, `dst_m0`, `dst_null`, `dst_ttmp`, `dst_vcc`, `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |
 | SOP1 | `sop1_sgpr` | `dst_exec`, `dst_m0`, `dst_null`, `dst_ttmp`, `dst_vcc`, `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc` |
 | SOP2 | `sop2_sgpr` | `dst_exec`, `dst_m0`, `dst_null`, `dst_ttmp`, `dst_vcc`, `src_exec`, `src_float_inline`, `src_m0`, `src_special`, `src_ttmp`, `src_vcc`, `two_literals` |

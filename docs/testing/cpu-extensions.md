@@ -340,6 +340,61 @@ literal expected 80-bit encodings, stack and tag wraparound, exception priority,
 behavior, pending flags, FNCLEX and an Intel-policy raw restored signaling
 NaN. Two independent source reviews checked the candidate before execution.
 
+### Checked x87 stack and control transfers
+
+The `cpu::x87_stack` guest-memory adapters connect the existing FLD binary32/64,
+FILD signed 16/32/64 and FSTP extended-payload operations to the checked
+`GuestMemory` boundary. The complete encoded operand is read before the
+load operation. A newly unmasked floating-point exception returns a
+deferred outcome, retaining the model's sticky status and any completed
+push. In particular, unmasked denormal FLD still pushes its exact value.
+A previous pending exception stops a waiting operation before the local
+memory access. FSTP stages the state, writes exactly ten bytes and commits
+the pop only after a successful checked store. A synthetic internally
+suppressed store commits only the model's exception state and accesses no
+destination bytes. The guest-memory layer retains ordinary write-fault
+metadata and reports the first inaccessible byte.
+
+FLDCW reads exactly two bytes and preserves the raw control word under the
+existing state-image policy. Newly unmasked sticky flags set exception
+summary (ES) and busy (B) immediately, while actual exception delivery is
+deferred to the next waiting boundary. FNSTCW and FNSTSW write exactly two
+bytes without checking an earlier pending exception; FWAIT checks only
+pending state, and existing FNCLEX clears it. No instruction or data
+pointer is changed here. Intel SDM Vol. 3A §6.9 leaves relative priority
+within execution faults implementation-dependent, and Vol. 3B §25.18.11
+describes differing historical split-store effects. The adapter's pending
+check, memory-access order, suppressed-store access and fault atomicity
+are documented Xenora policies, not physical-hardware claims.
+
+At base `098efeb4`, twelve new original integration tests cover exact
+operand widths, signed values, write-only and split permissions, raw
+signaling-NaN FSTP, stack overflow/underflow priority, pending and deferred
+exceptions, FLDCW unmasking and no-wait status, canonical and overflow
+addresses and unchanged state on memory fault. Two independent public
+source reviews identified the FLDCW ES/B effect, which was corrected and
+checked by FNSTSW before FWAIT. The final native Apple M1 Max focused run
+passed 34 integration tests (including the existing xstate and stack tests)
+with zero failures or ignored tests. A filtered unit test also passed,
+verifying unmapped-write direction metadata on a failed FSTP. Scoped Clippy
+completed without findings in the new paths; existing loader warnings remain.
+These are adapters for the isolated `ExtendedState` and do not execute
+guest opcodes. Broader x87 arithmetic, narrowing stores and actual deferred
+exception delivery remain pending coordinated dispatch. No feature bit has
+been promoted.
+
+A separate native integration archive combined this adapter with the
+#2503 numeric/capability model, #2528 ordinary VEX address-size correction
+and #2534 extended-state memory adapter on the exact upstream #2475
+gate-fix head `39ededc4`. That local composition passed workspace formatting,
+strict Clippy and all 3,982 native workspace tests with zero failures
+and 147 ignored cases. The composition excluded the #2516 AVX-width
+candidate, whose two obsolete negative expectations remain under
+coordination, and the later MASKMOVDQU/MMX candidates. The gate-fix PR
+remains unmerged, so this result does not establish the direct current-main
+status of any of the component PRs or independent feature acceptance.
+
+
 ## Isolated x87 arithmetic and narrowing stores
 
 The integer-only `cpu::x87_arithmetic` module implements four binary

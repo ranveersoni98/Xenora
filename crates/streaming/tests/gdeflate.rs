@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use xenora_streaming::gdeflate::{decode_gdeflate, GDeflateError, GDEFLATE_TILE_SIZE};
+use xenora_streaming::gdeflate::{GDEFLATE_TILE_SIZE, GDeflateError, decode_gdeflate};
 
 fn small_plaintext() -> Vec<u8> {
     let mut data = b"Xenora clean room streaming middleware test vector. ".repeat(180);

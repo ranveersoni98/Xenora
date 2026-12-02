@@ -413,14 +413,14 @@ fn parse_eui48_units(units: &[u16]) -> Option<[u8; 6]> {
         return None;
     }
     let mut bytes = [0u8; 6];
-    for index in 0..6 {
+    for (index, byte) in bytes.iter_mut().enumerate() {
         let at = index * 3;
         if index != 5 && units[at + 2] != u16::from(b'-') {
             return None;
         }
         let high = char::from_u32(u32::from(units[at]))?.to_digit(16)?;
         let low = char::from_u32(u32::from(units[at + 1]))?.to_digit(16)?;
-        bytes[index] = ((high << 4) | low) as u8;
+        *byte = ((high << 4) | low) as u8;
     }
     Some(bytes)
 }

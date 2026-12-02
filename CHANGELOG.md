@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Restore action-free MSVC FH4 frame handling, bounded FidelityFX loader queries, and a linear XG layout suggestion. Frames requiring actions and unavailable effect providers remain unsupported.
+
 - Restore the default non-returning MSVC terminate path.
 
 - Restore bounded Media Foundation attribute objects and synthetic PCM source-reader services; unsupported methods report not implemented.

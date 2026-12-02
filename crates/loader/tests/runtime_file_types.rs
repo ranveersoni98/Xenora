@@ -2574,7 +2574,6 @@ fn recovered_exe_tls_callback_runs_before_normal_exit() {
     assert_eq!(guest.memory.read_u32(out).unwrap(), 42);
 }
 
-
 #[test]
 fn wave12_normal_exit_runs_tls_and_quick_exit_does_not() {
     const API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
@@ -2605,4 +2604,49 @@ fn wave12_normal_exit_runs_tls_and_quick_exit_does_not() {
         xenora_loader::cpu::ExitReason::ProcessExit(3)
     );
     assert_eq!(g.u32_at(out), 0);
+}
+
+#[test]
+fn wave24_fidelityfx_public_queries_and_unavailable_provider() {
+    use support::{Guest, SCRATCH};
+    const IMPORTS: &[(&str, &str)] = &[
+        ("amd_fidelityfx_loader_xbox.dll", "ffxQuery"),
+        ("amd_fidelityfx_loader_xbox.dll", "ffxCreateContext"),
+        ("amd_fidelityfx_loader_xbox.dll", "ffxDestroyContext"),
+        ("amd_fidelityfx_loader_xbox.dll", "ffxDispatch"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let d = SCRATCH;
+    let out = d + 128;
+    let ctx = d + 160;
+    g.memory.write_u64(d, 4).unwrap();
+    g.memory.write_u64(d + 32, out).unwrap();
+    g.memory.write_u64(out, 12).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
+    assert_eq!(g.u64_at(out), 0);
+    g.memory.write_u64(d, 0x10002).unwrap();
+    g.memory.write_u32(d + 16, 1).unwrap();
+    g.memory.write_u64(d + 24, out).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
+    assert_eq!(g.u32_at(out), 1.5f32.to_bits());
+    g.memory.write_u64(d, 0x10003).unwrap();
+    g.memory.write_u32(d + 16, 3840).unwrap();
+    g.memory.write_u32(d + 20, 2160).unwrap();
+    g.memory.write_u32(d + 24, 1).unwrap();
+    g.memory.write_u64(d + 32, out).unwrap();
+    g.memory.write_u64(d + 40, out + 8).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 0);
+    assert_eq!(g.u32_at(out), 2560);
+    assert_eq!(g.u32_at(out + 8), 1440);
+    g.memory.write_u64(d + 40, 0x123).unwrap();
+    g.memory.write_u32(out, 99).unwrap();
+    assert_eq!(g.call("ffxQuery", &[0, d]), 6);
+    assert_eq!(g.u32_at(out), 99);
+    g.memory.write_u64(d, 0x10000).unwrap();
+    g.memory.write_u64(ctx, 0).unwrap();
+    assert_eq!(g.call("ffxCreateContext", &[ctx, d, 0]), 4);
+    assert_eq!(g.u64_at(ctx), 0);
+    assert_eq!(g.call("ffxDestroyContext", &[ctx, 0]), 6);
+    assert_eq!(g.call("ffxDispatch", &[ctx, d]), 6);
+    assert_eq!(g.call("ffxQuery", &[0, 0]), 6);
 }

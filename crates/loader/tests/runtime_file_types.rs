@@ -2240,3 +2240,71 @@ fn wave11_stream_position_callbacks() {
     assert_eq!(g.call(G, &[stream, result]), result);
     assert_eq!(g.u64_at(result), u64::MAX);
 }
+
+
+#[test]
+fn wave2_random_device_returns_host_entropy() {
+    const SYMBOL: &str = "?_Random_device@std@@YAIXZ";
+    const IMPORTS: &[(&str, &str)] = &[("msvcp140.dll", SYMBOL)];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let mut values = std::collections::BTreeSet::new();
+
+    for _ in 0..16 {
+        let value = guest.call(SYMBOL, &[]);
+        assert!(value <= u32::MAX as u64);
+        values.insert(value);
+    }
+
+    assert!(values.len() > 1);
+}
+
+
+#[test]
+fn wave5b_error_mapping() {
+    const WIN: &str = "?_Winerror_map@std@@YAHH@Z";
+    const SYS: &str = "?_Syserror_map@std@@YAPEBDH@Z";
+
+    const IMPORTS: &[(&str, &str)] = &[("msvcp140.dll", WIN), ("msvcp140.dll", SYS)];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+
+    for (input, expected) in [(0, 0), (2, 2), (3, 2), (4, 24), (5, 13), (6, 22)] {
+        assert_eq!(guest.call(WIN, &[input]), expected);
+    }
+
+    let first = guest.call(SYS, &[13]);
+    let second = guest.call(SYS, &[13]);
+    let other = guest.call(SYS, &[22]);
+
+    assert_ne!(first, 0);
+    assert_eq!(first, second);
+    assert_ne!(first, other);
+
+    for (i, byte) in b"permission denied\0".iter().enumerate() {
+        assert_eq!(guest.memory.read_u8(first + i as u64).unwrap(), *byte);
+    }
+
+    guest.fails(WIN, &[0x7FFF]);
+    guest.fails(SYS, &[0x7FFF]);
+}
+
+
+#[test]
+fn wave5b_wide_flush_empty_buffer() {
+    const FLUSH: &str = "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ";
+
+    const IMPORTS: &[(&str, &str)] = &[("msvcp140.dll", FLUSH)];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+
+    let stream = SCRATCH + 0x100;
+    let vbtable = SCRATCH + 0x300;
+    let ios = stream + 16;
+
+    guest.memory.write_u64(stream, vbtable).unwrap();
+    guest.memory.write_u32(vbtable + 4, 16).unwrap();
+    guest.memory.write_u64(ios + 72, 0).unwrap();
+
+    assert_eq!(guest.call(FLUSH, &[stream]), stream);
+}

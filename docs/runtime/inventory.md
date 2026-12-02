@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1522 |
+| Canonical services | 1526 |
 | Typed registry services | 1016 |
-| Manual code registrations | 506 |
+| Manual code registrations | 510 |
 | Canonical libraries | 35 |
 | Implemented | 298 |
-| Partial | 1217 |
+| Partial | 1221 |
 | Stub | 7 |
 | Data-import services | 23 |
 | Aliases of every kind | 1147 |
@@ -42,7 +42,7 @@ independent acceptance or compatibility claims.
 | <code>libhttpclient.gdk.dll</code> | <code>other</code> | 47 | 0 | 47 | 0 | 0 | 47 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 7 | 1 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 290 | 217 | 73 | 12 | 51 | 239 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 294 | 217 | 77 | 12 | 51 | 243 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 12 | 2 | 10 | 0 | 2 | 10 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |

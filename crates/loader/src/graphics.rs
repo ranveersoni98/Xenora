@@ -14,6 +14,7 @@
 //! - Guest Swap Chain / Present -> Frame presentation & framebuffer readback.
 
 use crate::memory::{GuestMemory, MemoryError};
+use crate::root_signature_codec::{self, Binding};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -2004,6 +2005,80 @@ impl GraphicsContext {
         let handle = self.allocate_handle();
         self.root_signatures.insert(handle, root_signature);
         Ok(handle)
+    }
+
+    /// Create the same bounded runtime root signature from a standalone RTS0
+    /// payload. The payload is decoded and revalidated with the public codec,
+    /// then admitted only when its exact binding shape is the runtime's
+    /// supported two-table pixel contract. Unsupported root constants, root
+    /// descriptors, CBV/UAV ranges, static samplers and root flags fail rather
+    /// than being ignored.
+    pub fn create_root_signature_rts0(
+        &mut self,
+        device: GraphicsHandle,
+        payload: &[u8],
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        let root = root_signature_codec::RootSignature::decode_rts0(payload)
+            .map_err(|_| GraphicsError::Unsupported("invalid RTS0 root signature payload"))?;
+        if root.flags != 0 {
+            return Err(GraphicsError::Unsupported("RTS0 root signature flags"));
+        }
+        if root.parameters.len() != 2 {
+            return Err(GraphicsError::Unsupported(
+                "RTS0 root signature other than one SRV table and one sampler table",
+            ));
+        }
+        let mut desc_parameters = Vec::with_capacity(2);
+        for parameter in &root.parameters {
+            if parameter.visibility != 5 {
+                return Err(GraphicsError::Unsupported(
+                    "RTS0 root signature visibility other than pixel",
+                ));
+            }
+            let Binding::Table(ranges) = &parameter.binding else {
+                return Err(GraphicsError::Unsupported(
+                    "RTS0 root constants or root descriptors",
+                ));
+            };
+            let [range] = ranges.as_slice() else {
+                return Err(GraphicsError::Unsupported(
+                    "RTS0 descriptor table with other than one range",
+                ));
+            };
+            if range.count != 1
+                || range.register != 0
+                || range.space != 0
+                || range.flags != 0
+                || !matches!(range.offset, 0 | u32::MAX)
+            {
+                return Err(GraphicsError::Unsupported(
+                    "RTS0 descriptor range outside the bounded t0/s0 contract",
+                ));
+            }
+            let range_type = match range.kind {
+                0 => DescriptorRangeType::Srv,
+                3 => DescriptorRangeType::Sampler,
+                1 => return Err(GraphicsError::Unsupported("RTS0 UAV range")),
+                _ => return Err(GraphicsError::Unsupported("RTS0 CBV range")),
+            };
+            desc_parameters.push(RootParameter::DescriptorTable {
+                ranges: vec![DescriptorRange {
+                    range_type,
+                    num_descriptors: 1,
+                    base_shader_register: 0,
+                    register_space: 0,
+                    offset_in_descriptors_from_table_start: 0,
+                }],
+                visibility: ShaderVisibility::Pixel,
+            });
+        }
+        self.create_root_signature(
+            device,
+            &RootSignatureDesc {
+                parameters: desc_parameters,
+                static_sampler_count: 0,
+            },
+        )
     }
 
     fn recording_list(

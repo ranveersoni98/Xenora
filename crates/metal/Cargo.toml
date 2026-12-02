@@ -39,7 +39,7 @@ xenora-ref = { path = "../ref" }
 xenora-texture = { path = "../texture" }
 xenora-frame = { path = "../frame" }
 objc2 = "=0.6.5"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSString", "NSURL"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSRange", "NSString", "NSURL"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
     "std",

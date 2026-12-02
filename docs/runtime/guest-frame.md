@@ -32,17 +32,19 @@ if that pointer is not writable.
 | Export | Arguments | Effect |
 | --- | --- | --- |
 | `XenoraFrameCreateBuffer` | `device`, `heapType`, `size`, `ppResource` | A zeroed buffer in a `DEFAULT` (1), `UPLOAD` (2) or `READBACK` (3) heap. |
-| `XenoraFrameCreateTexture2D` | `device`, `pDesc`, `ppResource` | A default-heap texture of zero texels. `pDesc` is `{u32 width, u32 height, u32 mipLevels, u32 format, u32 flags, u32 initialState}`; there is one level, `format` is `R8G8B8A8_UNORM` (28) and the only flag is `ALLOW_RENDER_TARGET` (1). |
+| `XenoraFrameCreateTexture2D` | `device`, `pDesc`, `ppResource` | A default-heap texture of zero texels. `pDesc` is `{u32 width, u32 height, u32 mipLevels, u32 format, u32 flags, u32 initialState}`; `mipLevels` is 1 up to the full chain, `format` is `R8G8B8A8_UNORM` (28) and the only flag is `ALLOW_RENDER_TARGET` (1). |
 | `XenoraFrameMap` | `resource`, `ppData` | Writes the guest address of an upload or readback buffer. |
 | `XenoraFrameUnmap` | `resource` | Balances one map. |
 | `XenoraFrameDestroyResource` | `resource` | Releases a resource and its mapped pages. |
 | `XenoraFrameGetMemoryInfo` | `pInfo` | Eight `u64`: upload, readback, default-buffer and texture bytes, their peak sum, the byte budget, live resources, refused creations. |
 | `XenoraFrameGetInfo` | `pInfo` | Eight `u64`: backend (0 reference, 1 Metal), executed lists, render passes, draws, bytes uploaded, bytes read back, pipeline cache hits and misses. |
-| `XenoraFrameCreateDescriptorHeap` | `device`, `type`, `count`, `ppHeap` | A heap of `CBV_SRV_UAV` (0) or `RTV` (2) descriptors, 1 to 256. |
+| `XenoraFrameCreateDescriptorHeap` | `device`, `type`, `count`, `ppHeap` | A heap of `CBV_SRV_UAV` (0), `SAMPLER` (1) or `RTV` (2) descriptors, 1 to 256. |
 | `XenoraFrameDestroyDescriptorHeap` | `heap` | Releases a heap. |
 | `XenoraFrameCreateConstantBufferView` | `heap`, `slot`, `resource`, `offset`, `size` | A view of 256 to 4096 bytes of an upload or default buffer. Offset and size are multiples of 256. |
-| `XenoraFrameCreateRenderTargetView` | `heap`, `slot`, `resource` | A view of a render-target texture. |
-| `XenoraFrameCreatePipelineState` | `device`, `pDesc`, `ppState` | `pDesc` is ten `u32`: program, render-target format, then eight zeros. Program 0 is the colour program. |
+| `XenoraFrameCreateRenderTargetView` | `heap`, `slot`, `resource` | A view of level 0 of a render-target texture. |
+| `XenoraFrameCreateShaderResourceView` | `heap`, `slot`, `resource`, `pDesc` | A view of a texture's mips. `pDesc` is `{u32 format, u32 mostDetailedMip, u32 mipLevels}`; the format is the texture's and `mipLevels` `0xffffffff` takes every remaining level. |
+| `XenoraFrameCreateSampler` | `heap`, `slot`, `pDesc` | A sampler from a 52-byte `D3D12_SAMPLER_DESC`. |
+| `XenoraFrameCreatePipelineState` | `device`, `pDesc`, `ppState` | `pDesc` is ten `u32`: program (0 colour, 1 textured), render-target format, then eight zeros. |
 | `XenoraFrameDestroyPipelineState` | `state` | Releases a pipeline state. |
 | `XenoraFrameCreateCommandList` | `device`, `ppList` | A direct command list, open for recording. |
 | `XenoraFrameCloseCommandList` | `list` | Ends recording. |
@@ -50,23 +52,25 @@ if that pointer is not writable.
 | `XenoraFrameDestroyCommandList` | `list` | Releases a closed list. |
 | `XenoraFrameResourceBarrier` | `list`, `resource`, `before`, `after` | One state transition of a default-heap resource. |
 | `XenoraFrameCopyBufferRegion` | `list`, `dst`, `dstOffset`, `src`, `srcOffset`, `size` | Copies between buffers. Upload buffers are only sources, readback buffers only destinations. |
-| `XenoraFrameCopyBufferToTexture` | `list`, `pFootprint` | Copies a whole texture from a buffer. |
-| `XenoraFrameCopyTextureToBuffer` | `list`, `pFootprint` | Copies a whole texture into a readback buffer. |
+| `XenoraFrameCopyBufferToTexture` | `list`, `pFootprint` | Copies a whole mip level from a buffer. |
+| `XenoraFrameCopyBufferToTextureRegion` | `list`, `pFootprint`, `pRegion` | Copies a rectangle of a mip level; `pRegion` is `{u32 x, u32 y, u32 width, u32 height}` and the footprint holds that rectangle. |
+| `XenoraFrameCopyTextureToBuffer` | `list`, `pFootprint` | Copies a whole mip level into a readback buffer. |
 | `XenoraFrameSetRenderTargets` | `list`, `rtvHeap`, `rtvSlot`, `dsvHeap`, `dsvSlot` | Binds one render target. `dsvHeap` must be zero. |
 | `XenoraFrameClearRenderTargetView` | `list`, `rtvHeap`, `rtvSlot`, `pColor` | Fills a target with four floats. |
 | `XenoraFrameSetViewport` | `list`, `pViewport` | Six floats as in `D3D12_VIEWPORT`. |
 | `XenoraFrameSetScissorRect` | `list`, `pRect` | Four `i32` as in `D3D12_RECT`. |
 | `XenoraFrameSetPipelineState` | `list`, `state` | Binds the pipeline state. |
-| `XenoraFrameSetDescriptorHeaps` | `list`, `viewHeap`, `samplerHeap` | Binds the `CBV_SRV_UAV` heap. `samplerHeap` must be zero. |
+| `XenoraFrameSetDescriptorHeaps` | `list`, `viewHeap`, `samplerHeap` | Binds the `CBV_SRV_UAV` heap and, unless zero, the sampler heap. |
 | `XenoraFrameSetGraphicsConstantBuffer` | `list`, `parameter`, `slot` | Root parameter 0 is vertex `b0`, 1 is pixel `b1`; the slot is of the bound heap. |
+| `XenoraFrameSetGraphicsShaderResource` | `list`, `register`, `slot` | Binds pixel texture `t0` to a view of the bound heap. |
+| `XenoraFrameSetGraphicsSampler` | `list`, `register`, `slot` | Binds pixel sampler `s0` to a sampler of the bound sampler heap. |
 | `XenoraFrameSetVertexBuffer` | `list`, `inputSlot`, `resource`, `offset`, `size`, `stride` | Input slot 0. The stride is 32 to 2048 and a multiple of 4. |
 | `XenoraFrameSetIndexBuffer` | `list`, `resource`, `offset`, `size`, `format` | `R16_UINT` (57) or `R32_UINT` (42). |
 | `XenoraFrameDrawInstanced` | `list`, `vertexCount`, `instanceCount`, `startVertex`, `startInstance` | A triangle list. One instance, starting at instance zero. |
 | `XenoraFrameDrawIndexedInstanced` | `list`, `indexCount`, `instanceCount`, `startIndex`, `baseVertex`, `startInstance` | An indexed triangle list, with the same instance limits. |
 | `XenoraFrameExecute` | `queue`, `list` | Executes a closed list and writes the readback buffers before returning. |
 
-A footprint is `{u64 buffer, u64 offset, u32 rowPitch, u32 mipLevel, u64 texture}`
-with level zero.
+A footprint is `{u64 buffer, u64 offset, u32 rowPitch, u32 mipLevel, u64 texture}`.
 The offset is a multiple of 512 and the row pitch a multiple of 256, as for
 Direct3D 12 placed footprints; the last row needs only its texels.
 
@@ -75,11 +79,29 @@ Direct3D 12 placed footprints; the last row needs only its texels.
 A vertex is a record of two `float4`: position and attribute. The vertex
 constants (`b0`) hold four matrix rows at byte 0, and the clip position is the
 four dot products of the rows with the position. The pixel constants (`b1`)
-hold a `float4` tint at byte 0.
+hold a `float4` tint at byte 0 and a `float4` of sampling parameters at byte 16.
 
 | Program | Pixel |
 | --- | --- |
 | 0, colour | The perspective-correct attribute multiplied by the tint. |
+| 1, textured | `t0` sampled with `s0` at the attribute's `xy`, multiplied by the tint. A non-negative sampling `x` is an explicit level of detail (`SampleLevel`); a negative one selects the implicit level from screen-space derivatives (`Sample`). |
+
+## Textures and samplers
+
+A texture is a mip chain; each level halves the previous one, rounding down, to
+at least one texel. Levels are filled by copies from buffers, either whole or a
+rectangle at a time, so a guest can update a mapped texture incrementally. A
+shader resource view's level 0 is its most detailed mip, and it needs the
+texture in `PIXEL_SHADER_RESOURCE`.
+
+A sampler takes point or linear minification, magnification and mip filters
+(`D3D12_FILTER` bits 0, 2 and 4), the address modes wrap, mirror, clamp, border
+and mirror once on U and V, a level-of-detail range, and the border colours
+transparent black, opaque black or opaque white when an axis reads the border.
+Anisotropy, comparison, reduction filters, LOD bias and other border colours are
+refused. The software reference keeps eight fractional bits of linear and mip
+weights, the minimum Direct3D requires; native results for filtered samples may
+differ from it by one step of 1/255.
 
 ## Heaps and memory
 

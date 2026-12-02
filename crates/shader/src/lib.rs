@@ -1727,7 +1727,7 @@ fn wave_uniform_values(operations: &[(usize, Op)]) -> Vec<bool> {
             | Op::MergeRuntime { .. }
             | Op::VccArithmetic { .. }
             | Op::DsRead { .. }
-            | Op::DsAtomicAdd { returns: true, .. } => false,
+            | Op::DsAtomic { returns: true, .. } => false,
             _ => operation.operands().iter().all(|value| uniform[value.0]),
         });
     }

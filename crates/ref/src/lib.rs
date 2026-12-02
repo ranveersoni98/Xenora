@@ -5738,10 +5738,11 @@ fn execute_wave(
                 }
                 for component in 0..dwords {
                     if pending_ds_return.as_ref().is_some_and(|returned| {
-                        returned.iter().flatten().any(|(first, _, second)| {
-                            *first == dst + component
-                                || second.is_some_and(|(register, _)| register == dst + component)
-                        })
+                        returned
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .any(|(register, _)| *register == dst + component)
                     }) {
                         return Err(error(offset, "VGPR writes pending a data-share wait"));
                     }

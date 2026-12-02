@@ -22,6 +22,8 @@ Xbox hardware agreement or game compatibility.
 | Area | Current status | Evidence and limits |
 | --- | --- | --- |
 | AMD FidelityFX public SDK research | Research only | `docs/research/fidelityfx-metal.md` records a pinned public-revision license and Metal-equivalence reading. No AMD implementation source, shader or asset was copied. |
+| MetalFX spatial upscaling in the Guest Presentation window | Implemented, presentation-only | Optional and off by default. Apple's MetalFX spatial scaler enlarges guest frames for display, with capability checks and visible fallback to bilinear filtering. It does not reduce guest rendering work. Native Metal tests passed locally on Apple M1 Max with API and GPU validation. See `docs/app/metalfx-presentation.md`. |
+| MetalFX temporal upscaling, frame interpolation and denoising | Detected, not used | The app detects device support through MetalFX's own queries. No Xenora renderer supplies the depth, motion and jitter inputs these require. |
 | FidelityFX temporal upscaling or frame generation | Unsupported | No Xenora implementation exists. The default binary-only SDK license and exact-file MIT-list requirements mean every future use requires file-level license review before copying or adaptation. |
 
 ## Ray tracing support technology
@@ -40,6 +42,21 @@ Xbox hardware agreement or game compatibility.
 | Metal texture video upload | Partial foundation | A bounded copy-based upload path exists for decoded 32-bit BGRA buffers into shader-read Metal textures. Zero-copy import, presentation, color conversion and real-time scheduling remain unsupported. |
 | Bink or console video ABI | Unsupported | No Bink decoder, RAD Game Tools integration, console-specific video ABI, DRM handling or game video compatibility exists. |
 | Audio/video synchronization | Unsupported | No synchronized presentation pipeline exists. XAudio2 work is tracked separately and is not evidence of media playback. |
+
+## Input
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Host GameInput-style input model | Implemented, host-only partial | `docs/runtime/gameinput-host.md` documents deterministic synthetic keyboard/mouse/gamepad devices, immutable timestamped snapshots, bounded history, lifecycle callback dispatch and churn/concurrency tests. It is not a COM or guest ABI surface and does not capture physical HID. |
+| Loader GameInput v0 surface | Implemented, very narrow empty-device boundary | The runtime service inventory describes the separate loader-side ordinal/factory and empty device set. Real devices, host interception and input readings remain unsupported there. |
+| XInput shaping, rumble and physical controller bridge | Unsupported in this slice | Existing input work is tracked separately. No deadzone, motor, impulse-trigger, macOS HID or commercial-title compatibility is claimed here. |
+
+## Save persistence
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Host save provider/container/blob model | Implemented, partial | `xenora-save` provides original safe-Rust local persistence, strict documented container-name validation, deferred container publication, atomic multi-blob update replacement, blob enumeration and reads, payload quota accounting, corruption fail-closed behavior, lifecycle expiry and serialized concurrent commits. Fourteen integration tests pass locally on Apple Silicon. |
+| Guest XGameSave or Connected Storage ABI | Unsupported | No runtime registration, guest COM/ABI adapters, Xbox Live identity, cloud synchronization or authentic console save format exists. The host implementation uses an original snapshot format and additional Xenora bounds. |
 
 ## User profiles
 

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1128] = [
+pub static SERVICES: [ServiceMetadata; 1136] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12099,6 +12099,28 @@ pub static SERVICES: [ServiceMetadata; 1128] = [
     },
     ServiceMetadata {
         library: "ntdll.dll",
+        symbol: "RtlIpv4AddressToStringA",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null for null input or output",
+        reference: "ip2string.h RtlIpv4AddressToStringA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv4AddressToStringExA",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "port", kind: "u32" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "length", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required byte count including the terminator",
+        reference: "ip2string.h RtlIpv4AddressToStringExA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
         symbol: "RtlIpv4AddressToStringW",
         parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
         result: "ptr",
@@ -12121,6 +12143,17 @@ pub static SERVICES: [ServiceMetadata; 1128] = [
     },
     ServiceMetadata {
         library: "ntdll.dll",
+        symbol: "RtlIpv4StringToAddressA",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "strict", kind: "u32" }, Parameter { name: "terminator", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed or out-of-range input; strict mode requires four decimal parts without octal or hexadecimal reinterpretation, while non-strict mode accepts the documented one-to-four-part legacy forms; success reports the first unconverted byte",
+        reference: "ip2string.h RtlIpv4StringToAddressA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
         symbol: "RtlIpv4StringToAddressW",
         parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "strict", kind: "u32" }, Parameter { name: "terminator", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }],
         result: "u32",
@@ -12132,6 +12165,17 @@ pub static SERVICES: [ServiceMetadata; 1128] = [
     },
     ServiceMetadata {
         library: "ntdll.dll",
+        symbol: "RtlIpv4StringToAddressExA",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "strict", kind: "u32" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "port", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed or out-of-range input, trailing non-port text or null pointers",
+        reference: "ip2string.h RtlIpv4StringToAddressExA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
         symbol: "RtlIpv4StringToAddressExW",
         parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "strict", kind: "u32" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "port", kind: "ptr" }],
         result: "u32",
@@ -12139,6 +12183,50 @@ pub static SERVICES: [ServiceMetadata; 1128] = [
         aliases: &[],
         failure: "STATUS_INVALID_PARAMETER for malformed input",
         reference: "ip2string.h RtlIpv4StringToAddressExW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv6AddressToStringA",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null input or output as an explicit memory fault",
+        reference: "ip2string.h RtlIpv6AddressToStringA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv6AddressToStringExA",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "scope", kind: "u32" }, Parameter { name: "port", kind: "u32" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "length", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required byte count including the terminator",
+        reference: "ip2string.h RtlIpv6AddressToStringExA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv6StringToAddressA",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "terminator", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed input; only a complete numeric IPv6 string is accepted and prefix terminator behavior is not yet modelled",
+        reference: "ip2string.h RtlIpv6StringToAddressA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv6StringToAddressExA",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "scope", kind: "ptr" }, Parameter { name: "port", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed input; numeric scope identifiers and bracketed numeric ports are supported, but interface-name scopes are not resolved",
+        reference: "ip2string.h RtlIpv6StringToAddressExA",
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
     ServiceMetadata {
@@ -22342,6 +22430,26 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv4AddressToStringA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rtl_ipv4_address_to_string_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv4AddressToStringExA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv4_address_to_string_ex_a(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("ntdll.dll", "RtlIpv4AddressToStringW", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
@@ -22362,6 +22470,17 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv4StringToAddressA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv4_string_to_address_a(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("ntdll.dll", "RtlIpv4StringToAddressW", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
@@ -22373,6 +22492,17 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv4StringToAddressExA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv4_string_to_address_ex_a(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("ntdll.dll", "RtlIpv4StringToAddressExW", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
@@ -22381,6 +22511,48 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::rtl_ipv4_string_to_address_ex_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6AddressToStringA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rtl_ipv6_address_to_string_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6AddressToStringExA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv6_address_to_string_ex_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6StringToAddressA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv6_string_to_address_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6StringToAddressExA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv6_string_to_address_ex_a(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

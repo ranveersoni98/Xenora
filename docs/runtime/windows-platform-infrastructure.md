@@ -23,7 +23,8 @@ cleanup and deterministic deletion.
 reference counting, read/write/seek/stat behavior and deterministic backing-store
 release. Xenora can marshal supported in-process objects by writing a bounded
 in-process record to the stream and can unmarshal that record only while the
-target object remains valid. Agile references hold and release their target.
+target object remains valid. Agile references use the documented
+`IAgileReference` interface identity and hold and release their target.
 The free-threaded marshaler is a real object, but cross-apartment and wire
 marshaling remain unsupported. `CoWaitForMultipleHandles` currently handles
 the same object families as Xenora's wait service and returns documented
@@ -37,11 +38,14 @@ inventing ownership or marshaling behavior for them.
 WinRT initialization tracks per-thread single-threaded and multithreaded model
 selection. Xenora explicitly registers only `Windows.Storage.Streams.Buffer`;
 other class names fail with class-not-registered rather than fabricated
-activation. The activated buffer exposes IUnknown, a runtime-class name, trust
-level, capacity and length behavior through a guest vtable. Interface-ID
-enumeration is not implemented. `RoGetBufferMarshaler` returns an owned object
-whose IMarshal methods explicitly fail because wire marshaling is outside the
-current machine model.
+activation. Buffer has no zero-argument constructor, so `RoActivateInstance`
+and `IActivationFactory::ActivateInstance` return `E_NOTIMPL`. Requesting
+`IBufferFactory` yields a parameterized factory whose `Create(capacity)` method
+constructs a real buffer with backing memory, capacity and length behavior.
+Factories and buffers implement the correct WinRT vtable layout with
+IInspectable slots 3-5. Interface-ID arrays use COM task memory. Cross-interface factory QueryInterface views and `IBufferByteAccess` are not yet modelled. Agile objects expose the correct marker IID, and agile references use the distinct documented `IAgileReference` IID.
+`RoGetBufferMarshaler` returns an owned object whose IMarshal methods
+explicitly fail because wire marshaling is outside the current machine model.
 
 Restricted error origination stores bounded UTF-16 diagnostic text per thread.
 `GetRestrictedErrorInfo` transfers and clears it as a real COM object whose

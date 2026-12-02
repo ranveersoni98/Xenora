@@ -10,10 +10,12 @@ const IMPORTS: &[(&str, &str)] = &[
     ("advapi32.dll", "EventSetInformation"),
     ("rpcrt4.dll", "UuidCreate"),
     ("oleaut32.dll", "SysAllocString"),
+    ("oleaut32.dll", "SysAllocStringLen"),
     ("oleaut32.dll", "SysFreeString"),
     ("oleaut32.dll", "SysStringLen"),
     ("oleaut32.dll", "SysAddRefString"),
     ("oleaut32.dll", "SysReAllocString"),
+    ("oleaut32.dll", "SysReleaseString"),
     ("oleaut32.dll", "VariantInit"),
     ("oleaut32.dll", "VariantClear"),
     ("oleaut32.dll", "VariantCopy"),
@@ -90,6 +92,15 @@ fn oleautomation_bstr_variant_copy_clear_lifecycle() {
     let bstr = g.call("SysAllocString", &[OUT]);
     assert_ne!(bstr, 0);
     assert_eq!(g.call("SysStringLen", &[bstr]), 5);
+    let uninitialized = g.call("SysAllocStringLen", &[0, 7]);
+    assert_ne!(uninitialized, 0);
+    assert_eq!(g.call("SysStringLen", &[uninitialized]), 7);
+    assert_eq!(
+        g.u16_at(uninitialized + 14),
+        0,
+        "allocator appends the terminator"
+    );
+    g.call("SysFreeString", &[uninitialized]);
     assert_eq!(g.call("SysAddRefString", &[bstr]), 0);
     // Reallocate through a pointer, then use it as a deep-copied VARIANT payload.
     wide(&mut g, OUT, "replacement");

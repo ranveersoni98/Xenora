@@ -48,6 +48,12 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     let end = g.call("RtlIpv4AddressToStringW", &[OUT, TEXT + 0x40]);
     assert_ne!(end, 0);
     assert_eq!(read_wide(&g, TEXT + 0x40), "127.0.0.1");
+    wide(&mut g, TEXT, "127.00.0.1:443");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressExW", &[TEXT, 1, OUT, OUT + 8]),
+        0xC000_000D
+    );
+    wide(&mut g, TEXT, "127.0.0.1:443");
     // Numeric getaddrinfo result: AF_INET, sockaddr length and network-order port/address.
     wide(&mut g, TEXT, "127.0.0.1");
     wide(&mut g, TEXT + 0x20, "443");
@@ -107,6 +113,7 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
             .collect::<Vec<_>>(),
         vec![127, 0, 0, 1]
     );
+    assert_eq!(g.u16_at(OUT + 0x80 + 26), 1, "MIB_IPADDR_PRIMARY row type");
     // Adapter structure uses the documented x64 length/index and loopback type fields.
     g.memory.write_u32(OUT + 0x78, 0).unwrap();
     assert_eq!(

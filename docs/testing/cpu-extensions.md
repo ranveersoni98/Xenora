@@ -246,6 +246,46 @@ encodings, stack and tag wraparound, exception priority, masked and unmasked
 behavior, pending flags, FNCLEX and an Intel-policy raw restored signaling
 NaN. Two independent source reviews checked the candidate before execution.
 
+## Isolated x87 comparison semantics
+
+The `x86_float::x87_compare` model compares two nonempty binary80 payloads
+using their sign, exponent and full 64-bit significand. Both signs of zero
+compare equal. Normals, denormals and infinities use exact numerical order,
+independent of the x87 precision and rounding controls. A raw pseudo-denormal
+has effective biased exponent 1 and raises the denormal operand exception;
+unsupported encodings raise invalid operation. Ordered FCOM/FCOMI/FTST and
+quiet FUCOM/FUCOMI semantics distinguish quiet NaNs, signaling NaNs and
+unsupported formats. Invalid operands and quiet-NaN handling take priority
+over denormal operands. An unmasked operand exception suppresses the relation.
+The output provides newly raised exception bits and the replacement bits for
+C3/C2/C0 or ZF/PF/CF when the relation is available.
+
+This model follows AMD's documented denormal handling for both status-word
+and integer-flag comparisons. The specific Intel FCOMI/FUCOMI exception list
+omits the denormal exception while Intel's general x87 operand rules and AMD's
+instruction entries describe it. Actual hardware behavior is unmeasured.
+The caller must handle stack underflow, previous pending exceptions, C1,
+OF/SF/AF for integer-flag comparisons, sticky status updates, pops and
+memory or guest exception delivery. The module is independent of guest
+opcode dispatch and does not change reported CPU capabilities.
+
+Two independent reviews used public primary specifications. One reviewer
+checked the comparator against the exact instruction contracts and the other
+wrote independent literal known answers. On 2026-12-02, the native ARM64
+`cargo test --locked --target aarch64-apple-darwin -p xenora-loader --test cpu_x87_compare`
+run at base `404c9d360` passed all four tests, with zero failures or ignored
+cases. The test covers 22 numerical pairs under five control words, 16
+masked/unmasked denormal pairs, 19 NaN or unsupported encoding pairs with
+exception priority, and all four flag mappings. These are class A local
+synthetic results on Apple Silicon; independent guest integration and x86
+hardware validation are pending.
+
+Comparison-specific public sources (class B):
+
+- [AMD64 APM Vol. 1, §§6.3.3.3 and 6.8.3](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=368), comparison priority and exception handling.
+- [AMD64 APM Vol. 5, latest public document](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26569.pdf) and the publicly mirrored AMD publication rev. 3.13 ([FCOMI](https://kib.kiev.ua/x86docs/AMD/AMD64/26569_APM_v5-r3.13.pdf#page=269), [FUCOMI](https://kib.kiev.ua/x86docs/AMD/AMD64/26569_APM_v5-r3.13.pdf#page=351)), instruction-level exception lists.
+- [Intel SDM Vol. 1 §8.2.2](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=220) and [Vol. 2A comparison entries](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=439), raw encoding and condition codes.
+
 Public architectural sources (class B specification evidence):
 
 - [Intel Software Developer's Manual](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html), Volumes 1 and 2 (CPUID, XGETBV, FXSAVE/FXRSTOR, XSAVE/XRSTOR and the individual SIMD/x87/MMX instruction entries).

@@ -2107,8 +2107,8 @@ fn register_host_identity(registry: &mut ImportRegistry, state: &Arc<ServicesSta
         },
     );
 
-    // inet_addr is the legacy parse-only form: dotted decimal or 255.255.255.255
-    // for a failure, exactly the ambiguity the CRT documents.
+    // inet_addr is the legacy parse-only form: decimal/octal/hexadecimal
+    // numbers in one to four classful parts, or 255.255.255.255 on failure.
     let inet = Arc::clone(state);
     registry.register_with_status(
         MODULE,
@@ -2116,26 +2116,22 @@ fn register_host_identity(registry: &mut ImportRegistry, state: &Arc<ServicesSta
         ServiceStatus::Partial,
         move |args, _cpu, memory| {
             let _ = &inet;
-            let mut text = [0u8; 15];
-            let mut len = 0usize;
-            loop {
+            let mut bytes = Vec::new();
+            for len in 0..64u64 {
                 let byte = memory
-                    .read_u8(args.rcx + len as u64)
+                    .read_u8(args.rcx + len)
                     .map_err(ExitReason::MemoryFault)?;
                 if byte == 0 {
                     break;
                 }
-                if len == text.len() {
+                bytes.push(byte);
+                if len == 63 {
                     return Ok(u64::from(u32::MAX));
                 }
-                text[len] = byte;
-                len += 1;
             }
-            let parsed = std::str::from_utf8(&text[..len])
-                .ok()
-                .and_then(|text| text.parse::<std::net::Ipv4Addr>().ok());
-            match parsed {
-                Some(ip) => Ok(u64::from(u32::from_le_bytes(ip.octets()))),
+            let units: Vec<u16> = bytes.iter().map(|byte| u16::from(*byte)).collect();
+            match super::network::parse_ipv4_legacy_exact(&units) {
+                Some(bytes) => Ok(u64::from(u32::from_le_bytes(bytes))),
                 None => Ok(u64::from(u32::MAX)),
             }
         },
@@ -3285,6 +3281,31 @@ fn sendto_recvfrom_hostname_and_inet_addr() {
         u64::from(u32::from_le_bytes([127, 0, 0, 1]))
     );
     memory.write_bytes(0x1800, b"not-an-address\0").unwrap();
+    assert_eq!(
+        call(&mut memory, "inet_addr", &[0x1800]),
+        u64::from(u32::MAX)
+    );
+    // The legacy grammar accepts hexadecimal and shortened classful forms.
+    for (text, bytes) in [
+        ("0x7f000001", [127, 0, 0, 1]),
+        ("127.1", [127, 0, 0, 1]),
+        ("1.2.3", [1, 2, 0, 3]),
+        ("0300.1", [192, 0, 0, 1]),
+    ] {
+        memory.write_bytes(0x1800, text.as_bytes()).unwrap();
+        memory.write_u8(0x1800 + text.len() as u64, 0).unwrap();
+        assert_eq!(
+            call(&mut memory, "inet_addr", &[0x1800]),
+            u64::from(u32::from_le_bytes(bytes)),
+            "{text}"
+        );
+    }
+    memory.write_bytes(0x1800, b"1.2.3.010\0").unwrap();
+    assert_eq!(
+        call(&mut memory, "inet_addr", &[0x1800]),
+        u64::from(u32::from_le_bytes([1, 2, 3, 8]))
+    );
+    memory.write_bytes(0x1800, b"1.2.3.256\0").unwrap();
     assert_eq!(
         call(&mut memory, "inet_addr", &[0x1800]),
         u64::from(u32::MAX)

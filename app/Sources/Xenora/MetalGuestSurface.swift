@@ -6,6 +6,10 @@
 // frames and only reallocated when the guest changes resolution. It performs no
 // color conversion beyond the pixel format's own normalization and keeps no
 // second frame, so memory use is fixed for a given guest resolution.
+//
+// Optional MetalFX spatial upscaling enlarges that texture to the on-screen
+// size before the final draw. It is presentation-only: the guest still renders
+// at the resolution it chose. See `PresentationScalingPlan`.
 
 import AppKit
 import Metal
@@ -45,16 +49,40 @@ fragment float4 guest_fragment(
 }
 """
 
+/// What one presentation did, reported to the window.
+struct GuestPresentationReport: Equatable, Sendable {
+    var plan: PresentationScalingPlan
+    /// GPU time of the whole presentation command buffer (MetalFX, when used,
+    /// plus the final draw), from Metal's `gpuStartTime` and `gpuEndTime`.
+    /// `nil` when the command buffer did not complete successfully.
+    var gpuMilliseconds: Double?
+    /// Bytes allocated for the MetalFX output texture; zero when unused.
+    var metalFXOutputBytes: Int
+}
+
 @MainActor
 final class GuestSurfaceRenderer {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
+    private let capabilities: GraphicsCapabilities
     private var texture: MTLTexture?
     private var textureSize = (width: 0, height: 0)
+    private var spatialStage: MetalFXSpatialStage?
+    /// The last configuration MetalFX refused and why, so a refusal is not
+    /// retried on every draw. Cleared when the sizes change.
+    private var refusedSpatial: (configuration: MetalFXSpatialConfiguration, reason: String)?
+    private var lastReport: GuestPresentationReport?
+    private var lastReportTime = ContinuousClock.now
 
-    init(device: MTLDevice) throws {
+    /// The user's upscaling choice for subsequent draws.
+    var scaling = UpscalingMode.off
+    /// Receives presentation reports on the main actor: at once when the plan
+    /// changes, otherwise at most four times a second.
+    var onReport: ((GuestPresentationReport) -> Void)?
+
+    init(device: MTLDevice, capabilities: GraphicsCapabilities? = nil) throws {
         guard let queue = device.makeCommandQueue() else {
             throw MetalGuestSurfaceError.noCommandQueue
         }
@@ -80,6 +108,7 @@ final class GuestSurfaceRenderer {
         self.sampler = sampler
         self.queue = queue
         self.device = device
+        self.capabilities = capabilities ?? GraphicsCapabilities.probe(device: device)
     }
 
     var frameSize: (width: Int, height: Int) { textureSize }
@@ -121,25 +150,122 @@ final class GuestSurfaceRenderer {
     func draw(in view: MTKView) {
         guard let drawable = view.currentDrawable,
               let descriptor = view.currentRenderPassDescriptor,
-              let command = queue.makeCommandBuffer(),
-              let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
+              let command = queue.makeCommandBuffer() else {
             return
         }
+        let drawableSize = view.drawableSize
+        let plan = encodePresentation(
+            into: descriptor,
+            target: PixelSize(width: Int(drawableSize.width), height: Int(drawableSize.height)),
+            commandBuffer: command,
+            liveResize: view.inLiveResize
+        )
+        command.present(drawable)
+        if let plan { report(plan, when: command) }
+        command.commit()
+    }
+
+    /// Encodes the current frame into `renderPass`, aspect-fitted to `target`
+    /// and scaled as `scaling` asks. Returns the plan that ran, or `nil` when
+    /// there is no frame yet. MetalFX work is encoded before the render pass,
+    /// as MetalFX requires no other encoder to be open.
+    @discardableResult
+    func encodePresentation(
+        into renderPass: MTLRenderPassDescriptor,
+        target: PixelSize,
+        commandBuffer: MTLCommandBuffer,
+        liveResize: Bool
+    ) -> PresentationScalingPlan? {
+        var plan: PresentationScalingPlan?
+        var source: MTLTexture?
+        var viewport: MTLViewport?
         if let texture {
-            let drawableSize = view.drawableSize
-            let viewport = GuestSurfaceRenderer.aspectFit(
-                content: textureSize,
-                into: (width: Int(drawableSize.width), height: Int(drawableSize.height))
+            let input = PixelSize(width: textureSize.width, height: textureSize.height)
+            let fit = Self.aspectFitPixels(content: input, into: target)
+            var resolved = PresentationScalingPlan.resolve(
+                requested: scaling,
+                input: input,
+                output: fit.size,
+                capabilities: capabilities,
+                liveResize: liveResize
             )
+            let spatialConfiguration = MetalFXSpatialConfiguration(input: input, output: fit.size)
+            if resolved.path == .metalFXSpatial, let refused = refusedSpatial,
+               refused.configuration == spatialConfiguration {
+                resolved = resolved.fallingBack(because: refused.reason)
+            } else if resolved.path == .metalFXSpatial {
+                do throws(MetalFXStageError) {
+                    let stage: MetalFXSpatialStage
+                    if let existing = spatialStage {
+                        stage = existing
+                    } else {
+                        stage = try MetalFXSpatialStage(device: device)
+                        spatialStage = stage
+                    }
+                    source = try stage.encode(
+                        input: texture,
+                        configuration: spatialConfiguration,
+                        commandBuffer: commandBuffer
+                    )
+                    refusedSpatial = nil
+                    // The output matches the viewport pixel for pixel.
+                    viewport = MTLViewport(
+                        originX: Double(fit.x), originY: Double(fit.y),
+                        width: Double(fit.size.width), height: Double(fit.size.height),
+                        znear: 0, zfar: 1
+                    )
+                } catch {
+                    let reason = error.errorDescription ?? "MetalFX failed."
+                    refusedSpatial = (spatialConfiguration, reason)
+                    resolved = resolved.fallingBack(because: reason)
+                }
+            }
+            if resolved.path == .conventional {
+                // Hold MetalFX memory only while MetalFX is in use. Committed
+                // command buffers keep their own references.
+                spatialStage?.releaseResources()
+                source = texture
+                viewport = Self.aspectFit(content: textureSize, into: (target.width, target.height))
+            }
+            plan = resolved
+        }
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPass) else {
+            return plan
+        }
+        if let source, let viewport {
             encoder.setViewport(viewport)
             encoder.setRenderPipelineState(pipeline)
-            encoder.setFragmentTexture(texture, index: 0)
+            encoder.setFragmentTexture(source, index: 0)
             encoder.setFragmentSamplerState(sampler, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
         encoder.endEncoding()
-        command.present(drawable)
-        command.commit()
+        return plan
+    }
+
+    /// Bytes currently allocated for MetalFX output; zero when unused.
+    var metalFXOutputBytes: Int { spatialStage?.outputTextureBytes ?? 0 }
+    /// MetalFX scalers created by this renderer so far.
+    var metalFXScalerCreations: Int { spatialStage?.scalerCreations ?? 0 }
+
+    private func report(_ plan: PresentationScalingPlan, when command: MTLCommandBuffer) {
+        let bytes = metalFXOutputBytes
+        command.addCompletedHandler { [weak self] buffer in
+            let gpu: Double? = buffer.status == .completed && buffer.gpuEndTime > buffer.gpuStartTime
+                ? (buffer.gpuEndTime - buffer.gpuStartTime) * 1000
+                : nil
+            Task { @MainActor [weak self] in
+                self?.deliver(GuestPresentationReport(plan: plan, gpuMilliseconds: gpu, metalFXOutputBytes: bytes))
+            }
+        }
+    }
+
+    private func deliver(_ report: GuestPresentationReport) {
+        let now = ContinuousClock.now
+        guard report.plan != lastReport?.plan || now - lastReportTime >= .milliseconds(250) else { return }
+        lastReport = report
+        lastReportTime = now
+        onReport?(report)
     }
 
     /// A centered viewport that preserves the guest's pixel aspect ratio.
@@ -166,6 +292,23 @@ final class GuestSurfaceRenderer {
             znear: 0,
             zfar: 1
         )
+    }
+
+    /// The same centered fit in whole pixels, for an output texture that must
+    /// cover its viewport exactly. Each side is at least one pixel.
+    nonisolated static func aspectFitPixels(
+        content: PixelSize, into target: PixelSize
+    ) -> (x: Int, y: Int, size: PixelSize) {
+        guard !content.isEmpty, !target.isEmpty else {
+            return (0, 0, PixelSize(width: 0, height: 0))
+        }
+        let scale = min(
+            Double(target.width) / Double(content.width),
+            Double(target.height) / Double(content.height)
+        )
+        let width = min(target.width, max(1, Int((Double(content.width) * scale).rounded())))
+        let height = min(target.height, max(1, Int((Double(content.height) * scale).rounded())))
+        return ((target.width - width) / 2, (target.height - height) / 2, PixelSize(width: width, height: height))
     }
 }
 
@@ -200,6 +343,13 @@ final class GuestMetalView: MTKView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        // Live resizing presents with conventional filtering; redraw once at
+        // the final size so the chosen upscaling path resumes.
+        setNeedsDisplay(bounds)
     }
 
     override func updateTrackingAreas() {
@@ -277,9 +427,11 @@ final class GuestMetalView: MTKView {
 
 struct MetalGuestSurface: NSViewRepresentable {
     let frame: LiveGuestFrame?
+    var scaling = UpscalingMode.off
     let onButton: (UInt32, Bool) -> Void
     let onPointer: (Double, Double) -> Void
     let onRendererError: (String) -> Void
+    var onReport: (GuestPresentationReport) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -296,6 +448,8 @@ struct MetalGuestSurface: NSViewRepresentable {
         view.onPointer = onPointer
         view.onRendererError = onRendererError
         context.coordinator.attach(view)
+        context.coordinator.renderer?.scaling = scaling
+        context.coordinator.renderer?.onReport = onReport
         return view
     }
 
@@ -303,6 +457,13 @@ struct MetalGuestSurface: NSViewRepresentable {
         view.onButton = onButton
         view.onPointer = onPointer
         view.onRendererError = onRendererError
+        if let renderer = context.coordinator.renderer {
+            renderer.onReport = onReport
+            if renderer.scaling != scaling {
+                renderer.scaling = scaling
+                view.setNeedsDisplay(view.bounds)
+            }
+        }
         // SwiftUI calls this for every observable change, including the
         // statistics that update after each frame. Upload only real changes.
         guard let frame, frame.sequence != context.coordinator.uploadedSequence else { return }

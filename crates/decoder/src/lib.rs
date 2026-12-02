@@ -402,16 +402,19 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let sources = word(bytes, len)?.to_le_bytes();
         // RDNA 2 ISA Table 56. Match all operand and reserved bits, including
         // the four enable bits, compression, DONE and valid-mask flags.
-        let target = match first & 0x03ff_ffff {
-            0x08cf => ExportTarget::Position0,
-            0x020f => ExportTarget::Parameter0,
-            0x180f => ExportTarget::RenderTarget0,
-            _ => {
-                return Err(unsupported(
-                    "exp",
-                    "expected full uncompressed POS0 done, PARAM0, or MRT0 done vm",
-                ));
-            }
+        let low = first & 0x03ff_ffff;
+        let target = if low == 0x08cf {
+            ExportTarget::Position0
+        } else if low == 0x180f {
+            ExportTarget::RenderTarget0
+        } else if (0x020f..=0x027f).contains(&low) && low & 0xf == 0xf {
+            // TARGET 32-39 (PARAM0-7) at bits 9:4, EN 0xf, COMPR/DONE/VM clear.
+            ExportTarget::Parameter(((low >> 4) & 0x3f) as u8 - 32)
+        } else {
+            return Err(unsupported(
+                "exp",
+                "expected full uncompressed POS0 done, PARAM0-7, or MRT0 done vm",
+            ));
         };
         return Ok((Instruction::Export { target, sources }, len));
     }

@@ -2620,9 +2620,10 @@ pub(crate) mod handlers {
     pub(crate) use super::oleauto::{
         sys_add_ref_string, sys_alloc_string, sys_alloc_string_byte_len, sys_alloc_string_len,
         sys_free_string, sys_realloc_string, sys_realloc_string_len, sys_release_string,
-        sys_string_byte_len, sys_string_len, system_time_to_variant_time, variant_change_type,
+        sys_string_byte_len, sys_string_len, system_time_to_variant_time, dos_date_time_to_variant_time,
+        variant_change_type,
         variant_change_type_ex, variant_clear, variant_copy, variant_copy_ind, variant_init,
-        variant_time_to_system_time,
+        variant_time_to_dos_date_time, variant_time_to_system_time,
     };
 
     // Extended COM infrastructure services.

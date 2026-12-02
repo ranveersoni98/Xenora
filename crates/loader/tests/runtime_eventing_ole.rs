@@ -31,6 +31,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("oleaut32.dll", "SystemTimeToVariantTime"),
     ("oleaut32.dll", "VariantTimeToSystemTime"),
     ("oleaut32.dll", "VariantCopyInd"),
+    ("oleaut32.dll", "DosDateTimeToVariantTime"),
+    ("oleaut32.dll", "VariantTimeToDosDateTime"),
 ];
 const OUT: u64 = SCRATCH;
 fn wide(g: &mut Guest, address: u64, text: &str) {
@@ -419,7 +421,11 @@ fn read_system_time(g: &Guest, address: u64) -> [u16; 8] {
 }
 
 fn variant_time_invocation() -> Vec<u8> {
-    let target = support::BASE + u64::from(support::CODE_RVA) + 16 * 26;
+    let index = IMPORTS
+        .iter()
+        .position(|(_, name)| *name == "VariantTimeToSystemTime")
+        .unwrap() as u64;
+    let target = support::BASE + u64::from(support::CODE_RVA) + 16 * index;
     let mut code = vec![0x48, 0xa1];
     code.extend_from_slice(&(OUT + 0x60).to_le_bytes()); // mov rax,[bits]
     code.extend_from_slice(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // movq xmm0,rax
@@ -438,9 +444,35 @@ fn call_variant_time_to_system_time(g: &mut Guest, value: f64) -> u64 {
     cpu.get(xenora_loader::cpu::Register::Rax)
 }
 
+fn dos_time_invocation() -> Vec<u8> {
+    let index = IMPORTS
+        .iter()
+        .position(|(_, name)| *name == "VariantTimeToDosDateTime")
+        .unwrap() as u64;
+    let target = support::BASE + u64::from(support::CODE_RVA) + 16 * index;
+    let mut code = vec![0x48, 0xa1];
+    code.extend_from_slice(&(OUT + 0x60).to_le_bytes()); // mov rax,[bits]
+    code.extend_from_slice(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // movq xmm0,rax
+    code.extend_from_slice(&[0x48, 0xba]);
+    code.extend_from_slice(&(OUT + 0x70).to_le_bytes()); // mov rdx,dos_date
+    code.extend_from_slice(&[0x49, 0xb8]);
+    code.extend_from_slice(&(OUT + 0x72).to_le_bytes()); // mov r8,dos_time
+    code.extend_from_slice(&[0x48, 0xb8]);
+    code.extend_from_slice(&target.to_le_bytes()); // mov rax,import stub
+    code.extend_from_slice(&[0xff, 0xd0, 0xf4]); // call rax; hlt
+    code
+}
+
+fn call_variant_time_to_dos(g: &mut Guest, value: f64) -> u64 {
+    g.memory.write_u64(OUT + 0x60, value.to_bits()).unwrap();
+    let (cpu, exit) = g.execute(guest_routine(1), 1000);
+    assert_eq!(exit, xenora_loader::cpu::ExitReason::Halt);
+    cpu.get(xenora_loader::cpu::Register::Rax)
+}
+
 #[test]
 fn variant_time_system_time_round_trip_and_validation() {
-    let mut g = Guest::new(IMPORTS, &[variant_time_invocation()]);
+    let mut g = Guest::new(IMPORTS, &[variant_time_invocation(), dos_time_invocation()]);
     // 1970-01-01 00:00:00 is OLE DATE day 25569. Thursday is weekday 4.
     write_system_time(&mut g, OUT, [1970, 1, 0, 1, 0, 0, 0, 0]);
     assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 1);
@@ -502,5 +534,58 @@ fn variant_time_system_time_round_trip_and_validation() {
         read_system_time(&g, OUT + 0x40),
         [1970, 1, 4, 1, 0, 0, 1, 0]
     );
+    // Packed MS-DOS date/time round trips at its documented two-second
+    // granularity. 0x585d is 2024-02-29 and 0xbf7d is 23:59:58.
+    assert_eq!(
+        g.call("DosDateTimeToVariantTime", &[0x585d, 0xbf7d, OUT + 0x20]),
+        1
+    );
+    let dos_serial = f64::from_bits(g.u64_at(OUT + 0x20));
+    assert_eq!(dos_serial.to_bits(), roundtrip.to_bits());
+    assert_eq!(call_variant_time_to_dos(&mut g, dos_serial), 1);
+    assert_eq!(g.u16_at(OUT + 0x70), 0x585d);
+    assert_eq!(g.u16_at(OUT + 0x72), 0xbf7d);
+
+    // DOS conversion shares documented day repair. 2001-02-29 resolves to
+    // 2001-03-01 before conversion to an OLE DATE.
+    let dos_repaired = ((2001 - 1980) << 9) | (2 << 5) | 29;
+    assert_eq!(
+        g.call("DosDateTimeToVariantTime", &[dos_repaired, 0, OUT + 0x20]),
+        1
+    );
+    let repaired_dos_serial = f64::from_bits(g.u64_at(OUT + 0x20));
+    assert_eq!(
+        call_variant_time_to_system_time(&mut g, repaired_dos_serial),
+        1
+    );
+    assert_eq!(read_system_time(&g, OUT + 0x40)[..4], [2001, 3, 4, 1]);
+
+    // Odd seconds are truncated to the DOS format's two-second granularity.
+    write_system_time(&mut g, OUT, [2024, 2, 0, 29, 23, 59, 59, 0]);
+    assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 1);
+    let odd_second = f64::from_bits(g.u64_at(OUT + 0x20));
+    assert_eq!(call_variant_time_to_dos(&mut g, odd_second), 1);
+    assert_eq!(g.u16_at(OUT + 0x72), 0xbf7d);
+
+    assert_eq!(
+        g.call("DosDateTimeToVariantTime", &[1 << 5, 0, OUT + 0x20]),
+        0,
+        "January day zero in 1980 would repair outside the MS-DOS date range"
+    );
+
+    // Bit fields outside the representable DOS date/time ranges fail rather
+    // than being masked into a different timestamp.
+    assert_eq!(
+        g.call(
+            "DosDateTimeToVariantTime",
+            &[120 << 9 | 1 << 5 | 1, 0, OUT + 0x20]
+        ),
+        0
+    );
+    assert_eq!(
+        g.call("DosDateTimeToVariantTime", &[0x585d, 30, OUT + 0x20]),
+        0
+    );
+    assert_eq!(call_variant_time_to_dos(&mut g, 25569.0), 0);
     assert_eq!(call_variant_time_to_system_time(&mut g, f64::NAN), 0);
 }

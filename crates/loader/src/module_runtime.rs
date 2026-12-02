@@ -120,6 +120,12 @@ impl RuntimeServiceKeys {
         }
     }
 
+    fn owns_module(&self, module: &str) -> bool {
+        self.keys
+            .keys()
+            .any(|(registered, _)| registered.eq_ignore_ascii_case(module))
+    }
+
     fn lookup(&self, module: &str, name: &ImportName) -> Option<(usize, ServiceStatus, bool)> {
         self.keys
             .get(&(module.to_ascii_lowercase(), name.clone()))
@@ -346,6 +352,21 @@ pub(crate) fn prepare_runtime_module_load(
             if selected.insert(provider) {
                 queue.push_back(provider);
             }
+        }
+    }
+
+    // Admission and execution may use different registry instances.
+    // Every module must retain exactly one authoritative owner.
+    for &index in &selected {
+        let module = all_modules[index];
+
+        if services.owns_module(module.canonical_name()) {
+            return Err(RuntimeLoadError::Registration {
+                detail: format!(
+                    "module identity {:?} belongs to the active service registry",
+                    module.canonical_name()
+                ),
+            });
         }
     }
 
@@ -988,23 +1009,26 @@ fn detach_calls_with_reserved(
     base: u64,
     dll_main_reserved: u64,
 ) -> VecDeque<InitializerCall> {
-    let mut calls = catalog
+    catalog
         .get()
         .and_then(|modules| modules.detach_init(base))
-        .map(|init| notification_calls(base, 0, &init))
-        .unwrap_or_default();
-    for call in &mut calls {
-        if call.dll_main {
-            call.args[2] = dll_main_reserved;
-        }
-    }
-    calls
+        .map(|init| notification_calls_with_reserved(base, 0, &init, dll_main_reserved))
+        .unwrap_or_default()
 }
 
 pub(crate) fn notification_calls(
     base: u64,
     reason: u64,
     init: &crate::services::modules::DetachInit,
+) -> VecDeque<InitializerCall> {
+    notification_calls_with_reserved(base, reason, init, 0)
+}
+
+fn notification_calls_with_reserved(
+    base: u64,
+    reason: u64,
+    init: &crate::services::modules::DetachInit,
+    dll_main_reserved: u64,
 ) -> VecDeque<InitializerCall> {
     let mut calls = VecDeque::new();
     for &entry in &init.tls_callbacks {
@@ -1017,7 +1041,7 @@ pub(crate) fn notification_calls(
     if init.dll_main != 0 {
         calls.push_back(InitializerCall {
             entry: init.dll_main,
-            args: [base, reason, 0, 0],
+            args: [base, reason, dll_main_reserved, 0],
             dll_main: true,
         });
     }
@@ -1160,6 +1184,117 @@ impl CallbackTask for RuntimeProcessExitTask {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wave79_standard_services_provider_selection() {
+        let name = "xenora_fixture.dll";
+
+        for image_selected in [false, true] {
+            let mut registry = if image_selected {
+                ImportRegistry::with_image_providers(&[name]).unwrap()
+            } else {
+                ImportRegistry::new()
+            };
+
+            register_standard_services(
+                &mut registry,
+                Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+            );
+
+            for symbol in [
+                "CreateGraphicsDevice",
+                "SubmitGuestDraw",
+                "SubmitFixtureTask",
+                "OpenFixturePlatform",
+                "GetFixtureApplicationId",
+            ] {
+                assert_eq!(
+                    registry.has_binding(name, symbol),
+                    !image_selected,
+                    "unexpected provider for {symbol}"
+                );
+            }
+
+            // Essential system services remain unaffected.
+            for symbol in [
+                "LoadLibraryExW",
+                "GetProcAddress",
+                "FreeLibrary",
+                "ExitProcess",
+                "GetCurrentThreadId",
+            ] {
+                assert!(
+                    registry.has_binding("kernel32.dll", symbol),
+                    "lost essential service {symbol}"
+                );
+            }
+
+            let keys = RuntimeServiceKeys::capture(&registry);
+
+            assert_eq!(keys.owns_module(name), !image_selected);
+
+            let mut store = ProvisionedModuleStore::new();
+
+            let admission =
+                store.insert_system_fixture(name, fixture_bytes("xenora_loadlib.dll"), &registry);
+
+            if !image_selected {
+                assert!(admission.is_err());
+                assert!(store.is_empty());
+                continue;
+            }
+
+            admission.expect("selected image admission");
+
+            assert!(store.is_system_fixture(name));
+            assert_eq!(store.len(), 1);
+
+            let catalog = registry.module_catalog.clone();
+            let modules = catalog.get().unwrap();
+
+            let mut memory = GuestMemory::new();
+
+            memory
+                .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+
+            let prepared = prepare_runtime_module_load(
+                &store,
+                name,
+                &keys,
+                modules,
+                0x30000,
+                &[],
+                &mut memory,
+            )
+            .expect("selected image preparation");
+
+            assert_ne!(prepared.root_handle, 0);
+        }
+    }
+
+    #[test]
+    fn wave79_provider_selection_is_registry_local() {
+        let name = "xenora_fixture.dll";
+
+        let mut image_registry = ImportRegistry::with_image_providers(&[name]).unwrap();
+
+        let mut host_registry = ImportRegistry::new();
+
+        register_standard_services(
+            &mut image_registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+
+        register_standard_services(
+            &mut host_registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+
+        assert!(!image_registry.has_binding(name, "OpenFixturePlatform"));
+
+        assert!(host_registry.has_binding(name, "OpenFixturePlatform"));
+    }
+
     use super::*;
     use crate::memory::MemoryPermissions;
     use crate::services::MockClock;
@@ -1454,6 +1589,154 @@ mod tests {
     /// Two modules prepared into one address space while both stay loaded:
     /// the second layout must plan around the first module's retained span
     /// even though its committed headers and sections lie inside it.
+
+    #[test]
+    fn wave78_selected_image_prepares_without_host_collision() {
+        let name = "xenora_provider_test.dll";
+
+        let mut registry = ImportRegistry::with_image_providers(&[name]).unwrap();
+
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+
+        let mut store = ProvisionedModuleStore::new();
+
+        store
+            .insert_system_fixture(name, fixture_bytes("xenora_loadlib.dll"), &registry)
+            .unwrap();
+
+        let keys = RuntimeServiceKeys::capture(&registry);
+        assert!(!keys.owns_module(name));
+
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().unwrap();
+
+        let mut memory = GuestMemory::new();
+
+        memory
+            .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let result =
+            prepare_runtime_module_load(&store, name, &keys, modules, 0x30000, &[], &mut memory)
+                .expect("selected image must prepare");
+
+        assert_ne!(result.root_handle, 0);
+    }
+
+    #[test]
+    fn wave77_active_registry_owns_module() {
+        let mut registry = ImportRegistry::new();
+
+        registry.register("xenora_owner_test.dll", "OwnerProbe", |_, _, _| Ok(77));
+
+        let keys = RuntimeServiceKeys::capture(&registry);
+
+        assert!(keys.owns_module("xenora_owner_test.dll"));
+        assert!(keys.owns_module("XENORA_OWNER_TEST.DLL"));
+        assert!(!keys.owns_module("different.dll"));
+    }
+
+    #[test]
+    fn wave77_collision_rejected_before_memory_mutation() {
+        // Admit the fixture using a registry that does not own its name.
+        let admission = ImportRegistry::new();
+        let mut store = ProvisionedModuleStore::new();
+
+        store
+            .insert_system_fixture(
+                "xenora_owner_test.dll",
+                fixture_bytes("xenora_loadlib.dll"),
+                &admission,
+            )
+            .unwrap();
+
+        // Execute using a different registry that owns the same identity.
+        let mut registry = ImportRegistry::new();
+
+        registry.register("xenora_owner_test.dll", "OwnerProbe", |_, _, _| Ok(77));
+
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+
+        let keys = RuntimeServiceKeys::capture(&registry);
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().unwrap();
+
+        let mut memory = GuestMemory::new();
+
+        memory
+            .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        memory.write_u64(0x30000, 0x123456789abcdef0).unwrap();
+
+        let before = memory.occupied_intervals();
+
+        let result = prepare_runtime_module_load(
+            &store,
+            "XENORA_OWNER_TEST.DLL",
+            &keys,
+            modules,
+            0x30000,
+            &[],
+            &mut memory,
+        );
+
+        assert!(matches!(result, Err(RuntimeLoadError::Registration { .. })));
+
+        assert_eq!(memory.occupied_intervals(), before);
+
+        assert_eq!(memory.read_u64(0x30000).unwrap(), 0x123456789abcdef0,);
+    }
+
+    #[test]
+    fn wave77_distinct_module_remains_admissible() {
+        let mut registry = ImportRegistry::new();
+
+        register_standard_services(
+            &mut registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+
+        let mut store = ProvisionedModuleStore::new();
+
+        store
+            .insert_system_fixture(
+                "xenora_distinct_test.dll",
+                fixture_bytes("xenora_loadlib.dll"),
+                &registry,
+            )
+            .unwrap();
+
+        let keys = RuntimeServiceKeys::capture(&registry);
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().unwrap();
+
+        let mut memory = GuestMemory::new();
+
+        memory
+            .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let prepared = prepare_runtime_module_load(
+            &store,
+            "xenora_distinct_test.dll",
+            &keys,
+            modules,
+            0x30000,
+            &[],
+            &mut memory,
+        )
+        .expect("distinct fixture must prepare");
+
+        assert_ne!(prepared.root_handle, 0);
+    }
+
     #[test]
     fn two_concurrent_runtime_loads_both_prepare() {
         let mut registry = ImportRegistry::new();

@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Restore bounded MSVC locale category and ownership operations, locale ID data, and codecvt virtual dispatch; facet construction remains unsupported.
+
 - Add a historical runtime inventory audit that requires explicit explanations for missing resolution keys.
 
 - Restore the synthetic linear texture-layout fixture and its four service registrations for guest tests.

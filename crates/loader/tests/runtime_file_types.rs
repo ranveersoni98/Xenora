@@ -1279,7 +1279,6 @@ fn wave5_msvc_file_open() {
     guest.fails(WIDE, &[name, 0x21, 0x10]);
 }
 
-
 #[test]
 fn wave3_secure_wide_formatting() {
     const A: &str = "__stdio_common_vswprintf_s";
@@ -1318,7 +1317,6 @@ fn wave3_secure_wide_formatting() {
     assert_eq!(guest.memory.read_u16(buffer + 2).unwrap(), 101);
     assert_eq!(guest.memory.read_u16(buffer + 4).unwrap(), 0);
 }
-
 
 #[test]
 fn wave4_stat64_layout() {
@@ -1366,7 +1364,6 @@ fn wave4_stat64_layout() {
     assert_eq!(guest.call("_wstat64", &[name, 0]) as i32, -1);
 }
 
-
 #[test]
 fn wave4_wide_stream_formatting() {
     const API: &str = "api-ms-win-crt-stdio-l1-1-0.dll";
@@ -1395,7 +1392,6 @@ fn wave4_wide_stream_formatting() {
 
     assert_eq!(guest.call(PRINT, &[0, stdout, 0, 0, arguments]) as i32, -1);
 }
-
 
 #[test]
 fn wave4_wide_numeric_scan() {
@@ -1450,4 +1446,239 @@ fn wave4_wide_numeric_scan() {
 
     put_wide(&mut guest, format, "%s");
     guest.fails(SCAN, &[0, input, u64::MAX, format, 0, args]);
+}
+
+#[test]
+fn wave5c_locale_variants_and_categories() {
+    const INIT: &str = "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z";
+    const GLOBAL: &str = "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ";
+    const NEW: &str = "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z";
+    const CODECVT: &str =
+        "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z";
+    const CTYPE: &str = "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z";
+    const IMPORTS: &[(&str, &str)] = &[
+        ("msvcp140.dll", INIT),
+        ("msvcp140.dll", GLOBAL),
+        ("msvcp140.dll", NEW),
+        ("msvcp140.dll", CODECVT),
+        ("msvcp140.dll", CTYPE),
+    ];
+    let mut guest = Guest::new(IMPORTS, &[]);
+    assert_eq!(guest.call(GLOBAL, &[]), 0);
+    let global = guest.call(INIT, &[0]);
+    assert_ne!(global, 0);
+    assert_eq!(guest.call(GLOBAL, &[]), global);
+    let refs = guest.memory.read_u32(global + 8).unwrap();
+    assert_eq!(guest.call(INIT, &[1]), global);
+    assert_eq!(guest.memory.read_u32(global + 8).unwrap(), refs + 1);
+    let created = guest.call(NEW, &[1]);
+    assert_ne!(created, global);
+    assert_eq!(guest.memory.read_u32(created + 8).unwrap(), 1);
+    assert_eq!(guest.memory.read_u8(created + 36).unwrap(), 1);
+    let slot = SCRATCH + 0x100;
+    for symbol in [CODECVT, CTYPE] {
+        assert_eq!(guest.call(symbol, &[0, 0]), 2);
+        guest.memory.write_u64(slot, created).unwrap();
+        assert_eq!(guest.call(symbol, &[slot, 0]), 2);
+        assert_eq!(guest.memory.read_u64(slot).unwrap(), created);
+        guest.memory.write_u64(slot, 0).unwrap();
+        guest.fails(symbol, &[slot, 0]);
+        assert_eq!(guest.memory.read_u64(slot).unwrap(), 0);
+    }
+}
+
+#[test]
+fn wave10_bufferless_locale_replacement() {
+    const INIT: &str = "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z";
+    const NEW: &str = "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z";
+    const IMBUE: &str = "?imbue@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z";
+    const IMPORTS: &[(&str, &str)] = &[
+        ("msvcp140.dll", INIT),
+        ("msvcp140.dll", NEW),
+        ("msvcp140.dll", IMBUE),
+    ];
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let old = guest.call(INIT, &[1]);
+    let new = guest.call(NEW, &[0]);
+    let ios = SCRATCH + 0x100;
+    let wrapper = SCRATCH + 0x200;
+    let incoming = SCRATCH + 0x210;
+    let result = SCRATCH + 0x220;
+    guest.memory.write_u64(ios + 64, wrapper).unwrap();
+    guest.memory.write_u64(wrapper, old).unwrap();
+    guest.memory.write_u64(incoming, new).unwrap();
+    let old_refs = guest.memory.read_u32(old + 8).unwrap();
+    let new_refs = guest.memory.read_u32(new + 8).unwrap();
+    assert_eq!(guest.call(IMBUE, &[ios, result, incoming]), result);
+    assert_eq!(guest.memory.read_u64(result).unwrap(), old);
+    assert_eq!(guest.memory.read_u64(wrapper).unwrap(), new);
+    assert_eq!(guest.memory.read_u32(old + 8).unwrap(), old_refs);
+    assert_eq!(guest.memory.read_u32(new + 8).unwrap(), new_refs + 1);
+    guest.memory.write_u64(ios + 72, SCRATCH + 0x400).unwrap();
+    guest.fails(IMBUE, &[ios, result, incoming]);
+    assert_eq!(guest.memory.read_u32(new + 8).unwrap(), new_refs + 1);
+}
+
+#[test]
+fn wave10_wide_facet_dispatch() {
+    const W: &str = "?widen@?$ctype@_W@std@@QEBA_WD@Z";
+    const IMPORTS: &[(&str, &str)] = &[("msvcp140.dll", W)];
+    // The guest returns 0x1234 rather than doing an ASCII identity mapping.
+    let mut guest = Guest::new(IMPORTS, &[vec![0xb8, 0x34, 0x12, 0, 0, 0xc3]]);
+    let object = SCRATCH + 0x100;
+    let table = SCRATCH + 0x200;
+    guest.memory.write_u64(object, table).unwrap();
+    guest
+        .memory
+        .write_u64(table + 11 * 8, support::routine(0))
+        .unwrap();
+    assert_eq!(guest.call(W, &[object, 65]), 0x1234);
+    guest.fails(W, &[0, 65]);
+}
+
+#[test]
+fn wave11_codecvt_virtual_stack_arguments() {
+    const IN: &str =
+        "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z";
+    const OUT: &str =
+        "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z";
+    const UNSHIFT: &str =
+        "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z";
+    const IMPORTS: &[(&str, &str)] = &[
+        ("msvcp140.dll", IN),
+        ("msvcp140.dll", OUT),
+        ("msvcp140.dll", UNSHIFT),
+    ];
+    // Original guest callbacks: write through stack arguments five and eight,
+    // and return noconv (3); the unshift callback only uses argument five.
+    let both = vec![
+        0x48, 0x8b, 0x44, 0x24, 0x28, 0x4c, 0x89, 0x00, 0x48, 0x8b, 0x44, 0x24, 0x40, 0x4c, 0x89,
+        0x00, 0xb8, 3, 0, 0, 0, 0xc3,
+    ];
+    let one = vec![
+        0x48, 0x8b, 0x44, 0x24, 0x28, 0x4c, 0x89, 0x00, 0xb8, 3, 0, 0, 0, 0xc3,
+    ];
+    let mut g = Guest::new(IMPORTS, &[both, one]);
+    let obj = SCRATCH + 0x100;
+    let table = SCRATCH + 0x200;
+    let input = SCRATCH + 0x400;
+    let mid1 = SCRATCH + 0x500;
+    let mid2 = SCRATCH + 0x510;
+    g.memory.write_u64(obj, table).unwrap();
+    for slot in [6, 7] {
+        g.memory
+            .write_u64(table + slot * 8, support::routine(0))
+            .unwrap();
+    }
+    g.memory
+        .write_u64(table + 8 * 8, support::routine(1))
+        .unwrap();
+    for name in [IN, OUT] {
+        g.memory.write_u64(mid1, 0).unwrap();
+        g.memory.write_u64(mid2, 0).unwrap();
+        assert_eq!(
+            g.call(
+                name,
+                &[
+                    obj,
+                    SCRATCH + 0x600,
+                    input,
+                    input + 4,
+                    mid1,
+                    input + 8,
+                    input + 16,
+                    mid2
+                ]
+            ),
+            3
+        );
+        assert_eq!(g.u64_at(mid1), input);
+        assert_eq!(g.u64_at(mid2), input);
+    }
+    g.memory.write_u64(mid1, 0).unwrap();
+    assert_eq!(
+        g.call(UNSHIFT, &[obj, SCRATCH + 0x600, input, input + 4, mid1]),
+        3
+    );
+    assert_eq!(g.u64_at(mid1), input);
+}
+
+#[test]
+fn wave24_locale_none_uses_c_name_without_facets() {
+    use support::{Guest, SCRATCH};
+    const NEW: &str = "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z";
+    const MAKE: &str = "?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z";
+    const CTOR: &str = "??0_Locinfo@std@@QEAA@HPEBD@Z";
+    const IMPORTS: &[(&str, &str)] = &[
+        ("msvcp140.dll", NEW),
+        ("msvcp140.dll", MAKE),
+        ("msvcp140.dll", CTOR),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let o = g.call(NEW, &[0]);
+    g.memory.write_bytes(SCRATCH + 128, b"C\0").unwrap();
+    g.call(CTOR, &[SCRATCH, 0, SCRATCH + 128]);
+    let name = g.u64_at(o + 40);
+    assert_eq!(g.memory.read_u8(name).unwrap(), b'*');
+    assert_eq!(g.call(MAKE, &[SCRATCH, 0, o, 0]), o);
+    let name = g.u64_at(o + 40);
+    assert_eq!(g.memory.read_u8(name).unwrap(), b'C');
+    assert_eq!(g.u64_at(o + 24), 0);
+    assert_eq!(g.fails(MAKE, &[SCRATCH, 63, o, 0]), support::RUNTIME_LIMIT);
+}
+
+#[test]
+fn wave5b_locale_data() {
+    const IMPORTS: &[(&str, &str)] = &[
+        (
+            "msvcp140.dll",
+            "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",
+        ),
+        ("msvcp140.dll", "?id@?$ctype@_W@std@@2V0locale@2@A"),
+        ("msvcp140.dll", "?_Id_cnt@id@locale@std@@0HA"),
+        ("msvcp140.dll", "??Bid@locale@std@@QEAA_KXZ"),
+    ];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+
+    let a = guest
+        .memory
+        .read_u64(support::import_slot(IMPORTS, 0))
+        .unwrap();
+
+    let b = guest
+        .memory
+        .read_u64(support::import_slot(IMPORTS, 1))
+        .unwrap();
+
+    let c = guest
+        .memory
+        .read_u64(support::import_slot(IMPORTS, 2))
+        .unwrap();
+
+    assert_ne!(a, 0);
+    assert_ne!(b, 0);
+    assert_ne!(c, 0);
+    assert_ne!(a, b);
+    assert_ne!(a, c);
+    assert_ne!(b, c);
+
+    assert_eq!(guest.memory.read_u64(a).unwrap(), 0);
+    assert_eq!(guest.memory.read_u64(b).unwrap(), 0);
+    assert_eq!(guest.memory.read_u32(c).unwrap(), 0);
+
+    guest.memory.write_u64(a, 1).unwrap();
+    guest.memory.write_u64(b, 2).unwrap();
+    guest.memory.write_u32(c, 2).unwrap();
+
+    assert_eq!(guest.memory.read_u64(a).unwrap(), 1);
+    assert_eq!(guest.memory.read_u64(b).unwrap(), 2);
+    assert_eq!(guest.memory.read_u32(c).unwrap(), 2);
+
+    let next_id = SCRATCH + 0x700;
+    guest.memory.write_u64(next_id, 0).unwrap();
+    assert_eq!(guest.call("??Bid@locale@std@@QEAA_KXZ", &[next_id]), 3);
+    assert_eq!(guest.memory.read_u32(c).unwrap(), 3);
+    assert_eq!(guest.call("??Bid@locale@std@@QEAA_KXZ", &[next_id]), 3);
+    assert_eq!(guest.memory.read_u32(c).unwrap(), 3);
 }

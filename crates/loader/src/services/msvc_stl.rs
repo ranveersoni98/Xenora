@@ -42,10 +42,35 @@ fn count_address(slot: &mut Option<u64>, memory: &mut GuestMemory) -> Result<u64
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let standard_ostreams = Arc::clone(&state.msvc_standard_ostreams);
 
+    // Writable, distinct process-lifetime locale ID cells.
+    // Facet construction itself is not implemented here.
+    for (symbol, size) in [
+        ("?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A", 8usize),
+        ("?id@?$ctype@_W@std@@2V0locale@2@A", 8usize),
+    ] {
+        let address = Mutex::new(None);
+
+        registry.register_data(MODULE, symbol, ServiceStatus::Partial, move |memory| {
+            let mut slot = address.lock().expect("locale ID storage");
+
+            if let Some(existing) = *slot {
+                return Ok(existing);
+            }
+
+            let ptr = memory.map_heap_allocation(PROCESS_HEAP, size)?;
+
+            memory.write_bytes(ptr, &vec![0u8; size])?;
+            *slot = Some(ptr);
+
+            Ok(ptr)
+        });
+    }
+
     register_ostream_flush(registry, state, Arc::clone(&standard_ostreams));
     register_ostream_write(registry, state, Arc::clone(&standard_ostreams));
     register_ostream_put(registry);
     register_istream_input(registry);
+    register_codecvt_dispatch(registry);
     // x64 ios_base stores its iostate after the vptr and _Stdstr. These
     // accessors inspect only that field; construction remains unsupported.
 }
@@ -1257,4 +1282,95 @@ pub(super) fn atomic_wait_get_remaining_timeout_typed(
     Ok(deadline
         .saturating_sub(state.uptime_millis())
         .min(864_000_000))
+}
+
+struct Wave9FacetBool;
+impl CallbackTask for Wave9FacetBool {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        _: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        Ok(CallbackStep::Return(u64::from(result as u8 != 0)))
+    }
+}
+
+struct Wave10Widen;
+impl CallbackTask for Wave10Widen {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        _: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        Ok(CallbackStep::Return(u64::from(result as u16)))
+    }
+}
+fn register_wave10_widen(registry: &mut ImportRegistry) {
+    registry.register_callback_task(
+        MODULE,
+        "?widen@?$ctype@_W@std@@QEBA_WD@Z",
+        ServiceStatus::Partial,
+        |args, _, memory, _| {
+            Ok(CallbackStart::Call {
+                task: Box::new(Wave10Widen),
+                entry: stream_virtual(memory, args.rcx, 11)?,
+                args: [args.rcx, args.rdx & 0xff, 0, 0],
+            })
+        },
+    );
+}
+
+fn wave11_facet_tail(
+    args: &crate::imports::Win64Args,
+    cpu: &mut crate::cpu::CpuState,
+    memory: &mut GuestMemory,
+    slot: u64,
+) -> Result<(), ExitReason> {
+    let target = stream_virtual(memory, args.rcx, slot)?;
+    if target == 0 || target == cpu.rip {
+        return Err(LIMIT);
+    }
+    cpu.rip = target;
+    Ok(())
+}
+
+fn register_codecvt_dispatch(registry: &mut ImportRegistry) {
+    // codecvt_base has the three inherited facet slots (deleting destructor,
+    // Incref, Decref); its first new virtual method is do_always_noconv.
+    // Preserve overrides by calling the guest instead of returning a constant.
+    registry.register_callback_task(
+        MODULE,
+        "?always_noconv@codecvt_base@std@@QEBA_NXZ",
+        ServiceStatus::Partial,
+        |args, _, memory, _| {
+            Ok(CallbackStart::Call {
+                task: Box::new(Wave9FacetBool),
+                entry: stream_virtual(memory, args.rcx, 3)?,
+                args: [args.rcx, 0, 0, 0],
+            })
+        },
+    );
+    register_wave10_widen(registry);
+    // codecvt_base contributes three virtuals after the three facet slots;
+    // codecvt contributes do_in, do_out, do_unshift, then do_length.
+    registry.register_context_service(
+        MODULE,
+        "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+        ServiceStatus::Partial,
+        |a, c, m| wave11_facet_tail(a, c, m, 6),
+    );
+    registry.register_context_service(
+        MODULE,
+        "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+        ServiceStatus::Partial,
+        |a, c, m| wave11_facet_tail(a, c, m, 7),
+    );
+    registry.register_context_service(
+        MODULE,
+        "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z",
+        ServiceStatus::Partial,
+        |a, c, m| wave11_facet_tail(a, c, m, 8),
+    );
 }

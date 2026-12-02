@@ -3,22 +3,43 @@
 Xenora's Component Object Model (COM) compatibility is partial. Import
 resolution does not mean a COM class or interface is implemented. The normal
 runtime supports local activation of `MMDeviceEnumerator` for the bounded
-[WASAPI render client](xaudio2.md#wasapi-shared-render-client). A general class
-registry, cross-apartment marshaling, remote activation and Windows Runtime
-activation remain unsupported. An explicitly
-opt-in synthetic fixture provides one host-backed object and class factory for
-testing; it is not a Windows class. No Xbox or Windows behavior has been
-independently verified by this change.
+[WASAPI render client](xaudio2.md#wasapi-shared-render-client). An opt-in
+fixture registry supplies two original synthetic classes with class-specific
+interfaces and factories. The same opt-in extension supplies bounded Windows
+Runtime and OLE Automation services. General guest class registration, system
+class discovery, proxy marshaling and remote activation remain unsupported.
+See the [COM extension contract](../../fixtures/pe/com-extensions/README.md)
+for the explicit session registration and supported limits. No Xbox or Windows
+hardware behavior has been independently verified.
 
 `CoInitialize` and `CoInitializeEx` record a calling thread's selected apartment
-model and count successful initializations; `CoUninitialize` balances them.
-The scheduler discards that state on thread retirement. For WASAPI, it also
-releases an outstanding render packet owned by the retiring thread. Message
-dispatch, general object teardown and other apartment effects are not modeled.
+model and count successful initializations. `CoUninitialize` balances them.
+Each STA has a distinct generation, while initialized MTA members share one
+generation until the last member leaves. A newly admitted thread receives a
+unique membership token even when rejoining a live MTA. The scheduler discards
+thread membership on retirement. For WASAPI, it also releases an outstanding
+render packet owned by the retiring thread.
 
-`CoCreateInstance` activates the bounded WASAPI endpoint enumerator or returns the uninitialized-thread or class-not-registered error as applicable. Local `CoGetClassObject` remains bounded to its existing fixture support. `CoCreateInstanceEx`
-accepts at most 64 local `MULTI_QI` entries and also reports an unregistered
-class. Xenora rejects nonzero server information and larger requests as
+Opt-in COM objects and factories use the caller's apartment identity. An
+uninitialized caller of a live synthetic object's HRESULT method receives
+`CO_E_NOTINITIALIZED`, and a direct call from another apartment receives
+`RPC_E_WRONG_THREAD`. Reference-count methods without an HRESULT refuse invalid
+calls. The fixture releases abandoned objects on explicit final uninitialization
+of their apartment, or on the next fixture call following thread retirement.
+WinRT
+shares the underlying COM apartment identity and also tracks successful
+`RoInitialize` calls on each member. A balanced COM-only MTA member can keep
+that apartment alive, while WinRT calls require a successful Ro initialization.
+The fixture preserves the underlying COM HRESULT for mixed initialization;
+public documentation does not establish the exact first Ro result after a
+matching Co-only initialization. These are bounded guest lifetime policies. General STA message dispatch and
+proxy marshaling remain separate work.
+
+`CoCreateInstance` activates the bounded WASAPI endpoint enumerator or an
+explicitly enabled synthetic class, and reports uninitialized-thread or
+class-not-registered errors as applicable. Local `CoGetClassObject` supports the
+synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
+`MULTI_QI` entries for the opt-in classes and reports an unregistered class. Xenora rejects nonzero server information and larger requests as
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
@@ -32,8 +53,11 @@ owned task allocation and zeros the Win64 descriptor. Xenora rejects a
 descriptor that overlaps its own allocation with `E_INVALIDARG`, before
 changing either. Arrays, vectors, by-reference values, BSTRs and interface
 references remain unsupported.
-This work adds no `oleaut32.dll` automation exports or
-`api-ms-win-core-winrt-*` activation exports; those imports remain unsupported.
+The ordinary registry does not yet expose the opt-in `oleaut32.dll` Automation
+exports or WinRT activation and HSTRING APIs. The extension registration supplies
+those APIs independently of `PropVariantClear`, including owned BSTR, VARIANT
+and one-dimensional SAFEARRAY operations. Standard registration and general
+COM cross-apartment dispatch remain tracked in #2385.
 
 Original C fixtures exercise the partial services, thread retirement and the
 opt-in host factory through translated guest code. The synthetic factory
@@ -44,15 +68,19 @@ The synthetic module's `DllCanUnloadNow` returns `S_OK` after the last
 lock and the last live factory or object are gone. While either is present it
 returns `S_FALSE`. The query only reports eligibility. The fixture remains
 opt-in, and it performs no DLL unloading.
-A fresh guest session starts with no locks or live objects. A C++ fixture
-exercises virtual calls and reference counts within guest code. The tests use
-original synthetic programs on ARM64. Independent review remains pending.
+A fresh guest session starts with no locks or live objects. Original C++ fixtures
+exercise virtual calls and reference counts, independent STA lifetimes, same-MTA
+reference transfer, direct wrong-apartment refusal, and shared COM/WinRT MTA
+membership through the scheduled ARM64 guest path. Maintainer acceptance and
+comparison with Windows hardware remain pending.
 Rebuild or compare the compiled fixtures with the four `build-com-*.sh` scripts
 in `fixtures/pe`; run `cargo test --locked -p xenora-loader --test guest_com`
-to execute them. The factory build accepts `LLD_LINK` to select another
+to execute them. Run `cargo test --locked -p xenora-loader --test guest_com_extensions`
+for the extended original C++ programs. The factory build accepts `LLD_LINK` to select another
 ARM64 `lld-link`, such as the wrapper bundled with Rust.
 
-Public contracts: [COM initialization](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex),
+Public contracts: [COM apartments](https://learn.microsoft.com/en-us/windows/win32/com/processes--threads--and-apartments),
+[COM initialization](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex),
 [class activation](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance),
 [GUID parsing](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-clsidfromstring),
 [server locking](https://learn.microsoft.com/en-us/windows/win32/api/unknwn/nf-unknwn-iclassfactory-lockserver),

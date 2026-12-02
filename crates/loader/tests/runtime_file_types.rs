@@ -4117,3 +4117,363 @@ fn wave92_sparse_commit_isolation_and_reclaim() {
     assert_eq!(g.call("ReleaseSparseReservation", &[again]), 1);
     assert_eq!(g.call("ReleaseSparseReservation", &[b]), 1);
 }
+
+#[test]
+fn wave11_anonymous_pipe_mode_and_missing_server() {
+    const API: &str = "api-ms-win-core-namedpipe-l1-1-0.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        ("kernel32.dll", "CreatePipe"),
+        ("kernel32.dll", "GetLastError"),
+        (API, "SetNamedPipeHandleState"),
+        (API, "WaitNamedPipeW"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let r = SCRATCH + 0x100;
+    let w = r + 8;
+    let mode = r + 16;
+    let name = r + 32;
+    assert_eq!(g.call("CreatePipe", &[r, w, 0, 0]), 1);
+    let handle = g.u64_at(r);
+    g.memory.write_u32(mode, 0).unwrap();
+    assert_eq!(g.call("SetNamedPipeHandleState", &[handle, mode, 0, 0]), 1);
+    g.memory.write_u32(mode, 2).unwrap();
+    assert_eq!(g.call("SetNamedPipeHandleState", &[handle, mode, 0, 0]), 0);
+    assert_eq!(g.error(), 50);
+    let mut units: Vec<u16> = r"\\.\pipe\xenora-test".encode_utf16().collect();
+    units.push(0);
+    for (i, u) in units.into_iter().enumerate() {
+        g.memory.write_u16(name + 2 * i as u64, u).unwrap();
+    }
+    assert_eq!(g.call("WaitNamedPipeW", &[name, 0xffff_ffff]), 0);
+    assert_eq!(g.error(), 2);
+    assert_eq!(g.call("SetNamedPipeHandleState", &[0, 0, 0, 0]), 0);
+    assert_eq!(g.error(), 6);
+}
+
+#[test]
+fn wave13_trace_level_filter_and_literal_boundary() {
+    const IMPORTS: &[(&str, &str)] = &[
+        ("libHttpClient.GDK.dll", "HCSettingsGetTraceLevel"),
+        ("libHttpClient.GDK.dll", "HCSettingsSetTraceLevel"),
+        ("libHttpClient.GDK.dll", "HCTraceSetEtwEnabled"),
+        ("libHttpClient.GDK.dll", "HCTraceImplMessage"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let out = SCRATCH + 0x100;
+    let area = SCRATCH + 0x200;
+    let name = SCRATCH + 0x300;
+    let format = SCRATCH + 0x400;
+    assert_eq!(g.call("HCSettingsGetTraceLevel", &[out]), 0);
+    assert_eq!(g.u32_at(out), 0);
+    assert_eq!(g.call("HCTraceImplMessage", &[0, 4, 0]), 0);
+    assert_eq!(g.call("HCSettingsSetTraceLevel", &[6]), 0x80070057);
+    assert_eq!(g.call("HCSettingsSetTraceLevel", &[4]), 0);
+    assert_eq!(g.call("HCSettingsGetTraceLevel", &[out]), 0);
+    assert_eq!(g.u32_at(out), 4);
+    g.memory.write_bytes(name, b"Fixture\0").unwrap();
+    g.memory.write_u64(area, name).unwrap();
+    g.memory.write_u32(area + 8, 4).unwrap();
+    g.memory.write_bytes(format, b"literal 100%%\0").unwrap();
+    assert_eq!(g.call("HCTraceImplMessage", &[area, 4, format]), 0);
+    g.memory.write_bytes(format, b"unsupported %d\0").unwrap();
+    assert_eq!(g.call("HCTraceImplMessage", &[area, 5, format]), 0);
+    assert_eq!(
+        g.fails("HCTraceImplMessage", &[area, 4, format]),
+        support::RUNTIME_LIMIT
+    );
+    assert_eq!(g.call("HCTraceSetEtwEnabled", &[0]), 0);
+    assert_eq!(
+        g.fails("HCTraceSetEtwEnabled", &[1]),
+        support::RUNTIME_LIMIT
+    );
+}
+
+#[test]
+fn wave23_six_noreturn_stl_helpers() {
+    use support::{Guest, SCRATCH};
+    const IMPORTS: &[(&str, &str)] = &[
+        ("msvcp140.dll", "?_Xbad_alloc@std@@YAXXZ"),
+        ("msvcp140.dll", "?_Xbad_function_call@std@@YAXXZ"),
+        ("msvcp140.dll", "?_Xinvalid_argument@std@@YAXPEBD@Z"),
+        ("msvcp140.dll", "?_Xlength_error@std@@YAXPEBD@Z"),
+        ("msvcp140.dll", "?_Xout_of_range@std@@YAXPEBD@Z"),
+        ("msvcp140.dll", "?_Xruntime_error@std@@YAXPEBD@Z"),
+    ];
+    for &(_, symbol) in IMPORTS {
+        let mut g = Guest::new(IMPORTS, &[]);
+        g.memory
+            .write_bytes(SCRATCH, b"wave23 original test\0")
+            .unwrap();
+        let _ = g.fails(symbol, &[SCRATCH]);
+    }
+}
+
+#[test]
+fn wave25_system_error_helpers_are_noreturn() {
+    use support::Guest;
+    const C: &str = "?_Throw_C_error@std@@YAXH@Z";
+    const CPP: &str = "?_Throw_Cpp_error@std@@YAXH@Z";
+    const IMPORTS: &[(&str, &str)] = &[("msvcp140.dll", C), ("msvcp140.dll", CPP)];
+    for (symbol, code) in [(C, 1), (C, 2), (C, 3), (C, 4), (CPP, 0), (CPP, 6)] {
+        let mut g = Guest::new(IMPORTS, &[]);
+        let _ = g.fails(symbol, &[code]);
+    }
+    let mut g = Guest::new(IMPORTS, &[]);
+    assert_eq!(g.fails(C, &[0]), xenora_loader::ExitReason::ProcessExit(3));
+}
+
+#[test]
+fn wave29_texture_upload_fixture_roundtrip() {
+    const IMPORTS: &[(&str, &str)] = &[
+        ("xenora_texture_layout_fixture.dll", "TextureLayoutInfo"),
+        (
+            "xenora_texture_layout_fixture.dll",
+            "TextureSubresourceInfo",
+        ),
+        ("xenora_texture_layout_fixture.dll", "PackTexture"),
+        ("xenora_texture_layout_fixture.dll", "UnpackTexture"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let d = support::SCRATCH;
+    for (i, v) in [61u32, 3, 2, 1, 1].iter().enumerate() {
+        g.memory.write_u32(d + i as u64 * 4, *v).unwrap();
+    }
+    let info = d + 64;
+    let src = d + 160;
+    let pad = d + 256;
+    let out = d + 1024;
+    g.memory.write_bytes(src, &[1, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(g.call("TextureLayoutInfo", &[d, info]), 0);
+    assert_eq!(
+        [g.u64_at(info), g.u64_at(info + 8), g.u64_at(info + 16)],
+        [1, 6, 512]
+    );
+    assert_eq!(g.call("TextureSubresourceInfo", &[d, 0, info]), 0);
+    assert_eq!(g.u64_at(info + 32), 256);
+    assert_eq!(g.call("PackTexture", &[d, src, 6, pad, 511]), 0x8007007a);
+    assert_eq!(g.call("PackTexture", &[d, src, 6, pad, 512]), 0);
+    assert_eq!(g.call("UnpackTexture", &[d, pad, 512, out, 6]), 0);
+    let mut b = [0; 6];
+    g.memory.read_bytes(out, &mut b).unwrap();
+    assert_eq!(b, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(g.call("TextureSubresourceInfo", &[d, 1, info]), 0x80070057);
+}
+
+#[test]
+fn wave2_file_mode_updates_guest_state() {
+    const IMPORTS: &[(&str, &str)] = &[
+        ("ucrtbase.dll", "__p__fmode"),
+        ("api-ms-win-crt-stdio-l1-1-0.dll", "_set_fmode"),
+    ];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let cell = guest.call("__p__fmode", &[]);
+
+    assert_eq!(guest.call("_set_fmode", &[0x8000]), 0);
+    assert_eq!(guest.memory.read_u32(cell).unwrap(), 0x8000);
+
+    assert_eq!(guest.call("_set_fmode", &[0x4000]), 0);
+    assert_eq!(guest.memory.read_u32(cell).unwrap(), 0x4000);
+
+    assert_eq!(guest.call("_set_fmode", &[123]), 22);
+    assert_eq!(guest.memory.read_u32(cell).unwrap(), 0x4000);
+}
+
+#[test]
+fn wave5b_wide_stream_state() {
+    const SET: &str = "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z";
+
+    const IMPORTS: &[(&str, &str)] = &[("msvcp140.dll", SET)];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let ios = SCRATCH + 0x100;
+
+    guest.memory.write_u32(ios + 16, 1).unwrap();
+    guest.memory.write_u32(ios + 20, 0).unwrap();
+    guest.memory.write_u64(ios + 72, SCRATCH + 0x500).unwrap();
+
+    guest.call(SET, &[ios, 2, 0]);
+
+    assert_eq!(guest.memory.read_u32(ios + 16).unwrap(), 3);
+
+    guest.memory.write_u64(ios + 72, 0).unwrap();
+
+    guest.call(SET, &[ios, 0, 0]);
+
+    assert_eq!(guest.memory.read_u32(ios + 16).unwrap(), 7);
+
+    guest.memory.write_u32(ios + 20, 4).unwrap();
+
+    guest.fails(SET, &[ios, 4, 0]);
+}
+
+#[test]
+fn wave5c_locale_copy_and_destructor() {
+    const INIT: &str = "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z";
+    const GET: &str = "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ";
+    const DTOR: &str = "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z";
+    const IMPORTS: &[(&str, &str)] = &[
+        ("msvcp140.dll", INIT),
+        ("msvcp140.dll", GET),
+        ("msvcp140.dll", DTOR),
+    ];
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let ios = SCRATCH + 0x100;
+    let result = SCRATCH + 0x300;
+    guest.call(INIT, &[ios, 0, 0]);
+    let wrapper = guest.memory.read_u64(ios + 64).unwrap();
+    let imp = guest.memory.read_u64(wrapper).unwrap();
+    let refs = guest.memory.read_u32(imp + 8).unwrap();
+    assert_eq!(guest.call(GET, &[ios, result]), result);
+    assert_eq!(guest.memory.read_u64(result).unwrap(), imp);
+    assert_eq!(guest.memory.read_u32(imp + 8).unwrap(), refs + 1);
+    guest.fails(GET, &[ios, wrapper]);
+    assert_eq!(guest.memory.read_u32(imp + 8).unwrap(), refs + 1);
+    guest.call(DTOR, &[ios]);
+    assert_eq!(guest.memory.read_u32(imp + 8).unwrap(), refs);
+    assert_eq!(guest.memory.read_u64(result).unwrap(), imp);
+}
+
+#[test]
+fn wave7_response_provider_roundtrip() {
+    const IMPORTS: &[(&str, &str)] = &[
+        ("libHttpClient.GDK.dll", "HCInitialize"),
+        ("libHttpClient.GDK.dll", "HCHttpCallCreate"),
+        ("libHttpClient.GDK.dll", "HCHttpCallCloseHandle"),
+        ("libHttpClient.GDK.dll", "HCIsInitialized"),
+        ("libHttpClient.GDK.dll", "HCHttpCallGetId"),
+        ("libHttpClient.GDK.dll", "HCHttpCallResponseSetStatusCode"),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseSetNetworkErrorCode",
+        ),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseGetNetworkErrorCode",
+        ),
+        ("libHttpClient.GDK.dll", "HCHttpCallResponseGetStatusCode"),
+        ("libHttpClient.GDK.dll", "HCHttpCallResponseGetNumHeaders"),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseSetPlatformNetworkErrorMessage",
+        ),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseSetResponseBodyBytes",
+        ),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseGetResponseString",
+        ),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseGetPlatformNetworkErrorMessage",
+        ),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseGetResponseBodyBytesSize",
+        ),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseGetResponseBodyBytes",
+        ),
+        ("libHttpClient.GDK.dll", "HCHttpCallResponseSetHeader"),
+        ("libHttpClient.GDK.dll", "HCHttpCallResponseGetHeader"),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseGetHeaderAtIndex",
+        ),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let a = SCRATCH + 0x100;
+    let b = SCRATCH + 0x110;
+    let text = SCRATCH + 0x200;
+    let value = SCRATCH + 0x300;
+    let dest = SCRATCH + 0x400;
+    assert_eq!(g.call("HCIsInitialized", &[]), 0);
+    assert_eq!(g.call("HCInitialize", &[0]), 0);
+    assert_eq!(g.call("HCIsInitialized", &[]), 1);
+    assert_eq!(g.call("HCHttpCallCreate", &[a]), 0);
+    let h = g.memory.read_u64(a).unwrap();
+    assert_ne!(g.call("HCHttpCallGetId", &[h]), 0);
+    assert_eq!(g.call("HCHttpCallResponseGetStatusCode", &[h, a]), 0);
+    assert_eq!(g.memory.read_u32(a).unwrap(), 0);
+    assert_eq!(g.call("HCHttpCallResponseSetStatusCode", &[h, 418]), 0);
+    assert_eq!(g.call("HCHttpCallResponseGetStatusCode", &[h, a]), 0);
+    assert_eq!(g.memory.read_u32(a).unwrap(), 418);
+    assert_eq!(
+        g.call(
+            "HCHttpCallResponseSetNetworkErrorCode",
+            &[h, 0x80004005, 99]
+        ),
+        0
+    );
+    assert_eq!(
+        g.call("HCHttpCallResponseGetNetworkErrorCode", &[h, a, b]),
+        0
+    );
+    assert_eq!(g.memory.read_u32(a).unwrap(), 0x80004005);
+    assert_eq!(g.memory.read_u32(b).unwrap(), 99);
+    g.memory.write_bytes(text, b"fixture error\0").unwrap();
+    assert_eq!(
+        g.call(
+            "HCHttpCallResponseSetPlatformNetworkErrorMessage",
+            &[h, text]
+        ),
+        0
+    );
+    assert_eq!(
+        g.call("HCHttpCallResponseGetPlatformNetworkErrorMessage", &[h, a]),
+        0
+    );
+    let p = g.memory.read_u64(a).unwrap();
+    assert_eq!(g.memory.read_u8(p).unwrap(), b'f');
+    g.memory.write_bytes(text, b"a\0b").unwrap();
+    assert_eq!(
+        g.call("HCHttpCallResponseSetResponseBodyBytes", &[h, text, 3]),
+        0
+    );
+    assert_eq!(
+        g.call("HCHttpCallResponseGetResponseBodyBytesSize", &[h, a]),
+        0
+    );
+    assert_eq!(g.memory.read_u64(a).unwrap(), 3);
+    assert_eq!(
+        g.call("HCHttpCallResponseGetResponseBodyBytes", &[h, 2, dest, b]),
+        0x80070057
+    );
+    assert_eq!(
+        g.call("HCHttpCallResponseGetResponseBodyBytes", &[h, 3, dest, b]),
+        0
+    );
+    assert_eq!(g.memory.read_u64(b).unwrap(), 3);
+    let mut bytes = [0; 3];
+    g.memory.read_bytes(dest, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"a\0b");
+    assert_eq!(g.call("HCHttpCallResponseGetResponseString", &[h, a]), 0);
+    let p = g.memory.read_u64(a).unwrap();
+    assert_eq!(g.memory.read_u8(p + 3).unwrap(), 0);
+    g.memory.write_bytes(text, b"X-Test\0").unwrap();
+    g.memory.write_bytes(value, b"yes\0").unwrap();
+    assert_eq!(g.call("HCHttpCallResponseSetHeader", &[h, text, value]), 0);
+    assert_eq!(g.call("HCHttpCallResponseGetNumHeaders", &[h, a]), 0);
+    assert_eq!(g.memory.read_u32(a).unwrap(), 1);
+    g.memory.write_bytes(text, b"x-test\0").unwrap();
+    assert_eq!(g.call("HCHttpCallResponseGetHeader", &[h, text, a]), 0);
+    let p = g.memory.read_u64(a).unwrap();
+    assert_eq!(g.memory.read_u8(p).unwrap(), b'y');
+    assert_eq!(
+        g.call("HCHttpCallResponseGetHeaderAtIndex", &[h, 0, a, b]),
+        0
+    );
+    assert_eq!(g.memory.read_u64(b).unwrap(), p);
+    assert_eq!(
+        g.call("HCHttpCallResponseGetHeaderAtIndex", &[h, 1, a, b]),
+        0x80070057
+    );
+    assert_eq!(g.call("HCHttpCallCloseHandle", &[h]), 0);
+    assert_eq!(
+        g.call("HCHttpCallResponseGetStatusCode", &[h, a]),
+        0x80070057
+    );
+}

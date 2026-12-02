@@ -1031,6 +1031,23 @@ impl ImportRegistry {
         status: ServiceStatus,
         handler: fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<(), ExitReason>,
     ) {
+        self.register_context_service_with(module, symbol, status, handler);
+    }
+
+    /// Register a context service whose handler captures per-registry state,
+    /// such as the trampoline addresses of helper services.
+    pub(crate) fn register_context_service_with<F>(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        handler: F,
+    ) where
+        F: Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<(), ExitReason>
+            + Send
+            + Sync
+            + 'static,
+    {
         self.register_with_status(module, symbol, status, move |args, cpu, memory| {
             handler(args, cpu, memory).map(|()| 0)
         });

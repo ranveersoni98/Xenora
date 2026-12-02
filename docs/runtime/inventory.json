@@ -16601,6 +16601,36 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "MFCreateAttributes"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "mfplat.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "MFCreateMediaType"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "mfplat.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "MFCreateSourceResolver"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "mfplat.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "MFGetSystemTime"
     },
     {
@@ -16622,6 +16652,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "MFStartup"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "mfreadwrite.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "MFCreateSourceReaderFromMediaSource"
     },
     {
       "data_import": false,
@@ -25427,6 +25467,1296 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "Compare"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "CompareItem"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CopyAllItems"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DeleteAllItems"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DeleteItem"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "FreeRepresentation"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetAllocatedBlob"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetAllocatedString"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetBlob"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetBlobSize"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetDouble"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetGUID"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetItem"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetItemByIndex"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetItemType"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetMajorType"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetRepresentation"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetString"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetStringLength"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetUINT32"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetUINT64"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "GetUnknown"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "IsCompressedFormat"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "IsEqual"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "LockStore"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SetBlob"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SetDouble"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetGUID"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SetItem"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SetString"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetUINT32"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetUINT64"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SetUnknown"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_attributes.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "UnlockStore"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferGetLength"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferGetMaxLength"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferLock"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferQuery"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferRelease"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferSetLength"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferUnlock"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateObjectFromURL"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetCurrentMediaType"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetNativeMediaType"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetStreamSelection"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ReadSample"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ReaderAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ReaderFlush"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReaderPresentation"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ReaderQuery"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ReaderRelease"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ReaderService"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ResolverAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ResolverBeginStream"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ResolverBeginURL"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ResolverCancel"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ResolverEndStream"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ResolverEndURL"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "ResolverFromByteStream"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ResolverQuery"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ResolverRelease"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAddBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute10"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute11"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute12"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute13"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute14"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute15"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute16"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute17"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute18"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute19"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute20"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute21"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute22"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute23"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute24"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute25"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute26"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute27"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute28"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute29"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute3"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute30"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute31"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute32"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute4"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute5"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute6"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute7"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute8"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleAttribute9"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleContiguous"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleCopyToBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleGetBufferByIndex"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleGetBufferCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleGetDuration"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleGetFlags"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleGetTime"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleGetTotalLength"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleQuery"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleRelease"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleRemoveAll"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SampleRemoveBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleSetDuration"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleSetFlags"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SampleSetTime"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetCurrentMediaType"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SetCurrentPosition"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetStreamSelection"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SourceAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SourceBeginEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SourceCharacteristics"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SourceEndEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SourceGetEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SourcePause"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SourcePresentation"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SourceQuery"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SourceQueueEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SourceRelease"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SourceShutdown"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SourceStart"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_mf_pcm.dll",
+      "source": "manual",
+      "status": "stub",
+      "status_explicit": true,
+      "symbol": "SourceStop"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
       "library": "xenora_msvcp140_vtables.dll",
       "source": "manual",
       "status": "partial",
@@ -26957,17 +28287,17 @@
   "summary": {
     "aliases": 1147,
     "api_set_aliases": 930,
-    "canonical_services": 1529,
+    "canonical_services": 1662,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 298,
     "implicit_status_services": 19,
-    "libraries": 36,
-    "manual_services": 513,
+    "libraries": 39,
+    "manual_services": 646,
     "ordinal_aliases": 35,
-    "partial": 1224,
+    "partial": 1284,
     "structural_consistency_findings": 6,
-    "stub": 7,
+    "stub": 80,
     "typed_registry_entries": 1016,
     "typed_services": 1016,
     "wanted_imports": null,

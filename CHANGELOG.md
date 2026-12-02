@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Restore bounded Media Foundation attribute objects and synthetic PCM source-reader services; unsupported methods report not implemented.
+
 - Restore bounded Media Foundation lite startup accounting and system-time reporting.
 
 - Restore MSVC random-device, bounded error mapping, and wide-stream flush bindings.

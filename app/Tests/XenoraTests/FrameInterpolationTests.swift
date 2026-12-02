@@ -236,6 +236,20 @@ struct MetalFXFrameInterpolationTests {
         #expect(TemporalTestSupport.meanAbsoluteError(run.generated, run.current) < 1e-3)
     }
 
+    @Test func aCameraCutReturnsTheNewerFrameInsteadOfBlendingScenes() throws {
+        guard #available(macOS 26.0, *) else { return }
+        let step: Float = 8.0 / 256
+        var frames = movingQuad(4, step: step)
+        // The last pair crosses a large scene change. With the reported cut,
+        // MetalFX must return frame 3 rather than blend it with frame 2.
+        frames[3] = frame(quadAt: 0.78)
+        let run = try interpolate(frames, cuts: [3])
+        let error = TemporalTestSupport.meanAbsoluteError(run.generated, run.current)
+        print("frame-interpolation cut: generated-vs-current MAE \(error)")
+        #expect(run.resets.last == [.cameraCut])
+        #expect(error < 1e-3)
+    }
+
     @Test func historyResetsFollowTheTracker() throws {
         guard #available(macOS 26.0, *) else { return }
         let harness = try TemporalHarness()

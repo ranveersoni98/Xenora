@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1103 |
+| Services with a declared ABI | 1105 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1088 |
-| Unique handler implementations | 1012 |
+| Generated adapters | 1090 |
+| Unique handler implementations | 1014 |
 | Implemented | 270 |
-| Partial | 826 |
+| Partial | 828 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1103 |
+| Conformance-tested through guest dispatch | 1105 |
 | API-set aliases (not services) | 951 |
 | Independently accepted | 0 |
 
@@ -1118,6 +1118,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `oleaut32.dll!VariantClear` | `(variant: ptr) -> i32` | partial | E_INVALIDARG for null input or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms whose ownership Xenora cannot prove |
 | `oleaut32.dll!SystemTimeToVariantTime` | `(system_time: ptr, variant_time: ptr) -> i32` | partial | false for null pointers, invalid month/day/time fields or dates outside years 100-9999; implements documented day repair but ignores input milliseconds because variant time resolves to seconds |
 | `oleaut32.dll!VariantTimeToSystemTime` | `(variant_time: f64, system_time: ptr) -> i32` | partial | false for nonfinite or out-of-range values; output is rounded to whole seconds with zero milliseconds, matching the documented resolution boundary |
+| `oleaut32.dll!DosDateTimeToVariantTime` | `(dos_date: u32, dos_time: u32, variant_time: ptr) -> i32` | partial | false for null output, dates outside 1980-2099, invalid month/day overflow or invalid packed time fields; documented day repair is supported |
+| `oleaut32.dll!VariantTimeToDosDateTime` | `(variant_time: f64, dos_date: ptr, dos_time: ptr) -> i32` | partial | false for null outputs, nonfinite input or dates outside the 1980-2099 MS-DOS range; seconds retain the format's two-second truncation granularity |
 | `oleaut32.dll!VariantChangeType` | `(output: ptr, input: ptr, flags: u32, target: u32) -> i32` | partial | DISP_E_TYPEMISMATCH for unimplemented string, date, currency, decimal, object-value and non-scalar coercions or DISP_E_OVERFLOW when the value cannot fit the destination |
 | `oleaut32.dll!VariantChangeTypeEx` | `(output: ptr, input: ptr, lcid: u32, flags: u32, target: u32) -> i32` | partial | DISP_E_TYPEMISMATCH for non-invariant LCIDs and the same unsupported coercions as VariantChangeType; Xenora does not fabricate user-locale databases |
 | `oleaut32.dll!VariantCopy` | `(output: ptr, input: ptr) -> i32` | partial | E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms; scalar payloads are copied bitwise, BSTRs deeply, and Xenora interfaces by reference count |

@@ -795,6 +795,60 @@ fn write_system_time(memory: &mut GuestMemory, address: u64, parts: [u16; 8]) ->
     Ok(())
 }
 
+fn system_time_variant_value(st: [u16; 8]) -> Option<f64> {
+    let year = i64::from(st[0]);
+    let month = i64::from(st[1]);
+    let day = i64::from(st[3]);
+    if st[4] >= 24 || st[5] >= 60 || st[6] >= 60 || st[7] >= 1000 {
+        return None;
+    }
+    let (year, month, day) = normalize_variant_date(year, month, day)?;
+    let serial_day = days_from_civil(year, month, day) + 25_569;
+    // Variant time resolves to whole seconds; input milliseconds are ignored.
+    let milliseconds =
+        u64::from(st[4]) * 3_600_000 + u64::from(st[5]) * 60_000 + u64::from(st[6]) * 1000;
+    let fraction = milliseconds as f64 / 86_400_000.0;
+    Some(if serial_day < 0 {
+        serial_day as f64 - fraction
+    } else {
+        serial_day as f64 + fraction
+    })
+}
+
+fn variant_time_system_parts(value: f64) -> Option<[u16; 8]> {
+    if !value.is_finite() || !(-657_435.0..=2_958_466.0).contains(&value) {
+        return None;
+    }
+    let serial_day = value.trunc() as i64;
+    let fraction = (value - serial_day as f64).abs();
+    let mut total_ms = (fraction * 86_400.0).round() as i64 * 1000;
+    let mut day = serial_day;
+    if total_ms == 86_400_000 {
+        day += if day < 0 { -1 } else { 1 };
+        total_ms = 0;
+    }
+    let unix_day = day - 25_569;
+    let (year, month, month_day) = civil_from_days(unix_day);
+    if !(100..=9999).contains(&year) {
+        return None;
+    }
+    let hour = total_ms / 3_600_000;
+    let minute = total_ms % 3_600_000 / 60_000;
+    let second = total_ms % 60_000 / 1000;
+    let millisecond = total_ms % 1000;
+    let weekday = (unix_day + 4).rem_euclid(7);
+    Some([
+        year as u16,
+        month as u16,
+        weekday as u16,
+        month_day as u16,
+        hour as u16,
+        minute as u16,
+        second as u16,
+        millisecond as u16,
+    ])
+}
+
 /// SystemTimeToVariantTime converts a validated Gregorian SYSTEMTIME to an OLE DATE.
 pub(crate) fn system_time_to_variant_time(
     context: &mut ServiceContext<'_>,
@@ -805,24 +859,8 @@ pub(crate) fn system_time_to_variant_time(
         return Ok(0);
     }
     let st = read_system_time(context.memory, system_time)?;
-    let year = i64::from(st[0]);
-    let month = i64::from(st[1]);
-    let day = i64::from(st[3]);
-    if st[4] >= 24 || st[5] >= 60 || st[6] >= 60 || st[7] >= 1000 {
+    let Some(value) = system_time_variant_value(st) else {
         return Ok(0);
-    }
-    let Some((year, month, day)) = normalize_variant_date(year, month, day) else {
-        return Ok(0);
-    };
-    let serial_day = days_from_civil(year, month, day) + 25_569;
-    // Variant time resolves to whole seconds; input milliseconds are ignored.
-    let milliseconds =
-        u64::from(st[4]) * 3_600_000 + u64::from(st[5]) * 60_000 + u64::from(st[6]) * 1000;
-    let fraction = milliseconds as f64 / 86_400_000.0;
-    let value = if serial_day < 0 {
-        serial_day as f64 - fraction
-    } else {
-        serial_day as f64 + fraction
     };
     context
         .memory
@@ -841,41 +879,10 @@ pub(crate) fn variant_time_to_system_time(
         return Ok(0);
     }
     let value = f64::from_bits(variant_time.0);
-    if !value.is_finite() || !(-657_435.0..=2_958_466.0).contains(&value) {
+    let Some(parts) = variant_time_system_parts(value) else {
         return Ok(0);
-    }
-    let serial_day = value.trunc() as i64;
-    let fraction = (value - serial_day as f64).abs();
-    let mut total_ms = (fraction * 86_400.0).round() as i64 * 1000;
-    let mut day = serial_day;
-    if total_ms == 86_400_000 {
-        day += if day < 0 { -1 } else { 1 };
-        total_ms = 0;
-    }
-    let unix_day = day - 25_569;
-    let (year, month, month_day) = civil_from_days(unix_day);
-    if !(100..=9999).contains(&year) {
-        return Ok(0);
-    }
-    let hour = total_ms / 3_600_000;
-    let minute = total_ms % 3_600_000 / 60_000;
-    let second = total_ms % 60_000 / 1000;
-    let millisecond = total_ms % 1000;
-    let weekday = (unix_day + 4).rem_euclid(7);
-    write_system_time(
-        context.memory,
-        system_time,
-        [
-            year as u16,
-            month as u16,
-            weekday as u16,
-            month_day as u16,
-            hour as u16,
-            minute as u16,
-            second as u16,
-            millisecond as u16,
-        ],
-    )?;
+    };
+    write_system_time(context.memory, system_time, parts)?;
     Ok(1)
 }
 
@@ -926,4 +933,76 @@ pub(crate) fn sys_realloc_string(
         read_c_string(context.memory, input)?
     };
     sys_realloc_string_len(context, text_ptr, input, units.len() as u32)
+}
+
+/// DosDateTimeToVariantTime converts packed MS-DOS date/time fields to an OLE DATE.
+pub(crate) fn dos_date_time_to_variant_time(
+    context: &mut ServiceContext<'_>,
+    dos_date: u32,
+    dos_time: u32,
+    variant_time: u64,
+) -> Outcome<i32> {
+    if variant_time == 0 {
+        return Ok(0);
+    }
+    let (dos_date, dos_time) = (dos_date as u16, dos_time as u16);
+    let day = i64::from(dos_date & 31);
+    let month = i64::from((dos_date >> 5) & 15);
+    let year = 1980 + i64::from(dos_date >> 9);
+    let second = i64::from((dos_time & 31) * 2);
+    let minute = i64::from((dos_time >> 5) & 63);
+    let hour = i64::from(dos_time >> 11);
+    if !(1980..=2099).contains(&year)
+        || !(1..=12).contains(&month)
+        || day > 31
+        || (year == 1980 && month == 1 && day == 0)
+        || hour >= 24
+        || minute >= 60
+        || second >= 60
+    {
+        return Ok(0);
+    }
+    let Some(value) = system_time_variant_value([
+        year as u16,
+        month as u16,
+        0,
+        day as u16,
+        hour as u16,
+        minute as u16,
+        second as u16,
+        0,
+    ]) else {
+        return Ok(0);
+    };
+    context
+        .memory
+        .write_bytes(variant_time, &value.to_le_bytes())
+        .map_err(fault)?;
+    Ok(1)
+}
+
+/// VariantTimeToDosDateTime packs an in-range OLE DATE into MS-DOS fields.
+pub(crate) fn variant_time_to_dos_date_time(
+    context: &mut ServiceContext<'_>,
+    variant_time: Float64,
+    dos_date: u64,
+    dos_time: u64,
+) -> Outcome<i32> {
+    if dos_date == 0 || dos_time == 0 {
+        return Ok(0);
+    }
+    let value = f64::from_bits(variant_time.0);
+    let Some(parts) = variant_time_system_parts(value) else {
+        return Ok(0);
+    };
+    let year = i64::from(parts[0]);
+    if !(1980..=2099).contains(&year) {
+        return Ok(0);
+    }
+    let date = u16::try_from((year - 1980) << 9 | i64::from(parts[1]) << 5 | i64::from(parts[3]))
+        .map_err(|_| ExitReason::IllegalInstruction(0xfe))?;
+    let time = parts[4] << 11 | parts[5] << 5 | (parts[6] >> 1);
+    context.memory.write_u16(dos_date, date).map_err(fault)?;
+    context.memory.write_u16(dos_time, time).map_err(fault)?;
+    Ok(1)
 }

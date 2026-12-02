@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1103] = [
+pub static SERVICES: [ServiceMetadata; 1105] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12110,6 +12110,28 @@ pub static SERVICES: [ServiceMetadata; 1103] = [
     },
     ServiceMetadata {
         library: "oleaut32.dll",
+        symbol: "DosDateTimeToVariantTime",
+        parameters: &[Parameter { name: "dos_date", kind: "u32" }, Parameter { name: "dos_time", kind: "u32" }, Parameter { name: "variant_time", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "false for null output, dates outside 1980-2099, invalid month/day overflow or invalid packed time fields; documented day repair is supported",
+        reference: "oleauto.h DosDateTimeToVariantTime",
+        tests: &["runtime_eventing_ole::variant_time_system_time_round_trip_and_validation"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantTimeToDosDateTime",
+        parameters: &[Parameter { name: "variant_time", kind: "f64" }, Parameter { name: "dos_date", kind: "ptr" }, Parameter { name: "dos_time", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "false for null outputs, nonfinite input or dates outside the 1980-2099 MS-DOS range; seconds retain the format's two-second truncation granularity",
+        reference: "oleauto.h VariantTimeToDosDateTime",
+        tests: &["runtime_eventing_ole::variant_time_system_time_round_trip_and_validation"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
         symbol: "VariantChangeType",
         parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "target", kind: "u32" }],
         result: "i32",
@@ -22020,6 +22042,26 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::variant_time_to_system_time(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "DosDateTimeToVariantTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::dos_date_time_to_variant_time(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantTimeToDosDateTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_time_to_dos_date_time(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

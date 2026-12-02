@@ -9145,6 +9145,20 @@ service oleaut32.dll VariantTimeToSystemTime(variant_time: f64, system_time: ptr
     ref oleauto.h VariantTimeToSystemTime
     test runtime_eventing_ole::variant_time_system_time_round_trip_and_validation
 
+service oleaut32.dll DosDateTimeToVariantTime(dos_date: u32, dos_time: u32, variant_time: ptr) -> i32
+    handler dos_date_time_to_variant_time
+    status partial
+    fails false for null output, dates outside 1980-2099, invalid month/day overflow or invalid packed time fields; documented day repair is supported
+    ref oleauto.h DosDateTimeToVariantTime
+    test runtime_eventing_ole::variant_time_system_time_round_trip_and_validation
+
+service oleaut32.dll VariantTimeToDosDateTime(variant_time: f64, dos_date: ptr, dos_time: ptr) -> i32
+    handler variant_time_to_dos_date_time
+    status partial
+    fails false for null outputs, nonfinite input or dates outside the 1980-2099 MS-DOS range; seconds retain the format's two-second truncation granularity
+    ref oleauto.h VariantTimeToDosDateTime
+    test runtime_eventing_ole::variant_time_system_time_round_trip_and_validation
+
 service oleaut32.dll VariantChangeType(output: ptr, input: ptr, flags: u32, target: u32) -> i32
     handler variant_change_type
     status partial

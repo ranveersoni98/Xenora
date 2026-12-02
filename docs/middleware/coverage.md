@@ -45,7 +45,7 @@ Xbox hardware agreement or game compatibility.
 
 | Area | Current status | Evidence and limits |
 | --- | --- | --- |
-| Deterministic local profile fixtures | Implemented, partial | `xenora-profile` provides original safe-Rust host fixtures, deterministic session-local IDs, bounded gamertag/locale/region metadata, exact UTF-8 buffer-size behavior, duplicate-handle comparison, lifecycle expiry, bounded handles and race-free concurrent queries. Eight integration tests pass locally on Apple Silicon. |
+| Deterministic local profile fixtures | Implemented, partial | `xenora-profile` provides original safe-Rust host fixtures, deterministic session-local IDs, bounded gamertag/locale/region metadata, exact UTF-8 buffer-size behavior, duplicate-handle comparison, lifecycle expiry, bounded handles and race-free concurrent queries. Nine integration tests pass locally on Apple Silicon. |
 | Guest XUser ABI and Xbox Live identity | Unsupported | No runtime registration, real account, network authentication, UI, token, privilege elevation or XUID exists. Fixture keys are synthetic and must not be represented as Xbox services identity. |
 | Package virtualization | Unsupported | No multi-package VFS mount layer exists in this slice. |
 

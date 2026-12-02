@@ -62,7 +62,6 @@ fn hosted_ram_bytes() -> Option<u64> {
     None
 }
 
-
 /// Registered guest host-service handler function.
 pub type HostServiceFn =
     Box<dyn Fn(&mut CpuState, &mut GuestMemory) -> Result<(), ExitReason> + Send + Sync>;
@@ -413,8 +412,16 @@ impl LinkArena {
                         body_word: 0,
                     },
                     slots: [
-                        LinkSlot { target: 0, rip: 0, branch_site: None },
-                        LinkSlot { target: 0, rip: 0, branch_site: None },
+                        LinkSlot {
+                            target: 0,
+                            rip: 0,
+                            branch_site: None,
+                        },
+                        LinkSlot {
+                            target: 0,
+                            rip: 0,
+                            branch_site: None,
+                        },
                     ],
                     native_branch_publication: false,
                     branch_words: [None; 2],
@@ -1022,8 +1029,7 @@ impl DbtEngine {
                 MAX_BLOCK_INSTRUCTIONS
             };
             let mut attempted_limit = block_limit;
-            let mut block =
-                self.get_or_compile_block(cpu.rip, memory, attempted_limit);
+            let mut block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
             // A decode failure can belong to a later instruction in the block.
             // Execute the current instruction alone so earlier effects retire
             // and an earlier data fault takes precedence over speculative fetch.
@@ -1036,9 +1042,7 @@ impl DbtEngine {
                 )
             {
                 attempted_limit = 1;
-                block = self.get_or_compile_block(
-                    cpu.rip, memory, attempted_limit
-                );
+                block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
             }
             if self.recycle_jit_on_exhaustion
                 && matches!(block, Err(ExitReason::JitCacheExhausted))
@@ -1046,9 +1050,7 @@ impl DbtEngine {
             {
                 missed_slot = std::ptr::null_mut();
                 self.recycle_jit();
-                block = self.get_or_compile_block(
-                    cpu.rip, memory, attempted_limit
-                );
+                block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
             }
 
             let selected = match block {
@@ -1056,6 +1058,12 @@ impl DbtEngine {
                 Err(reason) => {
                     // A fetch or decode fault of a guest instruction may be
                     // caught by the guest's own exception handlers.
+                    if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
+                        eprintln!(
+                            "[guest-fault] phase=decode reason={reason:?} rip={:#x}",
+                            cpu.rip
+                        );
+                    }
                     let dispatched = crate::exceptions::dispatch_fault(reason, true, cpu, memory);
                     self.advance_epoch();
                     missed_slot = std::ptr::null_mut();
@@ -1140,6 +1148,12 @@ impl DbtEngine {
             if let Some(exit) = ctx.exit_reason {
                 // A guest instruction's fault may be caught by the guest's
                 // own exception handlers; RIP is at that instruction.
+                if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
+                    eprintln!(
+                        "[guest-fault] phase=execute reason={exit:?} rip={:#x}",
+                        cpu.rip
+                    );
+                }
                 let exit = match crate::exceptions::dispatch_fault(exit, false, cpu, memory) {
                     Ok(()) => continue,
                     Err(stop) => stop,
@@ -1178,7 +1192,7 @@ impl DbtEngine {
             }
             let target = std::ptr::addr_of!((*selected.links).target) as u64;
             if (*slot).target != target {
-                if let Some(site) = (&mut (*slot).branch_site).as_mut() {
+                if let Some(site) = (*slot).branch_site.as_mut() {
                     // The dispatcher exclusively owns this engine and no
                     // translated code is executing. Publish before changing
                     // the data target, so its epoch and direct branch always
@@ -1392,7 +1406,8 @@ impl DbtEngine {
         // selected only when less than a full block of budget is left. Every
         // full block can be a target, whatever its own last instruction.
         let links = if block_limit == MAX_BLOCK_INSTRUCTIONS {
-            self.links.allocate(start_rip, self.native_branch_publication)
+            self.links
+                .allocate(start_rip, self.native_branch_publication)
         } else {
             std::ptr::null_mut()
         };
@@ -1422,7 +1437,8 @@ impl DbtEngine {
             let records = unsafe { &mut *links };
             let block = match records.branch_words {
                 [Some(first), Some(second)] => {
-                    let (block, [a, b]) = self.jit
+                    let (block, [a, b]) = self
+                        .jit
                         .emit_linkable_block(asm.instructions(), [first, second])
                         .map_err(|_| ExitReason::JitCacheExhausted)?;
                     records.slots[0].branch_site = Some(a);
@@ -1430,14 +1446,16 @@ impl DbtEngine {
                     block
                 }
                 [Some(word), None] => {
-                    let (block, [site]) = self.jit
+                    let (block, [site]) = self
+                        .jit
                         .emit_linkable_block(asm.instructions(), [word])
                         .map_err(|_| ExitReason::JitCacheExhausted)?;
                     records.slots[0].branch_site = Some(site);
                     block
                 }
                 [None, None] => {
-                    let (block, []) = self.jit
+                    let (block, []) = self
+                        .jit
                         .emit_linkable_block::<0>(asm.instructions(), [])
                         .map_err(|_| ExitReason::JitCacheExhausted)?;
                     block
@@ -1446,9 +1464,13 @@ impl DbtEngine {
             };
             records.target.native_block = Some(block);
             records.target.body_word = body;
-            self.jit.entry_ptr(block).map_err(|_| ExitReason::JitCacheExhausted)?
+            self.jit
+                .entry_ptr(block)
+                .map_err(|_| ExitReason::JitCacheExhausted)?
         } else {
-            self.jit.emit_block(asm.instructions()).map_err(|_| ExitReason::JitCacheExhausted)?
+            self.jit
+                .emit_block(asm.instructions())
+                .map_err(|_| ExitReason::JitCacheExhausted)?
         };
         if let Some(started) = publish_started {
             self.profile.jit_publish_ns += started.elapsed().as_nanos();
@@ -6468,15 +6490,17 @@ mod tests {
         assert!(engine.link_metrics.links_followed > 0);
         memory.write_bytes(ENTRY, &[0xF4]).unwrap();
         let actual = engine.run(&mut link_cpu(), &mut memory, 256);
-        assert_eq!(outcome(actual, &memory), interpreted(&[0xF4, 0xFE], rwx, 256));
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&[0xF4, 0xFE], rwx, 256)
+        );
         assert!(engine.link_metrics.targets_retired > 0);
     }
 
     // XOR EAX,1; JNZ taken; ADD EBX,2; JMP entry;
     // taken: ADD EBX,3; JMP entry. Both successors execute repeatedly.
     const WAVE89B_CONDITIONAL: [u8; 15] = [
-        0x83, 0xF0, 1, 0x75, 5, 0x83, 0xC3, 2, 0xEB, 0xF6,
-        0x83, 0xC3, 3, 0xEB, 0xF1,
+        0x83, 0xF0, 1, 0x75, 5, 0x83, 0xC3, 2, 0xEB, 0xF6, 0x83, 0xC3, 3, 0xEB, 0xF1,
     ];
 
     fn wave89b_published_words(engine: &DbtEngine) -> [u32; 2] {
@@ -6500,6 +6524,7 @@ mod tests {
     // Each sample verifies the full guest outcome outside the timed interval.
     #[test]
     #[ignore = "manual correctness-gated native branch publication benchmark"]
+    #[allow(clippy::needless_range_loop)] // one sample index feeds both mode arrays
     fn wave89c_native_publication_benchmark() {
         const BUDGET: usize = 300_000;
         const SAMPLES: usize = 9;
@@ -6517,18 +6542,28 @@ mod tests {
                 DbtEngine::new(1024 * 1024).unwrap(),
                 DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap(),
             ];
-            let mut memories = [link_memory(code, permissions), link_memory(code, permissions)];
+            let mut memories = [
+                link_memory(code, permissions),
+                link_memory(code, permissions),
+            ];
             for mode in 0..2 {
                 for _ in 0..2 {
                     let result = engines[mode].run(&mut link_cpu(), &mut memories[mode], BUDGET);
-                    assert_eq!(outcome(result, &memories[mode]), expected, "{name} warmup mode {mode}");
+                    assert_eq!(
+                        outcome(result, &memories[mode]),
+                        expected,
+                        "{name} warmup mode {mode}"
+                    );
                 }
                 assert!(engines[mode].link_metrics.links_followed > 0);
             }
             assert_eq!(engines[0].native_branch_publications(), 0);
             assert!(engines[1].native_branch_publications() > 0);
             let before = [engines[0].metrics, engines[1].metrics];
-            let followed_before = [engines[0].link_metrics.links_followed, engines[1].link_metrics.links_followed];
+            let followed_before = [
+                engines[0].link_metrics.links_followed,
+                engines[1].link_metrics.links_followed,
+            ];
             let mut samples = [[0u128; SAMPLES]; 2];
             for sample in 0..SAMPLES {
                 // Alternate order to reduce systematic warmup and thermal bias.
@@ -6537,22 +6572,38 @@ mod tests {
                     let started = Instant::now();
                     let result = engines[mode].run(&mut cpu, &mut memories[mode], BUDGET);
                     samples[mode][sample] = started.elapsed().as_nanos();
-                    assert_eq!(outcome(result, &memories[mode]), expected, "{name} sample {sample} mode {mode}");
+                    assert_eq!(
+                        outcome(result, &memories[mode]),
+                        expected,
+                        "{name} sample {sample} mode {mode}"
+                    );
                 }
             }
             for mode in 0..2 {
                 samples[mode].sort_unstable();
                 let median = samples[mode][SAMPLES / 2];
                 let metrics = engines[mode].metrics;
-                assert_eq!(metrics.blocks_compiled, before[mode].blocks_compiled, "{name} mode {mode} was not warm");
-                println!("WAVE89C case={name} mode={} steps={} samples={} min_ns={} median_ns={} max_ns={} dispatches={} followed={} publications={}",
+                assert_eq!(
+                    metrics.blocks_compiled, before[mode].blocks_compiled,
+                    "{name} mode {mode} was not warm"
+                );
+                println!(
+                    "WAVE89C case={name} mode={} steps={} samples={} min_ns={} median_ns={} max_ns={} dispatches={} followed={} publications={}",
                     if mode == 0 { "indirect" } else { "native" },
-                    expected.instructions_executed, SAMPLES, samples[mode][0], median,
-                    samples[mode][SAMPLES - 1], metrics.dbt_dispatches - before[mode].dbt_dispatches,
+                    expected.instructions_executed,
+                    SAMPLES,
+                    samples[mode][0],
+                    median,
+                    samples[mode][SAMPLES - 1],
+                    metrics.dbt_dispatches - before[mode].dbt_dispatches,
                     engines[mode].link_metrics.links_followed - followed_before[mode],
-                    engines[mode].native_branch_publications());
+                    engines[mode].native_branch_publications()
+                );
             }
-            println!("WAVE89C case={name} speedup={:.4}x", samples[0][SAMPLES / 2] as f64 / samples[1][SAMPLES / 2].max(1) as f64);
+            println!(
+                "WAVE89C case={name} speedup={:.4}x",
+                samples[0][SAMPLES / 2] as f64 / samples[1][SAMPLES / 2].max(1) as f64
+            );
         }
     }
 
@@ -6567,12 +6618,19 @@ mod tests {
         let _ = wave89b_published_words(&engine);
         for budget in 0..=80 {
             let actual = engine.run(&mut link_cpu(), &mut memory, budget);
-            assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, budget), "budget {budget}");
+            assert_eq!(
+                outcome(actual, &memory),
+                interpreted(&code, permissions, budget),
+                "budget {budget}"
+            );
         }
         let before = engine.link_metrics.links_followed;
         engine.set_block_linking(false);
         let actual = engine.run(&mut link_cpu(), &mut memory, 256);
-        assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, 256));
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&code, permissions, 256)
+        );
         assert_eq!(engine.link_metrics.links_followed, before);
     }
 
@@ -6583,17 +6641,23 @@ mod tests {
         let mut engine = DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap();
         let mut memory = link_memory(&code, permissions);
         let actual = engine.run(&mut link_cpu(), &mut memory, 256);
-        assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, 256));
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&code, permissions, 256)
+        );
         let mut previous = wave89b_published_words(&engine);
         // The taken edge is slot zero; the fallthrough edge is slot one.
         for (offset, value, slot) in [(12usize, 9u8, 0usize), (7, 5, 1)] {
             code[offset] = value;
             memory.write_bytes(ENTRY + offset as u64, &[value]).unwrap();
             let actual = engine.run(&mut link_cpu(), &mut memory, 256);
-            assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, 256));
+            assert_eq!(
+                outcome(actual, &memory),
+                interpreted(&code, permissions, 256)
+            );
             let current = wave89b_published_words(&engine);
             assert_ne!(current[slot], previous[slot]);
-            assert_eq!(current[1-slot], previous[1-slot]);
+            assert_eq!(current[1 - slot], previous[1 - slot]);
             previous = current;
         }
         assert!(engine.link_metrics.targets_retired >= 2);

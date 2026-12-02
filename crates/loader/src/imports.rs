@@ -1214,6 +1214,19 @@ impl ImportRegistry {
             .copied()
             .or_else(|| self.dynamic_trampolines.get(rip))
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
+        if std::env::var_os("XENORA_SERVICE_TRACE").is_some() {
+            let descriptor = &self.handlers[service_idx];
+            eprintln!(
+                "[service-enter] module={} symbol={:?} status={:?}",
+                descriptor.module, descriptor.symbol, descriptor.status,
+            );
+            let result = self.dispatch_service(service_idx, cpu, memory);
+            eprintln!(
+                "[service-leave] result={result:?} rax={:#x}",
+                cpu.get(Register::Rax),
+            );
+            return result;
+        }
         self.dispatch_service(service_idx, cpu, memory)
     }
 

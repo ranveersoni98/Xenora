@@ -100,17 +100,17 @@ mod texture_layout_fixture;
 mod threadpool;
 pub(crate) mod threads;
 mod user32;
-mod xapu_queue;
-mod xg_linear_computer;
 pub mod wasapi;
 mod winhttp;
 mod winsock;
+mod xapu_queue;
 mod xasync;
 pub mod xaudio2;
 mod xaudio2_engine;
 mod xaudio2_source;
 mod xaudio2_voice;
 mod xg_linear;
+mod xg_linear_computer;
 mod xinput;
 mod xnetworking;
 
@@ -1732,135 +1732,137 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         );
     }
 
-    // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)
-    // Prototype graphics device creation for original integration fixtures.
-    // In guest ABI: ppDevice is Arg 3 (R9). Writes generation-checked device handle.
-    let s_gfx = state.graphics.clone();
-    let handler = move |args: &crate::imports::Win64Args,
-                        _cpu: &mut crate::cpu::CpuState,
-                        mem: &mut GuestMemory|
-          -> Result<u64, ExitReason> {
-        let pp_device = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
-        if pp_device == 0 {
-            return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
-        }
-        let mut gfx = s_gfx
-            .lock()
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        match gfx.create_device() {
-            Ok(handle) => {
-                mem.write_u64(pp_device, handle.to_u64())
-                    .map_err(ExitReason::MemoryFault)?;
-                Ok(HResult::OK.guest_return())
+    if !registry.is_image_provider("xenora_fixture.dll") {
+        // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)
+        // Prototype graphics device creation for original integration fixtures.
+        // In guest ABI: ppDevice is Arg 3 (R9). Writes generation-checked device handle.
+        let s_gfx = state.graphics.clone();
+        let handler = move |args: &crate::imports::Win64Args,
+                            _cpu: &mut crate::cpu::CpuState,
+                            mem: &mut GuestMemory|
+              -> Result<u64, ExitReason> {
+            let pp_device = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
+            if pp_device == 0 {
+                return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
             }
-            Err(_) => Ok(HResult::FAIL.guest_return()),
-        }
-    };
-    registry.register("xenora_fixture.dll", "CreateGraphicsDevice", handler);
-    registry.set_status(
-        "xenora_fixture.dll",
-        "CreateGraphicsDevice",
-        ServiceStatus::Implemented,
-    );
-
-    // 11. Synthetic Test Command Submission & Presentation (xenora_fixture.dll)
-    // Prototype graphics submission service:
-    // Arg 0 (RCX): Guest address of vertex buffer (12 x f32 coordinates)
-    // Arg 1 (RDX): Clear color packed as RGBA u32 or pointer to 4 floats
-    // Arg 2 (R8): Viewport dimensions (width in lower 32 bits, height in upper 32 bits)
-    // Arg 3 (R9): Optional guest output pointer for readback status or frame index
-    let s_gfx = state.graphics.clone();
-    let handler = move |args: &crate::imports::Win64Args,
-                        _cpu: &mut crate::cpu::CpuState,
-                        mem: &mut GuestMemory|
-          -> Result<u64, ExitReason> {
-        let vtx_addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-        if vtx_addr == 0 {
-            return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
-        }
-        let clear_raw = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32;
-        let clear_color = [
-            (clear_raw & 0xFF) as u8,
-            ((clear_raw >> 8) & 0xFF) as u8,
-            ((clear_raw >> 16) & 0xFF) as u8,
-            ((clear_raw >> 24) & 0xFF) as u8,
-        ];
-        let dims_raw = args.get(2, mem).map_err(ExitReason::MemoryFault)?;
-        let width = (dims_raw as u32) as usize;
-        let height = ((dims_raw >> 32) as u32) as usize;
-        let (vp_w, vp_h) = if width > 0 && height > 0 {
-            (width, height)
-        } else {
-            (4, 3)
+            let mut gfx = s_gfx
+                .lock()
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            match gfx.create_device() {
+                Ok(handle) => {
+                    mem.write_u64(pp_device, handle.to_u64())
+                        .map_err(ExitReason::MemoryFault)?;
+                    Ok(HResult::OK.guest_return())
+                }
+                Err(_) => Ok(HResult::FAIL.guest_return()),
+            }
         };
+        registry.register("xenora_fixture.dll", "CreateGraphicsDevice", handler);
+        registry.set_status(
+            "xenora_fixture.dll",
+            "CreateGraphicsDevice",
+            ServiceStatus::Implemented,
+        );
 
-        let mut gfx = s_gfx
-            .lock()
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+        // 11. Synthetic Test Command Submission & Presentation (xenora_fixture.dll)
+        // Prototype graphics submission service:
+        // Arg 0 (RCX): Guest address of vertex buffer (12 x f32 coordinates)
+        // Arg 1 (RDX): Clear color packed as RGBA u32 or pointer to 4 floats
+        // Arg 2 (R8): Viewport dimensions (width in lower 32 bits, height in upper 32 bits)
+        // Arg 3 (R9): Optional guest output pointer for readback status or frame index
+        let s_gfx = state.graphics.clone();
+        let handler = move |args: &crate::imports::Win64Args,
+                            _cpu: &mut crate::cpu::CpuState,
+                            mem: &mut GuestMemory|
+              -> Result<u64, ExitReason> {
+            let vtx_addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
+            if vtx_addr == 0 {
+                return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
+            }
+            let clear_raw = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32;
+            let clear_color = [
+                (clear_raw & 0xFF) as u8,
+                ((clear_raw >> 8) & 0xFF) as u8,
+                ((clear_raw >> 16) & 0xFF) as u8,
+                ((clear_raw >> 24) & 0xFF) as u8,
+            ];
+            let dims_raw = args.get(2, mem).map_err(ExitReason::MemoryFault)?;
+            let width = (dims_raw as u32) as usize;
+            let height = ((dims_raw >> 32) as u32) as usize;
+            let (vp_w, vp_h) = if width > 0 && height > 0 {
+                (width, height)
+            } else {
+                (4, 3)
+            };
 
-        // Build and execute guest command list through GraphicsContext
-        let dev = gfx
-            .create_device()
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        let queue = gfx
-            .create_command_queue(dev, crate::graphics::CommandListType::Direct)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        let alloc = gfx
-            .create_command_allocator(dev, crate::graphics::CommandListType::Direct)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        let list = gfx
-            .create_command_list(dev, alloc, crate::graphics::CommandListType::Direct)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let mut gfx = s_gfx
+                .lock()
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
 
-        let vb_desc = crate::graphics::ResourceDesc {
-            dimension: crate::graphics::ResourceDimension::Buffer,
-            width: 48,
-            height: 1,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format_rgba8: false,
+            // Build and execute guest command list through GraphicsContext
+            let dev = gfx
+                .create_device()
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let queue = gfx
+                .create_command_queue(dev, crate::graphics::CommandListType::Direct)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let alloc = gfx
+                .create_command_allocator(dev, crate::graphics::CommandListType::Direct)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let list = gfx
+                .create_command_list(dev, alloc, crate::graphics::CommandListType::Direct)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+
+            let vb_desc = crate::graphics::ResourceDesc {
+                dimension: crate::graphics::ResourceDimension::Buffer,
+                width: 48,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            };
+            let vb = gfx
+                .create_committed_resource(
+                    dev,
+                    vb_desc,
+                    crate::graphics::ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                    Some(vtx_addr),
+                )
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+
+            gfx.cmd_set_viewport(list, vp_w, vp_h)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.cmd_set_render_targets(list, None, clear_color)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.cmd_set_vertex_buffer(list, vb, 0, 16)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.cmd_draw_instanced(list, 3, 1, 0, 0)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.close_command_list(list)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+
+            let outcome = gfx.execute_command_list(queue, list, mem).map_err(|e| {
+                ExitReason::IllegalInstruction(match e {
+                    crate::graphics::GraphicsError::NativeMetalRequired => 0xFE,
+                    _ => 0xFF,
+                })
+            })?;
+
+            let pp_out = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
+            if pp_out != 0 {
+                mem.write_u64(pp_out, outcome.pixels.len() as u64)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+
+            Ok(HResult::OK.guest_return())
         };
-        let vb = gfx
-            .create_committed_resource(
-                dev,
-                vb_desc,
-                crate::graphics::ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
-                Some(vtx_addr),
-            )
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-
-        gfx.cmd_set_viewport(list, vp_w, vp_h)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_set_render_targets(list, None, clear_color)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_set_vertex_buffer(list, vb, 0, 16)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_draw_instanced(list, 3, 1, 0, 0)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.close_command_list(list)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-
-        let outcome = gfx.execute_command_list(queue, list, mem).map_err(|e| {
-            ExitReason::IllegalInstruction(match e {
-                crate::graphics::GraphicsError::NativeMetalRequired => 0xFE,
-                _ => 0xFF,
-            })
-        })?;
-
-        let pp_out = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
-        if pp_out != 0 {
-            mem.write_u64(pp_out, outcome.pixels.len() as u64)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-
-        Ok(HResult::OK.guest_return())
-    };
-    registry.register("xenora_fixture.dll", "SubmitGuestDraw", handler);
-    registry.set_status(
-        "xenora_fixture.dll",
-        "SubmitGuestDraw",
-        ServiceStatus::Implemented,
-    );
+        registry.register("xenora_fixture.dll", "SubmitGuestDraw", handler);
+        registry.set_status(
+            "xenora_fixture.dll",
+            "SubmitGuestDraw",
+            ServiceStatus::Implemented,
+        );
+    }
     winsock::register(registry, &state);
     winhttp::register(registry, &state);
     http_request::register(registry, &state);
@@ -3397,31 +3399,26 @@ pub(crate) mod handlers {
         let teb = context.teb;
         let _ = (out_buffer, in_buffer, timeout, security);
         if name == 0 {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         let Some(key) = named_pipe_name(context.memory, name, false)? else {
             return context.state.fail(teb, ERROR_INVALID_NAME, u64::MAX);
         };
         let access = open_mode & 3;
         if access == 0 || open_mode & !(3 | 0x0008_0000 | 0x4000_0000 | 0x8000_0000) != 0 {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         if access == 3 {
             return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
         }
         if pipe_mode & !0x0f != 0 {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        if pipe_mode & 0x6 != 0 {
+            return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
         }
         if !(1..=255).contains(&instances) {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         let mut objects = context.state.objects.lock().expect("guest object state");
         if objects.named_pipes.contains_key(&key) {
@@ -3442,9 +3439,7 @@ pub(crate) mod handlers {
             ..files::PipeState::default()
         }));
         let Some(handle) = objects.next_handle() else {
-            return context
-                .state
-                .fail(teb, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
+            return context.state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
         };
         objects.insert_handle(
             handle,
@@ -3513,6 +3508,9 @@ pub(crate) mod handlers {
                 .map_err(ExitReason::MemoryFault)?;
             if value & !0x3 != 0 || value == 0x3 {
                 return context.state.fail(teb, ERROR_INVALID_PARAMETER, false);
+            }
+            if value & 0x2 != 0 {
+                return context.state.fail(teb, ERROR_NOT_SUPPORTED, false);
             }
             let mut pipe = state.lock().expect("pipe state");
             pipe.read_mode = value & 0x2;

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Standalone candidate for bounded synchronous RFC 6455 client framing over
+//! Bounded synchronous RFC 6455 client framing over
 //! an upgraded loopback TCP stream. The caller owns the HTTP upgrade request,
 //! fresh client nonce and bounded response-head parsing. This module validates
-//! the handoff and supports unfragmented messages only; guest API registration
-//! remains separate.
+//! the handoff and supports unfragmented messages only.
 
 use sha1::{Digest, Sha1};
 use std::fs::File;
@@ -12,10 +11,10 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
-const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_HEADER_COUNT: usize = 256;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -51,17 +50,20 @@ pub(super) enum Message {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum State {
+pub(super) enum State {
     Open,
     CloseSent,
+    CloseReceived,
     Closed,
 }
 
 #[derive(Debug)]
 pub(super) struct WebSocket {
     reader: Option<BufReader<TcpStream>>,
-    timeout: Duration,
-    state: State,
+    pub(super) timeout: Duration,
+    pub(super) send_timeout: Duration,
+    pub(super) state: State,
+    pub(super) auto_reply_close: bool,
 }
 
 impl WebSocket {
@@ -138,7 +140,9 @@ impl WebSocket {
         Ok(Self {
             reader: Some(reader),
             timeout,
+            send_timeout: timeout,
             state: State::Open,
+            auto_reply_close: true,
         })
     }
 
@@ -157,12 +161,12 @@ impl WebSocket {
         if payload.len() > MAX_MESSAGE_BYTES {
             return Err(Error::MessageTooLarge);
         }
-        let result = self.write_frame(opcode, payload, Instant::now() + self.timeout);
+        let result = self.write_frame(opcode, payload, Instant::now() + self.send_timeout);
         self.finish(result)
     }
 
     pub(super) fn send_close(&mut self, code: Option<u16>, reason: &str) -> Result<(), Error> {
-        if self.state != State::Open {
+        if !matches!(self.state, State::Open | State::CloseReceived) {
             return Err(Error::Closed);
         }
         if reason.len() > 123
@@ -176,14 +180,18 @@ impl WebSocket {
             payload.extend_from_slice(&code.to_be_bytes());
             payload.extend_from_slice(reason.as_bytes());
         }
-        let result = self.write_frame(8, &payload, Instant::now() + self.timeout);
+        let result = self.write_frame(8, &payload, Instant::now() + self.send_timeout);
         self.finish(result)?;
-        self.state = State::CloseSent;
+        if self.state == State::CloseReceived {
+            self.close_transport();
+        } else {
+            self.state = State::CloseSent;
+        }
         Ok(())
     }
 
     pub(super) fn receive(&mut self) -> Result<Message, Error> {
-        if self.state == State::Closed {
+        if matches!(self.state, State::Closed | State::CloseReceived) {
             return Err(Error::Closed);
         }
         let deadline = Instant::now() + self.timeout;
@@ -207,11 +215,10 @@ impl WebSocket {
         self.finish(result)
     }
 
-    fn receive_until(&mut self, deadline: Instant) -> Result<Message, Error> {
+    pub(super) fn receive_until(&mut self, deadline: Instant) -> Result<Message, Error> {
         loop {
             let (opcode, payload) = self.read_frame(deadline)?;
             match opcode {
-                1 | 2 if self.state == State::CloseSent => return Err(Error::Protocol),
                 1 => {
                     return String::from_utf8(payload)
                         .map(Message::Text)
@@ -220,10 +227,14 @@ impl WebSocket {
                 2 => return Ok(Message::Binary(payload)),
                 8 => {
                     let (code, reason) = decode_close(&payload)?;
-                    if self.state == State::Open {
-                        self.write_frame(8, &payload, deadline)?;
+                    if self.state == State::Open && !self.auto_reply_close {
+                        self.state = State::CloseReceived;
+                    } else {
+                        if self.state == State::Open {
+                            self.write_frame(8, &payload, deadline)?;
+                        }
+                        self.close_transport();
                     }
-                    self.close_transport();
                     return Ok(Message::Close { code, reason });
                 }
                 9 => self.write_frame(10, &payload, deadline)?,
@@ -345,7 +356,7 @@ impl WebSocket {
         }
     }
 
-    fn finish<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+    pub(super) fn finish<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         if result.is_err() {
             self.close_transport();
         }
@@ -360,7 +371,7 @@ fn remaining_time(deadline: Instant) -> Result<Duration, Error> {
         .ok_or(Error::Timeout)
 }
 
-fn valid_close_code(code: u16) -> bool {
+pub(super) fn valid_close_code(code: u16) -> bool {
     matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
 }
 
@@ -395,7 +406,7 @@ fn has_token(headers: &[(&str, &str)], name: &str, token: &str) -> bool {
     })
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub(super) fn base64_encode(bytes: &[u8]) -> String {
     let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let first = chunk[0];

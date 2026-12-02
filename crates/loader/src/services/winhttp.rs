@@ -8,7 +8,10 @@
 //! No DNS resolution is performed. TLS, asynchronous callbacks,
 //! cancellation, authentication, proxying and connection reuse remain
 //! unsupported. Requests can follow supported cleartext redirects or expose
-//! the original redirect response when automatic following is disabled.
+//! the original redirect response when automatic following is disabled. An
+//! explicit WebSocket upgrade consumes a validated HTTP 101 response and
+//! transfers the loopback stream to a WebSocket handle. Unfragmented text,
+//! binary and close messages are supported with bounded synchronous operations.
 
 use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ServicesState};
 use crate::cpu::ExitReason;
@@ -18,14 +21,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod request_headers;
 mod url;
+mod websocket;
 
 /// The caller-owned opaque value Windows stores on every WinHTTP handle
 /// (Microsoft Learn, WINHTTP_OPTION_CONTEXT_VALUE in "Option Flags").
 const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 78;
+const WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114;
 // Request-only DWORD option and its supported flag (Windows SDK winhttp.h).
 const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
 const WINHTTP_DISABLE_REDIRECTS: u32 = 0x0000_0002;
@@ -117,6 +122,9 @@ fn timeout_duration(timeout: u32) -> Option<Duration> {
 }
 
 enum HandleKind {
+    WebSocket {
+        socket: Arc<Mutex<websocket_guest::GuestSocket>>,
+    },
     Session {
         agent: Option<String>,
         timeouts: Arc<Mutex<TimeoutSettings>>,
@@ -156,6 +164,7 @@ enum TransportPhase {
     Writing,
     Sent,
     Ready,
+    Upgraded,
     Failed,
 }
 
@@ -230,6 +239,8 @@ struct TransportState {
     replay_overflow: bool,
     redirects: u32,
     redirects_disabled: bool,
+    upgrade_requested: bool,
+    upgrade_key: Option<String>,
 }
 
 impl TransportState {
@@ -264,6 +275,8 @@ impl TransportState {
             replay_overflow: false,
             redirects: 0,
             redirects_disabled: false,
+            upgrade_requested: false,
+            upgrade_key: None,
         }
     }
 }
@@ -697,6 +710,7 @@ fn build_request_wire(
     configured_headers: &[(String, String)],
     additional_headers: &[(String, String)],
     total_length: u32,
+    upgrade_key: Option<&str>,
 ) -> Result<Vec<u8>, u32> {
     let path = request_path(&snapshot.object_name)?;
     let port = effective_port(snapshot.port, snapshot.secure);
@@ -729,7 +743,11 @@ fn build_request_wire(
         request.push_str(&total_length.to_string());
         request.push_str("\r\n");
     }
-    request.push_str("Connection: close\r\n\r\n");
+    if let Some(key) = upgrade_key {
+        request.push_str(&format!("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"));
+    } else {
+        request.push_str("Connection: close\r\n\r\n");
+    }
     Ok(request.into_bytes())
 }
 
@@ -848,14 +866,38 @@ fn io_winhttp_error(error: std::io::Error) -> u32 {
 }
 
 fn fail_transport(transport: &Mutex<TransportState>) {
-    transport.lock().expect("WinHTTP transport").phase = TransportPhase::Failed;
+    let mut request = transport.lock().expect("WinHTTP transport");
+    request.phase = TransportPhase::Failed;
+    if request.upgrade_requested {
+        request.stream = None;
+        request.upgrade_key = None;
+    }
 }
 
 fn read_crlf_line(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, u32> {
+    read_crlf_line_until(reader, None)
+}
+
+fn read_crlf_line_until(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, u32> {
     let mut line = Vec::new();
     loop {
         if line.len() >= MAX_HEADER_LINE_BYTES {
             return Err(ERROR_WINHTTP_HEADER_SIZE_OVERFLOW);
+        }
+        if let Some(deadline) = deadline {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or(ERROR_WINHTTP_TIMEOUT)?;
+            if reader.buffer().is_empty() {
+                reader
+                    .get_ref()
+                    .set_read_timeout(Some(remaining))
+                    .map_err(io_winhttp_error)?;
+            }
         }
         let mut byte = [0];
         reader.read_exact(&mut byte).map_err(io_winhttp_error)?;
@@ -870,8 +912,11 @@ fn read_crlf_line(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, u32> {
     Ok(line)
 }
 
-fn parse_one_response_head(reader: &mut BufReader<TcpStream>) -> Result<ResponseHead, u32> {
-    let status_line = read_crlf_line(reader)?;
+fn parse_one_response_head(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Option<Instant>,
+) -> Result<ResponseHead, u32> {
+    let status_line = read_crlf_line_until(reader, deadline)?;
     let mut total = status_line.len() + 2;
     let status_text =
         String::from_utf8(status_line).map_err(|_| ERROR_WINHTTP_INVALID_SERVER_RESPONSE)?;
@@ -891,7 +936,7 @@ fn parse_one_response_head(reader: &mut BufReader<TcpStream>) -> Result<Response
         .map_err(|_| ERROR_WINHTTP_INVALID_SERVER_RESPONSE)?;
     let mut headers = Vec::new();
     loop {
-        let line = read_crlf_line(reader)?;
+        let line = read_crlf_line_until(reader, deadline)?;
         total += line.len() + 2;
         if total > MAX_RESPONSE_HEAD_BYTES {
             return Err(ERROR_WINHTTP_HEADER_SIZE_OVERFLOW);
@@ -922,9 +967,10 @@ fn parse_one_response_head(reader: &mut BufReader<TcpStream>) -> Result<Response
 fn parse_response(
     reader: &mut BufReader<TcpStream>,
     verb: &str,
+    deadline: Option<Instant>,
 ) -> Result<(ResponseHead, BodyKind), u32> {
     let head = loop {
-        let head = parse_one_response_head(reader)?;
+        let head = parse_one_response_head(reader, deadline)?;
         if !(100..200).contains(&head.status) || head.status == 101 {
             break head;
         }
@@ -1389,6 +1435,7 @@ fn write_http_date_string(
 /// silently accepted.
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     url::register(registry, state);
+    websocket_guest::register(registry, state);
 
     let open = Arc::clone(state);
     registry.register_with_status(
@@ -1663,6 +1710,29 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             // WINHTTP_OPTION_CONTEXT_VALUE carries a DWORD_PTR, eight bytes
             // here; the timeouts are four. The size is part of the option's
             // own contract (Microsoft Learn, "Option Flags").
+            if args.rdx as u32 == WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET {
+                if args.r8 != 0 || args.r9 as u32 != 0 {
+                    return set_option.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+                }
+                let handles = set_option.winhttp.lock().expect("WinHTTP handle table");
+                let transport = match request_transport(&handles, args.rcx) {
+                    Ok(transport) => transport,
+                    Err(error) => return set_option.fail(cpu.gs_base, error, 0),
+                };
+                let mut request = transport.lock().expect("WinHTTP transport");
+                if request.phase != TransportPhase::New {
+                    return set_option.fail(cpu.gs_base, ERROR_WINHTTP_INCORRECT_HANDLE_STATE, 0);
+                }
+                if request
+                    .request_headers
+                    .iter()
+                    .any(|(name, _)| websocket_guest::reserved_header(name))
+                {
+                    return set_option.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                }
+                request.upgrade_requested = true;
+                return Ok(1);
+            }
             if args.rdx as u32 == WINHTTP_OPTION_CONTEXT_VALUE {
                 if args.r8 == 0 || args.r9 as u32 != 8 {
                     return set_option.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
@@ -1736,6 +1806,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             if request.phase != TransportPhase::New {
                 return add_headers.fail(cpu.gs_base, ERROR_WINHTTP_INCORRECT_HANDLE_STATE, 0);
             }
+            if request.upgrade_requested
+                && headers
+                    .iter()
+                    .any(|(name, _)| websocket_guest::reserved_header(name))
+            {
+                return add_headers.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+            }
             match request_headers::update(&mut request.request_headers, headers, args.r9 as u32) {
                 Ok(()) => Ok(1),
                 Err(error) => add_headers.fail(cpu.gs_base, error, 0),
@@ -1784,7 +1861,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     return send.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
                 }
             }
-            let (snapshot, transport, mut wire) = {
+            let (mut snapshot, transport, mut wire) = {
                 // Hold the table across the timeout snapshot and phase change.
                 // Configuration changes either run first or see a started request.
                 let mut handles = send.winhttp.lock().expect("WinHTTP handle table");
@@ -1811,15 +1888,41 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     if chunked_upload && (optional_length != 0 || total_length != 0) {
                         return send.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
                     }
+                    let upgrade_key = if request.upgrade_requested {
+                        if snapshot.verb != "GET"
+                            || snapshot.version != "HTTP/1.1"
+                            || total_length != 0
+                            || additional
+                                .iter()
+                                .chain(request.request_headers.iter())
+                                .any(|(name, _)| websocket_guest::reserved_header(name))
+                        {
+                            return send.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                        }
+                        match websocket_guest::fresh_key() {
+                            Ok(key) => Some(key),
+                            Err(error) => {
+                                return send.fail(
+                                    cpu.gs_base,
+                                    websocket_guest::api_error(error),
+                                    0,
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let wire = match build_request_wire(
                         &snapshot,
                         &request.request_headers,
                         &additional,
                         total_length,
+                        upgrade_key.as_deref(),
                     ) {
                         Ok(wire) => wire,
                         Err(error) => return send.fail(cpu.gs_base, error, 0),
                     };
+                    request.upgrade_key = upgrade_key;
                     request.phase = TransportPhase::Busy;
                     request.chunked_upload = chunked_upload;
                     request.write_remaining = u64::from(total_length - optional_length);
@@ -1845,10 +1948,26 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 (snapshot, transport, wire)
             };
             wire.extend_from_slice(&body);
+            let upgrade = transport
+                .lock()
+                .expect("WinHTTP transport")
+                .upgrade_requested;
+            if upgrade {
+                snapshot.timeouts.connect =
+                    websocket_guest::bounded_timeout(snapshot.timeouts.connect).as_millis() as u32;
+                snapshot.timeouts.send =
+                    websocket_guest::bounded_timeout(snapshot.timeouts.send).as_millis() as u32;
+                snapshot.timeouts.receive =
+                    websocket_guest::bounded_timeout(snapshot.timeouts.receive).as_millis() as u32;
+            }
             let port = effective_port(snapshot.port, snapshot.secure);
             let result =
                 connect_tcp(&snapshot.server, port, snapshot.timeouts).and_then(|mut stream| {
-                    stream.write_all(&wire).map_err(io_winhttp_error)?;
+                    if upgrade {
+                        websocket_guest::write_upgrade(&mut stream, &wire, snapshot.timeouts.send)?;
+                    } else {
+                        stream.write_all(&wire).map_err(io_winhttp_error)?;
+                    }
                     Ok(stream)
                 });
             match result {
@@ -1965,14 +2084,22 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             }
             loop {
                 let verb = transport_guard.verb.clone();
+                let deadline = transport_guard.upgrade_requested.then(|| {
+                    Instant::now()
+                        + websocket_guest::bounded_timeout(transport_guard.timeouts.receive)
+                });
                 let result = match transport_guard.stream.as_mut() {
-                    Some(reader) => parse_response(reader, &verb),
+                    Some(reader) => parse_response(reader, &verb, deadline),
                     None => Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE),
                 };
                 let (head, body) = match result {
                     Ok(parts) => parts,
                     Err(error) => {
                         transport_guard.phase = TransportPhase::Failed;
+                        if transport_guard.upgrade_requested {
+                            transport_guard.stream = None;
+                            transport_guard.upgrade_key = None;
+                        }
                         return receive.fail(cpu.gs_base, error, 0);
                     }
                 };
@@ -1983,6 +2110,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     transport_guard.body = body;
                     transport_guard.phase = TransportPhase::Ready;
                     return Ok(1);
+                }
+                if transport_guard.upgrade_requested {
+                    transport_guard.phase = TransportPhase::Failed;
+                    transport_guard.stream = None;
+                    transport_guard.upgrade_key = None;
+                    return receive.fail(cpu.gs_base, ERROR_WINHTTP_REDIRECT_FAILED, 0);
                 }
                 // Redirect: the connection closes anyway, so the old stream is
                 // simply dropped and the target rewritten before resending.
@@ -2033,6 +2166,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     &[],
                     &transport_guard.request_headers,
                     transport_guard.total_length,
+                    None,
                 ) {
                     Ok(wire) => wire,
                     Err(error) => {
@@ -2301,7 +2435,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
             };
             let transport_guard = transport.lock().expect("WinHTTP transport");
-            if transport_guard.phase != TransportPhase::Ready {
+            if !matches!(
+                transport_guard.phase,
+                TransportPhase::Ready | TransportPhase::Upgraded
+            ) {
                 return query_headers.fail(cpu.gs_base, ERROR_WINHTTP_INCORRECT_HANDLE_STATE, 0);
             }
             let Some(response) = &transport_guard.response else {
@@ -2539,6 +2676,435 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             notify_handle(event, 1, memory, scratch)
         },
     );
+}
+
+mod websocket_guest {
+    use super::websocket::{
+        Error, MAX_MESSAGE_BYTES, MAX_TIMEOUT, Message, State, WebSocket, base64_encode,
+        valid_close_code,
+    };
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_SUPPORTED, ERROR_OUTOFMEMORY, ERROR_WINHTTP_CONNECTION_ERROR,
+        ERROR_WINHTTP_INCORRECT_HANDLE_STATE, ERROR_WINHTTP_INCORRECT_HANDLE_TYPE,
+        ERROR_WINHTTP_INVALID_SERVER_RESPONSE, ERROR_WINHTTP_TIMEOUT, HANDLE_CREATED, HandleKind,
+        MODULE, ServicesState, TransportPhase, fail_handle_call, notify_handle, request_transport,
+        timeout_duration,
+    };
+    use crate::imports::{ImportRegistry, ServiceStatus};
+    use crate::memory::GuestMemory;
+    use std::sync::{Arc, Mutex};
+
+    const ERROR_INVALID_OPERATION: u32 = 4317;
+    const BINARY_MESSAGE: u32 = 0;
+    const BINARY_FRAGMENT: u32 = 1;
+    const UTF8_MESSAGE: u32 = 2;
+    const UTF8_FRAGMENT: u32 = 3;
+    const CLOSE_BUFFER: u32 = 4;
+    const EMPTY_CLOSE_STATUS: u16 = 1005;
+
+    pub(super) fn reserved_header(name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "upgrade" | "connection" | "host" | "content-length" | "transfer-encoding"
+        ) || name.starts_with("sec-websocket-")
+    }
+
+    pub(super) fn bounded_timeout(timeout: u32) -> Duration {
+        timeout_duration(timeout)
+            .unwrap_or(MAX_TIMEOUT)
+            .min(MAX_TIMEOUT)
+    }
+
+    pub(super) fn write_upgrade(
+        stream: &mut TcpStream,
+        mut bytes: &[u8],
+        timeout: u32,
+    ) -> Result<(), u32> {
+        let deadline = Instant::now() + bounded_timeout(timeout);
+        while !bytes.is_empty() {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or(ERROR_WINHTTP_TIMEOUT)?;
+            stream
+                .set_write_timeout(Some(remaining))
+                .map_err(super::io_winhttp_error)?;
+            match stream.write(bytes) {
+                Ok(0) => return Err(ERROR_WINHTTP_CONNECTION_ERROR),
+                Ok(count) => bytes = &bytes[count..],
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(super::io_winhttp_error(error)),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(ERROR_WINHTTP_TIMEOUT);
+        }
+        Ok(())
+    }
+
+    pub(super) fn fresh_key() -> Result<String, Error> {
+        let mut bytes = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(base64_encode(&bytes))
+    }
+
+    pub(super) fn api_error(error: Error) -> u32 {
+        match error {
+            Error::InvalidUpgrade | Error::Protocol => ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+            Error::Unsupported => ERROR_NOT_SUPPORTED,
+            Error::InvalidTimeout | Error::InvalidClose | Error::InvalidUtf8 => {
+                ERROR_INVALID_PARAMETER
+            }
+            Error::MessageTooLarge => ERROR_OUTOFMEMORY,
+            Error::Timeout => ERROR_WINHTTP_TIMEOUT,
+            Error::Closed => ERROR_INVALID_OPERATION,
+            Error::NonLoopback => ERROR_WINHTTP_CONNECTION_ERROR,
+            Error::Io(error) => super::io_winhttp_error(error),
+        }
+    }
+
+    fn receive_error(error: Error) -> u32 {
+        match error {
+            Error::InvalidClose | Error::InvalidUtf8 => ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+            other => api_error(other),
+        }
+    }
+
+    struct PendingMessage {
+        bytes: Vec<u8>,
+        offset: usize,
+        kind: u32,
+    }
+
+    pub(super) struct GuestSocket {
+        wire: WebSocket,
+        pending: Option<PendingMessage>,
+        close: Option<(u16, String)>,
+        close_called: bool,
+    }
+
+    impl GuestSocket {
+        fn receive(&mut self, capacity: usize) -> Result<(&[u8], u32), u32> {
+            if self.close_called || self.close.is_some() {
+                return Err(ERROR_INVALID_OPERATION);
+            }
+            if self.pending.is_none() {
+                let message = self.wire.receive().map_err(receive_error)?;
+                let (bytes, kind) = match message {
+                    Message::Binary(bytes) => (bytes, BINARY_MESSAGE),
+                    Message::Text(text) => (text.into_bytes(), UTF8_MESSAGE),
+                    Message::Close { code, reason } => {
+                        self.close = Some((code.unwrap_or(EMPTY_CLOSE_STATUS), reason));
+                        return Ok((&[], CLOSE_BUFFER));
+                    }
+                };
+                self.pending = Some(PendingMessage {
+                    bytes,
+                    offset: 0,
+                    kind,
+                });
+            }
+            let pending = self.pending.as_mut().expect("pending message");
+            let start = pending.offset;
+            let end = (start + capacity).min(pending.bytes.len());
+            let kind = pending.kind + u32::from(end != pending.bytes.len());
+            Ok((&pending.bytes[start..end], kind))
+        }
+
+        fn finish_receive(&mut self, consumed: usize) {
+            if let Some(pending) = self.pending.as_mut() {
+                pending.offset += consumed;
+                if pending.offset == pending.bytes.len() {
+                    self.pending = None;
+                }
+            }
+        }
+
+        fn close(&mut self, code: Option<u16>, reason: &str) -> Result<(), u32> {
+            if self.close_called {
+                return Err(ERROR_INVALID_OPERATION);
+            }
+            if matches!(self.wire.state, State::Open | State::CloseReceived) {
+                self.wire.send_close(code, reason).map_err(api_error)?;
+            }
+            if self.wire.state != State::Closed {
+                // Discard message data while waiting for the peer close, bounded by
+                // a single deadline even if the peer keeps sending data or pings.
+                let deadline = Instant::now() + self.wire.timeout.min(Duration::from_secs(10));
+                let result = loop {
+                    match self.wire.receive_until(deadline) {
+                        Ok(Message::Close { code, reason }) => {
+                            self.close = Some((code.unwrap_or(EMPTY_CLOSE_STATUS), reason));
+                            break Ok(());
+                        }
+                        Ok(_) => {}
+                        Err(error) => break Err(error),
+                    }
+                };
+                self.wire.finish(result).map_err(receive_error)?;
+            }
+            if self.close.is_none() {
+                return Err(ERROR_INVALID_OPERATION);
+            }
+            self.pending = None;
+            self.close_called = true;
+            Ok(())
+        }
+    }
+
+    fn socket(state: &ServicesState, handle: u64) -> Result<Arc<Mutex<GuestSocket>>, u32> {
+        let handles = state.winhttp.lock().expect("WinHTTP handle table");
+        match handles.kind(handle) {
+            Some(HandleKind::WebSocket { socket }) => Ok(Arc::clone(socket)),
+            Some(_) => Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
+            None => Err(ERROR_INVALID_HANDLE),
+        }
+    }
+
+    fn input_bytes(
+        memory: &GuestMemory,
+        pointer: u64,
+        length: u32,
+        limit: usize,
+    ) -> Result<Vec<u8>, u32> {
+        if length as usize > limit || (pointer == 0 && length != 0) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let mut bytes = vec![0; length as usize];
+        if length != 0 {
+            memory
+                .read_bytes(pointer, &mut bytes)
+                .map_err(|_| ERROR_INVALID_PARAMETER)?;
+        }
+        Ok(bytes)
+    }
+
+    fn output_check(memory: &GuestMemory, pointer: u64, length: usize) -> Result<(), u32> {
+        if length == 0 {
+            return Ok(());
+        }
+        if pointer == 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        memory
+            .check_write(pointer, length)
+            .map_err(|_| ERROR_INVALID_PARAMETER)
+    }
+
+    fn result_code(result: Result<(), u32>) -> u64 {
+        u64::from(result.err().unwrap_or(0))
+    }
+
+    pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+        let complete = Arc::clone(state);
+        registry.register_callback_task(
+            MODULE,
+            "WinHttpWebSocketCompleteUpgrade",
+            ServiceStatus::Partial,
+            move |args, teb, memory, scratch| {
+                let result = (|| {
+                    let mut handles = complete.winhttp.lock().expect("WinHTTP handle table");
+                    let transport = request_transport(&handles, args.rcx)?;
+                    let entry = handles.live_handle(args.rcx).expect("live request");
+                    let parent = entry.parent;
+                    let callback = entry.callback;
+                    let mut request = transport.lock().expect("WinHTTP transport");
+                    if request.phase != TransportPhase::Ready
+                        || request.upgrade_key.is_none()
+                        || request.stream.is_none()
+                    {
+                        return Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+                    }
+                    let head = request
+                        .response
+                        .as_ref()
+                        .ok_or(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)?;
+                    if head.status != 101 || !head.raw.starts_with("HTTP/1.1 ") {
+                        request.phase = TransportPhase::Failed;
+                        request.stream = None;
+                        request.upgrade_key = None;
+                        return Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE);
+                    }
+                    // Reserve table capacity before moving the live reader. The
+                    // table lock excludes concurrent allocation and ancestor close.
+                    if handles.handles.len() >= super::MAX_HANDLES || handles.next >= (1 << 32) - 1
+                    {
+                        return Err(ERROR_OUTOFMEMORY);
+                    }
+                    let headers: Vec<_> = head.headers.clone();
+                    let headers: Vec<_> = headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect();
+                    let key = request.upgrade_key.take().expect("upgrade key");
+                    let reader = request.stream.take().expect("upgrade stream");
+                    let timeout = bounded_timeout(request.timeouts.receive);
+                    let mut wire =
+                        match WebSocket::from_upgrade(reader, 101, &headers, &key, timeout) {
+                            Ok(wire) => wire,
+                            Err(error) => {
+                                request.phase = TransportPhase::Failed;
+                                return Err(api_error(error));
+                            }
+                        };
+                    wire.send_timeout = bounded_timeout(request.timeouts.send);
+                    wire.auto_reply_close = false;
+                    let kind = HandleKind::WebSocket {
+                        socket: Arc::new(Mutex::new(GuestSocket {
+                            wire,
+                            pending: None,
+                            close: None,
+                            close_called: false,
+                        })),
+                    };
+                    let handle = handles.insert(parent, kind)?;
+                    let child = handles.live_handle_mut(handle)?;
+                    child.callback = callback;
+                    child.context = args.rdx;
+                    request.phase = TransportPhase::Upgraded;
+                    let event =
+                        handles.handles[&args.rcx].notification(args.rcx, HANDLE_CREATED, handle);
+                    Ok((handle, event))
+                })();
+                match result {
+                    Ok((handle, event)) => notify_handle(event, handle, memory, scratch),
+                    Err(error) => fail_handle_call(&complete, teb, error),
+                }
+            },
+        );
+
+        let send = Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            "WinHttpWebSocketSend",
+            ServiceStatus::Partial,
+            move |args, _, memory| {
+                Ok(result_code((|| {
+                    let socket = socket(&send, args.rcx)?;
+                    let mut socket = socket.lock().expect("WinHTTP websocket");
+                    match args.rdx as u32 {
+                        BINARY_FRAGMENT | UTF8_FRAGMENT => return Err(ERROR_NOT_SUPPORTED),
+                        BINARY_MESSAGE | UTF8_MESSAGE => {}
+                        _ => return Err(ERROR_INVALID_PARAMETER),
+                    }
+                    let bytes = input_bytes(memory, args.r8, args.r9 as u32, MAX_MESSAGE_BYTES)?;
+                    if args.rdx as u32 == BINARY_MESSAGE {
+                        socket.wire.send_binary(&bytes).map_err(api_error)
+                    } else {
+                        let text =
+                            std::str::from_utf8(&bytes).map_err(|_| ERROR_INVALID_PARAMETER)?;
+                        socket.wire.send_text(text).map_err(api_error)
+                    }
+                })()))
+            },
+        );
+
+        let receive = Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            "WinHttpWebSocketReceive",
+            ServiceStatus::Partial,
+            move |args, _, memory| {
+                Ok(result_code((|| {
+                    let socket = socket(&receive, args.rcx)?;
+                    let capacity = args.r8 as u32 as usize;
+                    let kind_ptr = args.get(4, memory).map_err(|_| ERROR_INVALID_PARAMETER)?;
+                    if capacity == 0 || capacity > MAX_MESSAGE_BYTES {
+                        return Err(ERROR_INVALID_PARAMETER);
+                    }
+                    output_check(memory, args.rdx, capacity)?;
+                    output_check(memory, args.r9, 4)?;
+                    output_check(memory, kind_ptr, 4)?;
+                    let mut socket = socket.lock().expect("WinHTTP websocket");
+                    let (bytes, kind) = socket.receive(capacity)?;
+                    memory
+                        .write_bytes(args.rdx, bytes)
+                        .map_err(|_| ERROR_INVALID_PARAMETER)?;
+                    memory
+                        .write_u32(args.r9, bytes.len() as u32)
+                        .map_err(|_| ERROR_INVALID_PARAMETER)?;
+                    memory
+                        .write_u32(kind_ptr, kind)
+                        .map_err(|_| ERROR_INVALID_PARAMETER)?;
+                    let consumed = bytes.len();
+                    socket.finish_receive(consumed);
+                    Ok(())
+                })()))
+            },
+        );
+
+        for (name, shutdown) in [
+            ("WinHttpWebSocketShutdown", true),
+            ("WinHttpWebSocketClose", false),
+        ] {
+            let state = Arc::clone(state);
+            registry.register_with_status(
+                MODULE,
+                name,
+                ServiceStatus::Partial,
+                move |args, _, memory| {
+                    Ok(result_code((|| {
+                        let socket = socket(&state, args.rcx)?;
+                        let mut socket = socket.lock().expect("WinHTTP websocket");
+                        let bytes = input_bytes(memory, args.r8, args.r9 as u32, 123)?;
+                        let reason =
+                            std::str::from_utf8(&bytes).map_err(|_| ERROR_INVALID_PARAMETER)?;
+                        let code = match args.rdx as u16 {
+                            EMPTY_CLOSE_STATUS if reason.is_empty() => None,
+                            code if valid_close_code(code) => Some(code),
+                            _ => return Err(ERROR_INVALID_PARAMETER),
+                        };
+                        if shutdown {
+                            socket.wire.send_close(code, reason).map_err(api_error)
+                        } else {
+                            socket.close(code, reason)
+                        }
+                    })()))
+                },
+            );
+        }
+
+        let query = Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            "WinHttpWebSocketQueryCloseStatus",
+            ServiceStatus::Partial,
+            move |args, _, memory| {
+                Ok(result_code((|| {
+                    let socket = socket(&query, args.rcx)?;
+                    let length_ptr = args.get(4, memory).map_err(|_| ERROR_INVALID_PARAMETER)?;
+                    let capacity = args.r9 as u32 as usize;
+                    output_check(memory, args.rdx, 2)?;
+                    output_check(memory, length_ptr, 4)?;
+                    output_check(memory, args.r8, capacity.min(123))?;
+                    let socket = socket.lock().expect("WinHTTP websocket");
+                    let (code, reason) = socket.close.as_ref().ok_or(ERROR_INVALID_OPERATION)?;
+                    memory
+                        .write_u32(length_ptr, reason.len() as u32)
+                        .map_err(|_| ERROR_INVALID_PARAMETER)?;
+                    if reason.len() > capacity {
+                        return Err(ERROR_INSUFFICIENT_BUFFER);
+                    }
+                    memory
+                        .write_u16(args.rdx, *code)
+                        .map_err(|_| ERROR_INVALID_PARAMETER)?;
+                    if !reason.is_empty() {
+                        memory
+                            .write_bytes(args.r8, reason.as_bytes())
+                            .map_err(|_| ERROR_INVALID_PARAMETER)?;
+                    }
+                    Ok(())
+                })()))
+            },
+        );
+    }
 }
 
 // The service handlers return `Result<_, ExitReason>`; keeping the conversion

@@ -2438,6 +2438,48 @@ fn compares_fixture_instructions_against_llvm() {
     );
 }
 
+/// Graphics-only fixtures cannot use the production compute reference as a
+/// third decoder, but LLVM still independently checks their exact encodings,
+/// lengths, mnemonics and operand text.
+fn compare_graphics_fixture_against_llvm(fixture: &[u8]) {
+    let output = llvm_disassemble(fixture);
+    assert_llvm_success(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let llvm: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.split_once("; encoding: ["))
+        .collect();
+    let xenora = decode(Architecture::Gfx1030, fixture).unwrap();
+    assert_eq!(llvm.len(), xenora.len());
+    let mut offset = 0;
+    for ((assembly, encoding), decoded) in llvm.into_iter().zip(xenora) {
+        let bytes = encoding_bytes(encoding);
+        assert_eq!(decoded.offset, offset);
+        assert_eq!(usize::from(decoded.byte_len), bytes.len());
+        assert_eq!(bytes, fixture[offset..offset + bytes.len()]);
+        offset += bytes.len();
+        assert_eq!(
+            decoded.instruction.mnemonic(),
+            assembly.split_whitespace().next().expect("LLVM mnemonic")
+        );
+        assert_eq!(
+            decoded.instruction.to_string(),
+            normalize_llvm_assembly(assembly.trim(), offset)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires LLVM"]
+fn multivarying_graphics_fixtures_match_llvm() {
+    for fixture in [
+        include_bytes!("../../../fixtures/rdna2/x9-multivarying-vs.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/x9-multivarying-ps.bin").as_slice(),
+    ] {
+        compare_graphics_fixture_against_llvm(fixture);
+    }
+}
+
 #[test]
 fn signed_sopp_back_edge_targets_an_instruction_boundary() {
     let code = [0xbf82_ffff_u32, 0xbf81_0000]

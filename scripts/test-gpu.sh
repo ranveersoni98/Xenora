@@ -76,6 +76,11 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_smem_fixture -- \
 cargo test --locked -p xenora-acceptance --test v9_sop2_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_sop2_fixtures -- \
     --ignored --nocapture --test-threads=1
+# Checked-in SOPK immediate and SOP1 unary fixtures against the documented masks (#2569).
+cargo test --locked -p xenora-acceptance --test v9_scalar_immediate_unary_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_scalar_immediate_unary_fixtures -- \
+    --ignored --nocapture --test-threads=1
+
 
 
 

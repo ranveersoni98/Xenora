@@ -299,6 +299,10 @@ name = "xenora-ref"
 version = "0.1.0"
 
 [[package]]
+name = "xenora-save"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-semantic-review"
 version = "0.1.0"
 dependencies = [

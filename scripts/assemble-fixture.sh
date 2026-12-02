@@ -30,6 +30,7 @@ fixtures='add bitwise-branch float-exact or shifts ashr
 
     image-sample-lz-dmask1 image-sample-lz-dmask8 image-sample-lz-dmask5
     image-sample-lz-dmaskf image-sample-l-lod0 image-sample-l-lod1
+    image-load image-load-mip image-store image-store-mip image-store-dmask5 image-get-resinfo
     vector-convert vop3-mul32 vop3-half-unary-coverage rgb565-rgba8
     mubuf-atomic mubuf-load-x2 mubuf-load-x4 mubuf-store-x2 mubuf-store-x4
     flat-copy-x4 flat-global-forms'

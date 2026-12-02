@@ -1264,7 +1264,9 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                             .write_bytes(allocation + (16 * index) as u64, iid)
                             .map_err(fault)?;
                     }
-                    memory.write_u32(args.rdx, iids.len() as u32).map_err(fault)?;
+                    memory
+                        .write_u32(args.rdx, iids.len() as u32)
+                        .map_err(fault)?;
                     memory.write_u64(args.r8, allocation).map_err(fault)?;
                     Ok(0)
                 }

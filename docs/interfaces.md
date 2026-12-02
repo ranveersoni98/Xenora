@@ -72,6 +72,25 @@ byte offset and byte length. The backend validates slot zero, little-endian
 range into a Metal buffer. Slot one holds a separate output buffer. The call
 returns owned words after command completion or a stage-specific error.
 
+## Register-only ARM64 DBT forwarding
+
+Consecutive native 32- or 64-bit register-only ADD, SUB, AND, OR, XOR,
+ADC, SBB, INC and DEC writes to the same guest register retain the computed
+result in an ARM64 scratch register. The final write in each run materializes
+the full guest register, including the zero extension of 32-bit writes.
+Consecutive legacy 128-bit XMM register-only lane-binary integer operations
+with an exact native NEON rule can similarly retain their destination in V0.
+A source operand that aliases the forwarded destination reads V0, and legacy
+operations preserve the upper half of the corresponding YMM register.
+Partial-register operations, VEX forms, memory operands, shared semantics,
+control transfers and block boundaries end either run. A budget-limited
+translation retains the same rule at its own end. Per-flag liveness and fault
+retirement follow the existing translation contract. Eight local native CPU
+regressions cover instruction emission, aliases, mixed widths and register
+classes, helper and fault boundaries, indirect jumps and instruction budgets.
+The four-operation XMM witness emits nine ARM64 body instructions instead of
+sixteen. Independent acceptance and workload speed measurements are pending.
+
 ## Persistent ARM64 DBT translation cache
 
 `xenora_loader::dbt_cache` stores bounded ARM64 translations in a caller-owned

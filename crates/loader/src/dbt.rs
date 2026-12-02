@@ -1608,20 +1608,32 @@ fn emit_translation_words(
         asm,
         fault_guards: guards,
         portable: true,
+        forwarded_reg: None,
+        deferred_reg: None,
     };
     debug_assert!(emitter.fault_guards.is_empty());
     let live = flags_live_after(insns);
     for (index, insn) in insns.iter().enumerate() {
+        let destination = forwarding_destination(insn);
+        debug_assert!(emitter.forwarded_reg.is_none() || emitter.forwarded_reg == destination);
+        // Only identical, consecutive eligible register destinations can defer
+        // their spill. Every other instruction therefore sees a materialized
+        // CPU state, including all helpers and block exits.
+        emitter.deferred_reg = destination
+            .filter(|reg| insns.get(index + 1).and_then(forwarding_destination) == Some(*reg));
         if is_native(insn) {
             emitter.lower(insn, index, live[index]);
         } else {
             emitter.call_semantics(insn, index);
         }
+        emitter.forwarded_reg = emitter.deferred_reg;
     }
+    debug_assert!(emitter.forwarded_reg.is_none());
     let Emitter {
         asm,
         fault_guards: mut guards,
         portable,
+        ..
     } = emitter;
     let mut portable = portable;
 
@@ -2103,6 +2115,55 @@ fn flags_live_after(insns: &[Insn]) -> Vec<u8> {
     after
 }
 
+/// Register-only ALU forms that always write a canonical 64-bit value
+/// to X11 (32-bit operations zero the upper half). Their lowering uses only
+/// X9 and X10 for source loads and never calls a helper or clobbers X11
+/// after computing the result. Keep this allowlist narrow: partial writes,
+/// conditional writes, memory, and every other lowering are spill boundaries.
+fn register_alu_destination(insn: &Insn) -> Option<RegOperand> {
+    if !matches!(
+        insn.op,
+        Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor | Op::Adc | Op::Sbb | Op::Inc | Op::Dec
+    ) || !is_native(insn)
+        || may_leave_block(insn)
+    {
+        return None;
+    }
+    match insn.encoding {
+        Encoding::RegRm | Encoding::AccImm => Some(insn.reg),
+        Encoding::RmReg | Encoding::RmImm | Encoding::Rm => match insn.rm {
+            Some(RmOperand::Reg(reg)) => Some(reg),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForwardedRegister {
+    Gpr(RegOperand),
+    Xmm(u8),
+}
+
+/// The bounded vector slice uses only the legacy 128-bit register forms of
+/// existing exact lane-wise integer rules. V0 holds the destination; V1 is
+/// the other operand. No helper or implicit destination participates.
+fn forwarding_destination(insn: &Insn) -> Option<ForwardedRegister> {
+    if !insn.lock
+        && insn.vex.is_none()
+        && insn.encoding == Encoding::XmmRm
+        && insn.rm_size == 16
+        && matches!(insn.rm, Some(RmOperand::Reg(_)))
+        && lane_binary_rule(insn.op).is_some_and(|rule| rule.neon.is_some())
+        && is_native(insn)
+        && !may_leave_block(insn)
+    {
+        Some(ForwardedRegister::Xmm(insn.reg.index))
+    } else {
+        register_alu_destination(insn).map(ForwardedRegister::Gpr)
+    }
+}
+
 /// Emits one block. X19 holds the CPU state and X20 the block context; X21 is
 /// the only guest value kept across helper calls.
 struct Emitter<'a> {
@@ -2111,10 +2172,15 @@ struct Emitter<'a> {
     /// False as soon as a host address, helper pointer or decoded-instruction
     /// pointer is emitted. Only portable blocks may enter the on-disk cache.
     portable: bool,
+    /// X11 (GPR) or V0 (XMM) contains the preceding instruction's result.
+    forwarded_reg: Option<ForwardedRegister>,
+    /// Retain this instruction's result for the next instruction.
+    deferred_reg: Option<ForwardedRegister>,
 }
 
 impl Emitter<'_> {
     fn call_helper(&mut self, helper: u64) {
+        debug_assert!(self.forwarded_reg.is_none() && self.deferred_reg.is_none());
         self.portable = false;
         self.asm.mov_reg_64(X0, X20);
         self.asm.load_imm_64(X4, helper);
@@ -2137,7 +2203,12 @@ impl Emitter<'_> {
     /// Load a register operand into `xd`, with AH/CH/DH/BH in bits 7:0. Bits
     /// above the operand width are not cleared.
     fn load_reg(&mut self, xd: u8, reg: RegOperand) {
-        self.asm.ldr_uoff_64(xd, X19, reg_offset(reg.index));
+        if self.forwarded_reg == Some(ForwardedRegister::Gpr(reg)) {
+            debug_assert!(matches!(xd, X9 | X10));
+            self.asm.mov_reg_64(xd, X11);
+        } else {
+            self.asm.ldr_uoff_64(xd, X19, reg_offset(reg.index));
+        }
         if reg.high {
             self.asm.lsr_imm_64(xd, xd, 8);
         }
@@ -2145,6 +2216,10 @@ impl Emitter<'_> {
 
     /// Store `xs` (not X13 or X14) with x86 partial-register rules.
     fn store_reg(&mut self, reg: RegOperand, size: u8, xs: u8) {
+        if self.deferred_reg == Some(ForwardedRegister::Gpr(reg)) {
+            debug_assert!(matches!(size, 4 | 8) && xs == X11);
+            return;
+        }
         let offset = reg_offset(reg.index);
         match size {
             8 => self.asm.str_uoff_64(xs, X19, offset),
@@ -2817,15 +2892,27 @@ impl Emitter<'_> {
                 let Some((base, swapped)) = neon_operation(op) else {
                     return;
                 };
-                self.load_vector_source(insn, completed);
-                let asm = &mut *self.asm;
-                asm.ldr_q_uoff(0, X19, xmm_offset(reg));
-                if swapped {
-                    asm.neon3(base, 0, 1, 0);
+                let destination = ForwardedRegister::Xmm(reg);
+                let forwarded = self.forwarded_reg == Some(destination);
+                // If the source is also the forwarded destination, both
+                // operands must read the previous result in V0.
+                let source = if forwarded
+                    && matches!(insn.rm, Some(RmOperand::Reg(source)) if source.index == reg)
+                {
+                    0
                 } else {
-                    asm.neon3(base, 0, 0, 1);
+                    self.load_vector_source(insn, completed);
+                    1
+                };
+                let asm = &mut *self.asm;
+                if !forwarded {
+                    asm.ldr_q_uoff(0, X19, xmm_offset(reg));
                 }
-                asm.str_q_uoff(0, X19, xmm_offset(reg));
+                let (n, m) = if swapped { (source, 0) } else { (0, source) };
+                asm.neon3(base, 0, n, m);
+                if self.deferred_reg != Some(destination) {
+                    asm.str_q_uoff(0, X19, xmm_offset(reg));
+                }
             }
         }
     }
@@ -6675,6 +6762,261 @@ mod tests {
         assert_eq!(unlinked_engine.link_metrics.links_followed, 0);
         assert_eq!(unlinked_engine.link_metrics.links_installed, 0);
         linked_engine
+    }
+
+    #[test]
+    fn register_chain_removes_intermediate_loads_and_stores() {
+        // add rax, rbx; xor rax, rax; add rax, 1
+        let code = [0x48, 0x01, 0xd8, 0x48, 0x31, 0xc0, 0x48, 0x83, 0xc0, 1];
+        let memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
+        let block = decode_block(&memory, ENTRY, 3).unwrap();
+        let mut asm = Arm64Assembler::new();
+        emit_translation_words(
+            &mut asm,
+            &mut Vec::new(),
+            &block.insns,
+            block.next_rip,
+            3,
+            None,
+        );
+        let mut expected = Arm64Assembler::new();
+        let offset = reg_offset(Register::Rax as u8);
+        expected.ldr_uoff_64(X9, X19, offset);
+        expected.ldr_uoff_64(X10, X19, offset);
+        expected.str_uoff_64(X11, X19, offset);
+        let [load_left, load_right, store] = expected.instructions() else {
+            unreachable!()
+        };
+        let words = asm.instructions();
+        assert_eq!(words.iter().filter(|word| *word == load_left).count(), 1);
+        assert_eq!(words.iter().filter(|word| *word == load_right).count(), 0);
+        assert_eq!(words.iter().filter(|word| *word == store).count(), 1);
+    }
+
+    #[test]
+    fn register_chain_spills_at_every_architectural_boundary() {
+        let rx = MemoryPermissions::READ_EXECUTE;
+        let mut cpu = link_cpu();
+        cpu.set(Register::Rax, 0x1234_5678_ffff_ffff);
+        cpu.set(Register::Rbx, 1);
+        // add eax, ebx; adc rax, rax; inc rax; sub rax, 1;
+        // mov ah, 0x12; add rax, 1; add rax, rax; xchg rax, rbx;
+        // add rax, 1; add rax, 2; hlt
+        let code = [
+            0x01, 0xd8, 0x48, 0x13, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0x83, 0xe8, 1, 0xb4, 0x12, 0x48,
+            0x83, 0xc0, 1, 0x48, 0x01, 0xc0, 0x48, 0x93, 0x48, 0x83, 0xc0, 1, 0x48, 0x83, 0xc0, 2,
+            0xf4,
+        ];
+        for budget in 1..=11 {
+            let expected = interpreted_with_cpu(cpu.clone(), &code, rx, budget);
+            for linking in [false, true] {
+                let (actual, _) = translated_with_cpu(cpu.clone(), &code, rx, budget, linking);
+                assert_eq!(actual, expected, "budget {budget}, linking {linking}");
+            }
+        }
+        let (actual, _) = translated_with_cpu(cpu, &code, rx, 11, true);
+        assert_eq!(actual.final_state.get(Register::Rax), 4);
+        assert_eq!(actual.final_state.get(Register::Rbx), 0x2404);
+    }
+
+    #[test]
+    fn register_chain_materializes_before_memory_fault_and_indirect_jump() {
+        let rx = MemoryPermissions::READ_EXECUTE;
+        // add rax, 1; add rax, 2; mov rbx, [rax]; hlt
+        let fault = [
+            0x48, 0x83, 0xc0, 1, 0x48, 0x83, 0xc0, 2, 0x48, 0x8b, 0x18, 0xf4,
+        ];
+        agree_three_ways(&fault, rx, 4);
+        let (actual, _) = translated(&fault, rx, 4, true);
+        assert!(matches!(actual.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(actual.instructions_executed, 2);
+        assert_eq!(actual.final_state.get(Register::Rax), 3);
+        assert_eq!(actual.final_state.rip, ENTRY + 8);
+
+        // add rax, 1; add rax, 2; jmp rax; hlt
+        let jump = [0x48, 0x83, 0xc0, 1, 0x48, 0x83, 0xc0, 2, 0xff, 0xe0, 0xf4];
+        let mut cpu = link_cpu();
+        cpu.set(Register::Rax, ENTRY + 7);
+        for budget in 1..=4 {
+            let expected = interpreted_with_cpu(cpu.clone(), &jump, rx, budget);
+            let (actual, _) = translated_with_cpu(cpu.clone(), &jump, rx, budget, true);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn register_chain_spills_at_full_block_quota() {
+        let rx = MemoryPermissions::READ_EXECUTE;
+        // Forty consecutive increments cross two full translation quotas.
+        let mut code = [0x48, 0xff, 0xc0].repeat(40);
+        code.push(0xf4);
+        for budget in [15, 16, 17, 31, 32, 33, 40, 41] {
+            agree_three_ways(&code, rx, budget);
+        }
+        let (actual, _) = translated(&code, rx, 41, true);
+        assert_eq!(actual.final_state.get(Register::Rax), 40);
+    }
+
+    // Legacy XMM encodings cross-checked with LLVM's x86 assembler.
+    const PADDB_9_10: [u8; 5] = [0x66, 0x45, 0x0f, 0xfc, 0xca];
+    const PADDB_9_9: [u8; 5] = [0x66, 0x45, 0x0f, 0xfc, 0xc9];
+    const PANDN_9_11: [u8; 5] = [0x66, 0x45, 0x0f, 0xdf, 0xcb];
+    const PSUBB_9_10: [u8; 5] = [0x66, 0x45, 0x0f, 0xf8, 0xca];
+
+    #[test]
+    fn xmm_chain_removes_intermediate_vector_loads_and_stores() {
+        // paddb xmm9,xmm10; paddb xmm9,xmm9; pandn xmm9,xmm11;
+        // psubb xmm9,xmm10. Four writes should require just one spill.
+        let code = [PADDB_9_10, PADDB_9_9, PANDN_9_11, PSUBB_9_10].concat();
+        let memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
+        let block = decode_block(&memory, ENTRY, 4).unwrap();
+        let mut asm = Arm64Assembler::new();
+        emit_translation_words(
+            &mut asm,
+            &mut Vec::new(),
+            &block.insns,
+            block.next_rip,
+            4,
+            None,
+        );
+        let mut expected = Arm64Assembler::new();
+        let offset = xmm_offset(9);
+        expected.ldr_q_uoff(0, X19, offset);
+        expected.ldr_q_uoff(1, X19, offset);
+        expected.str_q_uoff(0, X19, offset);
+        let [load_left, load_right, store] = expected.instructions() else {
+            unreachable!()
+        };
+        let words = asm.instructions();
+        assert_eq!(words.iter().filter(|word| *word == load_left).count(), 1);
+        assert_eq!(words.iter().filter(|word| *word == load_right).count(), 0);
+        assert_eq!(words.iter().filter(|word| *word == store).count(), 1);
+        // Remove the identical entry/exit machinery to measure just the
+        // four-instruction body: nine ARM64 words instead of sixteen (one
+        // source load, destination load, operation and store per guest op).
+        let mut empty = Arm64Assembler::new();
+        emit_translation_words(&mut empty, &mut Vec::new(), &[], block.next_rip, 4, None);
+        assert_eq!(words.len() - empty.instructions().len(), 9);
+    }
+
+    #[test]
+    fn xmm_chain_preserves_aliases_partial_writes_and_helper_boundaries() {
+        let rx = MemoryPermissions::READ_EXECUTE;
+        let mut cpu = link_cpu();
+        let a: [u8; 16] = [0, 1, 127, 128, 254, 255, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        cpu.xmm[9] = u128::from_le_bytes(a);
+        cpu.xmm[10] = u128::from_le_bytes([1; 16]);
+        cpu.xmm[11] = u128::MAX;
+        cpu.xmm[12] = u128::from_le_bytes(std::array::from_fn(|i| 15 - i as u8));
+        cpu.ymm_high[9] = 0xfeedface;
+        cpu.ymm_high[13] = 0xdeadbeef;
+        // Apply four exact lane operations, a PSHUFB shared-semantics helper,
+        // scalar MOVSS, another chain, then a copy to a different destination.
+        let mut code = [PADDB_9_10, PADDB_9_9, PANDN_9_11, PSUBB_9_10].concat();
+        code.extend_from_slice(&[0x66, 0x45, 0x0f, 0x38, 0x00, 0xcc]); // pshufb xmm9,xmm12
+        code.extend_from_slice(&[0xf3, 0x45, 0x0f, 0x10, 0xca]); // movss xmm9,xmm10
+        code.extend_from_slice(&PADDB_9_10);
+        code.extend_from_slice(&PADDB_9_9);
+        code.extend_from_slice(&[0x66, 0x45, 0x0f, 0x6f, 0xe9]); // movdqa xmm13,xmm9
+        code.push(0xf4);
+
+        // Independent per-byte integer expectations: ADD wraps, ANDN
+        // complements the old destination, SUB wraps, SHUFB reverses lanes.
+        let after_chain = a.map(|byte| !byte.wrapping_add(1).wrapping_mul(2));
+        let after_chain = after_chain.map(|byte| byte.wrapping_sub(1));
+        let mut after_shuffle = after_chain;
+        after_shuffle.reverse();
+        let mut after_partial = after_shuffle;
+        after_partial[..4].fill(1);
+        let final_bytes = after_partial.map(|byte| byte.wrapping_add(1).wrapping_mul(2));
+        for budget in 1..=10 {
+            let expected = interpreted_with_cpu(cpu.clone(), &code, rx, budget);
+            for linking in [false, true] {
+                let (actual, engine) = translated_with_cpu(cpu.clone(), &code, rx, budget, linking);
+                assert_eq!(actual, expected, "budget {budget}, linking {linking}");
+                assert_eq!(actual.final_state.ymm_high, cpu.ymm_high);
+                assert_eq!(actual.final_state.flags, cpu.flags);
+                match budget {
+                    4 => assert_eq!(actual.final_state.xmm[9], u128::from_le_bytes(after_chain)),
+                    5 => assert_eq!(
+                        actual.final_state.xmm[9],
+                        u128::from_le_bytes(after_shuffle)
+                    ),
+                    6 => assert_eq!(
+                        actual.final_state.xmm[9],
+                        u128::from_le_bytes(after_partial)
+                    ),
+                    8..=10 => {
+                        assert_eq!(actual.final_state.xmm[9], u128::from_le_bytes(final_bytes))
+                    }
+                    _ => {}
+                }
+                if budget >= 9 {
+                    assert_eq!(actual.final_state.xmm[13], u128::from_le_bytes(final_bytes));
+                }
+                assert_eq!(
+                    engine.metrics.interpreter_fallbacks,
+                    usize::from(budget >= 5)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xmm_chain_materializes_before_memory_fault_and_vex() {
+        let rx = MemoryPermissions::READ_EXECUTE;
+        let mut cpu = link_cpu();
+        cpu.xmm[9] = u128::from_le_bytes([3; 16]);
+        cpu.xmm[10] = u128::from_le_bytes([5; 16]);
+        cpu.ymm_high[9] = 0x0123_4567_89ab_cdef;
+        cpu.set(Register::Rax, 0x9000);
+        let mut code = [PADDB_9_10, PADDB_9_9].concat();
+        code.extend_from_slice(&[0x66, 0x44, 0x0f, 0xfc, 0x08]); // paddb xmm9,[rax]
+        code.push(0xf4);
+        let expected = interpreted_with_cpu(cpu.clone(), &code, rx, 4);
+        let (actual, _) = translated_with_cpu(cpu.clone(), &code, rx, 4, true);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x9000))
+        );
+        assert_eq!(actual.instructions_executed, 2);
+        assert_eq!(actual.final_state.rip, ENTRY + 10);
+        assert_eq!(actual.final_state.xmm[9], u128::from_le_bytes([16; 16]));
+        assert_eq!(actual.final_state.ymm_high[9], cpu.ymm_high[9]);
+
+        let mut code = [PADDB_9_10, PADDB_9_9].concat();
+        code.extend_from_slice(&[0xc4, 0x41, 0x31, 0xfc, 0xca]); // vpaddb xmm9,xmm9,xmm10
+        code.push(0xf4);
+        let expected = interpreted_with_cpu(cpu.clone(), &code, rx, 4);
+        let (actual, _) = translated_with_cpu(cpu, &code, rx, 4, true);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.final_state.xmm[9], u128::from_le_bytes([21; 16]));
+        assert_eq!(actual.final_state.ymm_high[9], 0);
+    }
+
+    #[test]
+    fn xmm_chain_spills_at_full_block_quota() {
+        let rx = MemoryPermissions::READ_EXECUTE;
+        let mut cpu = link_cpu();
+        cpu.xmm[9] = u128::from_le_bytes([250; 16]);
+        cpu.xmm[10] = u128::from_le_bytes([1; 16]);
+        cpu.ymm_high[9] = u128::MAX;
+        let mut code = PADDB_9_10.repeat(40);
+        code.push(0xf4);
+        for budget in [15, 16, 17, 31, 32, 33, 40, 41] {
+            let expected = interpreted_with_cpu(cpu.clone(), &code, rx, budget);
+            for linking in [false, true] {
+                let (actual, _) = translated_with_cpu(cpu.clone(), &code, rx, budget, linking);
+                assert_eq!(actual, expected);
+                let expected_byte = 250_u8.wrapping_add(budget.min(40) as u8);
+                assert_eq!(
+                    actual.final_state.xmm[9],
+                    u128::from_le_bytes([expected_byte; 16])
+                );
+                assert_eq!(actual.final_state.ymm_high[9], u128::MAX);
+            }
+        }
     }
 
     /// `rel8` from the end of an instruction at `next` to `target`.

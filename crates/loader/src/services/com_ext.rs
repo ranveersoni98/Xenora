@@ -1010,6 +1010,9 @@ pub(crate) fn co_release_marshal_data(
         return Ok(E_INVALIDARG);
     };
     let _ = release_object(context.state, context.memory, object)?;
+    // Releasing normal marshal data consumes its serialized reference. Prevent
+    // a rewound stream from manufacturing another unowned interface reference.
+    let _ = stream_zero_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN);
     Ok(S_OK)
 }
 

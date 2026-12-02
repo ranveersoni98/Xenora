@@ -129,9 +129,11 @@ fitted-rectangle tests fail. The GPU suites are disabled, not passed, on a Mac
 whose GPU MetalFX does not support.
 
 Class A local evidence: on the Apple M1 Max above, all 48 tests in these seven
-suites passed with Metal API and GPU validation enabled. The full app suite
-(177 tests in 29 suites) also passed. Its skips match the suite before this
-change, plus the opt-in benchmark below.
+suites ran and passed with Metal API and GPU validation enabled; none was
+skipped. In `scripts/build-app.sh --test`, 171 app tests passed and 6 were
+skipped: the opt-in benchmark below and five tests that other environment
+variables enable. Swift Testing's summary line reports all 177 as passed
+because it counts skipped tests.
 
 ## Measurements
 

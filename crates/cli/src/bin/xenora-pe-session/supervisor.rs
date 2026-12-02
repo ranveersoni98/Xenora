@@ -60,6 +60,9 @@ impl WorkerProcess {
         if options.deterministic_clock {
             command.arg("--deterministic-clock");
         }
+        if options.frame_profile {
+            command.arg("--frame-profile");
+        }
         options.environment.forward(&mut command);
         if let Some(path) = &options.standard_input {
             command.arg("--stdin-file").arg(path);

@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Restore the synthetic linear texture-layout fixture and its four service registrations for guest tests.
+
 - Restore bounded narrow and wide MSVC file-stream opening, wide formatted I/O and scanning, and 64-bit wide file status with their runtime bindings.
 
 

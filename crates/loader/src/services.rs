@@ -75,6 +75,7 @@ mod registry;
 mod startup_info;
 mod static_cxx;
 mod synch;
+mod texture_layout_fixture;
 pub mod sysinfo;
 mod task_fixture;
 mod threadpool;
@@ -1449,6 +1450,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 
     synch::register(registry, &state);
     graphics::register(registry, &state);
+    texture_layout_fixture::register(registry);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
     crt_float::register(registry);

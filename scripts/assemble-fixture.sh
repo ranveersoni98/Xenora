@@ -27,6 +27,20 @@ fixtures='add bitwise-branch float-exact or shifts ashr
     vector-f32 vop3-float-975 vop3p-integer vop3p-dot vop3p-f16 vop3p-select vop1-f16-conversions vop1-int-conversions vop1-half-rounding vop1-f32-fract-frexp vop2-f16 vop2-pkrtz vop3-f16 llvm-xcheck
     vector-f32 vop3-float-975 vop3-float-arithmetic vop3-unary-conversion vop3-half-conversion vop1-floor-rpi vop3-unary-integer vop3-unary-rounding vop3-int-ternary vop3p-integer vop3p-dot vop3p-f16 vop3p-select vop1-f16-conversions vop1-int-conversions vop1-half-rounding vop1-f32-fract-frexp vop2-f16 vop2-pkrtz vop3-f16 llvm-xcheck
     data-share data-share-atomic data-share-pair
+    ds-read-i8-copy ds-read-u8-copy ds-read-i16-copy ds-read-u16-copy ds-read-i16-odd-base ds-read-u8-base
+    ds-write-b8-packed ds-write-b16-packed
+    ds-and-b32-reduction ds-or-b32-reduction ds-xor-b32-reduction
+    ds-and-rtn-b32-copy ds-or-rtn-b32-copy ds-xor-rtn-b32-copy
+    ds-min-i32-reduction ds-max-i32-reduction ds-min-u32-reduction ds-max-u32-reduction
+    ds-min-rtn-i32-copy ds-max-rtn-i32-copy ds-min-rtn-u32-copy ds-max-rtn-u32-copy
+    ds-rsub-u32-reduction ds-sub-u32-reduction ds-inc-u32-reduction ds-dec-u32-reduction
+    ds-dec-rtn-u32-copy ds-sub-rtn-u32-copy ds-inc-rtn-u32-copy ds-rsub-rtn-u32-copy
+    ds-mskor-b32-reduction ds-cmpst-b32-reduction
+    ds-cmpst-rtn-b32-copy ds-mskor-rtn-b32-copy ds-wrxchg-rtn-b32-copy
+    ds-read2st64-b32-copy ds-read2st64-b32-alias ds-write2st64-b32-copy ds-write2st64-b32-alias
+    ds-wrxchg2-rtn-b32-copy ds-wrxchg2st64-rtn-b32-copy
+    ds-wide-b64-copy ds-wide-b96-copy ds-wide-b128-copy
+    ds-read2-b64-copy ds-read2st64-b64-copy ds-write2-b64-copy ds-write2st64-b64-copy
 
     image-sample-lz-dmask1 image-sample-lz-dmask8 image-sample-lz-dmask5
     image-sample-lz-dmaskf image-sample-l-lod0 image-sample-l-lod1 image-sample-b image-sample-d image-gather4

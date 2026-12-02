@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1018 |
+| Services with a declared ABI | 1092 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1003 |
-| Unique handler implementations | 925 |
-| Implemented | 217 |
-| Partial | 795 |
+| Generated adapters | 1077 |
+| Unique handler implementations | 999 |
+| Implemented | 261 |
+| Partial | 825 |
 | Stub | 6 |
-| Conformance-tested through guest dispatch | 1018 |
-| API-set aliases (not services) | 907 |
+| Conformance-tested through guest dispatch | 1092 |
+| API-set aliases (not services) | 954 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -803,8 +803,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `xgameruntime.dll!XTaskQueueCloseHandle` | `(handle: ptr) -> void` | implemented | never; closing is unconditional and waiters observe the change |
 | `xgameruntime.dll!XTaskQueueGetPort` | `(handle: ptr, port_index: u32, output: ptr) -> u32` | partial | HRESULT 0x80070006 for a dead handle, 0x80070057 for a port index outside the pair or a null output |
 | `xgameruntime.dll!XTaskQueueCreateComposite` | `(work_port: ptr, completion_port: ptr, output: ptr) -> u32` | partial | HRESULT 0x80070006 when either port belongs to no live queue |
-| `xgameruntime.dll!XTaskQueueGetCurrentProcessTaskQueue` | `() -> ptr` | implemented | never; zero when nothing was set, as a null pointer answers there |
-| `xgameruntime.dll!XTaskQueueSetCurrentProcessTaskQueue` | `(handle: ptr) -> void` | implemented | never; the handle is stored as given and a dead one simply fails the operations that later resolve through it |
+| `xgameruntime.dll!XTaskQueueGetCurrentProcessTaskQueue` | `(output: ptr) -> bool32` | implemented | false if no process queue is available or the output is invalid |
+| `xgameruntime.dll!XTaskQueueSetCurrentProcessTaskQueue` | `(handle: ptr) -> void` | implemented | void; invalid handles and exhausted handle capacity leave the previous queue unchanged |
 | `xgameruntime.dll!XNetworkingGetConnectivityHint` | `(output: ptr) -> u64` | implemented | the invalid-parameter HRESULT for a null output or one the guest cannot write, exactly as documented |
 | `xgameruntime.dll!XNetworkingQueryStatistics` | `(statistics_type: u32, output: ptr) -> u64` | implemented | the invalid-parameter HRESULT for a type beyond the documented range, a null output or one the guest cannot write, exactly as documented |
 | `xgameruntime.dll!XNetworkingQueryConfigurationSetting` | `(setting: u32, output: ptr) -> u64` | implemented | the invalid-parameter HRESULT for a setting beyond the documented range, a null output or one the guest cannot write, exactly as documented |
@@ -1037,3 +1037,77 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!_wstat64` | `(name: ptr, output: ptr) -> i32` | partial | -1 with errno EINVAL or ENOENT |
 | `msvcp140.dll!?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z` | `(object: ptr) -> u64` | partial | when unsupported callbacks or invalid storage prevent destruction |
 | `msvcp140.dll!?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |
+| `combase.dll!WindowsCreateString` | `(source: ptr, length: u32, string: ptr) -> i32` | implemented | E_INVALIDARG for a null output, E_POINTER for a null source with nonzero length, E_OUTOFMEMORY when guest allocation fails, or MEM_E_INVALID_SIZE for an oversized request |
+| `combase.dll!WindowsCreateStringReference` | `(source: ptr, length: u32, header: ptr, string: ptr) -> i32` | implemented | E_INVALIDARG for null header or output or a missing terminator, E_POINTER for invalid input memory, or E_OUTOFMEMORY when bookkeeping cannot be created |
+| `combase.dll!WindowsDeleteString` | `(string: handle) -> i32` | implemented | never; null, empty, unknown and fast-pass strings are documented no-ops |
+| `combase.dll!WindowsDuplicateString` | `(string: handle, new_string: ptr) -> i32` | implemented | E_INVALIDARG for a null output or unknown non-null string, or E_OUTOFMEMORY when copying a fast-pass string fails |
+| `combase.dll!WindowsGetStringLen` | `(string: handle) -> u32` | implemented | never for a valid string; invalid handles are outside the documented contract and answer zero in this bounded implementation |
+| `combase.dll!WindowsGetStringRawBuffer` | `(string: handle, length: ptr) -> ptr` | implemented | never for a valid string; invalid handles are outside the documented contract and answer null in this bounded implementation |
+| `combase.dll!WindowsIsStringEmpty` | `(string: handle) -> u32` | implemented | never for a valid string |
+| `combase.dll!WindowsCompareStringOrdinal` | `(first: handle, second: handle, result: ptr) -> i32` | implemented | E_INVALIDARG for a null result or unknown non-null string |
+| `combase.dll!WindowsConcatString` | `(first: handle, second: handle, new_string: ptr) -> i32` | implemented | E_INVALIDARG for a null output or length overflow, or E_OUTOFMEMORY when allocation fails |
+| `combase.dll!WindowsPreallocateStringBuffer` | `(length: u32, characters: ptr, buffer: ptr) -> i32` | partial | E_POINTER for null outputs, MEM_E_INVALID_SIZE for oversized requests, or E_OUTOFMEMORY when allocation fails; zero-length buffer promotion details remain bounded |
+| `combase.dll!WindowsPromoteStringBuffer` | `(buffer: handle, string: ptr) -> i32` | partial | E_POINTER for a null output or E_INVALIDARG for an unknown buffer or overwritten terminator; zero-length buffer promotion details remain bounded |
+| `combase.dll!WindowsDeleteStringBuffer` | `(buffer: handle) -> i32` | partial | E_INVALIDARG for an unknown non-null or already promoted buffer; null is a no-op |
+| `combase.dll!WindowsTrimStringStart` | `(string: handle, trim_string: handle, new_string: ptr) -> i32` | implemented | E_INVALIDARG for a null output, empty trim set, or unknown non-null string, or E_OUTOFMEMORY when allocation fails |
+| `combase.dll!WindowsTrimStringEnd` | `(string: handle, trim_string: handle, new_string: ptr) -> i32` | implemented | E_INVALIDARG for a null output, empty trim set, or unknown non-null string, or E_OUTOFMEMORY when allocation fails |
+| `combase.dll!WindowsStringHasEmbeddedNull` | `(string: handle, has_embedded_null: ptr) -> i32` | implemented | E_INVALIDARG for a null output or unknown non-null string |
+| `bcrypt.dll!BCryptCreateHash` | `(algorithm: handle, hash: ptr, object: ptr, object_length: u32, secret: ptr, secret_length: u32, flags: u64) -> u64` | partial | STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets (MAC algorithms are not yet registered) or unknown flags; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table |
+| `bcrypt.dll!BCryptHashData` | `(hash: handle, input: ptr, input_length: u32, flags: u64) -> u64` | implemented | STATUS_INVALID_PARAMETER for unknown flags, a null non-empty input or unreadable input; STATUS_INVALID_HANDLE for a foreign, destroyed or finished non-reusable hash |
+| `bcrypt.dll!BCryptFinishHash` | `(hash: handle, output: ptr, output_length: u32, flags: u64) -> u64` | implemented | STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable output, or any size other than the fixed digest length; STATUS_INVALID_HANDLE for a foreign, destroyed or finished non-reusable hash |
+| `bcrypt.dll!BCryptDestroyHash` | `(hash: handle) -> u64` | implemented | STATUS_INVALID_HANDLE for a foreign or already destroyed hash |
+| `bcrypt.dll!BCryptGetProperty` | `(object: handle, property: ptr, output: ptr, output_length: u32, result_length: ptr, flags: u64) -> u64` | partial | STATUS_INVALID_HANDLE for a foreign object, STATUS_INVALID_PARAMETER for malformed strings or outputs, STATUS_BUFFER_TOO_SMALL for a short output, and STATUS_NOT_SUPPORTED for properties outside AlgorithmName, HashDigestLength, HashBlockLength and ObjectLength |
+| `combase.dll!CoGetApartmentType` | `(apartment_type: ptr, qualifier: ptr) -> i32` | implemented | E_INVALIDARG for null outputs or CO_E_NOTINITIALIZED before COM initialization |
+| `combase.dll!CoIncrementMTAUsage` | `(cookie: ptr) -> i32` | partial | E_POINTER for a null cookie output; Xenora models process-local MTA lifetime but does not create host worker threads |
+| `combase.dll!CoDecrementMTAUsage` | `(cookie: handle) -> i32` | partial | E_INVALIDARG for a foreign or already consumed cookie |
+| `combase.dll!CoWaitForMultipleHandles` | `(flags: u32, timeout: u32, count: u32, handles: ptr, index: ptr) -> i32` | partial | E_INVALIDARG for malformed inputs, RPC_E_NO_SYNC for a zero count, RPC_S_CALLPENDING on timeout; APC alertability and mutex abandonment are not modelled |
+| `combase.dll!CreateStreamOnHGlobal` | `(global: handle, delete_on_release: bool32, stream: ptr) -> i32` | partial | E_POINTER for a null output, E_INVALIDARG for memory not owned by the process heap, or E_OUTOFMEMORY; CopyTo, locking and Clone explicitly fail as unsupported |
+| `combase.dll!CoCreateFreeThreadedMarshaler` | `(outer: ptr, marshaler: ptr) -> i32` | partial | E_POINTER for a null output or E_OUTOFMEMORY; aggregation delegation is stored but cross-apartment proxy semantics are not modelled |
+| `combase.dll!CoMarshalInterface` | `(stream: ptr, iid: ptr, object: ptr, destination: u32, reserved: ptr, flags: u32) -> i32` | partial | CO_E_NOTINITIALIZED before COM initialization, E_INVALIDARG or E_NOINTERFACE for invalid inputs, CO_E_NOT_SUPPORTED outside MSHCTX_INPROC/MSHLFLAGS_NORMAL or for objects Xenora did not create |
+| `combase.dll!CoGetInterfaceAndReleaseStream` | `(stream: ptr, iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for malformed data and releases the stream even on failure; only Xenora in-proc marshal records are supported |
+| `combase.dll!CoReleaseMarshalData` | `(stream: ptr) -> i32` | partial | E_INVALIDARG for malformed or foreign marshal data; only Xenora in-proc marshal records are supported |
+| `combase.dll!RoGetAgileReference` | `(options: u32, iid: ptr, object: ptr, agile_reference: ptr) -> i32` | partial | E_POINTER for a null output, E_INVALIDARG for bad options or foreign objects, E_NOINTERFACE for an unsupported interface; INoMarshal and platform proxy behavior are not modelled |
+| `combase.dll!RoInitialize` | `(model: u32) -> i32` | implemented | E_INVALIDARG for an unknown RO_INIT_TYPE or RPC_E_CHANGED_MODE for the opposite model |
+| `combase.dll!RoUninitialize` | `() -> void` | implemented | never; unmatched calls are ignored as documented for balanced-use infrastructure |
+| `combase.dll!RoActivateInstance` | `(class: handle, instance: ptr) -> i32` | partial | E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Windows.Storage.Streams.Buffer registration, E_NOTIMPL because Buffer has no zero-argument constructor, or E_OUTOFMEMORY |
+| `combase.dll!RoGetActivationFactory` | `(class: handle, iid: ptr, factory: ptr) -> i32` | partial | E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Buffer registration, or E_NOINTERFACE outside the interfaces implemented by the agile factory object |
+| `wintypes.dll!RoGetBufferMarshaler` | `(marshaler: ptr) -> i32` | partial | E_POINTER for a null output or E_OUTOFMEMORY; the returned object's IMarshal methods explicitly report unsupported wire marshaling |
+| `combase.dll!GetRestrictedErrorInfo` | `(error_info: ptr) -> i32` | implemented | E_POINTER for null output; S_FALSE when no system restricted error exists on the thread |
+| `combase.dll!SetRestrictedErrorInfo` | `(error_info: ptr) -> i32` | implemented | E_INVALIDARG for foreign objects or RO_E_UNSUPPORTED_ERROR for non-system implementations |
+| `combase.dll!RoOriginateError` | `(error: i32, message: handle) -> u32` | implemented | FALSE for success HRESULTs, null or empty messages, or unreadable invalid strings |
+| `combase.dll!RoOriginateErrorW` | `(error: i32, max_chars: u32, message: ptr) -> u32` | implemented | FALSE for success HRESULTs or empty messages; input is bounded to 512 UTF-16 units |
+| `combase.dll!RoTransformError` | `(old_error: i32, new_error: i32, message: handle) -> u32` | implemented | FALSE when errors are identical or both success codes |
+| `combase.dll!IsErrorPropagationEnabled` | `() -> u32` | implemented | never |
+| `combase.dll!RoGetMatchingRestrictedErrorInfo` | `(error: i32, error_info: ptr) -> i32` | partial | E_POINTER for null output or S_FALSE without a matching current-thread error; cross-thread logical-context lookup is not modelled |
+| `combase.dll!RoReportFailedDelegate` | `(delegate: ptr, error_info: ptr) -> i32` | partial | E_INVALIDARG for foreign error objects or RO_E_UNSUPPORTED_ERROR for non-system implementations; Xenora has no global error handler to invoke |
+| `oleaut32.dll!SysAllocString` | `(input: ptr) -> ptr` | implemented | null for null input, empty input, oversized input, or allocation failure |
+| `oleaut32.dll!SysAllocStringLen` | `(input: ptr, length: u32) -> ptr` | implemented | null only for oversized input or allocation failure; null input allocates an uninitialized payload of the requested length |
+| `oleaut32.dll!SysAllocStringByteLen` | `(input: ptr, length: u32) -> ptr` | implemented | null for zero length, oversized input, unreadable non-null input, or allocation failure; null input allocates an uninitialized payload of the requested byte length |
+| `oleaut32.dll!SysFreeString` | `(text: ptr) -> void` | implemented | never for null or owned strings; foreign non-null memory faults because ownership cannot be honored |
+| `oleaut32.dll!SysStringLen` | `(text: ptr) -> u32` | implemented | never for null or owned strings; foreign pointers answer zero outside the documented ownership contract |
+| `oleaut32.dll!SysStringByteLen` | `(text: ptr) -> u32` | implemented | never for null or owned strings; foreign pointers answer zero outside the documented ownership contract |
+| `oleaut32.dll!SysReAllocStringLen` | `(text: ptr, input: ptr, length: u32) -> i32` | implemented | E_INVALIDARG for a null BSTR handle pointer or MEM_E_INVALID_SIZE when replacement allocation fails; foreign owned memory faults |
+| `oleaut32.dll!VariantCopyInd` | `(output: ptr, input: ptr) -> i32` | partial | E_INVALIDARG for null or invalid by-reference input, DISP_E_BADVARTYPE for unsupported arrays/interface values, or E_OUTOFMEMORY; scalar and BSTR indirection is dereferenced recursively |
+| `ws2_32.dll!GetAddrInfoW` | `(node: ptr, service: ptr, hints: ptr, result: ptr) -> u32` | partial | WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4 and localhost are resolved in Xenora's loopback-only network |
+| `ws2_32.dll!FreeAddrInfoW` | `(address: ptr) -> void` | implemented | never for allocations returned by GetAddrInfoW; foreign non-null memory faults because ownership cannot be honored |
+| `ws2_32.dll!GetNameInfoW` | `(sockaddr: ptr, sockaddr_len: u32, host: ptr, host_len: u32, service: ptr, service_len: u32, flags: u32) -> u32` | partial | WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent |
+| `iphlpapi.dll!GetAdaptersAddresses` | `(family: u32, flags: u32, reserved: ptr, output: ptr, size: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter without address-list records or external routes |
+| `iphlpapi.dll!ConvertInterfaceIndexToLuid` | `(index: u32, luid: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null output or ERROR_FILE_NOT_FOUND for an interface outside Xenora's loopback machine |
+| `iphlpapi.dll!ConvertInterfaceLuidToGuid` | `(luid: ptr, guid: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null input/output or ERROR_FILE_NOT_FOUND for unknown LUIDs |
+| `iphlpapi.dll!GetExtendedUdpTable` | `(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32` | partial | ERROR_INVALID_PARAMETER outside IPv4 UDP_TABLE_OWNER_PID input or ERROR_NOT_SUPPORTED on allocation failure; rows expose loopback sockets owned by this process |
+| `iphlpapi.dll!FreeMibTable` | `(table: ptr) -> void` | implemented | never for Xenora MIB allocations; foreign non-null memory faults because ownership cannot be honored |
+| `iphlpapi.dll!GetIpAddrTable` | `(table: ptr, size: ptr, sorted: u32) -> u32` | implemented | ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized loopback row size |
+| `ntdll.dll!RtlIpv4AddressToStringW` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |
+| `ntdll.dll!RtlIpv4StringToAddressExW` | `(text: ptr, strict: u32, address: ptr, port: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed input |
+| `advapi32.dll!EventRegister` | `(provider_id: ptr, callback: ptr, context_value: ptr, output: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for null or zero provider identity; ETW controller callbacks and sessions are not modelled |
+| `advapi32.dll!EventUnregister` | `(handle: u64) -> u32` | implemented | ERROR_INVALID_HANDLE for foreign or already-unregistered providers |
+| `advapi32.dll!EventWriteTransfer` | `(handle: u64, descriptor: ptr, activity: ptr, related: ptr, count: u32, data: ptr) -> u32` | partial | ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validated events are discarded because Xenora has no ETW session/listener model |
+| `advapi32.dll!EventActivityIdControl` | `(control: u32, activity: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null output or an unknown documented control code |
+| `advapi32.dll!EventSetInformation` | `(handle: u64, information_class: u32, information: ptr, length: u32) -> u32` | partial | ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, or ERROR_NOT_SUPPORTED because session information mutation is not modelled |
+| `rpcrt4.dll!UuidCreate` | `(output: ptr) -> u32` | implemented | never for writable output; the UUID is locally generated and has RFC-compatible version/variant bits |
+| `oleaut32.dll!SysAddRefString` | `(text: ptr) -> i32` | partial | E_INVALIDARG for null and faults foreign memory; Xenora BSTRs are immutable owner-tracked allocations so reference increment is a documented no-op boundary |
+| `oleaut32.dll!SysReAllocString` | `(text: ptr, input: ptr) -> i32` | implemented | E_INVALIDARG for null text pointer or allocation failure |
+| `oleaut32.dll!VariantInit` | `(variant: ptr) -> void` | implemented | never for writable memory; null memory faults as an invalid raw output pointer |
+| `oleaut32.dll!VariantClear` | `(variant: ptr) -> i32` | partial | E_INVALIDARG for null input or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms whose ownership Xenora cannot prove |
+| `oleaut32.dll!VariantCopy` | `(output: ptr, input: ptr) -> i32` | partial | E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms; scalar payloads are copied bitwise, BSTRs deeply, and Xenora interfaces by reference count |
+| `oleaut32.dll!SysReleaseString` | `(text: ptr) -> void` | implemented | never for null or owned strings; foreign non-null memory faults because ownership cannot be honored |

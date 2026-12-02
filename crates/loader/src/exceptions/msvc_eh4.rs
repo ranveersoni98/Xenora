@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Action-free subset of the public Microsoft FH4 compressed frame format.
-//! No catch selection, noexcept termination, or destructor dispatch is inferred.
+//! Supports bounded cleanup chains; catch selection, noexcept termination,
+//! and unsupported unwind phases remain explicit boundaries.
 use super::{at, fault, read_u64};
 use crate::cpu::{CpuState, ExitReason, Register};
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
@@ -159,7 +160,9 @@ fn personality(
     let info = memory.read_u32(data).map_err(fault)?;
     match action_free(memory, base, size, info) {
         Ok(()) => {}
-        Err(ExitReason::InvalidUnwind) => return Err(ExitReason::InvalidUnwind),
+        Err(ExitReason::InvalidUnwind) => {
+            return active_personality(args, cpu, memory, base, size, info, _code, flags);
+        }
         Err(error) => return Err(error),
     }
     let rsp = cpu.get(Register::Rsp);
@@ -310,3 +313,268 @@ mod tests {
 // Wave 22: parse and execute ordinary FH4 unwind chains. Catch maps,
 // separated functions, noexcept and target/collided unwinds remain outside
 // this slice. The entire metadata chain is checked before a guest call.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CleanupEntry {
+    previous: Option<usize>,
+    action: Option<(u64, u8, u64)>,
+}
+
+fn cleanup_map(
+    memory: &GuestMemory,
+    base: u64,
+    size: u64,
+    rva: u32,
+) -> Result<Vec<CleanupEntry>, ExitReason> {
+    let mut cursor = Cursor::new(memory, base, size, rva)?;
+    let count = cursor.count()?;
+    let sentinel = cursor.pos.checked_sub(1).ok_or(BAD)?;
+    let mut starts = Vec::with_capacity(count as usize);
+    let mut entries = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let start = cursor.pos;
+        let packed = cursor.compressed()?;
+        let kind = (packed & 3) as u8;
+        let distance = u64::from(packed >> 2);
+        if distance == 0 {
+            return Err(BAD);
+        }
+        let previous_addr = start.checked_sub(distance).ok_or(BAD)?;
+        let previous = if previous_addr == sentinel {
+            None
+        } else {
+            Some(starts.binary_search(&previous_addr).map_err(|_| BAD)?)
+        };
+        let action = if kind == 0 {
+            None
+        } else {
+            let function_rva = cursor.word()?;
+            if function_rva == 0 || u64::from(function_rva) >= size {
+                return Err(BAD);
+            }
+            let function = at(base, u64::from(function_rva))?;
+            let offset = if kind == 1 || kind == 2 {
+                u64::from(cursor.compressed()?)
+            } else {
+                0
+            };
+            Some((function, kind, offset))
+        };
+        starts.push(start);
+        entries.push(CleanupEntry { previous, action });
+    }
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors the unwind-info fields
+fn cleanup_state(
+    memory: &GuestMemory,
+    base: u64,
+    size: u64,
+    rva: u32,
+    states: usize,
+    function_begin: u32,
+    function_end: u32,
+    control_pc: u64,
+) -> Result<Option<usize>, ExitReason> {
+    if function_begin >= function_end || u64::from(function_end) > size {
+        return Err(BAD);
+    }
+    let start = at(base, u64::from(function_begin))?;
+    let end = at(base, u64::from(function_end))?;
+    if control_pc < start || control_pc >= end {
+        return Err(BAD);
+    }
+    let mut cursor = Cursor::new(memory, base, size, rva)?;
+    let count = cursor.count()?;
+    let mut ip = start;
+    let mut state = None;
+    for index in 0..count {
+        let delta = cursor.compressed()?;
+        if index != 0 && delta == 0 {
+            return Err(BAD);
+        }
+        ip = at(ip, u64::from(delta))?;
+        if ip >= end {
+            return Err(BAD);
+        }
+        let encoded = cursor.compressed()? as usize;
+        if encoded > states {
+            return Err(BAD);
+        }
+        if ip <= control_pc {
+            state = encoded.checked_sub(1);
+        }
+    }
+    Ok(state)
+}
+
+fn cleanup_plan(
+    memory: &GuestMemory,
+    base: u64,
+    size: u64,
+    info: u32,
+    function_begin: u32,
+    function_end: u32,
+    control_pc: u64,
+) -> Result<Vec<(u64, u8, u64)>, ExitReason> {
+    let mut cursor = Cursor::new(memory, base, size, info)?;
+    let flags = cursor.byte()?;
+    if flags & !(EHS | UNWIND_MAP | TRY_MAP) != 0 {
+        return Err(BAD);
+    }
+    let entries = if flags & UNWIND_MAP != 0 {
+        cleanup_map(memory, base, size, cursor.word()?)?
+    } else {
+        Vec::new()
+    };
+    if flags & TRY_MAP != 0 && Cursor::new(memory, base, size, cursor.word()?)?.count()? != 0 {
+        return Err(BAD);
+    }
+    let mut state = cleanup_state(
+        memory,
+        base,
+        size,
+        cursor.word()?,
+        entries.len(),
+        function_begin,
+        function_end,
+        control_pc,
+    )?;
+    let mut plan = Vec::new();
+    while let Some(index) = state {
+        let entry = entries.get(index).ok_or(BAD)?;
+        if let Some(action) = entry.action {
+            plan.push(action);
+        }
+        state = entry.previous;
+    }
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors the RtlUnwindEx callback shape
+fn active_personality(
+    args: &Win64Args,
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    base: u64,
+    size: u64,
+    info: u32,
+    code: u32,
+    flags: u32,
+) -> Result<(), ExitReason> {
+    // Target unwind, nested call and collided unwind need the full EH runtime.
+    if flags & (0x10 | 0x20 | 0x40) != 0 {
+        return Err(BAD);
+    }
+    let function = read_u64(memory, at(args.r9, 0x10)?)?;
+    let pc = read_u64(memory, args.r9)?;
+    let frame = read_u64(memory, at(args.r9, 0x18)?)?;
+    if frame != args.rdx || frame == 0 {
+        return Err(BAD);
+    }
+    let table = memory
+        .function_tables
+        .iter()
+        .find(|t| t.base == base)
+        .ok_or(BAD)?;
+    let extent = table.count.checked_mul(12).ok_or(BAD)?;
+    let offset = function.checked_sub(table.table).ok_or(BAD)?;
+    if offset % 12 != 0 || offset.checked_add(12).ok_or(BAD)? > extent {
+        return Err(BAD);
+    }
+    let begin = memory.read_u32(function).map_err(fault)?;
+    let end = memory.read_u32(at(function, 4)?).map_err(fault)?;
+    let plan = cleanup_plan(memory, base, size, info, begin, end, pc)?;
+    // No catch map was accepted. Search must not execute any destructors.
+    let header = memory.read_u8(at(base, u64::from(info))?).map_err(fault)?;
+    if flags & 6 == 0 || (header & EHS != 0 && code != 0xe06d_7363) {
+        return super::msvc_eh3::begin_eh4_cleanup(cpu, memory, frame, Vec::new());
+    }
+    // Validate every action target before the first side effect. Object
+    // pointers are read at invocation time, not before earlier destructors.
+    for &(entry, _, _) in &plan {
+        memory.fetch_instruction_byte(entry).map_err(fault)?;
+    }
+    super::msvc_eh3::begin_eh4_cleanup(cpu, memory, frame, plan)
+}
+
+#[cfg(test)]
+mod wave22_tests {
+    use super::*;
+    use crate::memory::PROCESS_HEAP;
+    fn fixture() -> (GuestMemory, u64) {
+        let mut m = GuestMemory::new();
+        let b = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
+        // Two states: state 0 invokes a frame funclet (kind 3), state 1
+        // invokes a direct-object destructor (kind 1) then state 0.
+        m.write_bytes(b + 0x20, &[8, 0x60, 0, 0, 0, 0x80, 0, 0, 0])
+            .unwrap();
+        m.write_bytes(b + 0x60, &[4, 14, 0, 3, 0, 0, 42, 0x10, 3, 0, 0, 0x20])
+            .unwrap();
+        m.write_bytes(b + 0x80, &[4, 0, 2, 16, 4]).unwrap();
+        (m, b)
+    }
+    #[test]
+    fn wave22_cleanup_plan_order() {
+        let (m, b) = fixture();
+        assert_eq!(
+            cleanup_plan(&m, b, 4096, 0x20, 0x100, 0x200, b + 0x110),
+            Ok(vec![(b + 0x310, 1, 16), (b + 0x300, 3, 0)])
+        );
+    }
+    #[test]
+    fn wave22_earlier_state() {
+        let (m, b) = fixture();
+        assert_eq!(
+            cleanup_plan(&m, b, 4096, 0x20, 0x100, 0x200, b + 0x104),
+            Ok(vec![(b + 0x300, 3, 0)])
+        );
+    }
+    #[test]
+    fn wave22_pointer_destructor() {
+        let (mut m, b) = fixture();
+        m.write_u8(b + 0x66, 44).unwrap();
+        assert_eq!(
+            cleanup_plan(&m, b, 4096, 0x20, 0x100, 0x200, b + 0x110).unwrap()[0],
+            (b + 0x310, 2, 16)
+        );
+    }
+    #[test]
+    fn wave22_invalid_predecessor() {
+        let (mut m, b) = fixture();
+        m.write_u8(b + 0x66, 34).unwrap();
+        assert_eq!(
+            cleanup_plan(&m, b, 4096, 0x20, 0x100, 0x200, b + 0x110),
+            Err(BAD)
+        );
+    }
+    #[test]
+    fn wave22_invalid_target_rva() {
+        let (mut m, b) = fixture();
+        m.write_u32(b + 0x62, 4096).unwrap();
+        assert_eq!(cleanup_map(&m, b, 4096, 0x60), Err(BAD));
+    }
+    #[test]
+    fn wave22_invalid_ip_and_state() {
+        let (mut m, b) = fixture();
+        assert_eq!(
+            cleanup_plan(&m, b, 4096, 0x20, 0x100, 0x200, b + 0x200),
+            Err(BAD)
+        );
+        m.write_u8(b + 0x84, 6).unwrap();
+        assert_eq!(
+            cleanup_plan(&m, b, 4096, 0x20, 0x100, 0x200, b + 0x110),
+            Err(BAD)
+        );
+    }
+    #[test]
+    fn wave22_no_cleanup_before_first_transition() {
+        let (mut m, b) = fixture();
+        m.write_u8(b + 0x81, 4).unwrap();
+        assert_eq!(
+            cleanup_plan(&m, b, 4096, 0x20, 0x100, 0x200, b + 0x100),
+            Ok(vec![])
+        );
+    }
+}

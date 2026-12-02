@@ -173,10 +173,16 @@ pub(super) fn crt_memset(
     count: u64,
 ) -> Result<u64, ExitReason> {
     if count != 0 {
-        let buffer = transfer_buffer(count, value as u8)?;
-        memory
-            .write_bytes(dest, &buffer)
-            .map_err(ExitReason::MemoryFault)?;
+        if memory.is_sparse_fill_span(dest, count) {
+            memory
+                .wave51_fill_bytes(dest, count, value as u8)
+                .map_err(ExitReason::MemoryFault)?;
+        } else {
+            let buffer = transfer_buffer(count, value as u8)?;
+            memory
+                .write_bytes(dest, &buffer)
+                .map_err(ExitReason::MemoryFault)?;
+        }
     }
     Ok(dest)
 }

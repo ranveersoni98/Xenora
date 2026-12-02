@@ -2318,6 +2318,35 @@ through `ServicesState`. See the [guest audio contract](runtime/xaudio2.md)
 for supported formats, guest ABI, reproducible tests and limits. Commercial
 Xbox execution is unsupported.
 
+## Host media timestamp synchronization
+
+`xenora-media` provides a host-only synchronization primitive for decoded
+video frames. Media time uses 100-nanosecond integer units. The master clock
+is an audio sample clock between 8,000 and 384,000 Hz, converted with exact
+non-accumulating integer arithmetic. Streams are bounded to twenty-four hours,
+the clock clamps at the declared duration, and each audio-clock advance call is
+bounded to ten minutes at the stream rate.
+
+Decoded frames carry an opaque caller identifier, a nonnegative presentation
+timestamp and a positive duration. The queue is bounded to at most 32 frames.
+Validation rejects zero-duration or overlong frames, timestamp overflow, frames
+outside the stream duration, regressed or overlapping timestamps, input after
+end-of-stream and a full queue. `AvSynchronizer::evaluate` deterministically
+returns waiting, paused, hold, present, drop, loop-restart or end-of-stream
+states. A frame may be presented up to the configured lateness tolerance after
+its nominal end and is dropped beyond it; a queued newer frame that is already
+due supersedes a stale frame even inside that tolerance. The default tolerance
+is 20 ms and the maximum is ten seconds.
+
+Seeking is bounded to the declared duration, clears queued frames and requires
+the caller to feed replacement frames. Finite and infinite looping restart the
+clock at zero after end of input; zero-duration streams cannot loop. The type is
+internally synchronized, cloneable, closeable and performs bounded work per
+call. This interface does not expose Media Foundation COM objects, source
+readers, byte streams, codecs, containers, AVFoundation/VideoToolbox integration,
+DRM or protected content. It is original host middleware only, documented in
+[Host audio/video synchronization core](runtime/media-sync.md).
+
 ## Synthetic tiled textures
 
 The texture crate reads original fixtures in an array-layer-major layout. Each
@@ -2729,10 +2758,21 @@ DMASK, NSA and cache/modifier bits are unsupported.
 
 ### Guest texture binding (descriptor tables)
 
+`XenoraCreateTexture2D` and `XenoraCreateShaderResourceView` accept RGBA8
+(`R8G8B8A8_UNORM`, 28) and BC1 (`BC1_UNORM`, 71). The view must match the
+resource format. Guest BC1 textures have one mip and one layer; both dimensions
+must be multiples of four, at most 64. Each 4×4 block uses eight bytes, in
+row-major block order without padding. Native BC1 drawing requires a device
+with BC texture support; render targets remain RGBA8.
+
 `GraphicsContext` supports sampling one texture in the pixel stage through a
 D3D12-shaped binding. Its host API supports the sampler modes described below.
-The guest `XenoraCreateSampler` export accepts only point filtering with clamp
-addressing and has no border-colour argument. Draws accumulate into the bound render
+The guest `XenoraCreateSampler` export accepts point filtering with clamp, mirror or
+mirror-once on U and V; W must be clamp. The legacy guest code `1` still means
+clamp, not wrap. The export has no border-colour argument. Its descriptor-based
+counterpart, `XenoraCreateSamplerFromDesc`, uses the public Win64 `D3D12_SAMPLER_DESC`
+layout and native address codes, including wrap and border on U/V. See the
+[guest service reference](runtime/guest-graphics.md) for the accepted fields. Draws accumulate into the bound render
 target: a draw contributes only the pixels its triangle covers, so earlier
 draws remain visible until the next `SetRenderTargets` clears the target. This
 applies to flat and textured draws. A draw samples only if a root signature
@@ -3129,6 +3169,19 @@ FIFO order within a queue. Fence and event markers follow earlier requests,
 including failures. Errors retain the first failure and a count until retrieval.
 Host signal waits have a 60-second maximum.
 
+A separate DirectStorage-style host model in the same crate adds memory-only
+`StorageFactory` queues with priorities, capacity and byte budgets, automatic
+half-capacity request submission, cancellation tags, fence/event/status markers
+and first-failure records. It decodes independent zlib, raw DEFLATE, raw LZ4 and
+LZ4-frame payloads. Focused tests include 10,000-cycle queue and request churn
+with post-cycle budget checks. The model is caller-driven and deterministic,
+has no COM or guest registration, no GPU destination and no authentic Xbox
+`IDStorage*X` ABI. Its exact boundary and unsupported contracts are documented
+in
+[DirectStorage-style host streaming](runtime/directstorage.md).
+
+The crate also decodes the public tiled GDeflate container on the CPU. The original scalar implementation validates the container and tile table, independent 64 KiB pages, 32-lane packet scheduling, stored/static/dynamic Huffman blocks and DEFLATE64 length and distance extensions. Input is limited to 128 MiB and output to 64 MiB. Test vectors are independently authored plaintext compressed out-of-tree by the public Microsoft/NVIDIA reference compressor. Focused negative stress covers exhaustive short prefixes, deterministic byte corruption and 10,000 repeated decode cycles. This is not guest registration, GPU decompression, an authentic Xbox ABI or commercial-title compatibility; GDeflate integration with the DirectStorage host queue remains a separate task.
+
 The optional `metal-staging` feature publishes an `UmaSharedBuffer` only upon
 successful CPU decode. The separate `metal-codecs` feature runs exact archive
 decoding on Metal compute with 16 MiB aggregate input/output limits and bounded
@@ -3142,6 +3195,64 @@ file binding, DirectStorage COM interface or authentic Xbox archive ABI.
 Run the CPU suite with `cargo test --locked -p xenora-streaming`. On a native
 Metal device, the feature suite is
 `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-streaming --features gpu-tests -- --test-threads=1`.
+
+### Host save containers
+
+The independent `xenora-save` crate implements a local provider/container/blob
+persistence model informed by public XGameSave documentation. It validates the
+documented container-name grammar, publishes containers after their first
+submitted update, supports multi-blob writes and deletes in one atomic update,
+and enforces a 16 MiB per-blob and per-update payload bound plus a default
+256 MiB provider quota. Committed containers use an original integrity-checked
+snapshot file replaced atomically. Its checksum covers the structural header
+fields as well as blob entries; failures leave the prior committed snapshot
+unchanged and corrupt snapshots fail closed. Concurrent commits for one
+provider are serialized.
+
+The host API additionally caps one serialized container at 64 MiB, each
+container at 1024 blobs and one provider at 1024 committed containers. Blob
+names are bounded to printable ASCII because the reviewed public pages do not
+define a complete blob character set. Container deletion is refused while a
+handle or update is open. There is no guest `XGameSave` registration,
+Connected Storage ABI, Xbox Live identity, cloud synchronization, console save
+format or commercial-title compatibility. See `docs/runtime/save.md`; run the
+suite with `cargo test --locked -p xenora-save`.
+
+### Deterministic local user profiles
+
+The independent `xenora-profile` crate provides host-only local profile
+fixtures informed by public XUser documentation. A validated directory holds
+at most sixteen synthetic users, assigns session-local IDs, exposes bounded
+modern/classic gamertag components with exact UTF-8 buffer-size behavior, and
+reports fixture locale/region metadata. Handle duplication, user comparison,
+independent closure and directory-wide expiry are race-free, with at most 256
+live handles.
+
+The crate does not implement guest `XUser` registration, Xbox Live network
+authentication, account UI, real Microsoft account identity, tokens or any
+privilege elevation. Those operations fail explicitly. Fixture keys are not
+XUIDs and the built-in `XenoraLocal`/`en-US`/`US` values are deterministic
+synthetic defaults, not host-account facts. See `docs/runtime/profiles.md`;
+run the suite with `cargo test --locked -p xenora-profile`.
+
+### Read-only package VFS
+
+The independent `xenora-package-vfs` crate maps bounded Windows-style drive
+paths onto explicitly mounted host package directories. An immutable table holds
+up to sixteen ASCII drive mounts, rejects duplicate drives, resolves components
+case-insensitively, accepts both slash forms as separators, and refuses
+drive-relative paths, host absolute paths, `.`/`..` traversal, control
+characters, symlinks and escapes outside a mount. Only regular files up to
+64 MiB open; one table supports 256 live handles and a 128 MiB concurrent-read
+memory budget. Handles close independently and expire when the VFS closes.
+Tests include deterministic adversarial path inputs and 10,000-cycle open/close
+churn.
+
+This is not guest Win32 file-service registration, writable storage, package
+compression/encryption, or an authentic Xbox package format. Unicode lowercase
+matching is a documented host approximation rather than exact NTFS case-mapping
+evidence. See `docs/runtime/package-vfs.md`; run the suite with
+`cargo test --locked -p xenora-package-vfs`.
 
 ### Chunked streaming acceptance guest
 
@@ -3483,3 +3594,18 @@ with API and GPU validation enabled. The headless command checked 350 exact
 RGBA8 pixels over ten 7-by-5 frames. The native AppKit command submitted three
 CAMetalLayer frames at an 80-by-60 initial content rectangle. A forced GPU
 command fault and physical display output were not exercised.
+
+
+## Host GameInput-style input snapshots (`xenora_gameinput`)
+
+`GameInputHost` is a host-only deterministic input model with explicit synthetic
+keyboard, mouse and gamepad devices, bounded printable display names, monotonic
+connection IDs and lifecycle metadata. Producers publish immutable microsecond-
+timestamped state snapshots; per-device timestamps cannot regress and payload
+kinds must match device kinds. Reading queries expose current, next, previous
+and at-or-before-time lookup over bounded retained history. Device lifecycle
+callbacks are registered by token, independently queue at most 256 events and
+are invoked only outside the input-state lock by explicit dispatch. At most 16
+devices, 64 callbacks and 1,024 retained readings exist. COM, vtables, guest
+registration, physical HID capture, XInput shaping/rumble, aggregate devices,
+keyboard-layout translation and commercial-title behavior remain unsupported.

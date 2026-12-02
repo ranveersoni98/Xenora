@@ -18,6 +18,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The correctness-gated CPU benchmark adds an alternating CMP/Jcc loop with two complete-flag-writer successors and exact retirement and final-state checks.
+
 - The CPU DBT benchmark adds an independently authored frame-loop workload with 60 frames of 32 exact vector and integer updates through indirect calls. Fully checked runs report average CPU time and dispatcher returns per synthetic frame.
 
 - Extended ARM64 integer register forwarding to contiguous native runs that alternate between two guest destinations. Both complete values stay in caller-saved registers until the run ends. Adjacent conditional branches can reuse supported native arithmetic or logic conditions after the guest flags and paired registers are materialized. Parity and conditions without an equivalent ARM64 predicate still read guest flags. The portable translator cache identity advances to v8. Independent acceptance is pending.

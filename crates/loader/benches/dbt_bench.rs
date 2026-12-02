@@ -11,7 +11,7 @@
 //!
 //! Set `XENORA_DBT_BENCH_WORKLOAD` to `add-chain` (the default),
 //! `branch-loop`, `call-return-loop`, `checked-memory`, `fp-loop`,
-//! `crypto-loop`, `indirect-call-loop`, `polymorphic-loop` or `frame-loop` to select an original
+//! `crypto-loop`, `indirect-call-loop`, `polymorphic-loop`, `frame-loop` or `compare-loop` to select an original
 //! synthetic guest workload. Set `XENORA_DBT_BENCH_LINKING=off` to disable block
 //! links (the default is `on`). Use `paired` to run both link modes each round,
 //! alternating their order. Paired JSON exports append `.off.json` and
@@ -36,7 +36,7 @@
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
-use xenora_loader::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, Register};
+use xenora_loader::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, RFlags, Register};
 use xenora_loader::dbt::{DbtEngine, DbtMetrics, DbtProfileSnapshot, LinkMetrics, RipHashMetrics};
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
 use xenora_loader::pe::{
@@ -118,6 +118,7 @@ const CALL_ITERATIONS: usize = 3_000;
 const COMPUTE_ITERATIONS: usize = 1_000;
 const FRAME_ITERATIONS: usize = 60;
 const UPDATES_PER_FRAME: usize = 32;
+const COMPARE_ITERATIONS: usize = 3_000;
 const BUDGET: usize = 20_000;
 const STACK_TOP: u64 = 0x2000_8000;
 const DATA_BASE: u64 = 0x2000_4000;
@@ -349,6 +350,29 @@ fn frame_loop() -> Workload {
     }
 }
 
+/// Alternate between two CMP/Jcc successors that overwrite every arithmetic
+/// flag at entry. Both branch targets execute the same number of times.
+fn compare_loop() -> Workload {
+    let mut code = vec![0xB9]; // mov ecx, iterations
+    code.extend_from_slice(&(COMPARE_ITERATIONS as u32).to_le_bytes());
+    code.extend_from_slice(&[
+        0x31, 0xc0, 0x31, 0xd2, // xor eax,eax; xor edx,edx
+        0x83, 0xfa, 0, 0x74, 8, // L: cmp edx,0; je A
+        0x83, 0xc2, 0xff, 0x83, 0xc0, 2, 0xeb, 6, // B: edx--; eax+=2; jmp join
+        0x83, 0xc2, 1, 0x83, 0xc0, 1, // A: edx++; eax+=1
+        0x83, 0xe9, 1, 0x75, 0xe8, 0xf4, // join: ecx--; jne L; hlt
+    ]);
+    let taken = COMPARE_ITERATIONS.div_ceil(2);
+    let fallthrough = COMPARE_ITERATIONS / 2;
+    Workload {
+        name: "compare-loop",
+        code,
+        instructions: 4 + taken * 6 + fallthrough * 7,
+        final_rax: (taken + fallthrough * 2) as u64,
+        final_xmm: Vec::new(),
+    }
+}
+
 fn workload(name: Option<&str>) -> Result<Workload, String> {
     match name.unwrap_or("add-chain") {
         "add-chain" => Ok(add_chain()),
@@ -359,9 +383,10 @@ fn workload(name: Option<&str>) -> Result<Workload, String> {
         "crypto-loop" => Ok(crypto_loop()),
         "indirect-call-loop" => Ok(indirect_call_loop()),
         "frame-loop" => Ok(frame_loop()),
+        "compare-loop" => Ok(compare_loop()),
         "polymorphic-loop" => Ok(polymorphic_loop()),
         other => Err(format!(
-            "unknown workload `{other}`; expected add-chain, branch-loop, call-return-loop, checked-memory, fp-loop, crypto-loop, indirect-call-loop, polymorphic-loop or frame-loop"
+            "unknown workload `{other}`; expected add-chain, branch-loop, call-return-loop, checked-memory, fp-loop, crypto-loop, indirect-call-loop, polymorphic-loop, frame-loop or compare-loop"
         )),
     }
 }
@@ -399,6 +424,18 @@ fn check(result: ExecutionResult, workload: &Workload, memory: &GuestMemory) {
         );
         assert_eq!(result.final_state.get(Register::Rcx), 0);
         assert_eq!(result.final_state.get(Register::Rdx), 0);
+    }
+    if workload.name == "compare-loop" {
+        assert_eq!(result.final_state.get(Register::Rcx), 0);
+        assert_eq!(result.final_state.get(Register::Rdx), 0);
+        assert_eq!(
+            result.final_state.flags,
+            RFlags {
+                zf: true,
+                pf: true,
+                ..Default::default()
+            }
+        );
     }
     if workload.name == "checked-memory" {
         for index in 0..MEMORY_ITERATIONS {
@@ -1625,7 +1662,11 @@ fn bench_dbt_hot_loop(
     }
     if matches!(
         workload.name,
-        "call-return-loop" | "branch-loop" | "indirect-call-loop" | "polymorphic-loop"
+        "call-return-loop"
+            | "branch-loop"
+            | "indirect-call-loop"
+            | "polymorphic-loop"
+            | "compare-loop"
     ) {
         assert_eq!(dbt.metrics.interpreter_fallbacks, 0);
         if mode.linking() {
@@ -2549,6 +2590,24 @@ mod tests {
     }
 
     #[test]
+    fn compare_loop_has_two_flag_overwriting_successors_and_exact_count() {
+        let workload = super::compare_loop();
+        assert_eq!(workload.instructions, 19_504);
+        assert_eq!(workload.final_rax, 4_500);
+        assert_eq!(
+            &workload.code[..9],
+            &[0xb9, 0xb8, 0x0b, 0, 0, 0x31, 0xc0, 0x31, 0xd2]
+        );
+        assert_eq!(&workload.code[9..14], &[0x83, 0xfa, 0, 0x74, 8]);
+        assert_eq!(
+            &workload.code[14..22],
+            &[0x83, 0xc2, 0xff, 0x83, 0xc0, 2, 0xeb, 6]
+        );
+        assert_eq!(&workload.code[22..28], &[0x83, 0xc2, 1, 0x83, 0xc0, 1]);
+        assert_eq!(&workload.code[28..], &[0x83, 0xe9, 1, 0x75, 0xe8, 0xf4]);
+    }
+
+    #[test]
     fn frame_loop_has_exact_guest_outputs_and_balanced_updates() {
         let workload = super::frame_loop();
         assert_eq!(workload.instructions, 17_469);
@@ -2886,6 +2945,7 @@ mod tests {
             assert_eq!(workload(Some(name)).unwrap().name, name);
         }
         assert_eq!(workload(Some("frame-loop")).unwrap().name, "frame-loop");
+        assert_eq!(workload(Some("compare-loop")).unwrap().name, "compare-loop");
         let error = workload(Some("branches")).unwrap_err();
         assert!(error.contains("unknown workload"), "{error}");
         assert!(error.contains("branch-loop"), "{error}");

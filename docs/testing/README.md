@@ -183,6 +183,12 @@ average CPU time per synthetic frame (the corresponding median complete
 sample divided by 60, including setup) and dispatcher returns per frame.
 This measures the authored CPU loop without rendering or presentation.
 
+The `compare-loop` workload alternates two static CMP/Jcc successors whose
+first instructions overwrite all six arithmetic flags. The 3,000 iterations
+retire exactly 19,504 instructions and leave RAX at 4,500, RCX and RDX at
+zero, a balanced stack and the final zero/even-parity flags. It isolates
+conditional-edge workloads with the same correctness gate.
+
 Run the same workload and build configuration on an idle host for a baseline
 and candidate comparison. The fallback count is per fully checked guest run.
 Each workload is an original synthetic PE32+ program.

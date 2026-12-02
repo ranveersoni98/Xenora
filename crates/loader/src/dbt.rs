@@ -4747,6 +4747,31 @@ mod tests {
         assert!(engine.jit.used() <= engine.jit.capacity());
     }
 
+    // Finite independently authored workload, no commercial program input.
+    fn wave104_finite_counted_workload(count: u32) {
+        let mut code = counted_loop(1);
+        code[1..5].copy_from_slice(&count.to_le_bytes());
+        let expected = 3 * count as usize + 3;
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let result = engine.run(&mut cpu, &mut memory, expected + 1);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, expected);
+        assert_eq!(cpu.get(Register::Rax), u64::from(count) * 3);
+        assert_eq!(cpu.get(Register::Rcx), 0);
+        eprintln!("wave104-retired={}", result.instructions_executed);
+    }
+
+    #[test]
+    fn wave104_finite_counter_correctness() {
+        wave104_finite_counted_workload(10000);
+    }
+
+    #[test]
+    #[ignore = "manual finite 186M-instruction software CPU stress test"]
+    fn wave104_long_retirement_stress() {
+        wave104_finite_counted_workload(62_000_000);
+    }
+
     #[test]
     fn wave90_native_branch_recycling_preserves_guest_state() {
         let code = counted_loop(200);

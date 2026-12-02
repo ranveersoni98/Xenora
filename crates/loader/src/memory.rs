@@ -674,17 +674,21 @@ impl GuestMemory {
 
     /// Configure a synthetic, guest-only GPU VA aperture. No host pointer,
     /// Metal resource, physical page or CPU/GPU alias is created here.
-    pub(crate) fn wave48_configure_gpu_va(&mut self, count: u32) -> Result<(u64, u64), u32> {
+    pub(crate) fn wave107_sparse_bounds_preflight(&self, count: u32) -> Result<(u64, u64), u32> {
         if !matches!(count, 3 | 4) {
             return Err(0x80004001);
         }
         if self.wave48_gpu_count.is_some_and(|old| old != count) {
             return Err(0x800700aa);
         }
-        self.wave48_gpu_count = Some(count);
-        // A deliberately bounded software address domain below 40 bits.
-        // These are guest VAs, not Metal GPU addresses or host allocations.
+        // A software address domain, not an Xbox or Metal GPU address.
         Ok((0x10_0000_0000, 0x20_0000_0000 - 1))
+    }
+
+    pub(crate) fn wave48_configure_gpu_va(&mut self, count: u32) -> Result<(u64, u64), u32> {
+        let bounds = self.wave107_sparse_bounds_preflight(count)?;
+        self.wave48_gpu_count = Some(count);
+        Ok(bounds)
     }
 
     /// Reserve a half-open span without committing any backing bytes.
@@ -789,10 +793,8 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// Reserve and commit a bounded guest-only span.
-    pub(crate) fn wave49_commit_gpu_va(&mut self, size: u64) -> Result<u64, MemoryError> {
-        const LOW: u64 = 0x10_0000_0000;
-        const END: u64 = 0x20_0000_0000;
+    /// Shared bounds for the software sparse commit paths.
+    fn wave101_check_sparse_commit(&mut self, size: u64) -> Result<(), MemoryError> {
         if self.wave48_gpu_count.is_none() || size == 0 || size % ALLOCATION_GRANULARITY != 0 {
             return Err(MemoryError::AllocationFailed);
         }
@@ -810,6 +812,14 @@ impl GuestMemory {
         if count >= W49_MAX_REGIONS || size > cap.saturating_sub(used) {
             return Err(MemoryError::AllocationFailed);
         }
+        Ok(())
+    }
+
+    /// Reserve and commit a bounded guest-only span.
+    pub(crate) fn wave49_commit_gpu_va(&mut self, size: u64) -> Result<u64, MemoryError> {
+        const LOW: u64 = 0x10_0000_0000;
+        const END: u64 = 0x20_0000_0000;
+        self.wave101_check_sparse_commit(size)?;
         let mut base = LOW;
         for (lo, hi) in self.occupied_intervals() {
             if base.checked_add(size).ok_or(MemoryError::Overflow)? <= lo {
@@ -837,6 +847,54 @@ impl GuestMemory {
             AllocationKind::Wave49Committed,
         )?;
         Ok(base)
+    }
+
+    /// Promote an entire explicitly reserved software range in place.
+    /// The base must be exact and commit-aligned. No partial commit, native
+    /// console flags, host GPU mapping or implicit reservation is supported.
+    pub(crate) fn wave101_commit_reserved_gpu_va(&mut self, base: u64) -> Result<u64, MemoryError> {
+        let index = self.wave48_sparse.iter().position(|&(lo, _)| lo == base)
+            .ok_or(MemoryError::AllocationFailed)?;
+        let (lo, hi) = self.wave48_sparse[index];
+        if lo % W49_ALIGN != 0 {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let size = hi.checked_sub(lo).ok_or(MemoryError::Overflow)?;
+        self.wave101_check_sparse_commit(size)?;
+        let len = usize::try_from(size).map_err(|_| MemoryError::AllocationFailed)?;
+        // insert_region refuses overlap with reservations, so temporarily
+        // remove only this exact reservation. On failure restore its position.
+        self.wave48_sparse.remove(index);
+        match self.insert_region(lo, len, MemoryPermissions::READ_WRITE, &[], AllocationKind::Wave49Committed) {
+            Ok(()) => Ok(lo),
+            Err(error) => {
+                self.wave48_sparse.insert(index, (lo, hi));
+                Err(error)
+            }
+        }
+    }
+
+    /// Return one entire committed software allocation to an inaccessible
+    /// reservation, discarding its private backing pages. Exact-base only.
+    /// This is the inverse of fixture promotion, not a native console API.
+    pub(crate) fn wave103_decommit_to_reservation(&mut self, base: u64) -> bool {
+        if self.wave48_sparse.len() >= 32 { return false; }
+        let Some(region) = self.regions.iter().find(|r| r.base == base
+            && r.allocation == AllocationKind::Wave49Committed) else { return false; };
+        let size = region.data.len() as u64;
+        let max = match self.wave48_gpu_count {
+            Some(3) => 16u64 << 30,
+            Some(4) => 24u64 << 30,
+            _ => return false,
+        };
+        let Some(end) = base.checked_add(size) else { return false; };
+        if size == 0 || size > max || self.reservation_overlaps(base, end) { return false; }
+        // Reserve table capacity before removing the committed allocation.
+        if self.wave48_sparse.try_reserve(1).is_err() { return false; }
+        if !self.wave49_release_gpu_va(base) { return false; }
+        self.wave48_sparse.push((base, end));
+        self.wave48_sparse.sort_unstable();
+        true
     }
 
     /// Explicit fixture release only; native Xbox release flags remain unknown.
@@ -2090,6 +2148,82 @@ mod tests {
         assert!(m.read_u8(c).is_err());
         assert_eq!(m.wave49_commit_gpu_va(large), Ok(c));
         assert_eq!(m.read_u64(at), Ok(0));
+    }
+
+    #[test]
+    fn wave101_promotion_budget_failure_preserves_reservation() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: W49_ALIGN,
+            resident: 2 * W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let a = m.wave48_reserve_gpu_va(0, W49_ALIGN).unwrap();
+        let b = m.wave48_reserve_gpu_va(0, W49_ALIGN).unwrap();
+        assert_eq!(m.wave101_commit_reserved_gpu_va(a), Ok(a));
+        assert_eq!(m.wave101_commit_reserved_gpu_va(a), Err(MemoryError::AllocationFailed));
+        assert_eq!(m.wave101_commit_reserved_gpu_va(b), Err(MemoryError::AllocationFailed));
+        assert!(m.read_u8(b).is_err());
+        assert!(m.wave48_reserve_gpu_va(b, W49_ALIGN).is_err());
+        assert_eq!(m.wave50_xmem_usage(), (W49_ALIGN, 0));
+        assert!(m.wave49_release_gpu_va(a));
+        assert_eq!(m.wave101_commit_reserved_gpu_va(b), Ok(b));
+        assert_eq!(m.read_u64(b), Ok(0));
+        assert!(m.fetch_instruction_byte(b).is_err());
+        m.write_u64(b + W49_PAGE as u64 - 4, 0x123456789abcdef0).unwrap();
+        assert_eq!(m.wave50_xmem_usage(), (W49_ALIGN, 2 * W49_PAGE as u64));
+        assert_eq!(m.read_u64(b + W49_PAGE as u64 - 4), Ok(0x123456789abcdef0));
+        assert!(m.wave49_release_gpu_va(b));
+        assert_eq!(m.wave50_xmem_usage(), (0, 0));
+    }
+
+    #[test]
+    fn wave101_promotion_rejects_interior_and_misaligned_bases() {
+        let mut m = GuestMemory::new();
+        let (lo, _) = m.wave48_configure_gpu_va(4).unwrap();
+        let p = m.wave48_reserve_gpu_va(lo + 65536, 65536).unwrap();
+        assert!(m.wave101_commit_reserved_gpu_va(p).is_err());
+        assert!(m.wave101_commit_reserved_gpu_va(p + 1).is_err());
+        assert!(m.wave48_release_gpu_va(p));
+        let p = m.wave48_reserve_gpu_va(lo, W49_ALIGN).unwrap();
+        assert!(m.wave101_commit_reserved_gpu_va(p + 65536).is_err());
+        assert!(m.wave48_release_gpu_va(p));
+    }
+
+    #[test]
+    fn wave103_decommit_preserves_address_and_reclaims_payload() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget { logical: W49_ALIGN, resident: 2 * W49_PAGE as u64 });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let p = m.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        m.write_u64(p + W49_PAGE as u64 - 4, u64::MAX).unwrap();
+        assert_eq!(m.wave50_xmem_usage(), (W49_ALIGN, 2 * W49_PAGE as u64));
+        assert!(!m.wave103_decommit_to_reservation(p + 1));
+        assert_eq!(m.read_u64(p + W49_PAGE as u64 - 4), Ok(u64::MAX));
+        assert!(m.wave103_decommit_to_reservation(p));
+        assert_eq!(m.wave50_xmem_usage(), (0, 0));
+        assert!(m.read_u8(p).is_err());
+        assert!(m.wave48_reserve_gpu_va(p, W49_ALIGN).is_err());
+        assert!(!m.wave103_decommit_to_reservation(p));
+        assert_eq!(m.wave101_commit_reserved_gpu_va(p), Ok(p));
+        assert_eq!(m.read_u64(p + W49_PAGE as u64 - 4), Ok(0));
+        assert!(m.wave49_release_gpu_va(p));
+    }
+
+    #[test]
+    fn wave103_decommit_capacity_failure_preserves_bytes() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget { logical: W49_ALIGN, resident: W49_PAGE as u64 });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let p = m.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        m.write_u8(p, 0x5a).unwrap();
+        let reservations: Vec<_> = (0..32).map(|_| m.wave48_reserve_gpu_va(0, 65536).unwrap()).collect();
+        assert!(!m.wave103_decommit_to_reservation(p));
+        assert_eq!(m.read_u8(p), Ok(0x5a));
+        assert!(m.wave48_release_gpu_va(reservations[0]));
+        assert!(m.wave103_decommit_to_reservation(p));
+        assert!(m.read_u8(p).is_err());
+        assert!(m.wave48_release_gpu_va(p));
     }
 
     #[test]

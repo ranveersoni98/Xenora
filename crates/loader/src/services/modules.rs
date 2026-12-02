@@ -2710,6 +2710,86 @@ mod tests {
     }
 
     #[test]
+    fn wave108_runtime_image_identity_and_wide_scope() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "scope.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred_base = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred_base.to_le_bytes());
+        // Identity mismatch must not admit a snapshot or mark it as runtime.
+        assert!(store.insert_runtime_image("wrong.dll".to_owned(), bytes.clone(), &registry).is_err());
+        assert!(store.get("wrong.dll").is_none());
+        assert!(!store.is_runtime_image("wrong.dll"));
+        store.insert_runtime_image("scope.dll".to_owned(), bytes, &registry).unwrap();
+        assert!(store.is_runtime_image("SCOPE.DLL"));
+        assert!(!store.is_system_fixture("scope.dll"));
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+            .unwrap();
+        let wide: Vec<u8> = "scope.dll\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        memory.write_bytes(0x10000, &wide).unwrap();
+        let load = |memory: &mut GuestMemory, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, 0x10000);
+            cpu.set(Register::R8, flags);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name("LoadLibraryExW".to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("fixture has no entry point"),
+            }
+        };
+        assert_eq!(load(&mut memory, 0x200), 0);
+        assert_eq!(state.last_error(0), 126);
+        assert_eq!(load(&mut memory, 0x200 | 0x2), 0);
+        assert_eq!(state.last_error(0), 126);
+        let data = load(&mut memory, 0x800 | 0x2);
+        assert_ne!(data, 0);
+        let executable = load(&mut memory, 0);
+        assert_eq!(executable, preferred_base);
+        // Existing executable reference takes precedence over search filters
+        // and data mappings, even if the requested search location differs.
+        assert_eq!(load(&mut memory, 0x200 | 0x40), executable);
+        assert_eq!(free_library_service(&registry, &mut memory, data), 1);
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleW", 0x10000, 0, 0),
+            executable
+        );
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleW", 0x10000, 0, 0),
+            0
+        );
+        assert_eq!(load(&mut memory, 0x1000), preferred_base);
+        assert_eq!(
+            free_library_service(&registry, &mut memory, preferred_base),
+            1
+        );
+    }
+
+    #[test]
     fn guest_module_references_control_dynamic_export_lifetime() {
         let mut registry = ImportRegistry::new();
         registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));

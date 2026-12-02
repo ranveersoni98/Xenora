@@ -122,6 +122,34 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
             })
         },
     );
+    // Explicit fixture ABI: (XVM1 tag, count, output[2] u64).
+    // Validate and write the entire output before committing configuration.
+    registry.register_with_status(
+        FIX,
+        "ConfigureSparseBoundsFixture",
+        ServiceStatus::Partial,
+        |a, _, m| {
+            if a.rcx != u64::from(VM_TAG) || !writable(m, a.r8, 16) {
+                return Ok(INVALID);
+            }
+            let Ok(count) = u32::try_from(a.rdx) else {
+                return Ok(INVALID);
+            };
+            let (low, high) = match m.wave107_sparse_bounds_preflight(count) {
+                Ok(bounds) => bounds,
+                Err(hr) => return Ok(u64::from(hr)),
+            };
+            let mut output = [0u8; 16];
+            output[..8].copy_from_slice(&low.to_le_bytes());
+            output[8..].copy_from_slice(&high.to_le_bytes());
+            m.write_bytes(a.r8, &output).map_err(fault)?;
+            // The exclusive memory borrow ensures preflight remains valid.
+            Ok(match m.wave48_configure_gpu_va(count) {
+                Ok(_) => 0,
+                Err(hr) => u64::from(hr),
+            })
+        },
+    );
     registry.register_with_status(
         FIX,
         "ReserveSparseFixture",
@@ -136,6 +164,35 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
         ServiceStatus::Partial,
         |a, _, m| {
             Ok(m.wave49_commit_gpu_va(a.rcx).unwrap_or(0))
+        },
+    );
+    // Xenora-owned fixture ABI: promote an exact software reservation.
+    registry.register_with_status(
+        FIX,
+        "CommitReservedSparseFixture",
+        ServiceStatus::Partial,
+        |a, _, m| Ok(m.wave101_commit_reserved_gpu_va(a.rcx).unwrap_or(0)),
+    );
+    registry.register_with_status(
+        FIX,
+        "DecommitSparseFixture",
+        ServiceStatus::Partial,
+        |a, _, m| Ok(u64::from(m.wave103_decommit_to_reservation(a.rcx))),
+    );
+    // Two little-endian u64 values: logical committed bytes, resident
+    // software page payload bytes. Neither value is host GPU memory usage.
+    registry.register_with_status(
+        FIX,
+        "QuerySparseUsageFixture",
+        ServiceStatus::Partial,
+        |a, _, m| {
+            if !writable(m, a.rcx, 16) { return Ok(INVALID); }
+            let (logical, resident) = m.wave50_xmem_usage();
+            let mut output = [0u8; 16];
+            output[..8].copy_from_slice(&logical.to_le_bytes());
+            output[8..].copy_from_slice(&resident.to_le_bytes());
+            m.write_bytes(a.rcx, &output).map_err(fault)?;
+            Ok(0)
         },
     );
     registry.register_with_status(

@@ -52,6 +52,31 @@ timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test dbt
     --nocapture --test-threads=1
 
 # A synthetic guest loop is checked on the CPU and its words are dispatched to Metal (#147).
+# Checked-in MUBUF multi-word and atomic fixtures against hand-derived words (#2511).
+cargo test --locked -p xenora-acceptance --test v9_mubuf_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_mubuf_fixtures -- \
+    --ignored --nocapture --test-threads=1
+# Checked-in SOPC fixtures against hand-derived compare results (#2514).
+cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures -- \
+    --ignored --nocapture --test-threads=1
+# Checked-in VOP3 integer and multiply fixtures against the hand-derived fold (#2518).
+cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures -- \
+    --ignored --nocapture --test-threads=1
+# Checked-in data-share fixtures against collision-free lane inputs (#2521).
+cargo test --locked -p xenora-acceptance --test v9_ds_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_ds_fixtures -- \
+    --ignored --nocapture --test-threads=1
+# Checked-in scalar-memory fixture for the three SMEM loads (#2522).
+cargo test --locked -p xenora-acceptance --test v9_smem_fixture --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_smem_fixture -- \
+    --ignored --nocapture --test-threads=1
+
+
+
+
+
 cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload --no-run
 timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload -- \
     --nocapture --test-threads=1

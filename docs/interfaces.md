@@ -2651,6 +2651,19 @@ or termination; the compiler emits a texture-memory barrier at that point.
 Other image formats, dimensions, NSA and cache/modifier bits remain
 unsupported.
 
+### Translated resource-information queries
+
+`NativeCompute::run_words_typed_image` also executes a compiled gfx1030
+compute kernel containing the bounded non-NSA 2D `IMAGE_GET_RESINFO` form.
+The backend performs the same T# validation as typed loads. The query uses the
+bound texture's Metal width, height and mip-count metadata; there is no
+sampler or fault word. DMASK is limited to 0xf. For a valid integer mip the
+destination order is width, height, depth and mip count, with depth one in the
+bounded 2D domain. An out-of-range mip deterministically returns four zero
+values under Xenora's explicit bounded contract because public RDNA 2
+documentation does not define that case. Other formats, dimensions, partial
+DMASK, NSA and cache/modifier bits are unsupported.
+
 ### Guest texture binding (descriptor tables)
 
 `GraphicsContext` supports sampling one texture in the pixel stage through a

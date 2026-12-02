@@ -469,6 +469,13 @@ enum Op {
         component: u8,
         explicit_mip: bool,
     },
+    /// MIMG 2D resource-information query. `component` is 0 width, 1 height,
+    /// 2 depth or 3 mip count. An out-of-range mip yields zero under Xenora's
+    /// explicit bounded query contract.
+    ImageGetResInfo {
+        mip: Value,
+        component: u8,
+    },
     /// MIMG 2D typed texel store. The four values are the R,G,B,A source bits;
     /// unselected entries are ignored. Active out-of-range lanes or non-finite
     /// data set the typed-store fault word instead of writing.
@@ -609,6 +616,7 @@ impl Op {
             } => vec![mask, fallthrough, taken],
             Self::Reuse(source) => vec![source],
             Self::ImageLoad { x, y, mip, .. } => vec![x, y, mip],
+            Self::ImageGetResInfo { mip, .. } => vec![mip],
             Self::ImageStore {
                 x,
                 y,
@@ -901,6 +909,18 @@ impl Op {
                 format!(
                     "((({mip} < tex0.get_num_mip_levels()) && ({x} < tex0.get_width({mip})) && ({y} < tex0.get_height({mip}))) ? as_type<uint>(tex0.read(uint2({x}, {y}), {mip}).{channel}) : 0u)"
                 )
+            }
+            Self::ImageGetResInfo { mip, component } => {
+                let mip = name(mip);
+                let valid = format!("({mip} < tex0.get_num_mip_levels())");
+                let value = match component {
+                    0 => format!("tex0.get_width({mip})"),
+                    1 => format!("tex0.get_height({mip})"),
+                    2 => "1u".to_string(),
+                    3 => "tex0.get_num_mip_levels()".to_string(),
+                    _ => unreachable!("resource-information component"),
+                };
+                format!("(({valid}) ? {value} : 0u)")
             }
             Self::Sample {
                 u,
@@ -1618,9 +1638,9 @@ pub fn compile_with(
     let samples = operations
         .iter()
         .any(|(_, operation)| matches!(operation, Op::Sample { .. }));
-    let image_loads = operations
-        .iter()
-        .any(|(_, operation)| matches!(operation, Op::ImageLoad { .. }));
+    let image_loads = operations.iter().any(|(_, operation)| {
+        matches!(operation, Op::ImageLoad { .. } | Op::ImageGetResInfo { .. })
+    });
     let image_stores = operations
         .iter()
         .any(|(_, operation)| matches!(operation, Op::ImageStore { .. }));
@@ -2501,6 +2521,13 @@ pub fn compile_with(
                     "{dest} = image_load{}.2d.f32 tex0[{channel}]",
                     if explicit_mip { "_mip" } else { "" },
                     channel = ["r", "g", "b", "a"][usize::from(component)],
+                ),
+                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            ),
+            Op::ImageGetResInfo { component, .. } => (
+                format!(
+                    "{dest} = image_get_resinfo.2d.u32 tex0[{name}]",
+                    name = ["width", "height", "depth", "mip_count"][usize::from(component)],
                 ),
                 format!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
@@ -3607,6 +3634,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     | Instruction::ImageSampleL { .. }
                     | Instruction::ImageLoad { .. }
                     | Instruction::ImageLoadMip { .. }
+                    | Instruction::ImageGetResInfo { .. }
                     | Instruction::ImageStore { .. }
                     | Instruction::ImageStoreMip { .. }
             )
@@ -3740,6 +3768,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             }
             Instruction::ImageLoad { resource, .. }
             | Instruction::ImageLoadMip { resource, .. }
+            | Instruction::ImageGetResInfo { resource, .. }
             | Instruction::ImageStore { resource, .. }
             | Instruction::ImageStoreMip { resource, .. }
                 if resource != 8 =>
@@ -4013,6 +4042,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 | Instruction::ImageSampleL { .. }
                 | Instruction::ImageLoad { .. }
                 | Instruction::ImageLoadMip { .. }
+                | Instruction::ImageGetResInfo { .. }
                 | Instruction::ImageStore { .. }
                 | Instruction::ImageStoreMip { .. }
                 | Instruction::VectorUnary { .. }
@@ -5772,6 +5802,54 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 }
                 continue;
             }
+            Instruction::ImageGetResInfo {
+                dst, coord, dmask, ..
+            } => {
+                if dmask != 0xf {
+                    return Err(error(
+                        "resource-information queries require dmask:0xf in the bounded contract",
+                    ));
+                }
+                let first_slot = usize::from(dst);
+                if first_slot + 4 > registers.len() {
+                    return Err(error(
+                        "resource-information destination span exceeds the register file",
+                    ));
+                }
+                if scalar_load_pending(&scalars) {
+                    return Err(error(
+                        "resource-information query before the scalar descriptor load wait",
+                    ));
+                }
+                verify_load_descriptor_provenance(&descriptor_origin, offset)?;
+                let mip = read(coord)?;
+                for component in 0..4u8 {
+                    let slot = first_slot + usize::from(component);
+                    if slot == 0
+                        || pending_load.as_ref().is_some_and(|writes| {
+                            writes.iter().any(|(register, _)| *register == slot)
+                        })
+                        || pending_ds_contains(pending_ds_return, slot)
+                    {
+                        return Err(error(
+                            "instruction writes the index register or replaces a pending load",
+                        ));
+                    }
+                    let query = Value(operations.len());
+                    facts.push(KnownBits::UNKNOWN);
+                    operations.push((offset, Op::ImageGetResInfo { mip, component }));
+                    registers[slot] = Some(merge_lanes(
+                        &mut operations,
+                        &mut facts,
+                        offset,
+                        exec,
+                        exec_runtime,
+                        query,
+                        registers[slot],
+                    )?);
+                }
+                continue;
+            }
             Instruction::ImageStore {
                 data, coord, dmask, ..
             }
@@ -6593,6 +6671,10 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             mip: map(mip),
             component,
             explicit_mip,
+        },
+        Op::ImageGetResInfo { mip, component } => Op::ImageGetResInfo {
+            mip: map(mip),
+            component,
         },
         Op::ImageStoreBarrier => Op::ImageStoreBarrier,
         Op::ImageStore {

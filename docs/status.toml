@@ -3941,6 +3941,18 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "image_get_resinfo"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm resource-information query at an integer mip, DMASK 0xf only, destination order width/height/depth/mip count, zero results for an out-of-range mip under Xenora's bounded contract"
+representation = "8 B"
+lowering = "MSL texture dimension queries with explicit mip-range checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "image_sample_lz"
 encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, explicit LOD 0, DMASK 1-15, point filter and clamp-to-last-texel addressing"
 representation = "8 B"

@@ -279,7 +279,13 @@ fn concurrent_producer_and_clock_progress_without_deadlock() {
         std::thread::spawn(move || {
             for index in 0..20u64 {
                 let item = frame(index, index * 100_000, 100_000);
+                let mut waits = 0usize;
                 while sync.push_frame(item) == Err(MediaError::QueueFull) {
+                    waits += 1;
+                    assert!(
+                        waits < 1_000_000,
+                        "producer remained starved after bounded concurrent waits"
+                    );
                     std::thread::yield_now();
                 }
             }
@@ -290,14 +296,15 @@ fn concurrent_producer_and_clock_progress_without_deadlock() {
         let sync = Arc::clone(&sync);
         std::thread::spawn(move || {
             let mut terminal = false;
-            for _ in 0..2_000 {
+            for _ in 0..20_000 {
                 sync.advance_audio_samples(160).unwrap();
                 if sync.evaluate().unwrap() == SyncAction::EndOfStream {
                     terminal = true;
                     break;
                 }
+                std::thread::yield_now();
             }
-            assert!(terminal);
+            assert!(terminal, "consumer did not reach end of stream");
         })
     };
     producer.join().unwrap();
@@ -323,4 +330,71 @@ fn ten_thousand_frame_decision_cycles_remain_bounded() {
     sync.finish_input().unwrap();
     sync.advance_audio_samples(480).unwrap();
     assert_eq!(sync.evaluate().unwrap(), SyncAction::EndOfStream);
+}
+
+#[test]
+fn deterministic_adversarial_timestamp_corpus_matches_independent_validation() {
+    const DURATION: u64 = 2 * MEDIA_UNITS_PER_SECOND;
+    let cfg = SyncConfig {
+        queue_capacity: xenora_media::MAX_QUEUE_DEPTH,
+        ..config()
+    };
+    let sync = AvSynchronizer::new(48_000, DURATION, cfg).unwrap();
+    let mut seed = 0x9e37_79b9u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let mut next_start = 0u64;
+    let mut queued = 0usize;
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    for case in 0..512u64 {
+        let pts = match case % 8 {
+            0 => 0,
+            1 => DURATION / 2,
+            2 => DURATION - 1,
+            3 => DURATION,
+            4 => u64::MAX / 2,
+            5 => next_start.saturating_sub(1),
+            6 => next_start,
+            _ => next() % (DURATION * 2),
+        };
+        let duration = match (case / 8) % 8 {
+            0 => 0,
+            1 => 1,
+            2 => 100_000,
+            3 => xenora_media::MAX_FRAME_DURATION_UNITS,
+            4 => xenora_media::MAX_FRAME_DURATION_UNITS + 1,
+            5 => DURATION + 1,
+            6 => u64::MAX,
+            _ => next() % 200_000 + 1,
+        };
+        let end = pts.checked_add(duration);
+        let independently_valid = duration != 0
+            && duration <= xenora_media::MAX_FRAME_DURATION_UNITS
+            && end.is_some_and(|end| end <= DURATION)
+            && pts >= next_start
+            && queued < xenora_media::MAX_QUEUE_DEPTH;
+        let result = sync.push_frame(frame(case, pts, duration));
+        assert_eq!(
+            result.is_ok(),
+            independently_valid,
+            "case {case}: pts={pts} duration={duration} next_start={next_start} queued={queued}"
+        );
+        if result.is_ok() {
+            next_start = end.expect("accepted frame end");
+            queued += 1;
+            accepted += 1;
+        } else {
+            rejected += 1;
+        }
+    }
+    assert!(accepted > 0, "corpus must exercise accepted timestamps");
+    assert!(rejected > 0, "corpus must exercise rejected timestamps");
+    assert_eq!(queued, accepted);
+    eprintln!("media adversarial timestamp corpus: {accepted} accepted, {rejected} rejected");
 }

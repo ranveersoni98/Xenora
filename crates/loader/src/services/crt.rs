@@ -172,8 +172,15 @@ pub(super) fn crt_memset(
     value: u64,
     count: u64,
 ) -> Result<u64, ExitReason> {
+    if std::env::var_os("XENORA_MEMORY_TRACE").is_some() {
+        eprintln!(
+            "[memset] dest={:#x} byte={:#x} count={:#x}",
+            dest, value as u8, count
+        );
+    }
+
     if count != 0 {
-        if memory.is_sparse_fill_span(dest, count) {
+        if count > SCAN_BUDGET || memory.is_sparse_fill_span(dest, count) {
             memory.wave51_fill_bytes(dest, count, value as u8)
                 .map_err(ExitReason::MemoryFault)?;
         } else {

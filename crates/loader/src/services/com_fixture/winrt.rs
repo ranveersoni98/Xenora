@@ -21,7 +21,7 @@ use crate::runtime::ServiceContext;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-const DLL: &str = "combase.dll";
+const DLL: &str = "xenora_winrt_fixture.dll";
 const VTABLE_DLL: &str = "xenora_winrt_fixture.dll";
 const CLASS: &str = "Xenora.Runtime.Object";
 const LIMIT: usize = 256;
@@ -354,12 +354,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     ];
     for (name, handler) in api {
         register_handler(registry, state, &runtime, DLL, name, handler);
-        let alias = if name.starts_with("Ro") {
-            "api-ms-win-core-winrt-l1-1-0.dll"
-        } else {
-            "api-ms-win-core-winrt-string-l1-1-0.dll"
-        };
-        registry.alias(alias, DLL, name);
     }
     let methods = [
         ("QueryInterface", query_interface as Handler),

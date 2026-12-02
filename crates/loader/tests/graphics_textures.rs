@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use xenora_loader::graphics::{
-    CommandListType, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, DXGI_FORMAT_BC1_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType, ExecutionOutcome,
-    GraphicsBackendId, GraphicsContext, GraphicsError, GraphicsHandle, ResourceDesc,
-    ResourceDimension, ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc,
+    CommandListType, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, DESCRIPTOR_RANGE_OFFSET_APPEND,
+    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType,
+    ExecutionOutcome, GraphicsBackendId, GraphicsContext, GraphicsError, GraphicsHandle,
+    ResourceDesc, ResourceDimension, ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc,
     ShaderResourceViewDesc, ShaderVisibility, SrvDimension, TextureFormat,
 };
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
@@ -406,6 +406,113 @@ fn descriptor_table_offset_selects_the_texture() {
     }
 }
 
+/// A multi-range table can place register zero after an appended range. The
+/// table base names heap slot 0, while `t0` resolves through slot 1 and draws
+/// texture B rather than texture A.
+#[test]
+fn appended_descriptor_range_offset_selects_register_zero() {
+    let mut rig = rig();
+    let mut desc = root_signature_desc();
+    desc.parameters[0] = RootParameter::DescriptorTable {
+        ranges: vec![
+            DescriptorRange {
+                range_type: DescriptorRangeType::Srv,
+                num_descriptors: 1,
+                base_shader_register: 5,
+                register_space: 0,
+                offset_in_descriptors_from_table_start: 0,
+            },
+            DescriptorRange {
+                range_type: DescriptorRangeType::Srv,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                offset_in_descriptors_from_table_start: DESCRIPTOR_RANGE_OFFSET_APPEND,
+            },
+        ],
+        visibility: ShaderVisibility::Pixel,
+    };
+    rig.root_signature = rig
+        .ctx
+        .create_root_signature(rig.device, &desc)
+        .expect("multi-range root signature");
+    let outcome = run(&mut rig, SLOT_0).expect("textured draw");
+    assert_eq!(outcome.pixels, texture_b());
+}
+
+/// Binding validates the whole table, not only the one descriptor the current
+/// shader reads. Here `t0` itself would land in the heap, but the second
+/// descriptor in its range crosses the heap end.
+#[test]
+fn descriptor_table_range_must_fit_the_bound_heap() {
+    let mut rig = rig();
+    let mut desc = root_signature_desc();
+    desc.parameters[0] = RootParameter::DescriptorTable {
+        ranges: vec![DescriptorRange {
+            range_type: DescriptorRangeType::Srv,
+            num_descriptors: 2,
+            base_shader_register: 0,
+            register_space: 0,
+            offset_in_descriptors_from_table_start: 2,
+        }],
+        visibility: ShaderVisibility::Pixel,
+    };
+    rig.root_signature = rig
+        .ctx
+        .create_root_signature(rig.device, &desc)
+        .expect("offset root signature");
+    let result = run(&mut rig, srv(1));
+    assert_eq!(result, Err(GraphicsError::InvalidDescriptor));
+}
+
+#[test]
+fn cross_device_heaps_views_and_root_signatures_are_rejected() {
+    let mut rig = rig();
+    let other = rig.ctx.create_device().expect("second device");
+    let other_heap = rig
+        .ctx
+        .create_descriptor_heap(other, CBV_SRV_UAV, 1, true)
+        .expect("other-device heap");
+    assert!(matches!(
+        rig.ctx.cmd_set_descriptor_heaps(rig.list, &[other_heap]),
+        Err(GraphicsError::Unsupported(_))
+    ));
+
+    let other_root = rig
+        .ctx
+        .create_root_signature(other, &root_signature_desc())
+        .expect("other-device root signature");
+    assert!(matches!(
+        rig.ctx
+            .cmd_set_graphics_root_signature(rig.list, other_root),
+        Err(GraphicsError::Unsupported(_))
+    ));
+
+    let other_texture = rig
+        .ctx
+        .create_committed_texture2d(
+            other,
+            4,
+            4,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            ResourceStates::COMMON,
+            None,
+        )
+        .expect("other-device texture");
+    let dest = rig
+        .ctx
+        .cpu_descriptor_handle_for_heap_start(rig.srv_heap)
+        .expect("first-device heap start");
+    assert!(matches!(
+        rig.ctx.create_shader_resource_view(
+            other_texture,
+            &srv_desc(DXGI_FORMAT_R8G8B8A8_UNORM),
+            dest,
+        ),
+        Err(GraphicsError::Unsupported(_))
+    ));
+}
+
 #[test]
 fn software_textured_draw_decodes_bc1() {
     let mut rig = rig();
@@ -630,14 +737,6 @@ fn unsupported_objects_fail_at_creation() {
         ),
         (
             vec![
-                srv_table(),
-                table(DescriptorRangeType::Sampler, ShaderVisibility::All),
-            ],
-            0,
-            "all-stage table",
-        ),
-        (
-            vec![
                 RootParameter::Constants32Bit {
                     visibility: ShaderVisibility::Pixel,
                 },
@@ -651,7 +750,6 @@ fn unsupported_objects_fail_at_creation() {
             0,
             "two ranges in a table",
         ),
-        (vec![wide_range, sampler_table()], 0, "two-descriptor range"),
         (vec![srv_table(), sampler_table()], 1, "static sampler"),
         (vec![srv_table()], 0, "SRV table only"),
     ] {
@@ -661,6 +759,25 @@ fn unsupported_objects_fail_at_creation() {
         };
         unsupported(ctx.create_root_signature(device, &desc).map(drop), case);
     }
+    // Visibility ALL includes the pixel stage, and a multi-descriptor range
+    // within heap capacity is a valid table shape. Additional unused tables
+    // are also valid when the required pixel `t0` and `s0` bindings are
+    // unambiguous.
+    for parameters in [
+        vec![
+            srv_table(),
+            table(DescriptorRangeType::Sampler, ShaderVisibility::All),
+        ],
+        vec![wide_range, sampler_table()],
+    ] {
+        let desc = RootSignatureDesc {
+            parameters,
+            static_sampler_count: 0,
+        };
+        ctx.create_root_signature(device, &desc)
+            .expect("supported generalized root signature");
+    }
+
     // The supported shape also works with its tables in the other order.
     let swapped = RootSignatureDesc {
         parameters: vec![sampler_table(), srv_table()],

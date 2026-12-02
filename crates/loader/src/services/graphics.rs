@@ -1878,6 +1878,86 @@ mod tests {
     }
 
     #[test]
+    fn rts0_creation_admits_bounded_generalized_tables_and_rejects_overflow() {
+        use crate::root_signature_codec::{Binding, Parameter, Range, RootSignature};
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let payload_address = HANDLE_SLOT + 0x200;
+        let out = HANDLE_SLOT + 0x40;
+        let create = |memory: &mut GuestMemory, payload: &[u8]| {
+            memory
+                .write_bytes(payload_address, payload)
+                .expect("RTS0 payload bytes");
+            let args = Win64Args {
+                rcx: device,
+                rdx: payload_address,
+                r8: payload.len() as u64,
+                r9: out,
+                rsp: 0,
+            };
+            xenora_create_root_signature_rts0(&state, &args, memory).expect("service call succeeds")
+        };
+        let range = |kind, count, register, offset| Range {
+            kind,
+            count,
+            register,
+            space: 0,
+            flags: 0,
+            offset,
+        };
+
+        // An unused vertex-stage table is admitted. The executable pixel `t0`
+        // binding sits in the second, appended range of a multi-range table,
+        // and visibility ALL makes the sampler visible to the pixel stage.
+        let generalized = RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![
+                Parameter {
+                    visibility: 1,
+                    binding: Binding::Table(vec![range(0, 1, 0, 0)]),
+                },
+                Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![range(0, 1, 5, 0), range(0, 1, 0, u32::MAX)]),
+                },
+                Parameter {
+                    visibility: 0,
+                    binding: Binding::Table(vec![range(3, 1, 0, 0)]),
+                },
+            ],
+        }
+        .encode_rts0()
+        .expect("valid generalized RTS0 payload");
+        assert_eq!(create(&mut memory, &generalized), ok());
+        assert_ne!(memory.read_u64(out).expect("root signature handle"), 0);
+
+        // The RTS0 codec itself permits this sparse range, but the bounded
+        // runtime heap capacity is 64 descriptors: offset 63 plus two
+        // descriptors crosses that boundary and must not allocate a handle.
+        let before = live_objects(&state);
+        let overflowing = RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![
+                Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![range(0, 2, 0, 63)]),
+                },
+                Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![range(3, 1, 0, 0)]),
+                },
+            ],
+        }
+        .encode_rts0()
+        .expect("structurally valid overflowing RTS0 payload");
+        assert_eq!(create(&mut memory, &overflowing), E_INVALIDARG_HRESULT);
+        assert_eq!(live_objects(&state), before, "rejection allocated objects");
+    }
+
+    #[test]
     fn root_signature_creation_with_unwritable_handle_outputs_is_transactional() {
         check_binding_creator_outputs(|state, device, out, memory| {
             let args = call_args(memory, device, 0, 1, out, &[]);

@@ -41,6 +41,14 @@ Xbox hardware agreement or game compatibility.
 | Bink or console video ABI | Unsupported | No Bink decoder, RAD Game Tools integration, console-specific video ABI, DRM handling or game video compatibility exists. |
 | Audio/video synchronization | Unsupported | No synchronized presentation pipeline exists. XAudio2 work is tracked separately and is not evidence of media playback. |
 
+## User profiles
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Deterministic local profile fixtures | Implemented, partial | `xenora-profile` provides original safe-Rust host fixtures, deterministic session-local IDs, bounded gamertag/locale/region metadata, exact UTF-8 buffer-size behavior, duplicate-handle comparison, lifecycle expiry, bounded handles and race-free concurrent queries. Eight integration tests pass locally on Apple Silicon. |
+| Guest XUser ABI and Xbox Live identity | Unsupported | No runtime registration, real account, network authentication, UI, token, privilege elevation or XUID exists. Fixture keys are synthetic and must not be represented as Xbox services identity. |
+| Package virtualization | Unsupported | No multi-package VFS mount layer exists in this slice. |
+
 ## Licensing and clean-room boundaries
 
 - Use only public documentation, public SDK text with verified file-level licenses,

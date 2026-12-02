@@ -312,3 +312,28 @@ retrieved = "2026-12-01"
 architecture = "Apple M1 Max, macOS 27.2.1, native ARM64"
 test = "cargo test --locked -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored (actual device access)"
 uncertainty = "One local default output device and a silent PCM test waveform. Ring consumption and successful owner cleanup were observed; physical waveform and other device behavior were not measured."
+
+[[claim]]
+id = "CLAIM-XUSER-PUBLIC-IDENTITY"
+class = "B"
+claim = "Public Microsoft XUser documentation distinguishes a session-local user ID from the Xbox services ID, warns that local IDs must not track users across gaming sessions, describes handles that can refer to the same user, and exposes separate modern, modern-suffix, unique-modern and classic gamertag components."
+sources = [
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/user/player-identity-xuser?view=gdk-2610",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xuser/functions/xusergetlocalid?view=gdk-2510",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xuser/functions/xusergetgamertag?view=gdk-2604",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/services/fundamentals/identity/user-profile/gamertags/live-gamertags-overview?view=gdk-2510",
+]
+retrieved = "2026-12-02"
+architecture = "Public Microsoft GDK XUser documentation"
+test = "Read the public identity, local-ID, gamertag-query and gamertag-overview pages. No proprietary SDK headers, console files or implementation source were used."
+uncertainty = "The reviewed pages do not establish a complete guest ABI, exact gamertag validation policy, local-ID numeric generation, console account behavior or restricted implementation details. Xenora uses explicit synthetic fixture bounds rather than claiming those rules."
+
+[[claim]]
+id = "CLAIM-PROFILE-HOST-FIXTURES-M1"
+class = "A"
+claim = "The original xenora-profile host implementation produced deterministic local fixture IDs and metadata, exact gamertag component bytes and required sizes, rejected malformed fixtures and short buffers without partial writes, enforced independent and directory-wide handle expiry and a 256-handle bound, and completed concurrent duplicate/query tests."
+sources = ["crates/profile/src/lib.rs", "crates/profile/tests/profile.rs", "docs/runtime/profiles.md"]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
+test = "cargo test --locked -p xenora-profile"
+uncertainty = "Eight original host-side tests use synthetic fixture data only. No Windows reference comparison, Xbox hardware, guest ABI, Xbox Live network, real account, commercial title or independent acceptance is claimed."

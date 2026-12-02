@@ -149,6 +149,33 @@ Both modes retained the same dispatch and link counts. These are local
 class A synthetic execution observations under substantial concurrent load.
 An idle-host run is needed for a stable elapsed-time conclusion.
 
+Three compute and control-flow workloads use the same correctness gate and JSON
+format. `fp-loop` runs 1,000 packed binary32 additions and multiplications by
+one, checking all four lanes, final RAX and MXCSR. `crypto-loop` performs 1,000
+AES round pairs and carry-less polynomial products and checks the intermediate
+AES state and each final result. `indirect-call-loop` performs 3,000 register-
+indirect calls and returns, checking exact retirement, the stack pointer and
+final accumulator. Select one with `XENORA_DBT_BENCH_WORKLOAD`, for example:
+
+```sh
+XENORA_DBT_BENCH_WORKLOAD=fp-loop XENORA_DBT_BENCH_SAMPLES=101 \
+  XENORA_DBT_BENCH_BUILD_LABEL=bench XENORA_DBT_BENCH_JSON=artifacts/fp-loop.json \
+  cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
+```
+
+The `frame-loop` workload runs 60 synthetic CPU frames with 32 indirect
+update calls per frame. Each update performs paired integer arithmetic and
+an exact packed binary32 addition. The gate checks 17,469 retired guest
+instructions, the two accumulators (7,680 and 11,520), both loop counters,
+all vector lanes, MXCSR and the restored stack. The report and JSON include
+average CPU time per synthetic frame (the corresponding median complete
+sample divided by 60, including setup) and dispatcher returns per frame.
+This measures the authored CPU loop without rendering or presentation.
+
+Run the same workload and build configuration on an idle host for a baseline
+and candidate comparison. The fallback count is per fully checked guest run.
+Each workload is an original synthetic PE32+ program; none represents game code.
+
 For import dispatch, run `cargo bench --locked -j 4 -p xenora-loader --bench
 service_dispatch`. On the same host, the synthetic registered import verified
 100,000 measured host calls and zero warm cache misses. The exploratory

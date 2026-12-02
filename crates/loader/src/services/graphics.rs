@@ -23,6 +23,7 @@ use super::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::ExitReason;
 use crate::graphics::{
     CommandListType, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
     DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DescriptorRange, DescriptorRangeType,
     GraphicsBackendId, GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceDesc,
     ResourceDimension, ResourceStates, RootParameter, RootSignatureDesc, SamplerDesc,
@@ -231,6 +232,7 @@ fn guest_address_mode(value: u32) -> Option<u32> {
         SAMPLER_ADDRESS_CLAMP | D3D12_TEXTURE_ADDRESS_MODE_CLAMP => {
             Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
         }
+        D3D12_TEXTURE_ADDRESS_MODE_MIRROR | D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => Some(value),
         _ => None,
     }
 }
@@ -718,7 +720,7 @@ fn xenora_create_sampler(
     if filter != D3D12_FILTER_MIN_MAG_MIP_POINT {
         return Ok(invalid_arg());
     }
-    let (Some(address_u), Some(address_v), Some(address_w)) = (
+    let (Some(address_u), Some(address_v), Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)) = (
         guest_address_mode(address_u),
         guest_address_mode(address_v),
         guest_address_mode(address_w),
@@ -738,13 +740,12 @@ fn xenora_create_sampler(
         filter,
         address_u,
         address_v,
-        address_w,
+        address_w: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         mip_lod_bias: 0.0,
         min_lod: 0.0,
         max_lod: f32::MAX,
         // The guest ABI passes the sampler fields as separate arguments and
-        // carries no border colour, and the address modes it accepts are
-        // clamp only, so D3D12 ignores the border colour here.
+        // carries no border colour. None of the accepted modes uses one.
         border_color: [0.0; 4],
     };
     let mut graphics = lock_graphics(state)?;
@@ -2179,6 +2180,47 @@ mod tests {
                 .expect("service call succeeds"),
             E_INVALIDARG_HRESULT
         );
+    }
+
+    #[test]
+    fn guest_point_sampler_keeps_legacy_clamp_and_rejects_unsupported_axes() {
+        assert_eq!(
+            guest_address_mode(1),
+            Some(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
+        );
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let out = HANDLE_SLOT + 80;
+        let heap_args = Win64Args {
+            rcx: device,
+            rdx: u64::from(HEAP_TYPE_SAMPLER),
+            r8: 1,
+            r9: out,
+            rsp: 0,
+        };
+        assert_eq!(
+            xenora_create_descriptor_heap(&state, &heap_args, &mut memory).unwrap(),
+            ok()
+        );
+        let heap = memory.read_u64(out).unwrap();
+        for (filter, modes, expected) in [
+            (0, [2, 5, 3], ok()),
+            (0, [5, 2, 1], ok()),
+            (0, [1, 1, 1], ok()),
+            (0, [2, 5, 2], invalid_arg()),
+            (0, [2, 5, 5], invalid_arg()),
+            (0, [4, 3, 3], invalid_arg()),
+            (0, [3, 99, 3], invalid_arg()),
+            (1, [2, 5, 3], invalid_arg()),
+        ] {
+            let args = call_args(&mut memory, device, heap, 0, filter, &modes);
+            assert_eq!(
+                xenora_create_sampler(&state, &args, &mut memory).unwrap(),
+                expected,
+                "{filter} {modes:?}"
+            );
+        }
     }
 
     #[test]

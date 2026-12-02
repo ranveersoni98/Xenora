@@ -2632,8 +2632,9 @@ with BC texture support; render targets remain RGBA8.
 
 `GraphicsContext` supports sampling one texture in the pixel stage through a
 D3D12-shaped binding. Its host API supports the sampler modes described below.
-The guest `XenoraCreateSampler` export accepts only point filtering with clamp
-addressing and has no border-colour argument. Draws accumulate into the bound render
+The guest `XenoraCreateSampler` export accepts point filtering with clamp, mirror or
+mirror-once on U and V; W must be clamp. The legacy guest code `1` still means
+clamp, not wrap. The export has no border-colour argument. Draws accumulate into the bound render
 target: a draw contributes only the pixels its triangle covers, so earlier
 draws remain visible until the next `SetRenderTargets` clears the target. This
 applies to flat and textured draws. A draw samples only if a root signature

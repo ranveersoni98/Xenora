@@ -444,33 +444,33 @@ pub enum Instruction {
     /// Flat 128-bit write of four consecutive dwords from consecutive VGPRs.
     FlatStoreDwordx4 { data: u8, addr: u8 },
     /// Scratch unsigned 8-bit read, zero-extended into `data`.
-    ScratchLoadUbyte { data: u8, addr: u8 },
+    ScratchLoadUbyte { data: u8, addr: u8, imm: i16 },
     /// Scratch signed 8-bit read, sign-extended into `data`.
-    ScratchLoadSbyte { data: u8, addr: u8 },
+    ScratchLoadSbyte { data: u8, addr: u8, imm: i16 },
     /// Scratch unsigned 16-bit read, zero-extended into `data`.
-    ScratchLoadUshort { data: u8, addr: u8 },
+    ScratchLoadUshort { data: u8, addr: u8, imm: i16 },
     /// Scratch signed 16-bit read, sign-extended into `data`.
-    ScratchLoadSshort { data: u8, addr: u8 },
+    ScratchLoadSshort { data: u8, addr: u8, imm: i16 },
     /// Scratch 32-bit read at the per-lane 32-bit private-memory offset `addr`.
-    ScratchLoadDword { data: u8, addr: u8 },
+    ScratchLoadDword { data: u8, addr: u8, imm: i16 },
     /// Scratch 64-bit read of two consecutive dwords into consecutive VGPRs.
-    ScratchLoadDwordx2 { data: u8, addr: u8 },
+    ScratchLoadDwordx2 { data: u8, addr: u8, imm: i16 },
     /// Scratch 96-bit read of three consecutive dwords into consecutive VGPRs.
-    ScratchLoadDwordx3 { data: u8, addr: u8 },
+    ScratchLoadDwordx3 { data: u8, addr: u8, imm: i16 },
     /// Scratch 128-bit read of four consecutive dwords into consecutive VGPRs.
-    ScratchLoadDwordx4 { data: u8, addr: u8 },
+    ScratchLoadDwordx4 { data: u8, addr: u8, imm: i16 },
     /// Scratch 8-bit write of the low byte of `data`.
-    ScratchStoreByte { data: u8, addr: u8 },
+    ScratchStoreByte { data: u8, addr: u8, imm: i16 },
     /// Scratch 16-bit write of the low halfword of `data`.
-    ScratchStoreShort { data: u8, addr: u8 },
+    ScratchStoreShort { data: u8, addr: u8, imm: i16 },
     /// Scratch 32-bit write at the per-lane 32-bit private-memory offset `addr`.
-    ScratchStoreDword { data: u8, addr: u8 },
+    ScratchStoreDword { data: u8, addr: u8, imm: i16 },
     /// Scratch 64-bit write of two consecutive dwords from consecutive VGPRs.
-    ScratchStoreDwordx2 { data: u8, addr: u8 },
+    ScratchStoreDwordx2 { data: u8, addr: u8, imm: i16 },
     /// Scratch 96-bit write of three consecutive dwords from consecutive VGPRs.
-    ScratchStoreDwordx3 { data: u8, addr: u8 },
+    ScratchStoreDwordx3 { data: u8, addr: u8, imm: i16 },
     /// Scratch 128-bit write of four consecutive dwords from consecutive VGPRs.
-    ScratchStoreDwordx4 { data: u8, addr: u8 },
+    ScratchStoreDwordx4 { data: u8, addr: u8, imm: i16 },
     /// Global 32-bit read through the per-lane 64-bit address pair `addr`.
     GlobalLoadDword { data: u8, addr: u8 },
     /// Global 128-bit read of four consecutive dwords into consecutive VGPRs.
@@ -1588,59 +1588,61 @@ impl fmt::Display for Instruction {
                 Ok(())
             }
             Self::Barrier => Ok(()),
-            Self::ScratchLoadUbyte { data, addr }
-            | Self::ScratchLoadSbyte { data, addr }
-            | Self::ScratchLoadUshort { data, addr }
-            | Self::ScratchLoadSshort { data, addr }
-            | Self::ScratchLoadDword { data, addr } => {
-                write!(formatter, " v{data}, v{addr}, off")
+            Self::ScratchLoadUbyte { data, addr, imm }
+            | Self::ScratchLoadSbyte { data, addr, imm }
+            | Self::ScratchLoadUshort { data, addr, imm }
+            | Self::ScratchLoadSshort { data, addr, imm }
+            | Self::ScratchLoadDword { data, addr, imm } => {
+                write!(formatter, " v{data}, v{addr}, off")?;
+                if imm != 0 {
+                    write!(formatter, " offset:{imm}")?;
+                }
+                Ok(())
             }
-            Self::ScratchLoadDwordx2 { data, addr } => {
+            Self::ScratchLoadDwordx2 { data, addr, imm }
+            | Self::ScratchLoadDwordx3 { data, addr, imm }
+            | Self::ScratchLoadDwordx4 { data, addr, imm } => {
+                let extra = match self {
+                    Self::ScratchLoadDwordx2 { .. } => 1,
+                    Self::ScratchLoadDwordx3 { .. } => 2,
+                    _ => 3,
+                };
                 write!(
                     formatter,
                     " v[{data}:{}], v{addr}, off",
-                    u16::from(data) + 1
-                )
+                    u16::from(data) + extra
+                )?;
+                if imm != 0 {
+                    write!(formatter, " offset:{imm}")?;
+                }
+                Ok(())
             }
-            Self::ScratchLoadDwordx3 { data, addr } => {
-                write!(
-                    formatter,
-                    " v[{data}:{}], v{addr}, off",
-                    u16::from(data) + 2
-                )
+            Self::ScratchStoreByte { data, addr, imm }
+            | Self::ScratchStoreShort { data, addr, imm }
+            | Self::ScratchStoreDword { data, addr, imm } => {
+                write!(formatter, " v{addr}, v{data}, off")?;
+                if imm != 0 {
+                    write!(formatter, " offset:{imm}")?;
+                }
+                Ok(())
             }
-            Self::ScratchLoadDwordx4 { data, addr } => {
-                write!(
-                    formatter,
-                    " v[{data}:{}], v{addr}, off",
-                    u16::from(data) + 3
-                )
-            }
-            Self::ScratchStoreByte { data, addr }
-            | Self::ScratchStoreShort { data, addr }
-            | Self::ScratchStoreDword { data, addr } => {
-                write!(formatter, " v{addr}, v{data}, off")
-            }
-            Self::ScratchStoreDwordx2 { data, addr } => {
-                write!(
-                    formatter,
-                    " v{addr}, v[{data}:{}], off",
-                    u16::from(data) + 1
-                )
-            }
-            Self::ScratchStoreDwordx3 { data, addr } => {
+            Self::ScratchStoreDwordx2 { data, addr, imm }
+            | Self::ScratchStoreDwordx3 { data, addr, imm }
+            | Self::ScratchStoreDwordx4 { data, addr, imm } => {
+                let extra = match self {
+                    Self::ScratchStoreDwordx2 { .. } => 1,
+                    Self::ScratchStoreDwordx3 { .. } => 2,
+                    _ => 3,
+                };
                 write!(
                     formatter,
                     " v{addr}, v[{data}:{}], off",
-                    u16::from(data) + 2
-                )
-            }
-            Self::ScratchStoreDwordx4 { data, addr } => {
-                write!(
-                    formatter,
-                    " v{addr}, v[{data}:{}], off",
-                    u16::from(data) + 3
-                )
+                    u16::from(data) + extra
+                )?;
+                if imm != 0 {
+                    write!(formatter, " offset:{imm}")?;
+                }
+                Ok(())
             }
             Self::FlatLoadDword { data, addr } | Self::GlobalLoadDword { data, addr } => {
                 let suffix = if matches!(self, Self::GlobalLoadDword { .. }) {

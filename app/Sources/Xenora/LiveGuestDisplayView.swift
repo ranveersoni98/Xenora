@@ -23,6 +23,7 @@ struct LiveGuestDisplayView: View {
     @State private var rendererError: String?
     @Bindable var graphics: GraphicsSettingsStore
     @State private var presentationReport: GuestPresentationReport?
+    @State private var telemetry = PerformanceTelemetryModel()
     @State private var aspectMode = GuestAspectMode.preserve
     @State private var showPerformanceOverlay = false
     @State private var screenshotMessage: String?
@@ -100,6 +101,8 @@ struct LiveGuestDisplayView: View {
                 Button("Screenshot") { captureScreenshot() }
                     .disabled(model.frame == nil)
                     .help("Save the exact unscaled guest frame as a PNG in Pictures/Xenora.")
+                Button("Export Metrics…") { exportTelemetry() }
+                    .disabled(telemetry.samples.isEmpty)
                 Toggle("Performance", isOn: $showPerformanceOverlay)
                     .toggleStyle(.checkbox)
                 Button("Full Screen") { NSApp.keyWindow?.toggleFullScreen(nil) }
@@ -147,6 +150,22 @@ struct LiveGuestDisplayView: View {
                 },
                 onReport: { report in
                     if presentationReport != report { presentationReport = report }
+                    telemetry.record(PerformanceSessionInput(
+                        sessionGeneration: model.sessionGeneration,
+                        guestFrames: model.stats.frames,
+                        guestFramesPerSecond: model.stats.framesPerSecond,
+                        lastGuestFrameMilliseconds: model.stats.lastFrameMilliseconds,
+                        averageGuestFrameMilliseconds: model.stats.averageFrameMilliseconds,
+                        presentedFrames: UInt64(report.transport.shown),
+                        displayLatencyMedianMilliseconds: report.transport.displayLatency?.medianMilliseconds,
+                        gpuFrameMilliseconds: report.gpuMilliseconds,
+                        graphicsAllocationBytes: report.transport.uploadTextureBytes + report.metalFXOutputBytes,
+                        inputWidth: report.plan?.input.width ?? model.frame?.width,
+                        inputHeight: report.plan?.input.height ?? model.frame?.height,
+                        outputWidth: report.plan?.output.width,
+                        outputHeight: report.plan?.output.height,
+                        scalingSummary: report.plan?.summary
+                    ))
                 }
             )
             overlay
@@ -207,12 +226,29 @@ struct LiveGuestDisplayView: View {
                         if model.stats.framesPerSecond > 0 {
                             Text(String(format: "%.1f guest frames/s", model.stats.framesPerSecond))
                         }
+                        if let presented = telemetry.latest?.presentedFramesPerSecond {
+                            Text(String(format: "%.1f presented frames/s", presented))
+                        }
                         if let latency = presentationReport?.transport.displayLatency {
                             Text(String(format: "display %.1f ms median", latency.medianMilliseconds))
                         }
                         if let scaling = presentationReport?.plan?.summary {
                             Text(scaling)
                         }
+                        if let gpu = telemetry.latest?.gpuFrameMilliseconds {
+                            Text(String(format: "GPU %.2f ms", gpu))
+                        }
+                        if let memory = telemetry.latest?.processMemoryBytes {
+                            Text("memory \(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory))")
+                        }
+                        if let cpu = telemetry.latest?.processCPUPercent {
+                            Text(String(format: "process CPU %.1f%%", cpu))
+                        }
+                        if let thermal = telemetry.latest?.thermalState {
+                            Text("thermal \(thermal)")
+                        }
+                        Text("unavailable: generated FPS, guest CPU time, instructions, shader cache")
+                            .foregroundStyle(.white.opacity(0.75))
                     }
                     .font(.caption.monospaced())
                     .foregroundStyle(.white)
@@ -376,6 +412,23 @@ struct LiveGuestDisplayView: View {
         rendererError = nil
         screenshotMessage = nil
         model.restart(configuration)
+    }
+
+    private func exportTelemetry() {
+        do {
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.json, .commaSeparatedText]
+            panel.nameFieldStringValue = "xenora-performance-\(Int(Date().timeIntervalSince1970)).json"
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
+            if destination.pathExtension.lowercased() == "csv" {
+                try telemetry.csv().write(to: destination, atomically: true, encoding: .utf8)
+            } else {
+                try telemetry.jsonData().write(to: destination, options: .atomic)
+            }
+            screenshotMessage = "Performance metrics exported: \(destination.path)"
+        } catch {
+            screenshotMessage = "Performance metric export failed: \(error.localizedDescription)"
+        }
     }
 
     private func captureScreenshot() {

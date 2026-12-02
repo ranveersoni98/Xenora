@@ -89,11 +89,20 @@ operations preserve the upper half of the corresponding YMM register.
 Partial-register operations, VEX forms, memory operands, shared semantics,
 control transfers and block boundaries end either run. A budget-limited
 translation retains the same rule at its own end. Per-flag liveness and fault
-retirement follow the existing translation contract. Eight local native CPU
-regressions cover instruction emission, aliases, mixed widths and register
-classes, helper and fault boundaries, indirect jumps and instruction budgets.
-The four-operation XMM witness emits nine ARM64 body instructions instead of
-sixteen. Independent acceptance and workload speed measurements are pending.
+retirement follow the existing translation contract. The four-operation
+XMM witness emits nine ARM64 body instructions instead of sixteen.
+
+For an immediately following conditional branch, native register-only ADD,
+ADC, SUB, SBB, CMP, INC, DEC, AND, OR, XOR and TEST can supply a directly
+equivalent ARM64 negative, zero, carry or overflow condition. The preceding
+instruction still materializes every guest flag. Parity, unsigned compound
+conditions after addition, and carry-dependent conditions after INC or DEC
+reload the guest flags. No condition is retained across a helper, an
+intervening instruction or a block boundary. An original CMP/JBE witness
+saves four ARM64 words in the block body. Local regression tests compare all
+16 branch conditions after every eligible arithmetic and logical producer at
+both operand widths, with exact budget cuts and fault/helper boundaries.
+Independent acceptance and workload speed measurements are pending.
 
 ## Persistent ARM64 DBT translation cache
 

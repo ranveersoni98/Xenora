@@ -1629,8 +1629,15 @@ fn emit_translation_words(
             destination
                 .filter(|reg| insns.get(index + 1).and_then(forwarding_destination) == Some(*reg))
         };
+        let host_condition = if insn.op == Op::Jcc {
+            index.checked_sub(1).and_then(|previous| {
+                native_branch_condition(&insns[previous], live[previous], insn.condition)
+            })
+        } else {
+            None
+        };
         if is_native(insn) {
-            emitter.lower(insn, index, live[index]);
+            emitter.lower(insn, index, live[index], host_condition);
         } else {
             emitter.call_semantics(insn, index);
         }
@@ -2128,6 +2135,65 @@ fn flags_live_after(insns: &[Insn]) -> Vec<u8> {
         };
     }
     after
+}
+
+/// An immediately preceding, non-faulting native ALU instruction may leave
+/// NZCV in the exact state needed by a Jcc. No flags are elided: the previous
+/// instruction still materializes every architectural flag before this branch.
+/// The emitted flag stores, register writes, and immediate target loads do
+/// not change NZCV. Intel SDM Vol. 1 Appendix B and Arm A64 condition codes
+/// define the individual and compound predicates below.
+fn native_branch_condition(previous: &Insn, live: u8, code: u8) -> Option<Condition> {
+    if live != ALL_FLAGS
+        || !is_native(previous)
+        || may_leave_block(previous)
+        || !matches!(
+            previous.op,
+            Op::Add
+                | Op::Adc
+                | Op::Sub
+                | Op::Sbb
+                | Op::Cmp
+                | Op::Inc
+                | Op::Dec
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::Test
+        )
+    {
+        return None;
+    }
+    let logical = matches!(previous.op, Op::And | Op::Or | Op::Xor | Op::Test);
+    let subtract = matches!(previous.op, Op::Sub | Op::Sbb | Op::Cmp);
+    let add = matches!(previous.op, Op::Add | Op::Adc);
+    // ARM arithmetic C is a carry for addition and no-borrow for subtraction.
+    // INC/DEC preserve x86 CF even though the host arithmetic changes C.
+    // For logical ops store_flags emits TST when Z/S are live, setting C=V=0.
+    use Condition::*;
+    match code {
+        0 => Some(Vs),
+        1 => Some(Vc),
+        2 if add || logical => Some(Cs),
+        3 if add || logical => Some(Cc),
+        2 if subtract => Some(Cc),
+        3 if subtract => Some(Cs),
+        4 => Some(Eq),
+        5 => Some(Ne),
+        6 if subtract => Some(Ls),
+        7 if subtract => Some(Hi),
+        6 if logical => Some(Eq),
+        7 if logical => Some(Ne),
+        8 => Some(Mi),
+        9 => Some(Pl),
+        12 => Some(Lt),
+        13 => Some(Ge),
+        14 => Some(Le),
+        15 => Some(Gt),
+        // Parity has no NZCV counterpart. CF||ZF after addition, or any
+        // carry-dependent condition after INC/DEC, still needs guest flags.
+        _ => None,
+    }
 }
 
 /// Register-only ALU forms that always write a canonical 64-bit value
@@ -3591,7 +3657,13 @@ impl Emitter<'_> {
     }
 
     /// Lower an instruction accepted by [`is_native`].
-    fn lower(&mut self, insn: &Insn, completed: usize, live: u8) {
+    fn lower(
+        &mut self,
+        insn: &Insn,
+        completed: usize,
+        live: u8,
+        host_condition: Option<Condition>,
+    ) {
         let flags = live & insn.op.flags_written() != 0;
         match insn.op {
             Op::Nop | Op::Prefetchnta | Op::Prefetcht0 | Op::Prefetcht1 | Op::Prefetcht2 => {}
@@ -3792,11 +3864,16 @@ impl Emitter<'_> {
                 self.asm.str_uoff_64(X9, X19, RIP_OFFSET);
             }
             Op::Jcc => {
-                self.load_condition(insn.condition);
+                if host_condition.is_none() {
+                    self.load_condition(insn.condition);
+                }
                 self.asm.load_imm_64(X9, insn.next_rip());
                 self.asm.load_imm_64(X10, insn.imm);
-                self.asm.tst_reg_32(X12, X12);
-                self.asm.csel_64(X9, X10, X9, Condition::Ne);
+                if host_condition.is_none() {
+                    self.asm.tst_reg_32(X12, X12);
+                }
+                self.asm
+                    .csel_64(X9, X10, X9, host_condition.unwrap_or(Condition::Ne));
                 self.asm.str_uoff_64(X9, X19, RIP_OFFSET);
             }
             Op::Ret => {
@@ -7256,6 +7333,259 @@ mod tests {
                     u128::from_le_bytes([expected_byte; 16])
                 );
                 assert_eq!(actual.final_state.ymm_high[9], u128::MAX);
+            }
+        }
+    }
+
+    /// Intel SDM Vol. 1 Appendix B's condition predicates, independently
+    /// evaluated from the interpreter's materialized EFLAGS.
+    fn guest_branch_taken(flags: &RFlags, code: u8) -> bool {
+        match code {
+            0 => flags.of,
+            1 => !flags.of,
+            2 => flags.cf,
+            3 => !flags.cf,
+            4 => flags.zf,
+            5 => !flags.zf,
+            6 => flags.cf || flags.zf,
+            7 => !flags.cf && !flags.zf,
+            8 => flags.sf,
+            9 => !flags.sf,
+            10 => flags.pf,
+            11 => !flags.pf,
+            12 => flags.sf != flags.of,
+            13 => flags.sf == flags.of,
+            14 => flags.zf || flags.sf != flags.of,
+            15 => !flags.zf && flags.sf == flags.of,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn native_condition_forwarding_agrees_for_all_branches_and_widths() {
+        let rx = MemoryPermissions::READ_EXECUTE;
+        // Register arithmetic and logic encodings. The ModRM byte selects
+        // RAX/EAX and RBX/EBX (or RAX/EAX in the aliasing cases).
+        for (opcode, name) in [
+            (0x01, "add"),
+            (0x11, "adc"),
+            (0x29, "sub"),
+            (0x19, "sbb"),
+            (0x39, "cmp"),
+            (0x21, "and"),
+            (0x09, "or"),
+            (0x31, "xor"),
+            (0x85, "test"),
+            (0xff, "inc"),
+            (0xff, "dec"),
+        ] {
+            for width in [32, 64] {
+                let sign = 1_u64 << (width - 1);
+                let mask = sign | (sign - 1);
+                for (left, right, carry, alias) in [
+                    (0, 0, false, false),
+                    (0, 1, true, false),
+                    (1, 0, false, false),
+                    (sign - 1, 1, false, false),
+                    (sign, 1, true, false),
+                    (mask, 1, false, false),
+                    (mask, mask, true, true),
+                    (sign, sign, false, true),
+                    (0x80, 0x1, true, false),
+                ] {
+                    let mut initial = link_cpu();
+                    initial.set(Register::Rax, left);
+                    initial.set(Register::Rbx, right);
+                    initial.flags.cf = carry;
+                    initial.flags.af = true;
+                    for cc in 0..16_u8 {
+                        let mut code = Vec::new();
+                        if width == 64 {
+                            code.push(0x48);
+                        }
+                        code.push(opcode);
+                        code.push(match name {
+                            "inc" => 0xc0,
+                            "dec" => 0xc8,
+                            _ if alias => 0xc0,
+                            _ => 0xd8,
+                        });
+                        let producer_len = code.len() as u64;
+                        // Jcc +6; mov ecx,1; hlt; mov ecx,2; hlt.
+                        code.extend_from_slice(&[
+                            0x70 + cc,
+                            6,
+                            0xb9,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0xf4,
+                            0xb9,
+                            2,
+                            0,
+                            0,
+                            0,
+                            0xf4,
+                        ]);
+                        let first = interpreted_with_cpu(initial.clone(), &code, rx, 1);
+                        let taken = guest_branch_taken(&first.final_state.flags, cc);
+                        // At a budget cut after the producer, every guest
+                        // flag must already be materialized. After Jcc, RIP
+                        // must select the expected branch from those flags.
+                        for budget in [1, 2, 64] {
+                            let expected = interpreted_with_cpu(initial.clone(), &code, rx, budget);
+                            let (actual, _) =
+                                translated_with_cpu(initial.clone(), &code, rx, budget, true);
+                            assert_eq!(
+                                actual, expected,
+                                "{name} {width} cc {cc:#x} budget {budget}, {left:#x}/{right:#x}/CF {carry}"
+                            );
+                            assert_eq!(actual.final_state.flags, first.final_state.flags);
+                            if budget == 2 {
+                                let expected_rip =
+                                    ENTRY + producer_len + 2 + if taken { 6 } else { 0 };
+                                assert_eq!(actual.final_state.rip, expected_rip);
+                            } else if budget == 64 {
+                                assert_eq!(
+                                    actual.final_state.get(Register::Rcx),
+                                    if taken { 2 } else { 1 }
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_condition_forwarding_uses_the_equivalent_host_predicate() {
+        // CMP subtracts, so x86 BE is ARM LS (C=0 or Z=1).
+        let code = [0x48, 0x39, 0xd8, 0x76, 0];
+        let memory = link_memory(&code, MemoryPermissions::READ_EXECUTE);
+        let block = decode_block(&memory, ENTRY, 2).unwrap();
+        let mut asm = Arm64Assembler::new();
+        let words = emit_translation_words(
+            &mut asm,
+            &mut Vec::new(),
+            &block.insns,
+            block.next_rip,
+            2,
+            None,
+        );
+        let mut expected = Arm64Assembler::new();
+        expected.csel_64(X9, X10, X9, Condition::Ls);
+        expected.str_uoff_64(X9, X19, RIP_OFFSET);
+        let [csel, rip_store] = expected.instructions() else {
+            unreachable!()
+        };
+        let code_words = asm.instructions();
+        let csel_index = code_words.iter().position(|word| word == csel).unwrap();
+        assert_eq!(code_words[csel_index + 1], *rip_store);
+        let body_words = csel_index + 2 - words.body;
+
+        // Compare with the same lowering when the branch cannot forward its
+        // condition. The guest-flag path loads CF and ZF, ORs them and TSTs
+        // the result. Keeping the architectural stores saves exactly four
+        // native words (16 bytes) in this example.
+        let live = flags_live_after(&block.insns);
+        let mut materialized = Arm64Assembler::new();
+        let mut emitter = Emitter {
+            asm: &mut materialized,
+            fault_guards: Vec::new(),
+            portable: true,
+            forwarded_reg: None,
+            deferred_reg: None,
+        };
+        for (index, insn) in block.insns.iter().enumerate() {
+            emitter.lower(insn, index, live[index], None);
+        }
+        assert_eq!(materialized.instructions().len() - body_words, 4);
+    }
+
+    #[test]
+    fn native_condition_forwarding_stops_at_unmapped_and_nonadjacent_boundaries() {
+        let rx = MemoryPermissions::READ_EXECUTE;
+        let mut cpu = link_cpu();
+        cpu.set(Register::Rax, 1);
+        cpu.set(Register::Rbx, 2);
+        // cmp rax,rbx; xchg rax,rbx (shared semantics); jb target; hlt; hlt.
+        let helper = [0x48, 0x39, 0xd8, 0x48, 0x93, 0x72, 1, 0xf4, 0xf4];
+        for budget in 1..=4 {
+            let expected = interpreted_with_cpu(cpu.clone(), &helper, rx, budget);
+            let (actual, _) = translated_with_cpu(cpu.clone(), &helper, rx, budget, true);
+            assert_eq!(actual, expected);
+        }
+        // A previous CMP performed via the memory helper must not forward.
+        cpu.set(Register::Rbx, 0x9000);
+        let fault = [0x48, 0x3b, 0x03, 0x72, 1, 0xf4, 0xf4];
+        let expected = interpreted_with_cpu(cpu.clone(), &fault, rx, 64);
+        let (actual, _) = translated_with_cpu(cpu.clone(), &fault, rx, 64, true);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.instructions_executed, 0);
+        assert_eq!(
+            actual.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x9000))
+        );
+        assert_eq!(actual.final_state.flags, cpu.flags);
+
+        // The CMP is the sixteenth instruction. The branch in the next
+        // block must reload guest flags even when warmed block linking is on.
+        let mut code = vec![0x90; MAX_BLOCK_INSTRUCTIONS - 1];
+        code.extend_from_slice(&[0x48, 0x39, 0xd8, 0x72, 1, 0xf4, 0xf4]);
+        for budget in [15, 16, 17, 64] {
+            let expected = interpreted_with_cpu(cpu.clone(), &code, rx, budget);
+            let (actual, _) = translated_with_cpu(cpu.clone(), &code, rx, budget, true);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn native_condition_forwarding_refuses_ineligible_producers_and_predicates() {
+        // A 64-bit CMP can supply all flags except PF, and a 64-bit ADD
+        // cannot supply the unsigned compound CF|ZF directly. INC preserves
+        // CF. Memory, partial-width CMP and an intervening NOP are boundaries.
+        for (bytes, cc) in [
+            (&[0x48, 0x39, 0xd8][..], 0xa),
+            (&[0x48, 0x39, 0xd8][..], 0xb),
+            (&[0x48, 0x01, 0xd8][..], 6),
+            (&[0x48, 0x01, 0xd8][..], 7),
+            (&[0x48, 0xff, 0xc0][..], 2),
+            (&[0x48, 0xff, 0xc0][..], 6),
+            (&[0x38, 0xd8][..], 4),       // cmp al,bl
+            (&[0x66, 0x39, 0xd8][..], 4), // cmp ax,bx
+            (&[0x48, 0x3b, 0x03][..], 4), // cmp rax,[rbx]
+            (&[0x90][..], 4),
+        ] {
+            let memory = link_memory(bytes, MemoryPermissions::READ_EXECUTE);
+            let block = decode_block(&memory, ENTRY, 1).unwrap();
+            assert_eq!(
+                native_branch_condition(&block.insns[0], ALL_FLAGS, cc),
+                None
+            );
+        }
+        // The forwarding register run and the subsequent condition use
+        // different scratch state. SUB must materialize the final EAX value
+        // before the branch; the selected path observes guest ZF.
+        let code = [0x01, 0xd8, 0x29, 0xc0, 0x74, 1, 0xf4, 0xf4];
+        let mut cpu = link_cpu();
+        cpu.set(Register::Rax, 0xffff_ffff_0000_0001);
+        cpu.set(Register::Rbx, 5);
+        for budget in 1..=5 {
+            let expected =
+                interpreted_with_cpu(cpu.clone(), &code, MemoryPermissions::READ_EXECUTE, budget);
+            let (actual, _) = translated_with_cpu(
+                cpu.clone(),
+                &code,
+                MemoryPermissions::READ_EXECUTE,
+                budget,
+                true,
+            );
+            assert_eq!(actual, expected);
+            if budget >= 2 {
+                assert_eq!(actual.final_state.get(Register::Rax), 0);
+                assert!(actual.final_state.flags.zf);
             }
         }
     }

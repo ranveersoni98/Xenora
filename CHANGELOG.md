@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Added
+
 - Added signed 12-bit immediate offsets to every supported gfx1030 scratch private-memory form. The decoder, compiler, both CPU references and documentation now implement the public `[vaddr] + offset12s` address component while SADDR remains null. Positive and negative immediates are covered by an LLVM-assembled fixture; negative effective offsets preserve the whole-access zero/ignore boundary rule under Xenora's explicitly bounded non-wrapping address contract. Native Apple M1 Max Metal validation passed. SGPR offsets, D16, LDS-return and cache-control variants remain unsupported.
 
 - Added bounded gfx1030 scratch byte and short memory forms. `SCRATCH_LOAD_UBYTE`, `_SBYTE`, `_USHORT` and `_SSHORT` plus `SCRATCH_STORE_BYTE` and `_SHORT` use the same null-SADDR, zero-offset private-memory contract as the dword forms. Loads implement documented little-endian zero/sign extension into the destination dword, stores write only the source low byte or halfword, and misaligned/boundary cases keep the whole-access zero/ignore rule. CPU reference, independent-reference, LLVM encoding and native Apple M1 Max Metal validation passed for the assembled fixture. D16, SGPR-offset, nonzero-immediate, LDS-return and cache-control forms remain unsupported; Xbox scratch initialization and hardware layout are not claimed.
@@ -18,7 +20,9 @@ exact revision and known limitations.
 
 - Add bounded gfx1030 `IMAGE_SAMPLE_D` explicit-derivative sampling. The decoder, shader compiler, both CPU references, LLVM fixture validation and native Apple M1 Max Metal readback implement the six-register `(dudx,dvdx,dudy,dvdy,u,v)` tuple for non-NSA 2D RGBA8 unorm textures. Because public RDNA 2 material does not define exact derivative LOD arithmetic, Xenora explicitly limits the contract to finite derivatives whose maximum scaled footprint is a positive exact power of two, with sub-texel powers clamped to mip zero; fractional, zero, non-finite and out-of-range levels fault. This is validated Metal behavior for Xenora's contract, not a general AMD or Xbox hardware LOD claim.
 
-### Added
+
+- Acceptance evidence for the checked-in Wave32 VOPC fixtures: `tests/acceptance/tests/v9_vopc_fixtures.rs` replays all five fixtures (`vector-compare`, `vector-compare-ft`, `vector-compare-16`, `vector-compare-64`, `vector-compare-f32`) against hand-derived compare masks taken from the fixture listings and the public RDNA 2 ISA definitions, never from the reference interpreter, the compiler or the decoder. The headless CPU case passes on the reference interpreter and the ignored Metal case passes on a local Apple M1 Max with `MTL_DEBUG_LAYER=1` and `MTL_SHADER_VALIDATION=1`. The 60 implemented VOPC instruction rows move to fixture-verified CPU and GPU status in `docs/status.toml`; independent acceptance review remains pending (#2613).
+
 
 - Add an optional raw-versus-applied scaling comparison to the MetalFX Temporal Fixture window. It uses one rendered frame and one native Metal pass, displays input and actual output dimensions, preserves opaque clear margins, and keeps generated-frame interpolation separate. Eleven focused Swift tests passed locally on Apple M1 Max, including both native MetalFX Spatial and Temporal comparisons and exact offscreen readback controls. Independent acceptance is pending. Guest temporal scaling remains unsupported (#2639).
 

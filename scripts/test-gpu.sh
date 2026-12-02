@@ -75,6 +75,10 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_ds_fixtures -- \
 cargo test --locked -p xenora-acceptance --test v9_smem_fixture --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_smem_fixture -- \
     --ignored --nocapture --test-threads=1
+# Checked-in VOPC fixtures against hand-derived compare masks (#2613).
+cargo test --locked -p xenora-acceptance --test v9_vopc_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_vopc_fixtures -- \
+    --ignored --nocapture --test-threads=1
 # Checked-in SOP2 scalar-ALU fixtures against the documented hand-derived masks (#2566).
 cargo test --locked -p xenora-acceptance --test v9_sop2_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_sop2_fixtures -- \

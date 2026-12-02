@@ -104,6 +104,48 @@ fn collect(
     (0..count).map(|_| sample()).collect()
 }
 
+fn record_sample<T>(slot: &mut Result<Vec<T>, String>, keep: bool, value: Result<T, String>) {
+    if let Ok(samples) = slot {
+        match value {
+            Ok(v) if keep => samples.push(v),
+            Ok(_) => {}
+            Err(err) => *slot = Err(err),
+        }
+    }
+}
+
+/// Run `sample` `warmup` times unrecorded, then `count` times, storing a pair of series.
+pub(crate) fn collect_pair<A, B>(
+    warmup: usize,
+    count: usize,
+    mut sample: impl FnMut() -> Result<(Result<A, String>, Result<B, String>), String>,
+) -> (Result<Vec<A>, String>, Result<Vec<B>, String>) {
+    let mut first = Ok(Vec::with_capacity(count));
+    let mut second = Ok(Vec::with_capacity(count));
+    for i in 0..(warmup + count) {
+        let keep = i >= warmup;
+        match sample() {
+            Ok((a, b)) => {
+                record_sample(&mut first, keep, a);
+                record_sample(&mut second, keep, b);
+            }
+            Err(error) => {
+                if first.is_ok() {
+                    first = Err(error.clone());
+                }
+                if second.is_ok() {
+                    second = Err(error);
+                }
+                break;
+            }
+        }
+        if first.is_err() && second.is_err() {
+            break;
+        }
+    }
+    (first, second)
+}
+
 fn micros(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1e6
 }
@@ -134,12 +176,27 @@ impl Plan {
         workload: impl Into<String>,
         sample: impl FnMut() -> Result<f64, String>,
     ) -> Metric {
+        self.with_samples(
+            name,
+            unit,
+            workload,
+            collect(self.warmup, self.count, sample),
+        )
+    }
+
+    fn with_samples(
+        self,
+        name: impl Into<String>,
+        unit: &'static str,
+        workload: impl Into<String>,
+        samples: Result<Vec<f64>, String>,
+    ) -> Metric {
         Metric {
             name: name.into(),
             unit,
             workload: workload.into(),
             warmup: self.warmup,
-            samples: collect(self.warmup, self.count, sample),
+            samples,
         }
     }
 }
@@ -198,21 +255,29 @@ fn cpu_group(quick: bool) -> Vec<Metric> {
                 translated(dbt).map(|(time, _)| time)
             }));
         }
-        for (case, pick) in [("translation", 0usize), ("dispatch", 1)] {
-            metrics.push(plan.metric(
-                format!("cpu/{name}/cold-{case}-time"),
-                "us",
-                format!("{size}; DBT profile counters, profiling on"),
-                || {
-                    let mut dbt = new_dbt()?;
-                    dbt.set_profiling(true);
-                    translated(&mut dbt)?;
-                    let profile = dbt.profile();
-                    let nanos = [profile.translation_ns, profile.dispatch_ns][pick];
-                    Ok(nanos as f64 / 1e3)
-                },
-            ));
-        }
+        let (cold_translation, cold_dispatch) = collect_pair(plan.warmup, plan.count, || {
+            let mut dbt = new_dbt()?;
+            dbt.set_profiling(true);
+            translated(&mut dbt)?;
+            let profile = dbt.profile();
+            Ok((
+                Ok(profile.translation_ns as f64 / 1e3),
+                Ok(profile.dispatch_ns as f64 / 1e3),
+            ))
+        });
+        let cold_workload = format!("{size}; DBT profile counters, profiling on");
+        metrics.push(plan.with_samples(
+            format!("cpu/{name}/cold-translation-time"),
+            "us",
+            &cold_workload,
+            cold_translation,
+        ));
+        metrics.push(plan.with_samples(
+            format!("cpu/{name}/cold-dispatch-time"),
+            "us",
+            &cold_workload,
+            cold_dispatch,
+        ));
     }
     metrics
 }
@@ -273,39 +338,63 @@ fn service_group(quick: bool) -> Vec<Metric> {
         config
     };
     let run = |bytes: &[u8]| launch_time(image(bytes), "");
-    let difference = |bytes: &'static [u8]| -> Result<f64, String> {
-        Ok((run(bytes)? - run(EMPTY_LOOP)?) * 1e3 / CALLS)
-    };
+
+    let mut service = Ok(Vec::with_capacity(plan.count));
+    let mut local = Ok(Vec::with_capacity(plan.count));
+    let mut empty = Ok(Vec::with_capacity(plan.count));
+    let mut diff_service = Ok(Vec::with_capacity(plan.count));
+    let mut diff_local = Ok(Vec::with_capacity(plan.count));
+
+    for i in 0..(plan.warmup + plan.count) {
+        let keep = i >= plan.warmup;
+        let s = run(SERVICE_CALLS);
+        let l = run(LOCAL_CALLS);
+        let e = run(EMPTY_LOOP);
+        let ds = match (&s, &e) {
+            (Ok(sv), Ok(ev)) => Ok((sv - ev) * 1e3 / CALLS),
+            (Err(err), _) | (_, Err(err)) => Err(err.clone()),
+        };
+        let dl = match (&l, &e) {
+            (Ok(lv), Ok(ev)) => Ok((lv - ev) * 1e3 / CALLS),
+            (Err(err), _) | (_, Err(err)) => Err(err.clone()),
+        };
+        record_sample(&mut service, keep, s);
+        record_sample(&mut local, keep, l);
+        record_sample(&mut empty, keep, e);
+        record_sample(&mut diff_service, keep, ds);
+        record_sample(&mut diff_local, keep, dl);
+    }
+
     vec![
-        plan.metric(
+        plan.with_samples(
             "service/service-loop",
             "us",
             "100000 GetCurrentProcessId calls, whole run",
-            || run(SERVICE_CALLS),
+            service,
         ),
-        plan.metric(
+        plan.with_samples(
             "service/local-call-loop",
             "us",
             "100000 local calls, whole run",
-            || run(LOCAL_CALLS),
+            local,
         ),
-        plan.metric(
+        plan.with_samples(
             "service/empty-loop",
             "us",
             "100000 iterations without a call, whole run",
-            || run(EMPTY_LOOP),
+            empty,
         ),
-        plan.metric(
+        plan.with_samples(
             "service/added-per-service-call",
             "ns",
             "paired (service loop - empty loop) / 100000",
-            || difference(SERVICE_CALLS),
+            diff_service,
         ),
-        plan.metric(
+        plan.with_samples(
             "service/added-per-local-call",
             "ns",
             "paired (local-call loop - empty loop) / 100000",
-            || difference(LOCAL_CALLS),
+            diff_local,
         ),
     ]
 }

@@ -28,6 +28,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("ntdll.dll", "RtlIpv4AddressToStringW"),
     ("ntdll.dll", "RtlIpv4StringToAddressExW"),
     ("ntdll.dll", "RtlIpv6AddressToStringW"),
+    ("ntdll.dll", "RtlIpv6AddressToStringExW"),
     ("ntdll.dll", "RtlIpv6StringToAddressExW"),
     ("ntdll.dll", "RtlIpv6StringToAddressW"),
 ];
@@ -79,6 +80,19 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     let end6 = g.call("RtlIpv6AddressToStringW", &[OUT + 0x30, TEXT + 0x180]);
     assert_ne!(end6, 0);
     assert_eq!(read_wide(&g, TEXT + 0x180), "2001:db8::ff00:42:8329");
+    // RFC 5952 mixed notation is used for compatible, mapped and ISATAP forms.
+    let mut compatible = [0u8; 16];
+    compatible[12..16].copy_from_slice(&[192, 0, 2, 1]);
+    g.memory.write_bytes(OUT + 0x30, &compatible).unwrap();
+    g.call("RtlIpv6AddressToStringW", &[OUT + 0x30, TEXT + 0x180]);
+    assert_eq!(read_wide(&g, TEXT + 0x180), "::192.0.2.1");
+    let mut isatap = [0u8; 16];
+    isatap[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    isatap[8..12].copy_from_slice(&[0, 0, 0x5e, 0xfe]);
+    isatap[12..16].copy_from_slice(&[192, 168, 23, 3]);
+    g.memory.write_bytes(OUT + 0x30, &isatap).unwrap();
+    g.call("RtlIpv6AddressToStringW", &[OUT + 0x30, TEXT + 0x180]);
+    assert_eq!(read_wide(&g, TEXT + 0x180), "2001:db8::5efe:192.168.23.3");
     wide(&mut g, TEXT, "2001:::1");
     assert_eq!(
         g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
@@ -94,8 +108,41 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     );
     assert_eq!(g.memory.read_u8(OUT + 0x30).unwrap(), 0xfe);
     assert_eq!(g.memory.read_u8(OUT + 0x3f).unwrap(), 1);
-    assert_eq!(g.u32_at(OUT + 0x40), 7);
+    assert_eq!(g.u32_at(OUT + 0x40), 7u32.to_be());
     assert_eq!(g.u16_at(OUT + 0x44), 443u16.to_be());
+    // Extended IPv6 formatting consumes network-order scope/port values and
+    // reports character counts including the terminator.
+    g.memory.write_u32(OUT + 0x48, 64).unwrap();
+    assert_eq!(
+        g.call(
+            "RtlIpv6AddressToStringExW",
+            &[
+                OUT + 0x30,
+                u64::from(g.u32_at(OUT + 0x40)),
+                u64::from(g.u16_at(OUT + 0x44)),
+                TEXT + 0x1c0,
+                OUT + 0x48
+            ]
+        ),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT + 0x1c0), "[fe80::1%7]:443");
+    assert_eq!(g.u32_at(OUT + 0x48), 16);
+    g.memory.write_u32(OUT + 0x48, 5).unwrap();
+    assert_eq!(
+        g.call(
+            "RtlIpv6AddressToStringExW",
+            &[
+                OUT + 0x30,
+                u64::from(g.u32_at(OUT + 0x40)),
+                u64::from(g.u16_at(OUT + 0x44)),
+                TEXT + 0x1c0,
+                OUT + 0x48
+            ]
+        ),
+        0xC000_000D
+    );
+    assert_eq!(g.u32_at(OUT + 0x48), 16);
     wide(&mut g, TEXT, "[fe80::1%eth0]:443");
     assert_eq!(
         g.call(

@@ -146,9 +146,59 @@ pub(crate) fn rtl_ipv6_address_to_string_w(
         .memory
         .read_bytes(address, &mut bytes)
         .map_err(fault)?;
-    let units: Vec<u16> = Ipv6Addr::from(bytes).to_string().encode_utf16().collect();
+    let units: Vec<u16> = format_ipv6_windows(bytes).encode_utf16().collect();
     write_wide(context.memory, output, &units)?;
     Ok(output + 2 * units.len() as u64)
+}
+
+fn format_ipv6_windows(bytes: [u8; 16]) -> String {
+    let segments: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|part| u16::from_be_bytes([part[0], part[1]]))
+        .collect();
+    let embedded = u32::from_be_bytes(bytes[12..16].try_into().expect("IPv4 tail"));
+    let ipv4_compatible = segments[..6].iter().all(|part| *part == 0) && embedded > 1;
+    let ipv4_mapped = segments[..5].iter().all(|part| *part == 0) && segments[5] == 0xffff;
+    let isatap = matches!(segments[4], 0 | 0x0200) && segments[5] == 0x5efe;
+    let dotted = ipv4_compatible || ipv4_mapped || isatap;
+    let hex_count = if dotted { 6 } else { 8 };
+    let mut tokens: Vec<String> = segments[..hex_count]
+        .iter()
+        .map(|part| format!("{part:x}"))
+        .collect();
+    if dotted {
+        tokens.push(format!(
+            "{}.{}.{}.{}",
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ));
+    }
+
+    let mut best = (0usize, 0usize);
+    let mut at = 0;
+    while at < hex_count {
+        if segments[at] != 0 {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < hex_count && segments[at] == 0 {
+            at += 1;
+        }
+        if at - start > best.1 - best.0 {
+            best = (start, at);
+        }
+    }
+    if best.1 - best.0 < 2 {
+        return tokens.join(":");
+    }
+    let before = tokens[..best.0].join(":");
+    let after = tokens[best.1..].join(":");
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => "::".to_string(),
+        (true, false) => format!("::{after}"),
+        (false, true) => format!("{before}::"),
+        (false, false) => format!("{before}::{after}"),
+    }
 }
 
 /// RtlIpv6StringToAddressW parses a complete numeric IPv6 string.
@@ -225,12 +275,54 @@ pub(crate) fn rtl_ipv6_string_to_address_ex_w(
         .map_err(fault)?;
     context
         .memory
-        .write_u32(scope, scope_value)
+        .write_u32(scope, scope_value.to_be())
         .map_err(fault)?;
     context
         .memory
         .write_u16(port, port_value.to_be())
         .map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
+/// RtlIpv6AddressToStringExW formats a numeric IPv6 address with optional scope and port.
+pub(crate) fn rtl_ipv6_address_to_string_ex_w(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    scope: u32,
+    port: u32,
+    output: u64,
+    length: u64,
+) -> Outcome<u32> {
+    if address == 0 || output == 0 || length == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let mut bytes = [0; 16];
+    context
+        .memory
+        .read_bytes(address, &mut bytes)
+        .map_err(fault)?;
+    let address_text = format_ipv6_windows(bytes);
+    let scope_host = u32::from_be(scope);
+    let port_host = u16::from_be(port as u16);
+    let scoped = if scope_host == 0 {
+        address_text
+    } else {
+        format!("{address_text}%{scope_host}")
+    };
+    let text = if port_host == 0 {
+        scoped
+    } else {
+        format!("[{scoped}]:{port_host}")
+    };
+    let units: Vec<_> = text.encode_utf16().collect();
+    let required = units.len() as u32 + 1;
+    let capacity = context.memory.read_u32(length).map_err(fault)?;
+    if capacity < required {
+        context.memory.write_u32(length, required).map_err(fault)?;
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    write_wide(context.memory, output, &units)?;
+    context.memory.write_u32(length, required).map_err(fault)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -837,7 +929,7 @@ pub(crate) fn get_name_info_w(
             .memory
             .read_bytes(sockaddr + 8, &mut raw)
             .map_err(fault)?;
-        Ipv6Addr::from(raw).to_string().encode_utf16().collect()
+        format_ipv6_windows(raw).encode_utf16().collect()
     } else {
         return Ok(WSAEAFNOSUPPORT);
     };

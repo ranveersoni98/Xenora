@@ -67,6 +67,7 @@ retired prototype's fixture and coverage record is in
 - [Live guest presentation](runtime/live-guest-presentation.md) — The `XPF1` Rust-to-Swift frame transport, pending-frame pacing, Metal surface, input forwarding, statistics and honest limits of showing an authored guest's frames as it renders them.
 - [Packaged scene fixture](../fixtures/pe/package-scene/README.md) — Relocate a guest DLL, render two reference frames and export the guest file through the CLI.
 - [Guest audio runtime](runtime/xaudio2.md) — XAudio2 voices and deferred commands, PCM and ADPCM decoding, audio routing, guest callback scheduling, the native CoreAudio sink and the WASAPI render boundary.
+- [DirectStorage-style host streaming](runtime/directstorage.md) — Bounded host queues, status/fence/event markers, cancellation, memory reads and LZ4 frame decompression, with explicit guest-ABI exclusions.
 - [Guest CPU research](research/cpu-boundary.md) — Public specifications and unresolved console requirements.
 - [Runtime DLL process shutdown fixture](../fixtures/pe/runtime-process-detach/README.md) — Ordered termination notifications, shared and pinned dependencies, worker initiation and abrupt self-termination.
 - [Integrated PE loader fixture](../fixtures/pe/integrated-loader/README.md) — Original C++ executable and DLLs exercising delay imports, static TLS, worker notifications, resource views, repeated loads and process shutdown on both CPU engines.

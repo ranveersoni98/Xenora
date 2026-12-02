@@ -58,6 +58,39 @@ The status bar adds:
 
 No frame rate, GPU time or latency has been measured or published for this page.
 
+## Inspect raw and scaled frames
+
+The Temporal Fixture window has an optional **Compare scaling** control. The
+left panel shows the current authored color target at its input resolution
+with nearest sampling. The right panel shows the actual applied output from
+MetalFX Spatial, MetalFX Temporal or conventional bilinear filtering. Both
+views use the same rendered frame and one Metal presentation pass. The panel
+width determines the scaler output size, and the labels report the actual
+input/output dimensions and applied path. Any fallback reason remains visible
+in the status area.
+
+Comparison and generated-frame interpolation are mutually exclusive. Selecting
+one turns the other off so the two panels always represent the same rendered
+frame. The two panels have equal whole-pixel areas and an odd drawable width
+leaves a black center column. Each texture preserves its own aspect ratio, so
+integer render-size rounding can introduce a one-pixel difference in its
+letterbox. Default full-window presentation and interpolation remain available.
+Guest color-only frames still cannot provide the depth and motion inputs needed
+for temporal scaling. The comparison uses only the original fixture.
+
+On Apple M1 Max, macOS 27.2.1, all 11 focused layout, model and native Metal
+comparison tests passed with API and GPU validation. Actual spatial and temporal
+scaler outputs were presented alongside their raw source in the offscreen
+513 by 256 target. Independent controls verify orientation, nearest sampling,
+bilinear weights, black margins, odd width, invalid inputs and temporal
+history reuse. The full serial Swift suite reported 279 discovered tests
+in 49 suites, six explicit skips and no failures. The optional environment
+variables `XENORA_COMPARISON_READBACK_PATH` and
+`XENORA_TEMPORAL_COMPARISON_READBACK_PATH` save the corresponding native Metal
+readbacks as PNG after the assertions pass. These are offscreen GPU results.
+Interactive window capture remains unverified. Independent maintainer
+acceptance remains pending.
+
 ## Inputs
 
 | Input | Resolution | Source in the fixture |

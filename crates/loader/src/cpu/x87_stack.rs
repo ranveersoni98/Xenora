@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Bounded x87 stack transfers based on Intel SDM Vol. 1, sections 4.8.3
-//! and 8.1–8.5, and Vol. 2A, FLD, FILD, FST/FSTP, and FCLEX/FNCLEX.
+//! and 8.1–8.5, and the individual stack transfer/control entries in Vol. 2A.
 //! Only the data and status effects are modeled. The caller owns guest
 //! memory access, instruction/data pointers and deferred exception delivery.
 //! No host floating-point arithmetic or precision-control rounding is used.
@@ -38,6 +38,16 @@ pub enum X87StackError {
     /// An exception flag was raised with its control-word mask clear.
     /// The FLD denormal case still completes its push as specified by Intel.
     UnmaskedException(u16),
+}
+
+/// A logical x87 register number (ST(0) through ST(7)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X87Register(usize);
+
+impl X87Register {
+    pub const fn new(index: usize) -> Option<Self> {
+        if index < 8 { Some(Self(index)) } else { None }
+    }
 }
 
 impl ExtendedState {
@@ -83,6 +93,126 @@ impl ExtendedState {
         self.set_stack_tag(top, TAG_EMPTY);
         self.set_stack_top((top + 1) % 8);
         Ok(payload)
+    }
+
+    /// Push a raw copy of the original logical source before TOP changes.
+    pub fn fld_st(&mut self, register: X87Register) -> Result<(), X87StackError> {
+        self.check_pending()?;
+        let source = self.physical_register(register);
+        let tag = self.stack_tag(source);
+        if tag == TAG_EMPTY {
+            // An empty source has priority over an occupied push destination
+            // (Intel SDM 4.9.2; AMD APM table 6-19).
+            self.raise_stack_underflow()?;
+            let destination = (self.stack_top() + 7) % 8;
+            self.commit_push(destination, INDEFINITE, TAG_SPECIAL);
+        } else {
+            let payload = self.st[source];
+            if let Some(destination) = self.push_destination()? {
+                self.commit_push(destination, payload, tag);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fst_st(&mut self, register: X87Register) -> Result<(), X87StackError> {
+        self.store_register(register, false)
+    }
+
+    pub fn fstp_st(&mut self, register: X87Register) -> Result<(), X87StackError> {
+        self.store_register(register, true)
+    }
+
+    fn store_register(&mut self, register: X87Register, pop: bool) -> Result<(), X87StackError> {
+        self.check_pending()?;
+        self.x87.status &= !C1;
+        let top = self.stack_top();
+        let destination = self.physical_register(register);
+        let tag = self.stack_tag(top);
+        let (payload, tag) = if tag == TAG_EMPTY {
+            self.raise_stack_underflow()?;
+            (INDEFINITE, TAG_SPECIAL)
+        } else {
+            // Intel extended-register stores are raw transfers, without a
+            // denormal or signaling-NaN exception for the source payload.
+            (self.st[top], tag)
+        };
+        self.st[destination] = payload;
+        self.set_stack_tag(destination, tag);
+        if pop {
+            self.set_stack_tag(top, TAG_EMPTY);
+            self.set_stack_top((top + 1) % 8);
+        }
+        Ok(())
+    }
+
+    /// For masked underflow, substitute indefinite for every empty input
+    /// before exchanging the operands (Intel table 8-10, AMD table 6-21).
+    pub fn fxch(&mut self, register: X87Register) -> Result<(), X87StackError> {
+        self.check_pending()?;
+        self.x87.status &= !C1;
+        let top = self.stack_top();
+        let other = self.physical_register(register);
+        if self.stack_tag(top) == TAG_EMPTY || self.stack_tag(other) == TAG_EMPTY {
+            self.raise_stack_underflow()?;
+            for index in [top, other] {
+                if self.stack_tag(index) == TAG_EMPTY {
+                    self.st[index] = INDEFINITE;
+                    self.set_stack_tag(index, TAG_SPECIAL);
+                }
+            }
+        }
+        let top_tag = self.stack_tag(top);
+        let other_tag = self.stack_tag(other);
+        self.st.swap(top, other);
+        self.set_stack_tag(top, other_tag);
+        self.set_stack_tag(other, top_tag);
+        Ok(())
+    }
+
+    pub fn ffree(&mut self, register: X87Register) -> Result<(), X87StackError> {
+        self.check_pending()?;
+        self.set_stack_tag(self.physical_register(register), TAG_EMPTY);
+        Ok(())
+    }
+
+    pub fn fincstp(&mut self) -> Result<(), X87StackError> {
+        self.rotate_top(1)
+    }
+
+    pub fn fdecstp(&mut self) -> Result<(), X87StackError> {
+        self.rotate_top(7)
+    }
+
+    fn rotate_top(&mut self, offset: usize) -> Result<(), X87StackError> {
+        self.check_pending()?;
+        self.x87.status &= !C1;
+        self.set_stack_top((self.stack_top() + offset) % 8);
+        Ok(())
+    }
+
+    pub fn fchs(&mut self) -> Result<(), X87StackError> {
+        self.change_sign(false)
+    }
+
+    pub fn fabs(&mut self) -> Result<(), X87StackError> {
+        self.change_sign(true)
+    }
+
+    fn change_sign(&mut self, absolute: bool) -> Result<(), X87StackError> {
+        self.check_pending()?;
+        self.x87.status &= !C1;
+        let top = self.stack_top();
+        if self.stack_tag(top) == TAG_EMPTY {
+            self.raise_stack_underflow()?;
+            self.st[top] = INDEFINITE;
+            self.set_stack_tag(top, TAG_SPECIAL);
+        } else if absolute {
+            self.st[top][9] &= 0x7f;
+        } else {
+            self.st[top][9] ^= 0x80;
+        }
+        Ok(())
     }
 
     pub fn fnclex(&mut self) {
@@ -160,6 +290,15 @@ impl ExtendedState {
             return Err(X87StackError::PendingException);
         }
         Ok(())
+    }
+
+    fn raise_stack_underflow(&mut self) -> Result<(), X87StackError> {
+        self.x87.status = (self.x87.status & !C1) | STACK_FAULT;
+        self.raise_exception(INVALID)
+    }
+
+    fn physical_register(&self, register: X87Register) -> usize {
+        (self.stack_top() + register.0) % 8
     }
 
     fn raise_exception(&mut self, flag: u16) -> Result<(), X87StackError> {

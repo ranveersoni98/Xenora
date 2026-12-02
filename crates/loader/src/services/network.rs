@@ -377,7 +377,7 @@ pub(crate) fn rtl_ipv6_address_to_string_w(
     Ok(output + 2 * units.len() as u64)
 }
 
-fn format_ipv6_windows(bytes: [u8; 16]) -> String {
+pub(super) fn format_ipv6_windows(bytes: [u8; 16]) -> String {
     let segments: Vec<u16> = bytes
         .as_chunks::<2>()
         .0

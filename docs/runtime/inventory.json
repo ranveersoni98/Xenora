@@ -26831,6 +26831,26 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "InetNtopW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-networking",
+      "kind": "name",
+      "library": "ws2_32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "InetPtonW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-networking",
+      "kind": "name",
+      "library": "ws2_32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "WSAAccept"
     },
     {
@@ -32407,15 +32427,15 @@
   "summary": {
     "aliases": 1209,
     "api_set_aliases": 990,
-    "canonical_services": 2012,
+    "canonical_services": 2014,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 370,
     "implicit_status_services": 19,
     "libraries": 68,
-    "manual_services": 872,
+    "manual_services": 874,
     "ordinal_aliases": 36,
-    "partial": 1563,
+    "partial": 1565,
     "structural_consistency_findings": 6,
     "stub": 79,
     "typed_registry_entries": 1140,

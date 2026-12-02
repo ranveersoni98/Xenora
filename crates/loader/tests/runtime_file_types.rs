@@ -2308,3 +2308,31 @@ fn wave5b_wide_flush_empty_buffer() {
 
     assert_eq!(guest.call(FLUSH, &[stream]), stream);
 }
+
+
+#[test]
+fn wave5c_media_platform_lite_and_clock() {
+    use std::sync::Arc;
+    use xenora_loader::services::{MockClock, ServicesState};
+    const IMPORTS: &[(&str, &str)] = &[
+        ("mfplat.dll", "MFStartup"),
+        ("mfplat.dll", "MFShutdown"),
+        ("mfplat.dll", "MFGetSystemTime"),
+    ];
+    let clock = Arc::new(MockClock::new(0));
+    let mut guest = Guest::with_state(IMPORTS, &[], ServicesState::new(clock.clone()));
+    assert_eq!(guest.call("MFStartup", &[0, 1]) as u32, 0xC00D_36E3);
+    assert_eq!(
+        guest.call("MFStartup", &[0x0002_0070, 2]) as u32,
+        0x8007_0057
+    );
+    guest.fails("MFStartup", &[0x0002_0070, 0]);
+    assert_eq!(guest.call("MFStartup", &[0x0002_0070, 1]), 0);
+    assert_eq!(guest.call("MFStartup", &[0x0002_0070, 1]), 0);
+    let before = guest.call("MFGetSystemTime", &[]);
+    clock.advance(1234);
+    assert_eq!(guest.call("MFGetSystemTime", &[]), before + 1234);
+    assert_eq!(guest.call("MFShutdown", &[]), 0);
+    assert_eq!(guest.call("MFShutdown", &[]), 0);
+    guest.fails("MFShutdown", &[]);
+}

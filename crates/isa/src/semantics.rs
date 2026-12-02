@@ -183,11 +183,28 @@ pub enum Operation {
     RoundNearestEven,
     /// Binary32 rounding down to an integral value (guide 12.8).
     Floor,
+    /// MIMG `image_load`: typed texel read at the resource base level.
+    ImageLoad,
+    /// MIMG `image_load_mip`: typed texel read at an explicit integer mip level.
+    ImageLoadMip,
+    /// MIMG `image_store`: typed texel write at the resource base level.
+    ImageStore,
+    /// MIMG `image_store_mip`: typed texel write at an explicit integer mip level.
+    ImageStoreMip,
+    /// MIMG `image_get_resinfo`: integer width, height, depth and mip-count query.
+    ImageGetResInfo,
     /// MIMG `image_sample_lz`: sample a 2D texture at level of detail zero.
     ImageSampleLz,
     /// MIMG `image_sample_l`: sample a 2D texture at an explicit level of
     /// detail read from the address tuple.
     ImageSampleL,
+    /// MIMG `image_sample_b`: sample a 2D texture with an LOD bias read from
+    /// the address tuple.
+    ImageSampleB,
+    /// MIMG `image_sample_d`: sample a 2D texture using explicit derivatives.
+    ImageSampleD,
+    /// MIMG `image_gather4`: gather one selected component from a 2x2 texel footprint.
+    ImageGather4,
     /// DS indexed dword write.
     DataShareWrite,
     /// DS indexed pair of dword writes.

@@ -3175,6 +3175,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     71 => ScalarUnary::Andn2Wrexec,
                     _ => ScalarUnary::Absolute,
                 };
+                // SAVEEXEC / WREXEC have their own operand domain. The eleven
+                // integer unary forms in this subset cannot source VCC.
+                if *op < 60 && matches!(source, 106 | 107) {
+                    return Err(error(offset, "unsupported scalar unary VCC source"));
+                }
                 let (source, length) = decode_scalar(*source, tail, offset)?;
                 (Op::ScalarUnary(kind, destination & 0x7f, source), length)
             }

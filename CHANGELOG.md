@@ -140,6 +140,8 @@ exact revision and known limitations.
 
 - Extend the correctness-gated guest DBT benchmark with explicit native branch-publication and alternating indirect/native modes, additive JSON mode and publication counters, and comparison of equivalent original guest workloads. The experimental mode remains opt-in.
 
+- The correctness-gated CPU benchmark adds original synthetic PE32+ floating-point, AES/PCLMUL, indirect CALL/RET and 60-frame CPU loops. Interpreter, cold DBT and warm DBT samples check exact retirement and architectural outcomes. Frame-loop reports include average CPU time and dispatcher returns per synthetic frame, with matching frame dimensions required for comparison.
+
 - Add an isolated exact binary80 x87 comparison model for ordered and quiet comparisons, including denormal and invalid-operand exception priority and status/integer flag encodings. It follows the documented AMD denormal policy for integer-flag comparisons; guest decoding and exception delivery remain pending (#2560).
 
 - Add isolated x87 FBLD and FBSTP packed decimal conversions with exact eighteen-digit layout, signed zero, RC rounding, range and exception handling, and explicit refusal of undefined malformed digits. Guest memory, stack and opcode dispatch remain pending (#2604).

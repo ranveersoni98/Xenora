@@ -364,6 +364,162 @@ pub(crate) fn json_string(value: &str) -> String {
     out
 }
 
+/// Number of samples each diagnostic histogram keeps. Older samples are
+/// dropped so one session cannot grow host memory without bound.
+pub const DIAGNOSTIC_SAMPLE_CAPACITY: usize = 120;
+
+/// Nearest-rank summary of one bounded sample window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleSummary {
+    pub samples: usize,
+    pub min: u32,
+    pub median: u32,
+    pub p95: u32,
+    pub max: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SampleRing {
+    values: Vec<u32>,
+}
+
+impl SampleRing {
+    fn push(&mut self, value: u32) {
+        if self.values.len() == DIAGNOSTIC_SAMPLE_CAPACITY {
+            self.values.remove(0);
+        }
+        self.values.push(value);
+    }
+
+    fn summary(&self) -> Option<SampleSummary> {
+        if self.values.is_empty() {
+            return None;
+        }
+        let mut sorted = self.values.clone();
+        sorted.sort_unstable();
+        let nearest_rank = |percent: usize| {
+            let index = (sorted.len() * percent).div_ceil(100).max(1) - 1;
+            sorted[index.min(sorted.len() - 1)]
+        };
+        Some(SampleSummary {
+            samples: sorted.len(),
+            min: sorted[0],
+            median: nearest_rank(50),
+            p95: nearest_rank(95),
+            max: sorted[sorted.len() - 1],
+        })
+    }
+}
+
+/// Deterministic, bounded session diagnostics for one interactive run.
+///
+/// The frame loop reports intervals in microseconds and memory observations in
+/// bytes. Every histogram keeps at most [`DIAGNOSTIC_SAMPLE_CAPACITY`] samples,
+/// summaries use nearest-rank percentiles (the lower median for an even
+/// sample count), and only the first failure is retained so a later error never
+/// hides the cause. This is host-observed timing only: it is not a GPU or Xbox
+/// performance claim.
+#[derive(Clone, Debug, Default)]
+pub struct SessionDiagnostics {
+    frames_begun: u64,
+    frames_presented: u64,
+    frame_us: SampleRing,
+    input_to_present_us: SampleRing,
+    memory_current: u64,
+    memory_peak: u64,
+    first_failure: Option<FirstFailure>,
+}
+
+impl SessionDiagnostics {
+    pub fn frames_begun(&self) -> u64 {
+        self.frames_begun
+    }
+
+    pub fn frames_presented(&self) -> u64 {
+        self.frames_presented
+    }
+
+    pub fn frame_latency(&self) -> Option<SampleSummary> {
+        self.frame_us.summary()
+    }
+
+    pub fn input_to_present(&self) -> Option<SampleSummary> {
+        self.input_to_present_us.summary()
+    }
+
+    pub fn memory_watermark(&self) -> (u64, u64) {
+        (self.memory_current, self.memory_peak)
+    }
+
+    pub fn first_failure(&self) -> Option<&FirstFailure> {
+        self.first_failure.as_ref()
+    }
+
+    /// Count one frame that entered the guest frame loop.
+    pub fn begin_frame(&mut self) {
+        self.frames_begun = self.frames_begun.saturating_add(1);
+    }
+
+    /// Count one published frame and record its render duration.
+    pub fn present_frame(&mut self, render_us: u32) {
+        self.frames_presented = self.frames_presented.saturating_add(1);
+        self.frame_us.push(render_us);
+    }
+
+    /// Record the host-observed delay between an input update and its present.
+    pub fn observe_input_to_present(&mut self, delay_us: u32) {
+        self.input_to_present_us.push(delay_us);
+    }
+
+    /// Record a memory observation; the peak is retained for the session.
+    pub fn observe_memory(&mut self, bytes: u64) {
+        self.memory_current = bytes;
+        self.memory_peak = self.memory_peak.max(bytes);
+    }
+
+    /// Retain only the first failure of the session.
+    pub fn record_failure(&mut self, failure: FirstFailure) {
+        if self.first_failure.is_none() {
+            self.first_failure = Some(failure);
+        }
+    }
+
+    /// Compact JSON projection for the host application.
+    pub fn summary_json(&self) -> String {
+        let latency = SummaryJson(self.frame_latency());
+        let input = SummaryJson(self.input_to_present());
+        let failure = match &self.first_failure {
+            Some(failure) => failure.to_json(),
+            None => "null".to_owned(),
+        };
+        format!(
+            "{{\"frames\":{{\"begun\":{},\"presented\":{}}},\
+             \"frame_us\":{latency},\
+             \"input_to_present_us\":{input},\
+             \"memory\":{{\"current\":{},\"peak\":{}}},\
+             \"first_failure\":{failure}}}",
+            self.frames_begun, self.frames_presented, self.memory_current, self.memory_peak,
+        )
+    }
+}
+
+struct SummaryJson(Option<SampleSummary>);
+
+impl fmt::Display for SummaryJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            None => f.write_str(
+                "{\"samples\":0,\"min\":null,\"median\":null,\"p95\":null,\"max\":null}",
+            ),
+            Some(summary) => write!(
+                f,
+                "{{\"samples\":{},\"min\":{},\"median\":{},\"p95\":{},\"max\":{}}}",
+                summary.samples, summary.min, summary.median, summary.p95, summary.max,
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FailurePhase, FirstFailure, json_string};
@@ -390,6 +546,97 @@ mod tests {
         assert_eq!(
             failure.to_json(),
             "{\"phase\":\"execution\",\"code\":\"bad-exit\",\"message\":\"quote\\\" newline\\n\"}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_diagnostics_tests {
+    use super::{DIAGNOSTIC_SAMPLE_CAPACITY, FailurePhase, FirstFailure, SessionDiagnostics};
+
+    #[test]
+    fn empty_session_reports_zeroed_summaries() {
+        let diagnostics = SessionDiagnostics::default();
+        assert_eq!(diagnostics.frames_begun(), 0);
+        assert_eq!(diagnostics.frames_presented(), 0);
+        assert_eq!(diagnostics.frame_latency(), None);
+        assert_eq!(diagnostics.input_to_present(), None);
+        assert_eq!(diagnostics.memory_watermark(), (0, 0));
+        let json = diagnostics.summary_json();
+        assert!(json.contains("\"frame_us\":{\"samples\":0,\"min\":null"));
+        assert!(json.contains("\"first_failure\":null"));
+    }
+
+    #[test]
+    fn nearest_rank_percentiles_are_deterministic() {
+        let mut diagnostics = SessionDiagnostics::default();
+        for value in 1..=100 {
+            diagnostics.present_frame(value);
+        }
+        let summary = diagnostics.frame_latency().expect("samples");
+        assert_eq!(summary.samples, 100);
+        assert_eq!(summary.min, 1);
+        assert_eq!(summary.median, 50);
+        assert_eq!(summary.p95, 95);
+        assert_eq!(summary.max, 100);
+        assert_eq!(diagnostics.frames_presented(), 100);
+    }
+
+    #[test]
+    fn histograms_stay_bounded_and_keep_the_newest_samples() {
+        let mut diagnostics = SessionDiagnostics::default();
+        for value in 1..=150 {
+            diagnostics.observe_input_to_present(value);
+        }
+        let summary = diagnostics.input_to_present().expect("samples");
+        assert_eq!(summary.samples, DIAGNOSTIC_SAMPLE_CAPACITY);
+        assert_eq!(summary.min, 31);
+        assert_eq!(summary.max, 150);
+    }
+
+    #[test]
+    fn memory_watermark_keeps_the_peak_after_a_drop() {
+        let mut diagnostics = SessionDiagnostics::default();
+        diagnostics.observe_memory(100);
+        diagnostics.observe_memory(300);
+        diagnostics.observe_memory(200);
+        assert_eq!(diagnostics.memory_watermark(), (200, 300));
+    }
+
+    #[test]
+    fn only_the_first_failure_is_retained() {
+        let mut diagnostics = SessionDiagnostics::default();
+        diagnostics.begin_frame();
+        diagnostics.record_failure(FirstFailure::new(
+            FailurePhase::Execution,
+            "guest-exit",
+            "first",
+        ));
+        diagnostics.record_failure(FirstFailure::new(
+            FailurePhase::Shutdown,
+            "handles",
+            "second",
+        ));
+        let failure = diagnostics.first_failure().expect("failure");
+        assert_eq!(failure.code, "guest-exit");
+        assert_eq!(diagnostics.frames_begun(), 1);
+        assert!(diagnostics.summary_json().contains(
+            "\"first_failure\":{\"phase\":\"execution\",\"code\":\"guest-exit\",\"message\":\"first\"}"
+        ));
+    }
+
+    #[test]
+    fn summary_json_escapes_a_hostile_failure_message() {
+        let mut diagnostics = SessionDiagnostics::default();
+        diagnostics.record_failure(FirstFailure::new(
+            FailurePhase::Config,
+            "bad",
+            "quote\" newline\n",
+        ));
+        assert!(
+            diagnostics
+                .summary_json()
+                .contains("\"message\":\"quote\\\" newline\\n\"")
         );
     }
 }

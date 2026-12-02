@@ -890,6 +890,7 @@ mod tests {
         assert_eq!(cpu.mxcsr.0, mxcsr);
     }
 
+    #[test]
     fn wave54_dbt_packed_memory_estimate() {
         const ENTRY: u64 = 0x400000;
         // vrsqrtps ymm2, ymmword ptr [rax]; hlt
@@ -1051,6 +1052,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn wave56_dbt_widenings() {
         const ENTRY: u64 = 0x400000;
         const DATA: u64 = 0x4001;
@@ -1263,6 +1265,7 @@ mod tests {
         assert_eq!([cpu.xmm[12], cpu.ymm_high[12]], b);
     }
 
+    #[test]
     fn wave57_dbt_all_wide_forms() {
         const ENTRY: u64 = 0x400000;
         let (a, b) = wave57_inputs();

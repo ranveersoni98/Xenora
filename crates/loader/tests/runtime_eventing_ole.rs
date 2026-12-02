@@ -27,6 +27,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("oleaut32.dll", "VariantClear"),
     ("oleaut32.dll", "VariantCopy"),
     ("oleaut32.dll", "VariantChangeType"),
+    ("oleaut32.dll", "VariantChangeTypeEx"),
     ("oleaut32.dll", "VariantCopyInd"),
 ];
 const OUT: u64 = SCRATCH;
@@ -368,6 +369,21 @@ fn variant_change_type_numeric_boolean_and_inplace_semantics() {
     assert_eq!(g.call("SysStringLen", &[new_text]), 4);
     assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0);
 
+    // The Ex form accepts the invariant locale for supported scalar conversion
+    // and rejects fabricated user-locale behavior.
+    variant_u32(&mut g, OUT + 0x80, 3, 42);
+    assert_eq!(
+        g.call("VariantChangeTypeEx", &[OUT + 0x40, OUT + 0x80, 0x7f, 0, 2]),
+        0
+    );
+    assert_eq!(g.u16_at(OUT + 0x48), 42);
+    assert_eq!(
+        g.call(
+            "VariantChangeTypeEx",
+            &[OUT + 0x40, OUT + 0x80, 0x409, 0, 2]
+        ),
+        TYPEMISMATCH
+    );
     // Numeric-to-string conversion beyond the boolean special case, invalid
     // target flags/forms and object coercion are explicit unsupported failures.
     variant_u32(&mut g, OUT + 0x80, 3, 42);

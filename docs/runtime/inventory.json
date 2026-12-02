@@ -20561,6 +20561,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "VariantChangeTypeEx"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "VariantClear"
     },
     {
@@ -27517,7 +27527,7 @@
   "summary": {
     "aliases": 1192,
     "api_set_aliases": 975,
-    "canonical_services": 1540,
+    "canonical_services": 1541,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 343,
@@ -27525,11 +27535,11 @@
     "libraries": 39,
     "manual_services": 444,
     "ordinal_aliases": 35,
-    "partial": 1190,
+    "partial": 1191,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1096,
-    "typed_services": 1096,
+    "typed_registry_entries": 1097,
+    "typed_services": 1097,
     "wanted_imports": null,
     "wanted_missing": null
   },

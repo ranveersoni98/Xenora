@@ -9110,6 +9110,13 @@ service oleaut32.dll VariantChangeType(output: ptr, input: ptr, flags: u32, targ
     ref oleauto.h VariantChangeType and documented Dutch round-half-even numeric coercion
     test runtime_eventing_ole::variant_change_type_numeric_boolean_and_inplace_semantics
 
+service oleaut32.dll VariantChangeTypeEx(output: ptr, input: ptr, lcid: u32, flags: u32, target: u32) -> i32
+    handler variant_change_type_ex
+    status partial
+    fails DISP_E_TYPEMISMATCH for non-invariant LCIDs and the same unsupported coercions as VariantChangeType; Xenora does not fabricate user-locale databases
+    ref oleauto.h VariantChangeTypeEx
+    test runtime_eventing_ole::variant_change_type_numeric_boolean_and_inplace_semantics
+
 service oleaut32.dll VariantCopy(output: ptr, input: ptr) -> i32
     handler variant_copy
     status partial

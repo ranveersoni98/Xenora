@@ -359,6 +359,13 @@ Nine focused loader targets, including the existing capability, SIMD state,
 extended state, x87 and integer-form suites, reported 95 passed, zero failed
 and zero ignored. The generated registry check and native LLVM fixture
 freshness check passed, including the four new rows in `fxstate.txt`.
+The native loader unit suite passed 841 tests with zero failures and seven
+ignored, and strict loader Clippy passed. Strict workspace Clippy found two
+`needless_range_loop` diagnostics at lines 33 and 47 of the unchanged
+`tests/acceptance/tests/v9_mubuf_fixtures.rs`. Both diagnostics were reproduced
+in an untouched archive of `80e128c14` using the specific acceptance target.
+The upstream diagnostics were reported on PR #2513. No complete workspace
+pass is claimed for this candidate.
 Two independent primary-source reviews checked the semantics and independent
 literal expected bytes. This is class A local synthetic CPU evidence, not
 native x86 hardware or independent feature admission.

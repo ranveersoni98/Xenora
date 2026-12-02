@@ -266,6 +266,11 @@ fn parse_ipv4_legacy_prefix(units: &[u16], strict: bool) -> Option<LegacyIpv4> {
     })
 }
 
+pub(super) fn parse_ipv4_legacy_exact(units: &[u16]) -> Option<[u8; 4]> {
+    let parsed = parse_ipv4_legacy_prefix(units, false)?;
+    (parsed.terminator == units.len()).then(|| parsed.network.to_be_bytes())
+}
+
 fn write_ipv4_network(memory: &mut GuestMemory, address: u64, network: u32) -> Outcome<()> {
     memory
         .write_u32(address, u32::from_le_bytes(network.to_be_bytes()))

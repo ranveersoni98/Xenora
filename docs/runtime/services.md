@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1084 |
+| Services with a declared ABI | 1087 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1069 |
-| Unique handler implementations | 993 |
-| Implemented | 262 |
+| Generated adapters | 1072 |
+| Unique handler implementations | 996 |
+| Implemented | 265 |
 | Partial | 815 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1084 |
-| API-set aliases (not services) | 945 |
+| Conformance-tested through guest dispatch | 1087 |
+| API-set aliases (not services) | 951 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -1035,6 +1035,9 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!WindowsIsStringEmpty` | `(string: handle) -> u32` | implemented | never for a valid string |
 | `combase.dll!WindowsCompareStringOrdinal` | `(first: handle, second: handle, result: ptr) -> i32` | implemented | E_INVALIDARG for a null result or unknown non-null string |
 | `combase.dll!WindowsConcatString` | `(first: handle, second: handle, new_string: ptr) -> i32` | implemented | E_INVALIDARG for a null output or length overflow, or E_OUTOFMEMORY when allocation fails |
+| `combase.dll!WindowsSubstring` | `(string: handle, start_index: u32, new_string: ptr) -> i32` | implemented | E_INVALIDARG for a null output or unknown non-null string, E_BOUNDS beyond the end, or E_OUTOFMEMORY when allocation fails |
+| `combase.dll!WindowsSubstringWithSpecifiedLength` | `(string: handle, start_index: u32, length: u32, new_string: ptr) -> i32` | implemented | E_INVALIDARG for a null output or u32 arithmetic overflow, E_BOUNDS outside the source range, or E_OUTOFMEMORY when allocation fails |
+| `combase.dll!WindowsReplaceString` | `(string: handle, string_replaced: handle, string_replace_with: handle, new_string: ptr) -> i32` | implemented | E_INVALIDARG for a null output, empty replacement key or u32 length overflow, or E_OUTOFMEMORY when allocation fails; occurrences are exact non-overlapping UTF-16 sequences |
 | `combase.dll!WindowsPreallocateStringBuffer` | `(length: u32, characters: ptr, buffer: ptr) -> i32` | partial | E_POINTER for null outputs, MEM_E_INVALID_SIZE for oversized requests, or E_OUTOFMEMORY when allocation fails; zero-length buffer promotion details remain bounded |
 | `combase.dll!WindowsPromoteStringBuffer` | `(buffer: handle, string: ptr) -> i32` | partial | E_POINTER for a null output or E_INVALIDARG for an unknown buffer or overwritten terminator; zero-length buffer promotion details remain bounded |
 | `combase.dll!WindowsDeleteStringBuffer` | `(buffer: handle) -> i32` | partial | E_INVALIDARG for an unknown non-null or already promoted buffer; null is a no-op |

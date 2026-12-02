@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1084] = [
+pub static SERVICES: [ServiceMetadata; 1087] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11197,6 +11197,39 @@ pub static SERVICES: [ServiceMetadata; 1084] = [
     },
     ServiceMetadata {
         library: "combase.dll",
+        symbol: "WindowsSubstring",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "start_index", kind: "u32" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output or unknown non-null string, E_BOUNDS beyond the end, or E_OUTOFMEMORY when allocation fails",
+        reference: "winstring.h WindowsSubstring",
+        tests: &["runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsSubstringWithSpecifiedLength",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "start_index", kind: "u32" }, Parameter { name: "length", kind: "u32" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output or u32 arithmetic overflow, E_BOUNDS outside the source range, or E_OUTOFMEMORY when allocation fails",
+        reference: "winstring.h WindowsSubstringWithSpecifiedLength",
+        tests: &["runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsReplaceString",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "string_replaced", kind: "handle" }, Parameter { name: "string_replace_with", kind: "handle" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output, empty replacement key or u32 length overflow, or E_OUTOFMEMORY when allocation fails; occurrences are exact non-overlapping UTF-16 sequences",
+        reference: "winstring.h WindowsReplaceString",
+        tests: &["runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
         symbol: "WindowsPreallocateStringBuffer",
         parameters: &[Parameter { name: "length", kind: "u32" }, Parameter { name: "characters", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }],
         result: "i32",
@@ -21009,6 +21042,38 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::windows_concat_string(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsSubstring", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_substring(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsSubstringWithSpecifiedLength", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_substring_with_specified_length(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsReplaceString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_replace_string(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

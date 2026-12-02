@@ -10,8 +10,8 @@ sessions or arbitrary platform classes available.
 
 The HSTRING surface covers creation, fast-pass references, deletion,
 duplication, length and raw-buffer queries, emptiness and embedded-NUL checks,
-ordinal comparison, concatenation, preallocated buffers, promotion and both
-trim operations. Strings and buffers live in guest memory owned by Xenora.
+ordinal comparison, concatenation, suffix/ranged substrings, exact-sequence
+replacement, preallocated buffers, promotion and both trim operations. Strings and buffers live in guest memory owned by Xenora.
 NULL represents the empty string, fast-pass references do not take ownership,
 and promotion enforces the contracted terminator and length. Regression tests
 cover embedded NULs, reference lifetime, malformed buffers, failed promotion
@@ -22,7 +22,8 @@ cleanup and deterministic deletion.
 `CreateStreamOnHGlobal` returns a real guest-callable COM object with a vtable,
 reference counting, read/write/seek/stat behavior and deterministic backing-store
 release. Xenora can marshal supported in-process objects by writing a bounded
-in-process record to the stream and can unmarshal that record only while the
+in-process record to the stream, reports that record's size through
+`CoGetMarshalSizeMax`, and can unmarshal the record only while the
 target object remains valid. Agile references use the documented
 `IAgileReference` interface identity and hold and release their target.
 The free-threaded marshaler is a real object, but cross-apartment and wire
@@ -63,27 +64,30 @@ are absent.
 ## CNG hashing
 
 CNG algorithm-provider and hash handles cover MD5, SHA1, SHA256, SHA384 and
-SHA512 through established RustCrypto digest implementations. Hashing supports
-incremental input, object memory supplied by the caller or runtime, reusable
-hash semantics and exact digest/block/object-size properties. Tests use
+SHA512 through established RustCrypto digest implementations. Providers opened
+with the documented HMAC flag implement RFC 2104 keyed hashing over the same
+algorithms. Hashing supports incremental input, object memory supplied by the
+caller or runtime, reusable hash semantics, exact digest/block/object-size
+properties, independent duplication of live hash state and the documented one-shot `BCryptHash` convenience operation. Tests use
 independent published known-answer vectors. Symmetric encryption, asymmetric
 keys, secret agreement and CNG persistence are not implemented.
 
 ## Loopback networking and IP Helper data
 
-IPv4 text conversion parses and formats network-order addresses and ports.
+IPv4 and IPv6 text conversion parse and format network-order addresses and ports, including RFC 5952 mixed notation and extended IPv4 port formatting and IPv6 scope/port forms.
 `GetAddrInfoW` accepts numeric IPv4 and `localhost` and serializes x64
 `addrinfoW`/socket address memory owned by the returned allocation; symbolic
-DNS, IPv6 and service-name lookup are intentionally absent. `GetNameInfoW` is
-numeric-only. Xenora exposes one software loopback adapter, stable synthetic
-interface LUID/GUID data, one loopback IPv4 table row and a process-local UDP
-owner-PID table. `GetAdaptersAddresses` currently omits unicast/prefix/DNS
+DNS and service-name lookup are intentionally absent, while numeric IPv6
+socket forms are supported. `GetNameInfoW` is numeric-only. Xenora exposes one software loopback adapter, stable synthetic
+interface LUID/GUID forward/reverse LUID/GUID/name/alias conversion plus RFC 2553 index/name helpers and IPv4 prefix-mask conversion, one loopback IPv4 table row and a process-local UDP
+owner-PID table. `GetAdaptersAddresses` currently omits DNS
 substructures. No external route or network hardware is claimed.
 
 ## Eventing, UUIDs and OLE Automation
 
-ETW provider registration validates provider GUIDs, handles and transfer
-payload descriptors. Xenora has no ETW controller session or listener model, so
+ETW provider registration validates provider GUIDs and handles. `EventWrite`, `EventWriteString` and
+`EventWriteTransfer` validate event descriptors, strings and payload descriptors,
+including the documented x64 `EVENT_DATA_DESCRIPTOR` layout. Xenora has no ETW controller session or listener model, so
 validated events are discarded rather than represented as collected traces.
 Thread activity-ID get/set/create operations are implemented. `UuidCreate`
 writes locally generated RFC-compatible version/variant identifiers.
@@ -96,6 +100,11 @@ layouts and deep-copy BSTR payloads; `VariantCopyInd` recursively removes
 supported VT_BYREF indirection. Xenora-owned interface-valued variants use COM reference counting; foreign
 interface values, arrays, vectors and by-reference variants return explicit
 bad-type failures because Xenora cannot prove their ownership.
+`VariantChangeType` implements bounded scalar numeric and boolean coercion,
+including range validation, round-half-even floating-point conversion, in-place
+conversion and invariant boolean strings. OLE date conversion implements Gregorian calendar arithmetic, documented day repair, negative-date fractional semantics and second-resolution round trips. MS-DOS packed date/time conversion supports the documented 1980-2099 range, day repair and two-second granularity. Locale-sensitive string, date,
+currency, decimal, object-value and array coercions remain explicit unsupported
+failures rather than fabricated locale behavior.
 
 ## Verification boundary
 

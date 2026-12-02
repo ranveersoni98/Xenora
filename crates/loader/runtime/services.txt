@@ -7657,7 +7657,7 @@ service kernel32.dll FlushProcessWriteBuffers() -> u64
 service bcrypt.dll BCryptOpenAlgorithmProvider(output: ptr, algorithm: ptr, implementation: ptr, flags: u64) -> u64
     handler bcrypt_open_algorithm_provider
     status partial
-    fails with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented
+    fails with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for unknown or RNG-incompatible flags, STATUS_NOT_FOUND for anything but the documented RNG/hash spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented
     ref bcrypt.h BCryptOpenAlgorithmProvider
     test runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes
     test runtime_bcrypt::invalid_provider_arguments_leave_guest_memory_untouched
@@ -8612,6 +8612,33 @@ service combase.dll WindowsConcatString(first: handle, second: handle, new_strin
     ref winstring.h WindowsConcatString
     test runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units
 
+service combase.dll WindowsSubstring(string: handle, start_index: u32, new_string: ptr) -> i32
+    handler windows_substring
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output or unknown non-null string, E_BOUNDS beyond the end, or E_OUTOFMEMORY when allocation fails
+    ref winstring.h WindowsSubstring
+    test runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units
+
+service combase.dll WindowsSubstringWithSpecifiedLength(string: handle, start_index: u32, length: u32, new_string: ptr) -> i32
+    handler windows_substring_with_specified_length
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output or u32 arithmetic overflow, E_BOUNDS outside the source range, or E_OUTOFMEMORY when allocation fails
+    ref winstring.h WindowsSubstringWithSpecifiedLength
+    test runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units
+
+service combase.dll WindowsReplaceString(string: handle, string_replaced: handle, string_replace_with: handle, new_string: ptr) -> i32
+    handler windows_replace_string
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output, empty replacement key or u32 length overflow, or E_OUTOFMEMORY when allocation fails; occurrences are exact non-overlapping UTF-16 sequences
+    ref winstring.h WindowsReplaceString
+    test runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units
+
 service combase.dll WindowsPreallocateStringBuffer(length: u32, characters: ptr, buffer: ptr) -> i32
     handler windows_preallocate_string_buffer
     status partial
@@ -8671,10 +8698,25 @@ service combase.dll WindowsStringHasEmbeddedNull(string: handle, has_embedded_nu
 service bcrypt.dll BCryptCreateHash(algorithm: handle, hash: ptr, object: ptr, object_length: u32, secret: ptr, secret_length: u32, flags: u64) -> u64
     handler bcrypt_create_hash
     status partial
-    fails STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets (MAC algorithms are not yet registered) or unknown flags; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table
+    fails STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets supplied to unkeyed hashes or unknown flags; HMAC secrets are keyed material for promoted providers; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table
     ref bcrypt.h BCryptCreateHash
     test runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules
     test runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory
+    test runtime_bcrypt_hash::bcrypt_hmac_sha256_sha1_and_reuse_match_rfc4231
+
+service bcrypt.dll BCryptHash(algorithm: handle, secret: ptr, secret_length: u32, input: ptr, input_length: u32, output: ptr, output_length: u32) -> u64
+    handler bcrypt_hash
+    status partial
+    fails STATUS_INVALID_PARAMETER for null or inconsistent input/output storage, keys supplied to unkeyed providers or exact output-length mismatches; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY when bounded host state or input cannot be allocated, exactly as documented within Xenora's process-local resource bounds
+    ref bcrypt.h BCryptHash
+    test runtime_bcrypt_hash::bcrypt_hash_one_shot_matches_known_answers_and_validates_output
+
+service bcrypt.dll BCryptDuplicateHash(hash: handle, output: ptr, object: ptr, object_length: u32, flags: u64) -> u64
+    handler bcrypt_duplicate_hash
+    status implemented
+    fails STATUS_INVALID_PARAMETER for malformed output/object storage or nonzero flags, STATUS_INVALID_HANDLE for an unknown hash, or STATUS_NO_MEMORY at the bounded object limit; digest state is cloned exactly at duplication time
+    ref bcrypt.h BCryptDuplicateHash
+    test runtime_bcrypt_hash::bcrypt_duplicate_hash_diverges_independently
 
 service bcrypt.dll BCryptHashData(hash: handle, input: ptr, input_length: u32, flags: u64) -> u64
     handler bcrypt_hash_data
@@ -8768,6 +8810,29 @@ service combase.dll CoMarshalInterface(stream: ptr, iid: ptr, object: ptr, desti
     alias api-ms-win-core-com-l1-1-1.dll
     fails CO_E_NOTINITIALIZED before COM initialization, E_INVALIDARG or E_NOINTERFACE for invalid inputs, CO_E_NOT_SUPPORTED outside MSHCTX_INPROC/MSHLFLAGS_NORMAL or for objects Xenora did not create
     ref combaseapi.h CoMarshalInterface
+    test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
+
+service combase.dll CoGetMarshalSizeMax(size: ptr, iid: ptr, object: ptr, destination: u32, reserved: ptr, flags: u32) -> i32
+    handler co_get_marshal_size_max
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails CO_E_NOTINITIALIZED before COM initialization, E_POINTER for null size/object, E_INVALIDARG for unknown objects or invalid input, E_NOINTERFACE for unsupported interface IDs and CO_E_NOT_SUPPORTED outside normal in-process marshaling; size is Xenora's exact process-local record bound rather than a COM/RPC wire OBJREF bound
+    ref combaseapi.h CoGetMarshalSizeMax
+    test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
+
+service combase.dll CoMarshalInterThreadInterfaceInStream(iid: ptr, object: ptr, stream: ptr) -> i32
+    handler co_marshal_inter_thread_interface_in_stream
+    status partial
+    fails CO_E_NOT_SUPPORTED outside Xenora's bounded in-process marshal model or E_NOINTERFACE for unsupported interfaces; wire/table marshaling is unsupported
+    ref combaseapi.h CoMarshalInterThreadInterfaceInStream
+    test runtime_com_extensions::interthread_marshal_helper_creates_rewound_stream
+
+service combase.dll CoUnmarshalInterface(stream: ptr, iid: ptr, object: ptr) -> i32
+    handler co_unmarshal_interface
+    status partial
+    fails E_INVALIDARG for malformed, consumed or foreign in-process marshal records and E_NOINTERFACE when the target lacks the requested interface; cross-apartment/wire unmarshaling is unsupported
+    ref combaseapi.h CoUnmarshalInterface
     test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
 
 service combase.dll CoGetInterfaceAndReleaseStream(stream: ptr, iid: ptr, object: ptr) -> i32
@@ -8946,7 +9011,7 @@ service oleaut32.dll VariantCopyInd(output: ptr, input: ptr) -> i32
 service ws2_32.dll GetAddrInfoW(node: ptr, service: ptr, hints: ptr, result: ptr) -> u32
     handler get_addr_info_w
     status partial
-    fails WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4 and localhost are resolved in Xenora's loopback-only network
+    fails WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4/IPv6 and localhost are resolved in Xenora's loopback-only network
     ref ws2tcpip.h GetAddrInfoW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
@@ -8960,14 +9025,14 @@ service ws2_32.dll FreeAddrInfoW(address: ptr) -> void
 service ws2_32.dll GetNameInfoW(sockaddr: ptr, sockaddr_len: u32, host: ptr, host_len: u32, service: ptr, service_len: u32, flags: u32) -> u32
     handler get_name_info_w
     status partial
-    fails WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent
+    fails WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent; numeric IPv4 and IPv6 sockaddr forms are supported
     ref ws2tcpip.h GetNameInfoW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
 service iphlpapi.dll GetAdaptersAddresses(family: u32, flags: u32, reserved: ptr, output: ptr, size: ptr) -> u32
     handler get_adapters_addresses
     status partial
-    fails ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter without address-list records or external routes
+    fails ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter with IPv4/IPv6 loopback unicast addresses and optional IPv4 prefix records but no DNS records or external routes
     ref iphlpapi.h GetAdaptersAddresses
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
@@ -8983,6 +9048,90 @@ service iphlpapi.dll ConvertInterfaceLuidToGuid(luid: ptr, guid: ptr) -> u32
     status implemented
     fails ERROR_INVALID_PARAMETER for null input/output or ERROR_FILE_NOT_FOUND for unknown LUIDs
     ref iphlpapi.h ConvertInterfaceLuidToGuid
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceLuidToIndex(luid: ptr, index: ptr) -> u32
+    handler convert_interface_luid_to_index
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null pointers or an unknown LUID; failed conversion writes index zero
+    ref iphlpapi.h ConvertInterfaceLuidToIndex
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceGuidToLuid(guid: ptr, luid: ptr) -> u32
+    handler convert_interface_guid_to_luid
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null pointers or an unknown GUID; failed conversion writes LUID zero
+    ref iphlpapi.h ConvertInterfaceGuidToLuid
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceLuidToAlias(luid: ptr, alias: ptr, length: u64) -> u32
+    handler convert_interface_luid_to_alias
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer
+    ref iphlpapi.h ConvertInterfaceLuidToAlias
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceAliasToLuid(alias: ptr, luid: ptr) -> u32
+    handler convert_interface_alias_to_luid
+    status implemented
+    fails ERROR_INVALID_PARAMETER outside Xenora's exact loopback alias and writes a zero LUID on failure when output is valid
+    ref iphlpapi.h ConvertInterfaceAliasToLuid
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceLuidToNameW(luid: ptr, name: ptr, length: u64) -> u32
+    handler convert_interface_luid_to_name_w
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer
+    ref iphlpapi.h ConvertInterfaceLuidToNameW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceLuidToNameA(luid: ptr, name: ptr, length: u64) -> u32
+    handler convert_interface_luid_to_name_a
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer
+    ref iphlpapi.h ConvertInterfaceLuidToNameA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceNameToLuidW(name: ptr, luid: ptr) -> u32
+    handler convert_interface_name_to_luid_w
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or ERROR_INVALID_NAME outside Xenora's exact loopback interface name
+    ref iphlpapi.h ConvertInterfaceNameToLuidW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceNameToLuidA(name: ptr, luid: ptr) -> u32
+    handler convert_interface_name_to_luid_a
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or ERROR_INVALID_NAME outside Xenora's exact loopback interface name
+    ref iphlpapi.h ConvertInterfaceNameToLuidA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll if_indextoname(index: u32, name: ptr) -> ptr
+    handler if_indextoname
+    status implemented
+    fails null for an unknown interface index or null output, with no error detail by contract
+    ref iphlpapi.h if_indextoname
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll if_nametoindex(name: ptr) -> u32
+    handler if_nametoindex
+    status implemented
+    fails zero outside Xenora's exact loopback interface name, with no error detail by contract
+    ref iphlpapi.h if_nametoindex
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertLengthToIpv4Mask(length: u32, mask: ptr) -> u32
+    handler convert_length_to_ipv4_mask
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or lengths over 32; invalid lengths write INADDR_NONE
+    ref iphlpapi.h ConvertLengthToIpv4Mask
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertIpv4MaskToLength(mask: u32, length: ptr) -> u32
+    handler convert_ipv4_mask_to_length
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or a non-contiguous mask
+    ref iphlpapi.h ConvertIpv4MaskToLength
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
 service iphlpapi.dll GetExtendedUdpTable(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32
@@ -9013,11 +9162,53 @@ service ntdll.dll RtlIpv4AddressToStringW(address: ptr, output: ptr) -> ptr
     ref ip2string.h RtlIpv4AddressToStringW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service ntdll.dll RtlIpv4AddressToStringExW(address: ptr, port: u32, output: ptr, length: ptr) -> u32
+    handler rtl_ipv4_address_to_string_ex_w
+    status implemented
+    fails STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required character count including the terminator
+    ref ip2string.h RtlIpv4AddressToStringExW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv4StringToAddressW(text: ptr, strict: u32, terminator: ptr, address: ptr) -> u32
+    handler rtl_ipv4_string_to_address_w
+    status implemented
+    fails STATUS_INVALID_PARAMETER for malformed or out-of-range input; strict mode requires four decimal parts without octal or hexadecimal reinterpretation, while non-strict mode accepts the documented one-to-four-part legacy forms; success reports the first unconverted character
+    ref ip2string.h RtlIpv4StringToAddressW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service ntdll.dll RtlIpv4StringToAddressExW(text: ptr, strict: u32, address: ptr, port: ptr) -> u32
     handler rtl_ipv4_string_to_address_ex_w
     status implemented
     fails STATUS_INVALID_PARAMETER for malformed input
     ref ip2string.h RtlIpv4StringToAddressExW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv6AddressToStringW(address: ptr, output: ptr) -> ptr
+    handler rtl_ipv6_address_to_string_w
+    status implemented
+    fails null for null input or output
+    ref ip2string.h RtlIpv6AddressToStringW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv6StringToAddressW(text: ptr, terminator: ptr, address: ptr) -> u32
+    handler rtl_ipv6_string_to_address_w
+    status partial
+    fails STATUS_INVALID_PARAMETER for malformed input; scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW
+    ref ip2string.h RtlIpv6StringToAddressW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv6AddressToStringExW(address: ptr, scope: u32, port: u32, output: ptr, length: ptr) -> u32
+    handler rtl_ipv6_address_to_string_ex_w
+    status implemented
+    fails STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required character count including the terminator
+    ref ip2string.h RtlIpv6AddressToStringExW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv6StringToAddressExW(text: ptr, address: ptr, scope: ptr, port: ptr) -> u32
+    handler rtl_ipv6_string_to_address_ex_w
+    status partial
+    fails STATUS_INVALID_PARAMETER for malformed input; numeric scope identifiers and bracketed numeric ports are supported, but interface-name scopes are not resolved
+    ref ip2string.h RtlIpv6StringToAddressExW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
 service advapi32.dll EventRegister(provider_id: ptr, callback: ptr, context_value: ptr, output: ptr) -> u32
@@ -9034,10 +9225,38 @@ service advapi32.dll EventUnregister(handle: u64) -> u32
     ref evntprov.h EventUnregister
     test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
 
+service advapi32.dll EventWrite(handle: u64, descriptor: ptr, count: u32, data: ptr) -> u32
+    handler event_write
+    status partial
+    fails ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model
+    ref evntprov.h EventWrite
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service advapi32.dll EventEnabled(handle: u64, descriptor: ptr) -> u32
+    handler event_enabled
+    status partial
+    fails no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling events
+    ref evntprov.h EventEnabled
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service advapi32.dll EventProviderEnabled(handle: u64, level: u32, keyword: u64) -> u32
+    handler event_provider_enabled
+    status partial
+    fails no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling providers
+    ref evntprov.h EventProviderEnabled
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service advapi32.dll EventWriteString(handle: u64, level: u32, keyword: u64, string: ptr) -> u32
+    handler event_write_string
+    status partial
+    fails ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER for a null string or ERROR_ARITHMETIC_OVERFLOW beyond Xenora's documented 64 KiB event boundary; validated events are discarded because Xenora has no ETW session/listener model
+    ref evntprov.h EventWriteString
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
 service advapi32.dll EventWriteTransfer(handle: u64, descriptor: ptr, activity: ptr, related: ptr, count: u32, data: ptr) -> u32
     handler event_write_transfer
     status partial
-    fails ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validated events are discarded because Xenora has no ETW session/listener model
+    fails ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model
     ref evntprov.h EventWriteTransfer
     test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
 
@@ -9089,6 +9308,48 @@ service oleaut32.dll VariantClear(variant: ptr) -> i32
     fails E_INVALIDARG for null input or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms whose ownership Xenora cannot prove
     ref oleauto.h VariantClear
     test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
+service oleaut32.dll SystemTimeToVariantTime(system_time: ptr, variant_time: ptr) -> i32
+    handler system_time_to_variant_time
+    status partial
+    fails false for null pointers, invalid month/day/time fields or dates outside years 100-9999; implements documented day repair but ignores input milliseconds because variant time resolves to seconds
+    ref oleauto.h SystemTimeToVariantTime
+    test runtime_eventing_ole::variant_time_system_time_round_trip_and_validation
+
+service oleaut32.dll VariantTimeToSystemTime(variant_time: f64, system_time: ptr) -> i32
+    handler variant_time_to_system_time
+    status partial
+    fails false for nonfinite or out-of-range values; output is rounded to whole seconds with zero milliseconds, matching the documented resolution boundary
+    ref oleauto.h VariantTimeToSystemTime
+    test runtime_eventing_ole::variant_time_system_time_round_trip_and_validation
+
+service oleaut32.dll DosDateTimeToVariantTime(dos_date: u32, dos_time: u32, variant_time: ptr) -> i32
+    handler dos_date_time_to_variant_time
+    status partial
+    fails false for null output, dates outside 1980-2099, invalid month/day overflow or invalid packed time fields; documented day repair is supported
+    ref oleauto.h DosDateTimeToVariantTime
+    test runtime_eventing_ole::variant_time_system_time_round_trip_and_validation
+
+service oleaut32.dll VariantTimeToDosDateTime(variant_time: f64, dos_date: ptr, dos_time: ptr) -> i32
+    handler variant_time_to_dos_date_time
+    status partial
+    fails false for null outputs, nonfinite input or dates outside the 1980-2099 MS-DOS range; seconds retain the format's two-second truncation granularity
+    ref oleauto.h VariantTimeToDosDateTime
+    test runtime_eventing_ole::variant_time_system_time_round_trip_and_validation
+
+service oleaut32.dll VariantChangeType(output: ptr, input: ptr, flags: u32, target: u32) -> i32
+    handler variant_change_type
+    status partial
+    fails DISP_E_TYPEMISMATCH for unimplemented string, date, currency, decimal, object-value and non-scalar coercions or DISP_E_OVERFLOW when the value cannot fit the destination
+    ref oleauto.h VariantChangeType and documented Dutch round-half-even numeric coercion
+    test runtime_eventing_ole::variant_change_type_numeric_boolean_and_inplace_semantics
+
+service oleaut32.dll VariantChangeTypeEx(output: ptr, input: ptr, lcid: u32, flags: u32, target: u32) -> i32
+    handler variant_change_type_ex
+    status partial
+    fails DISP_E_TYPEMISMATCH for non-invariant LCIDs and the same unsupported coercions as VariantChangeType; Xenora does not fabricate user-locale databases
+    ref oleauto.h VariantChangeTypeEx
+    test runtime_eventing_ole::variant_change_type_numeric_boolean_and_inplace_semantics
 
 service oleaut32.dll VariantCopy(output: ptr, input: ptr) -> i32
     handler variant_copy

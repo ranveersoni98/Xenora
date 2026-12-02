@@ -521,10 +521,10 @@ pub(super) fn release_object(
         {
             memory.release_heap_allocation(PROCESS_HEAP, *base);
         }
-        if let Data::Buffer { base, .. } = object.data {
-            if base != 0 {
-                memory.release_heap_allocation(PROCESS_HEAP, base);
-            }
+        if let Data::Buffer { base, .. } = object.data
+            && base != 0
+        {
+            memory.release_heap_allocation(PROCESS_HEAP, base);
         }
         let heap = ext.heap.ok_or(ExitReason::IllegalInstruction(0xfe))?;
         for allocation in views.iter().chain([canonical].iter()) {
@@ -603,6 +603,55 @@ fn stream_read_bytes(
     let mut bytes = vec![0; len];
     memory.read_bytes(base + offset, &mut bytes).ok()?;
     Some(bytes)
+}
+
+fn stream_position(state: &ServicesState, stream: u64) -> Option<u64> {
+    let ext = ext(state);
+    let Data::Stream { position, .. } = &ext.objects.get(&stream)?.data else {
+        return None;
+    };
+    Some(*position)
+}
+
+fn stream_set_position(state: &ServicesState, stream: u64, next: u64) {
+    let mut ext = ext(state);
+    if let Some(object) = ext.objects.get_mut(&stream)
+        && let Data::Stream { position, .. } = &mut object.data
+    {
+        *position = next;
+    }
+}
+
+fn stream_zero_bytes(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    stream: u64,
+    offset: u64,
+    len: usize,
+) -> bool {
+    let ext = ext(state);
+    let Some(object) = ext.objects.get(&stream) else {
+        return false;
+    };
+    let Data::Stream { base, size, .. } = &object.data else {
+        return false;
+    };
+    if offset.checked_add(len as u64).is_none_or(|end| end > *size) {
+        return false;
+    }
+    memory.write_bytes(base + offset, &vec![0; len]).is_ok()
+}
+
+fn stream_rewind(state: &ServicesState, stream: u64) -> bool {
+    let mut ext = ext(state);
+    let Some(object) = ext.objects.get_mut(&stream) else {
+        return false;
+    };
+    let Data::Stream { position, .. } = &mut object.data else {
+        return false;
+    };
+    *position = 0;
+    true
 }
 
 pub(super) fn addref_object(state: &ServicesState, address: u64) -> Outcome<bool> {
@@ -786,7 +835,9 @@ pub(crate) fn create_stream_on_hglobal(
         Data::Stream {
             base,
             capacity,
-            size: capacity as u64,
+            // A caller-supplied HGLOBAL initially contains capacity bytes;
+            // a newly allocated empty stream starts with zero logical bytes.
+            size: if global == 0 { 0 } else { capacity as u64 },
             position: 0,
             release_memory,
         },
@@ -821,6 +872,48 @@ pub(crate) fn co_create_free_threaded_marshaler(
     Ok(S_OK)
 }
 
+/// CoGetMarshalSizeMax reports the exact size of Xenora's in-process marshal record.
+pub(crate) fn co_get_marshal_size_max(
+    context: &mut ServiceContext<'_>,
+    size: u64,
+    iid_address: u64,
+    object: u64,
+    destination: u32,
+    reserved: u64,
+    flags: u32,
+) -> Outcome<i32> {
+    if size == 0 || object == 0 {
+        return Ok(E_POINTER);
+    }
+    if iid_address == 0 || reserved != 0 {
+        return Ok(E_INVALIDARG);
+    }
+    if context.state.com().apartment_type(context.teb).is_none() {
+        return Ok(CO_E_NOTINITIALIZED);
+    }
+    if destination != MSHCTX_INPROC || flags != MSHLFLAGS_NORMAL {
+        return Ok(CO_E_NOT_SUPPORTED);
+    }
+    let iid = read_guid(context.memory, iid_address)?;
+    let ext = ext(context.state);
+    let Some(entry) = ext.objects.get(&object) else {
+        return Ok(E_INVALIDARG);
+    };
+    let canonical = entry.owner.unwrap_or(object);
+    let Some(target) = ext.objects.get(&canonical) else {
+        return Ok(E_INVALIDARG);
+    };
+    if !supported(target.kind, &iid) {
+        return Ok(E_NOINTERFACE);
+    }
+    drop(ext);
+    context
+        .memory
+        .write_u32(size, MARSHAL_LEN as u32)
+        .map_err(fault)?;
+    Ok(S_OK)
+}
+
 /// CoMarshalInterface serializes a bounded in-proc object reference into a host stream.
 pub(crate) fn co_marshal_interface(
     context: &mut ServiceContext<'_>,
@@ -834,7 +927,7 @@ pub(crate) fn co_marshal_interface(
     if stream == 0 || iid_address == 0 || object == 0 || reserved != 0 {
         return Ok(E_INVALIDARG);
     }
-    if !context.state.com().apartment_type(context.teb).is_some() {
+    if context.state.com().apartment_type(context.teb).is_none() {
         return Ok(CO_E_NOTINITIALIZED);
     }
     if destination != MSHCTX_INPROC || flags != MSHLFLAGS_NORMAL {
@@ -867,6 +960,95 @@ pub(crate) fn co_marshal_interface(
     Ok(result)
 }
 
+/// CoMarshalInterThreadInterfaceInStream creates a stream, writes one normal
+/// in-process marshal record and rewinds it for the receiving thread.
+pub(crate) fn co_marshal_inter_thread_interface_in_stream(
+    context: &mut ServiceContext<'_>,
+    iid_address: u64,
+    object: u64,
+    output: u64,
+) -> Outcome<i32> {
+    if output == 0 {
+        return Ok(E_POINTER);
+    }
+    context.memory.write_u64(output, 0).map_err(fault)?;
+    let created = create_stream_on_hglobal(context, 0, true, output)?;
+    if created != S_OK {
+        return Ok(created);
+    }
+    let stream = context.memory.read_u64(output).map_err(fault)?;
+    let result = co_marshal_interface(
+        context,
+        stream,
+        iid_address,
+        object,
+        MSHCTX_INPROC,
+        0,
+        MSHLFLAGS_NORMAL,
+    )?;
+    if result != S_OK || !stream_rewind(context.state, stream) {
+        let _ = release_object(context.state, context.memory, stream);
+        context.memory.write_u64(output, 0).map_err(fault)?;
+        return Ok(if result == S_OK { E_INVALIDARG } else { result });
+    }
+    Ok(S_OK)
+}
+
+/// CoUnmarshalInterface consumes one normal in-proc marshal reference without
+/// releasing the stream object itself.
+pub(crate) fn co_unmarshal_interface(
+    context: &mut ServiceContext<'_>,
+    stream: u64,
+    iid_address: u64,
+    output: u64,
+) -> Outcome<i32> {
+    if stream == 0 || iid_address == 0 || output == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    context.memory.write_u64(output, 0).map_err(fault)?;
+    let Some(position) = stream_position(context.state, stream) else {
+        return Ok(E_INVALIDARG);
+    };
+    let Some(bytes) =
+        stream_read_bytes(context.state, context.memory, stream, position, MARSHAL_LEN)
+    else {
+        return Ok(E_INVALIDARG);
+    };
+    stream_set_position(context.state, stream, position + MARSHAL_LEN as u64);
+    let Some((object, marshaled_iid)) = unmarshal_record(&bytes) else {
+        return Ok(E_INVALIDARG);
+    };
+    let requested = read_guid(context.memory, iid_address)?;
+    // IID_NULL requests the interface carried by the marshal record.
+    if requested != [0; 16] && requested != marshaled_iid {
+        return Ok(E_INVALIDARG);
+    }
+    let requested = marshaled_iid;
+    let exists = {
+        let ext = ext(context.state);
+        ext.objects
+            .get(&object)
+            .is_some_and(|target| supported(target.kind, &requested))
+    };
+    if !exists {
+        return Ok(E_INVALIDARG);
+    }
+    match interface_pointer(context.state, context.memory, object, &requested)? {
+        Some(0) => Ok(E_OUTOFMEMORY),
+        Some(pointer) => {
+            context.memory.write_u64(output, pointer).map_err(fault)?;
+            // MSHLFLAGS_NORMAL marshal data is one-shot: a successful
+            // unmarshal consumes the implicit CoReleaseMarshalData operation.
+            // Xenora transfers that same reference to the output and then
+            // invalidates the process-local record so rewinding the stream
+            // cannot manufacture additional references.
+            let _ = stream_zero_bytes(context.state, context.memory, stream, position, MARSHAL_LEN);
+            Ok(S_OK)
+        }
+        None => Ok(E_NOINTERFACE),
+    }
+}
+
 /// CoGetInterfaceAndReleaseStream unmarshals an in-proc reference and always releases the stream.
 pub(crate) fn co_get_interface_and_release_stream(
     context: &mut ServiceContext<'_>,
@@ -874,38 +1056,10 @@ pub(crate) fn co_get_interface_and_release_stream(
     iid_address: u64,
     output: u64,
 ) -> Outcome<i32> {
-    if output == 0 || iid_address == 0 {
-        if stream != 0 {
-            let _ = release_object(context.state, context.memory, stream);
-        }
-        return Ok(E_INVALIDARG);
+    let result = co_unmarshal_interface(context, stream, iid_address, output)?;
+    if stream != 0 {
+        let _ = release_object(context.state, context.memory, stream);
     }
-    context.memory.write_u64(output, 0).map_err(fault)?;
-    let mut result = E_INVALIDARG;
-    if let Some(bytes) = stream_read_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN)
-        && let Some((object, marshaled_iid)) = unmarshal_record(&bytes)
-    {
-        let requested = read_guid(context.memory, iid_address)?;
-        if requested == marshaled_iid {
-            let exists = {
-                let ext = ext(context.state);
-                ext.objects
-                    .get(&object)
-                    .is_some_and(|target| supported(target.kind, &requested))
-            };
-            if exists {
-                match interface_pointer(context.state, context.memory, object, &requested)? {
-                    Some(0) => result = E_OUTOFMEMORY,
-                    Some(pointer) => {
-                        context.memory.write_u64(output, pointer).map_err(fault)?;
-                        result = 0;
-                    }
-                    None => result = E_NOINTERFACE,
-                }
-            }
-        }
-    }
-    let _ = release_object(context.state, context.memory, stream);
     Ok(result)
 }
 
@@ -914,14 +1068,22 @@ pub(crate) fn co_release_marshal_data(
     context: &mut ServiceContext<'_>,
     stream: u64,
 ) -> Outcome<i32> {
-    let Some(bytes) = stream_read_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN)
+    let Some(position) = stream_position(context.state, stream) else {
+        return Ok(E_INVALIDARG);
+    };
+    let Some(bytes) =
+        stream_read_bytes(context.state, context.memory, stream, position, MARSHAL_LEN)
     else {
         return Ok(E_INVALIDARG);
     };
+    stream_set_position(context.state, stream, position + MARSHAL_LEN as u64);
     let Some((object, _)) = unmarshal_record(&bytes) else {
         return Ok(E_INVALIDARG);
     };
     let _ = release_object(context.state, context.memory, object)?;
+    // Releasing normal marshal data consumes its serialized reference. Prevent
+    // a rewound stream from manufacturing another unowned interface reference.
+    let _ = stream_zero_bytes(context.state, context.memory, stream, position, MARSHAL_LEN);
     Ok(S_OK)
 }
 

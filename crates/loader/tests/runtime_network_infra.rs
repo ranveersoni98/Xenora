@@ -10,11 +10,29 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetAdaptersAddresses"),
     ("iphlpapi.dll", "ConvertInterfaceIndexToLuid"),
     ("iphlpapi.dll", "ConvertInterfaceLuidToGuid"),
+    ("iphlpapi.dll", "ConvertInterfaceLuidToIndex"),
+    ("iphlpapi.dll", "ConvertInterfaceGuidToLuid"),
+    ("iphlpapi.dll", "ConvertInterfaceLuidToAlias"),
+    ("iphlpapi.dll", "ConvertInterfaceAliasToLuid"),
+    ("iphlpapi.dll", "ConvertInterfaceLuidToNameW"),
+    ("iphlpapi.dll", "ConvertInterfaceLuidToNameA"),
+    ("iphlpapi.dll", "ConvertInterfaceNameToLuidW"),
+    ("iphlpapi.dll", "ConvertInterfaceNameToLuidA"),
+    ("iphlpapi.dll", "ConvertLengthToIpv4Mask"),
+    ("iphlpapi.dll", "ConvertIpv4MaskToLength"),
+    ("iphlpapi.dll", "if_indextoname"),
+    ("iphlpapi.dll", "if_nametoindex"),
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
     ("ntdll.dll", "RtlIpv4AddressToStringW"),
+    ("ntdll.dll", "RtlIpv4AddressToStringExW"),
+    ("ntdll.dll", "RtlIpv4StringToAddressW"),
     ("ntdll.dll", "RtlIpv4StringToAddressExW"),
+    ("ntdll.dll", "RtlIpv6AddressToStringW"),
+    ("ntdll.dll", "RtlIpv6AddressToStringExW"),
+    ("ntdll.dll", "RtlIpv6StringToAddressExW"),
+    ("ntdll.dll", "RtlIpv6StringToAddressW"),
 ];
 const OUT: u64 = SCRATCH;
 const TEXT: u64 = SCRATCH + 0x100;
@@ -48,12 +66,223 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     let end = g.call("RtlIpv4AddressToStringW", &[OUT, TEXT + 0x40]);
     assert_ne!(end, 0);
     assert_eq!(read_wide(&g, TEXT + 0x40), "127.0.0.1");
+    g.memory.write_u32(OUT + 0x4c, 32).unwrap();
+    assert_eq!(
+        g.call(
+            "RtlIpv4AddressToStringExW",
+            &[OUT, u64::from(443u16.to_be()), TEXT + 0x40, OUT + 0x4c]
+        ),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT + 0x40), "127.0.0.1:443");
+    assert_eq!(g.u32_at(OUT + 0x4c), 14);
+    g.memory.write_u32(OUT + 0x4c, 5).unwrap();
+    assert_eq!(
+        g.call(
+            "RtlIpv4AddressToStringExW",
+            &[OUT, u64::from(443u16.to_be()), TEXT + 0x40, OUT + 0x4c]
+        ),
+        0xC000_000D
+    );
+    assert_eq!(g.u32_at(OUT + 0x4c), 14);
     wide(&mut g, TEXT, "127.00.0.1:443");
     assert_eq!(
         g.call("RtlIpv4StringToAddressExW", &[TEXT, 1, OUT, OUT + 8]),
         0xC000_000D
     );
     wide(&mut g, TEXT, "127.0.0.1:443");
+
+    // The non-Ex IPv4 parser reports the first unconverted character and accepts
+    // legacy radix and shortened forms when strict mode is disabled.
+    wide(&mut g, TEXT, "1.1.1.0xff");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x50), TEXT + 20);
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 1);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 255);
+    wide(&mut g, TEXT, "017700000001");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x50), TEXT + 24);
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 127);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 1);
+    wide(&mut g, TEXT, "203569230");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 12);
+    assert_eq!(g.memory.read_u8(OUT + 1).unwrap(), 34);
+    assert_eq!(g.memory.read_u8(OUT + 2).unwrap(), 56);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 78);
+    wide(&mut g, TEXT, "1.223756");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 1);
+    assert_eq!(g.memory.read_u8(OUT + 1).unwrap(), 3);
+    assert_eq!(g.memory.read_u8(OUT + 2).unwrap(), 106);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 12);
+    wide(&mut g, TEXT, "3.4.756");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT + 2).unwrap(), 2);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 244);
+    wide(&mut g, TEXT, "3.4.5.6 trailing");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 1, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x50), TEXT + 14);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 6);
+    wide(&mut g, TEXT, "1.1.1.010");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 1, OUT + 0x50, OUT]),
+        0xC000_000D
+    );
+
+    // Ex accepts those documented shortened forms in non-strict mode, but
+    // unlike the non-Ex entry point it rejects trailing non-port text.
+    wide(&mut g, TEXT, "1.2.3");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressExW", &[TEXT, 0, OUT, OUT + 8]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 1);
+    assert_eq!(g.memory.read_u8(OUT + 1).unwrap(), 2);
+    assert_eq!(g.memory.read_u8(OUT + 2).unwrap(), 0);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 3);
+    assert_eq!(g.u16_at(OUT + 8), 0);
+    wide(&mut g, TEXT, "0x7f000001");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressExW", &[TEXT, 0, OUT, OUT + 8]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 127);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 1);
+    wide(&mut g, TEXT, "3.4.5.6 trailing");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressExW", &[TEXT, 0, OUT, OUT + 8]),
+        0xC000_000D
+    );
+    wide(&mut g, TEXT, "127.0.0.1:443");
+    // IPv6 compressed formatting and exact numeric parsing round trip.
+    wide(&mut g, TEXT, "2001:0db8:0000:0000:0000:ff00:0042:8329");
+    assert_eq!(
+        g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x20), TEXT + 78);
+    let end6 = g.call("RtlIpv6AddressToStringW", &[OUT + 0x30, TEXT + 0x180]);
+    assert_ne!(end6, 0);
+    assert_eq!(read_wide(&g, TEXT + 0x180), "2001:db8::ff00:42:8329");
+    // RFC 5952 mixed notation is used for compatible, mapped and ISATAP forms.
+    let mut compatible = [0u8; 16];
+    compatible[12..16].copy_from_slice(&[192, 0, 2, 1]);
+    g.memory.write_bytes(OUT + 0x30, &compatible).unwrap();
+    g.call("RtlIpv6AddressToStringW", &[OUT + 0x30, TEXT + 0x180]);
+    assert_eq!(read_wide(&g, TEXT + 0x180), "::192.0.2.1");
+    let mut isatap = [0u8; 16];
+    isatap[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    isatap[8..12].copy_from_slice(&[0, 0, 0x5e, 0xfe]);
+    isatap[12..16].copy_from_slice(&[192, 168, 23, 3]);
+    g.memory.write_bytes(OUT + 0x30, &isatap).unwrap();
+    g.call("RtlIpv6AddressToStringW", &[OUT + 0x30, TEXT + 0x180]);
+    assert_eq!(read_wide(&g, TEXT + 0x180), "2001:db8::5efe:192.168.23.3");
+    wide(&mut g, TEXT, "2001:::1");
+    assert_eq!(
+        g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
+        0xC000_000D
+    );
+    wide(&mut g, TEXT, "[fe80::1%7]:443");
+    assert_eq!(
+        g.call(
+            "RtlIpv6StringToAddressExW",
+            &[TEXT, OUT + 0x30, OUT + 0x40, OUT + 0x44]
+        ),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT + 0x30).unwrap(), 0xfe);
+    assert_eq!(g.memory.read_u8(OUT + 0x3f).unwrap(), 1);
+    assert_eq!(g.u32_at(OUT + 0x40), 7u32.to_be());
+    assert_eq!(g.u16_at(OUT + 0x44), 443u16.to_be());
+    // Extended IPv6 formatting consumes network-order scope/port values and
+    // reports character counts including the terminator.
+    g.memory.write_u32(OUT + 0x48, 64).unwrap();
+    assert_eq!(
+        g.call(
+            "RtlIpv6AddressToStringExW",
+            &[
+                OUT + 0x30,
+                u64::from(g.u32_at(OUT + 0x40)),
+                u64::from(g.u16_at(OUT + 0x44)),
+                TEXT + 0x1c0,
+                OUT + 0x48
+            ]
+        ),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT + 0x1c0), "[fe80::1%7]:443");
+    assert_eq!(g.u32_at(OUT + 0x48), 16);
+    g.memory.write_u32(OUT + 0x48, 5).unwrap();
+    assert_eq!(
+        g.call(
+            "RtlIpv6AddressToStringExW",
+            &[
+                OUT + 0x30,
+                u64::from(g.u32_at(OUT + 0x40)),
+                u64::from(g.u16_at(OUT + 0x44)),
+                TEXT + 0x1c0,
+                OUT + 0x48
+            ]
+        ),
+        0xC000_000D
+    );
+    assert_eq!(g.u32_at(OUT + 0x48), 16);
+    wide(&mut g, TEXT, "[fe80::1%eth0]:443");
+    assert_eq!(
+        g.call(
+            "RtlIpv6StringToAddressExW",
+            &[TEXT, OUT + 0x30, OUT + 0x40, OUT + 0x44]
+        ),
+        0xC000_000D
+    );
+    // Numeric IPv6 getaddrinfo serializes AF_INET6 and sockaddr_in6.
+    g.memory.write_bytes(OUT + 0x200, &[0; 48]).unwrap();
+    g.memory.write_u32(OUT + 0x204, 23).unwrap();
+    wide(&mut g, TEXT, "::1");
+    wide(&mut g, TEXT + 0x20, "443");
+    assert_eq!(
+        g.call(
+            "GetAddrInfoW",
+            &[TEXT, TEXT + 0x20, OUT + 0x200, OUT + 0x10]
+        ),
+        0
+    );
+    let ai6 = g.u64_at(OUT + 0x10);
+    assert_eq!(g.u32_at(ai6 + 4), 23);
+    assert_eq!(g.u64_at(ai6 + 16), 28);
+    let sa6 = g.u64_at(ai6 + 32);
+    assert_eq!(g.u16_at(sa6), 23);
+    assert_eq!(g.u16_at(sa6 + 2), 443u16.to_be());
+    assert_eq!(g.memory.read_u8(sa6 + 23).unwrap(), 1);
+    assert_eq!(
+        g.call(
+            "GetNameInfoW",
+            &[sa6, 28, TEXT + 0x1c0, 64, TEXT + 0x240, 32, 0]
+        ),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT + 0x1c0), "::1");
+    assert_eq!(read_wide(&g, TEXT + 0x240), "443");
+    g.call("FreeAddrInfoW", &[ai6]);
     // Numeric getaddrinfo result: AF_INET, sockaddr length and network-order port/address.
     wide(&mut g, TEXT, "127.0.0.1");
     wide(&mut g, TEXT + 0x20, "443");
@@ -100,7 +329,133 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         g.call("ConvertInterfaceLuidToGuid", &[OUT + 0x60, OUT + 0x68]),
         0
     );
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToIndex", &[OUT + 0x60, OUT + 0x90]),
+        0
+    );
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    assert_eq!(
+        g.call("ConvertInterfaceGuidToLuid", &[OUT + 0x68, OUT + 0x98]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), luid);
+    g.memory.write_u64(OUT + 0x70, luid ^ 1).unwrap();
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToIndex", &[OUT + 0x70, OUT + 0x90]),
+        87
+    );
+    assert_eq!(g.u32_at(OUT + 0x90), 0);
+    g.memory
+        .write_u8(OUT + 0x68, g.memory.read_u8(OUT + 0x68).unwrap() ^ 1)
+        .unwrap();
+    assert_eq!(
+        g.call("ConvertInterfaceGuidToLuid", &[OUT + 0x68, OUT + 0x98]),
+        87
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), 0);
+    assert_eq!(g.call("ConvertInterfaceLuidToIndex", &[0, OUT + 0x90]), 87);
+    assert_eq!(g.call("ConvertInterfaceGuidToLuid", &[OUT + 0x68, 0]), 87);
     assert_eq!(g.call("ConvertInterfaceIndexToLuid", &[2, OUT + 0x70]), 2);
+    // Interface names round-trip in both Unicode and ASCII forms.
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameW", &[OUT + 0x60, TEXT, 9]),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT), "loopback");
+    assert_eq!(
+        g.call("ConvertInterfaceNameToLuidW", &[TEXT, OUT + 0x98]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), luid);
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameW", &[OUT + 0x60, TEXT, 300]),
+        0,
+        "larger output buffers are valid even though interface names are capped"
+    );
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameW", &[OUT + 0x60, TEXT, 8]),
+        8
+    );
+    wide(&mut g, TEXT, "Loopback");
+    assert_eq!(
+        g.call("ConvertInterfaceNameToLuidW", &[TEXT, OUT + 0x98]),
+        123
+    );
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameA", &[OUT + 0x60, TEXT, 9]),
+        0
+    );
+    assert_eq!(
+        (0..9)
+            .map(|i| g.memory.read_u8(TEXT + i).unwrap())
+            .collect::<Vec<_>>(),
+        b"loopback ".to_vec()
+    );
+    assert_eq!(
+        g.call("ConvertInterfaceNameToLuidA", &[TEXT, OUT + 0x98]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), luid);
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameA", &[OUT + 0x60, TEXT, 8]),
+        8
+    );
+    assert_eq!(g.call("ConvertInterfaceNameToLuidA", &[0, OUT + 0x98]), 123);
+
+    // The adapter's friendly alias round-trips through the alias conversion APIs.
+    let alias_chars = "Xenora loopback".encode_utf16().count() as u64 + 1;
+    assert_eq!(
+        g.call(
+            "ConvertInterfaceLuidToAlias",
+            &[OUT + 0x60, TEXT, alias_chars]
+        ),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT), "Xenora loopback");
+    assert_eq!(
+        g.call("ConvertInterfaceAliasToLuid", &[TEXT, OUT + 0x98]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), luid);
+    assert_eq!(
+        g.call(
+            "ConvertInterfaceLuidToAlias",
+            &[OUT + 0x60, TEXT, alias_chars - 1]
+        ),
+        8
+    );
+    wide(&mut g, TEXT, "xenora loopback");
+    assert_eq!(
+        g.call("ConvertInterfaceAliasToLuid", &[TEXT, OUT + 0x98]),
+        87
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), 0);
+
+    // RFC 2553 compatibility helpers expose the same loopback identity
+    // without exposing error detail on failure.
+    assert_eq!(g.call("if_indextoname", &[1, TEXT]), TEXT);
+    assert_eq!(g.call("if_nametoindex", &[TEXT]), 1);
+    assert_eq!(g.call("if_indextoname", &[2, TEXT]), 0);
+    wide(&mut g, TEXT, "Loopback");
+    assert_eq!(g.call("if_nametoindex", &[TEXT]), 0);
+
+    // IPv4 prefix lengths convert to network-order contiguous masks and back.
+    assert_eq!(g.call("ConvertLengthToIpv4Mask", &[24, OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 0x00ff_ffff);
+    assert_eq!(
+        g.call(
+            "ConvertIpv4MaskToLength",
+            &[u64::from(g.u32_at(OUT + 0x90)), OUT + 0x91]
+        ),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT + 0x91).unwrap(), 24);
+    assert_eq!(g.call("ConvertLengthToIpv4Mask", &[33, OUT + 0x90]), 87);
+    assert_eq!(g.u32_at(OUT + 0x90), u32::MAX);
+    assert_eq!(
+        g.call("ConvertIpv4MaskToLength", &[0x00ff_ff7f, OUT + 0x91]),
+        87
+    );
     // IPv4 table has one loopback row.
     g.memory.write_u32(OUT + 0x78, 4).unwrap();
     assert_eq!(g.call("GetIpAddrTable", &[OUT + 0x80, OUT + 0x78, 0]), 122);
@@ -121,7 +476,7 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         122
     );
     let need = g.u32_at(OUT + 0x78);
-    assert!(need >= 448);
+    assert_eq!(need, 592);
     g.memory.write_u32(OUT + 0x78, need).unwrap();
     assert_eq!(
         g.call("GetAdaptersAddresses", &[0, 0, 0, OUT + 0x200, OUT + 0x78]),
@@ -130,6 +485,87 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     assert_eq!(g.u32_at(OUT + 0x200), 448);
     assert_eq!(g.u32_at(OUT + 0x204), 1);
     assert_eq!(g.u32_at(OUT + 0x268), 24);
+    let unicast = g.u64_at(OUT + 0x218);
+    assert_ne!(unicast, 0, "loopback exposes its IPv4 unicast address");
+    assert_eq!(g.u32_at(unicast), 64);
+    let unicast_sa = g.u64_at(unicast + 16);
+    assert_eq!(g.u32_at(unicast + 24), 16);
+    assert_eq!(g.u32_at(unicast + 40), 5, "NL_DAD_STATE Preferred");
+    assert_eq!(g.memory.read_u8(unicast + 56).unwrap(), 8);
+    assert_eq!(g.u16_at(unicast_sa), 2);
+    assert_eq!(
+        (0..4)
+            .map(|i| g.memory.read_u8(unicast_sa + 4 + i).unwrap())
+            .collect::<Vec<_>>(),
+        vec![127, 0, 0, 1]
+    );
+    assert_eq!(
+        g.u64_at(OUT + 0x200 + 176),
+        0,
+        "prefixes are omitted unless GAA_FLAG_INCLUDE_PREFIX is set"
+    );
+    g.memory.write_u32(OUT + 0x78, 0).unwrap();
+    assert_eq!(
+        g.call(
+            "GetAdaptersAddresses",
+            &[0, 0x10, 0, OUT + 0x200, OUT + 0x78]
+        ),
+        122
+    );
+    let prefix_need = g.u32_at(OUT + 0x78);
+    assert_eq!(prefix_need, 648);
+    g.memory.write_u32(OUT + 0x78, prefix_need).unwrap();
+    assert_eq!(
+        g.call(
+            "GetAdaptersAddresses",
+            &[0, 0x10, 0, OUT + 0x200, OUT + 0x78]
+        ),
+        0
+    );
+    let prefix = g.u64_at(OUT + 0x200 + 176);
+    assert_ne!(prefix, 0);
+    assert_eq!(g.u32_at(prefix), 40);
+    assert_eq!(g.u32_at(prefix + 32), 8);
+    let prefix_sa = g.u64_at(prefix + 16);
+    assert_eq!(g.u16_at(prefix_sa), 2);
+    assert_eq!(
+        (0..4)
+            .map(|i| g.memory.read_u8(prefix_sa + 4 + i).unwrap())
+            .collect::<Vec<_>>(),
+        vec![127, 0, 0, 0]
+    );
+    // AF_INET6 exposes the ::1 loopback unicast address without pretending to
+    // have an IPv6 prefix or external route.
+    g.memory.write_u32(OUT + 0x78, 0).unwrap();
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[23, 0, 0, OUT + 0x200, OUT + 0x78]),
+        122
+    );
+    assert_eq!(g.u32_at(OUT + 0x78), 608);
+    g.memory.write_u32(OUT + 0x78, 608).unwrap();
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[23, 0, 0, OUT + 0x200, OUT + 0x78]),
+        0
+    );
+    let unicast6 = g.u64_at(OUT + 0x218);
+    assert_ne!(unicast6, 0);
+    assert_eq!(g.u32_at(unicast6 + 24), 28);
+    assert_eq!(g.memory.read_u8(unicast6 + 56).unwrap(), 128);
+    let sa6 = g.u64_at(unicast6 + 16);
+    assert_eq!(g.u16_at(sa6), 23);
+    assert_eq!(g.memory.read_u8(sa6 + 23).unwrap(), 1);
+    g.memory.write_u32(OUT + 0x78, need).unwrap();
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[0, 1, 0, OUT + 0x200, OUT + 0x78]),
+        0,
+        "GAA_FLAG_SKIP_UNICAST suppresses the unicast chain"
+    );
+    assert_eq!(g.u64_at(OUT + 0x218), 0);
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[1, 0, 0, OUT + 0x200, OUT + 0x78]),
+        87,
+        "only AF_UNSPEC, AF_INET and AF_INET6 are valid families"
+    );
     // Empty owner-PID UDP table is valid when the guest owns no UDP sockets.
     g.memory.write_u64(OUT + 0x300, 0).unwrap();
     assert_eq!(

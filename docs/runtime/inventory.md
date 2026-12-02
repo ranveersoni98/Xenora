@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1952 |
-| Typed registry services | 1092 |
+| Canonical services | 1988 |
+| Typed registry services | 1128 |
 | Manual code registrations | 860 |
 | Canonical libraries | 68 |
-| Implemented | 343 |
-| Partial | 1530 |
+| Implemented | 363 |
+| Partial | 1546 |
 | Stub | 79 |
 | Data-import services | 23 |
-| Aliases of every kind | 1201 |
-| API-set aliases | 982 |
+| Aliases of every kind | 1209 |
+| API-set aliases | 990 |
 | Ordinal aliases | 36 |
 | Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
@@ -32,19 +32,19 @@ independent acceptance or compatibility claims.
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | <code>acphal.dll</code> | <code>other</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
-| <code>advapi32.dll</code> | <code>windows-system</code> | 29 | 29 | 0 | 0 | 3 | 26 | 0 | 0 |
+| <code>advapi32.dll</code> | <code>windows-system</code> | 33 | 33 | 0 | 0 | 3 | 30 | 0 | 0 |
 | <code>amd_fidelityfx_loader_xbox.dll</code> | <code>other</code> | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-crt-private-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
-| <code>bcrypt.dll</code> | <code>other</code> | 8 | 8 | 0 | 0 | 3 | 5 | 0 | 0 |
+| <code>bcrypt.dll</code> | <code>other</code> | 10 | 10 | 0 | 0 | 4 | 6 | 0 | 0 |
 | <code>bink2scarlett.dll</code> | <code>other</code> | 27 | 0 | 27 | 0 | 0 | 27 | 0 | 0 |
 | <code>chad.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
-| <code>combase.dll</code> | <code>other</code> | 51 | 51 | 0 | 0 | 21 | 30 | 0 | 0 |
+| <code>combase.dll</code> | <code>other</code> | 57 | 57 | 0 | 0 | 24 | 33 | 0 | 0 |
 | <code>d3d12.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>gameinput.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>iphlpapi.dll</code> | <code>other</code> | 6 | 6 | 0 | 0 | 4 | 2 | 0 | 0 |
+| <code>iphlpapi.dll</code> | <code>other</code> | 18 | 18 | 0 | 0 | 16 | 2 | 0 | 0 |
 | <code>kernel32.dll</code> | <code>windows-system</code> | 374 | 321 | 53 | 0 | 20 | 348 | 6 | 4 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libhttpclient.gdk.dll</code> | <code>other</code> | 47 | 0 | 47 | 0 | 0 | 47 | 0 | 0 |
@@ -57,8 +57,8 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
-| <code>ntdll.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 2 | 0 | 0 | 0 |
-| <code>oleaut32.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 10 | 4 | 0 | 0 |
+| <code>ntdll.dll</code> | <code>other</code> | 8 | 8 | 0 | 0 | 6 | 2 | 0 | 0 |
+| <code>oleaut32.dll</code> | <code>other</code> | 20 | 20 | 0 | 0 | 10 | 10 | 0 | 0 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>rpcrt4.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 |
 | <code>ucrtbase.dll</code> | <code>c-runtime</code> | 357 | 331 | 26 | 0 | 116 | 241 | 0 | 2 |
@@ -107,7 +107,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 982 |
+| API-set | 990 |
 | Ordinal | 36 |
 | Other module | 183 |
 

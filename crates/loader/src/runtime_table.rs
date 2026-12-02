@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1092] = [
+pub static SERVICES: [ServiceMetadata; 1128] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10132,7 +10132,7 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented",
+        failure: "with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for unknown or RNG-incompatible flags, STATUS_NOT_FOUND for anything but the documented RNG/hash spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented",
         reference: "bcrypt.h BCryptOpenAlgorithmProvider",
         tests: &["runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes", "runtime_bcrypt::invalid_provider_arguments_leave_guest_memory_untouched"],
     },
@@ -11318,6 +11318,39 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
     },
     ServiceMetadata {
         library: "combase.dll",
+        symbol: "WindowsSubstring",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "start_index", kind: "u32" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output or unknown non-null string, E_BOUNDS beyond the end, or E_OUTOFMEMORY when allocation fails",
+        reference: "winstring.h WindowsSubstring",
+        tests: &["runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsSubstringWithSpecifiedLength",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "start_index", kind: "u32" }, Parameter { name: "length", kind: "u32" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output or u32 arithmetic overflow, E_BOUNDS outside the source range, or E_OUTOFMEMORY when allocation fails",
+        reference: "winstring.h WindowsSubstringWithSpecifiedLength",
+        tests: &["runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "WindowsReplaceString",
+        parameters: &[Parameter { name: "string", kind: "handle" }, Parameter { name: "string_replaced", kind: "handle" }, Parameter { name: "string_replace_with", kind: "handle" }, Parameter { name: "new_string", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-winrt-string-l1-1-0.dll", "api-ms-win-core-winrt-string-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null output, empty replacement key or u32 length overflow, or E_OUTOFMEMORY when allocation fails; occurrences are exact non-overlapping UTF-16 sequences",
+        reference: "winstring.h WindowsReplaceString",
+        tests: &["runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
         symbol: "WindowsPreallocateStringBuffer",
         parameters: &[Parameter { name: "length", kind: "u32" }, Parameter { name: "characters", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }],
         result: "i32",
@@ -11389,9 +11422,31 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets (MAC algorithms are not yet registered) or unknown flags; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table",
+        failure: "STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets supplied to unkeyed hashes or unknown flags; HMAC secrets are keyed material for promoted providers; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table",
         reference: "bcrypt.h BCryptCreateHash",
-        tests: &["runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules", "runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory"],
+        tests: &["runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules", "runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory", "runtime_bcrypt_hash::bcrypt_hmac_sha256_sha1_and_reuse_match_rfc4231"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptHash",
+        parameters: &[Parameter { name: "algorithm", kind: "handle" }, Parameter { name: "secret", kind: "ptr" }, Parameter { name: "secret_length", kind: "u32" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "input_length", kind: "u32" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "output_length", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null or inconsistent input/output storage, keys supplied to unkeyed providers or exact output-length mismatches; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY when bounded host state or input cannot be allocated, exactly as documented within Xenora's process-local resource bounds",
+        reference: "bcrypt.h BCryptHash",
+        tests: &["runtime_bcrypt_hash::bcrypt_hash_one_shot_matches_known_answers_and_validates_output"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
+        symbol: "BCryptDuplicateHash",
+        parameters: &[Parameter { name: "hash", kind: "handle" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "object_length", kind: "u32" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed output/object storage or nonzero flags, STATUS_INVALID_HANDLE for an unknown hash, or STATUS_NO_MEMORY at the bounded object limit; digest state is cloned exactly at duplication time",
+        reference: "bcrypt.h BCryptDuplicateHash",
+        tests: &["runtime_bcrypt_hash::bcrypt_duplicate_hash_diverges_independently"],
     },
     ServiceMetadata {
         library: "bcrypt.dll",
@@ -11512,6 +11567,39 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
         aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
         failure: "CO_E_NOTINITIALIZED before COM initialization, E_INVALIDARG or E_NOINTERFACE for invalid inputs, CO_E_NOT_SUPPORTED outside MSHCTX_INPROC/MSHLFLAGS_NORMAL or for objects Xenora did not create",
         reference: "combaseapi.h CoMarshalInterface",
+        tests: &["runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoGetMarshalSizeMax",
+        parameters: &[Parameter { name: "size", kind: "ptr" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "destination", kind: "u32" }, Parameter { name: "reserved", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "CO_E_NOTINITIALIZED before COM initialization, E_POINTER for null size/object, E_INVALIDARG for unknown objects or invalid input, E_NOINTERFACE for unsupported interface IDs and CO_E_NOT_SUPPORTED outside normal in-process marshaling; size is Xenora's exact process-local record bound rather than a COM/RPC wire OBJREF bound",
+        reference: "combaseapi.h CoGetMarshalSizeMax",
+        tests: &["runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoMarshalInterThreadInterfaceInStream",
+        parameters: &[Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "stream", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "CO_E_NOT_SUPPORTED outside Xenora's bounded in-process marshal model or E_NOINTERFACE for unsupported interfaces; wire/table marshaling is unsupported",
+        reference: "combaseapi.h CoMarshalInterThreadInterfaceInStream",
+        tests: &["runtime_com_extensions::interthread_marshal_helper_creates_rewound_stream"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoUnmarshalInterface",
+        parameters: &[Parameter { name: "stream", kind: "ptr" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_INVALIDARG for malformed, consumed or foreign in-process marshal records and E_NOINTERFACE when the target lacks the requested interface; cross-apartment/wire unmarshaling is unsupported",
+        reference: "combaseapi.h CoUnmarshalInterface",
         tests: &["runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams"],
     },
     ServiceMetadata {
@@ -11785,7 +11873,7 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4 and localhost are resolved in Xenora's loopback-only network",
+        failure: "WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4/IPv6 and localhost are resolved in Xenora's loopback-only network",
         reference: "ws2tcpip.h GetAddrInfoW",
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
@@ -11807,7 +11895,7 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent",
+        failure: "WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent; numeric IPv4 and IPv6 sockaddr forms are supported",
         reference: "ws2tcpip.h GetNameInfoW",
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
@@ -11818,7 +11906,7 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter without address-list records or external routes",
+        failure: "ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter with IPv4/IPv6 loopback unicast addresses and optional IPv4 prefix records but no DNS records or external routes",
         reference: "iphlpapi.h GetAdaptersAddresses",
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
@@ -11842,6 +11930,138 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
         aliases: &[],
         failure: "ERROR_INVALID_PARAMETER for null input/output or ERROR_FILE_NOT_FOUND for unknown LUIDs",
         reference: "iphlpapi.h ConvertInterfaceLuidToGuid",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceLuidToIndex",
+        parameters: &[Parameter { name: "luid", kind: "ptr" }, Parameter { name: "index", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null pointers or an unknown LUID; failed conversion writes index zero",
+        reference: "iphlpapi.h ConvertInterfaceLuidToIndex",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceGuidToLuid",
+        parameters: &[Parameter { name: "guid", kind: "ptr" }, Parameter { name: "luid", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null pointers or an unknown GUID; failed conversion writes LUID zero",
+        reference: "iphlpapi.h ConvertInterfaceGuidToLuid",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceLuidToAlias",
+        parameters: &[Parameter { name: "luid", kind: "ptr" }, Parameter { name: "alias", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer",
+        reference: "iphlpapi.h ConvertInterfaceLuidToAlias",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceAliasToLuid",
+        parameters: &[Parameter { name: "alias", kind: "ptr" }, Parameter { name: "luid", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER outside Xenora's exact loopback alias and writes a zero LUID on failure when output is valid",
+        reference: "iphlpapi.h ConvertInterfaceAliasToLuid",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceLuidToNameW",
+        parameters: &[Parameter { name: "luid", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer",
+        reference: "iphlpapi.h ConvertInterfaceLuidToNameW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceLuidToNameA",
+        parameters: &[Parameter { name: "luid", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer",
+        reference: "iphlpapi.h ConvertInterfaceLuidToNameA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceNameToLuidW",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "luid", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or ERROR_INVALID_NAME outside Xenora's exact loopback interface name",
+        reference: "iphlpapi.h ConvertInterfaceNameToLuidW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceNameToLuidA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "luid", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or ERROR_INVALID_NAME outside Xenora's exact loopback interface name",
+        reference: "iphlpapi.h ConvertInterfaceNameToLuidA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "if_indextoname",
+        parameters: &[Parameter { name: "index", kind: "u32" }, Parameter { name: "name", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null for an unknown interface index or null output, with no error detail by contract",
+        reference: "iphlpapi.h if_indextoname",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "if_nametoindex",
+        parameters: &[Parameter { name: "name", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "zero outside Xenora's exact loopback interface name, with no error detail by contract",
+        reference: "iphlpapi.h if_nametoindex",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertLengthToIpv4Mask",
+        parameters: &[Parameter { name: "length", kind: "u32" }, Parameter { name: "mask", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or lengths over 32; invalid lengths write INADDR_NONE",
+        reference: "iphlpapi.h ConvertLengthToIpv4Mask",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertIpv4MaskToLength",
+        parameters: &[Parameter { name: "mask", kind: "u32" }, Parameter { name: "length", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or a non-contiguous mask",
+        reference: "iphlpapi.h ConvertIpv4MaskToLength",
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
     ServiceMetadata {
@@ -11890,6 +12110,28 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
     },
     ServiceMetadata {
         library: "ntdll.dll",
+        symbol: "RtlIpv4AddressToStringExW",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "port", kind: "u32" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "length", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required character count including the terminator",
+        reference: "ip2string.h RtlIpv4AddressToStringExW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv4StringToAddressW",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "strict", kind: "u32" }, Parameter { name: "terminator", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed or out-of-range input; strict mode requires four decimal parts without octal or hexadecimal reinterpretation, while non-strict mode accepts the documented one-to-four-part legacy forms; success reports the first unconverted character",
+        reference: "ip2string.h RtlIpv4StringToAddressW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
         symbol: "RtlIpv4StringToAddressExW",
         parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "strict", kind: "u32" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "port", kind: "ptr" }],
         result: "u32",
@@ -11897,6 +12139,50 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
         aliases: &[],
         failure: "STATUS_INVALID_PARAMETER for malformed input",
         reference: "ip2string.h RtlIpv4StringToAddressExW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv6AddressToStringW",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null for null input or output",
+        reference: "ip2string.h RtlIpv6AddressToStringW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv6StringToAddressW",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "terminator", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed input; scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW",
+        reference: "ip2string.h RtlIpv6StringToAddressW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv6AddressToStringExW",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "scope", kind: "u32" }, Parameter { name: "port", kind: "u32" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "length", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required character count including the terminator",
+        reference: "ip2string.h RtlIpv6AddressToStringExW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlIpv6StringToAddressExW",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "scope", kind: "ptr" }, Parameter { name: "port", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed input; numeric scope identifiers and bracketed numeric ports are supported, but interface-name scopes are not resolved",
+        reference: "ip2string.h RtlIpv6StringToAddressExW",
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
     ServiceMetadata {
@@ -11923,12 +12209,56 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
     },
     ServiceMetadata {
         library: "advapi32.dll",
+        symbol: "EventWrite",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "descriptor", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "data", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model",
+        reference: "evntprov.h EventWrite",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EventEnabled",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "descriptor", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling events",
+        reference: "evntprov.h EventEnabled",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EventProviderEnabled",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "level", kind: "u32" }, Parameter { name: "keyword", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling providers",
+        reference: "evntprov.h EventProviderEnabled",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EventWriteString",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "level", kind: "u32" }, Parameter { name: "keyword", kind: "u64" }, Parameter { name: "string", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER for a null string or ERROR_ARITHMETIC_OVERFLOW beyond Xenora's documented 64 KiB event boundary; validated events are discarded because Xenora has no ETW session/listener model",
+        reference: "evntprov.h EventWriteString",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
         symbol: "EventWriteTransfer",
         parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "descriptor", kind: "ptr" }, Parameter { name: "activity", kind: "ptr" }, Parameter { name: "related", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "data", kind: "ptr" }],
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validated events are discarded because Xenora has no ETW session/listener model",
+        failure: "ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model",
         reference: "evntprov.h EventWriteTransfer",
         tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
     },
@@ -12008,6 +12338,72 @@ pub static SERVICES: [ServiceMetadata; 1092] = [
         failure: "E_INVALIDARG for null input or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms whose ownership Xenora cannot prove",
         reference: "oleauto.h VariantClear",
         tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "SystemTimeToVariantTime",
+        parameters: &[Parameter { name: "system_time", kind: "ptr" }, Parameter { name: "variant_time", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "false for null pointers, invalid month/day/time fields or dates outside years 100-9999; implements documented day repair but ignores input milliseconds because variant time resolves to seconds",
+        reference: "oleauto.h SystemTimeToVariantTime",
+        tests: &["runtime_eventing_ole::variant_time_system_time_round_trip_and_validation"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantTimeToSystemTime",
+        parameters: &[Parameter { name: "variant_time", kind: "f64" }, Parameter { name: "system_time", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "false for nonfinite or out-of-range values; output is rounded to whole seconds with zero milliseconds, matching the documented resolution boundary",
+        reference: "oleauto.h VariantTimeToSystemTime",
+        tests: &["runtime_eventing_ole::variant_time_system_time_round_trip_and_validation"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "DosDateTimeToVariantTime",
+        parameters: &[Parameter { name: "dos_date", kind: "u32" }, Parameter { name: "dos_time", kind: "u32" }, Parameter { name: "variant_time", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "false for null output, dates outside 1980-2099, invalid month/day overflow or invalid packed time fields; documented day repair is supported",
+        reference: "oleauto.h DosDateTimeToVariantTime",
+        tests: &["runtime_eventing_ole::variant_time_system_time_round_trip_and_validation"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantTimeToDosDateTime",
+        parameters: &[Parameter { name: "variant_time", kind: "f64" }, Parameter { name: "dos_date", kind: "ptr" }, Parameter { name: "dos_time", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "false for null outputs, nonfinite input or dates outside the 1980-2099 MS-DOS range; seconds retain the format's two-second truncation granularity",
+        reference: "oleauto.h VariantTimeToDosDateTime",
+        tests: &["runtime_eventing_ole::variant_time_system_time_round_trip_and_validation"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantChangeType",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "target", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "DISP_E_TYPEMISMATCH for unimplemented string, date, currency, decimal, object-value and non-scalar coercions or DISP_E_OVERFLOW when the value cannot fit the destination",
+        reference: "oleauto.h VariantChangeType and documented Dutch round-half-even numeric coercion",
+        tests: &["runtime_eventing_ole::variant_change_type_numeric_boolean_and_inplace_semantics"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantChangeTypeEx",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "lcid", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "target", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "DISP_E_TYPEMISMATCH for non-invariant LCIDs and the same unsupported coercions as VariantChangeType; Xenora does not fabricate user-locale databases",
+        reference: "oleauto.h VariantChangeTypeEx",
+        tests: &["runtime_eventing_ole::variant_change_type_numeric_boolean_and_inplace_semantics"],
     },
     ServiceMetadata {
         library: "oleaut32.dll",
@@ -21259,6 +21655,38 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsSubstring", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_substring(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsSubstringWithSpecifiedLength", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_substring_with_specified_length(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "WindowsReplaceString", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::windows_replace_string(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("combase.dll", "WindowsPreallocateStringBuffer", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u32(0)?;
@@ -21326,6 +21754,32 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a6 = call.u64(6)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::bcrypt_create_hash(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptHash", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u32(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_hash(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptDuplicateHash", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_duplicate_hash(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -21438,6 +21892,39 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a5 = call.u32(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_marshal_interface(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoGetMarshalSizeMax", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u32(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_get_marshal_size_max(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoMarshalInterThreadInterfaceInStream", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_marshal_inter_thread_interface_in_stream(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoUnmarshalInterface", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_unmarshal_interface(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -21714,6 +22201,116 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceLuidToIndex", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_luid_to_index(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceGuidToLuid", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_guid_to_luid(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceLuidToAlias", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_luid_to_alias(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceAliasToLuid", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_alias_to_luid(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceLuidToNameW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_luid_to_name_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceLuidToNameA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_luid_to_name_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceNameToLuidW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_name_to_luid_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceNameToLuidA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_name_to_luid_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "if_indextoname", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::if_indextoname(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "if_nametoindex", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::if_nametoindex(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertLengthToIpv4Mask", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_length_to_ipv4_mask(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertIpv4MaskToLength", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_ipv4_mask_to_length(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("iphlpapi.dll", "GetExtendedUdpTable", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
@@ -21754,6 +22351,28 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv4AddressToStringExW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv4_address_to_string_ex_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv4StringToAddressW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv4_string_to_address_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("ntdll.dll", "RtlIpv4StringToAddressExW", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
@@ -21762,6 +22381,48 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::rtl_ipv4_string_to_address_ex_w(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6AddressToStringW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rtl_ipv6_address_to_string_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6StringToAddressW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv6_string_to_address_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6AddressToStringExW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv6_address_to_string_ex_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6StringToAddressExW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv6_string_to_address_ex_w(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -21781,6 +22442,47 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::event_unregister(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventWrite", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_write(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventEnabled", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_enabled(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventProviderEnabled", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_provider_enabled(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventWriteString", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_write_string(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -21855,6 +22557,67 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::variant_clear(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SystemTimeToVariantTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::system_time_to_variant_time(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantTimeToSystemTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_time_to_system_time(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "DosDateTimeToVariantTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::dos_date_time_to_variant_time(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantTimeToDosDateTime", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_time_to_dos_date_time(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantChangeType", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u32(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_change_type(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantChangeTypeEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u32(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_change_type_ex(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

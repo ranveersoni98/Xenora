@@ -893,6 +893,92 @@ fn decodes_image_sample_lz_and_rejects_malformed_variants() {
 }
 
 #[test]
+fn decodes_image_gather4_and_rejects_multi_component_dmask() {
+    // image_gather4 v[4:7], v[2:3], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+    // Opcode 64 sets the opcode bit at instruction bit 24, hence the f1 byte.
+    let words = [0xf100_0108_u32, 0x0040_0402_u32];
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let decoded = decode(Architecture::Gfx1030, &bytes).expect("decode image_gather4");
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(
+        decoded[0].instruction,
+        Instruction::ImageGather4 {
+            dst: 4,
+            coord: 2,
+            resource: 0,
+            sampler: 8,
+            dmask: 0x1,
+        }
+    );
+    assert_eq!(
+        decoded[0].instruction.to_string(),
+        "image_gather4 v[4:7], v[2:3], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D"
+    );
+
+    for first in [0xf100_0308_u32, 0xf100_0f08_u32] {
+        let bytes: Vec<u8> = [first, 0x0040_0402]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let error = decode(Architecture::Gfx1030, &bytes).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            DecodeErrorKind::UnsupportedForm {
+                mnemonic: "image_gather4",
+                ..
+            }
+        ));
+    }
+
+    // Gather always writes four positions, so v253..v256 is outside the file.
+    let bytes: Vec<u8> = [0xf100_0108_u32, 0x0040_fd02]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let error = decode(Architecture::Gfx1030, &bytes).unwrap_err();
+    assert!(matches!(
+        error.kind,
+        DecodeErrorKind::UnsupportedForm {
+            mnemonic: "image_gather4",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn decodes_image_get_resinfo_and_rejects_partial_dmask() {
+    // image_get_resinfo v[5:8], v1, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+    let words = [0xf038_1f08_u32, 0x0002_0501_u32];
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let decoded = decode(Architecture::Gfx1030, &bytes).expect("decode image_get_resinfo");
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(
+        decoded[0].instruction,
+        Instruction::ImageGetResInfo {
+            dst: 5,
+            coord: 1,
+            resource: 8,
+            dmask: 0xf,
+        }
+    );
+    assert_eq!(
+        decoded[0].instruction.to_string(),
+        "image_get_resinfo v[5:8], v1, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm"
+    );
+
+    let partial = [0xf038_1108_u32, 0x0002_0501_u32];
+    let partial_bytes: Vec<u8> = partial.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let error = decode(Architecture::Gfx1030, &partial_bytes).unwrap_err();
+    assert!(matches!(
+        error.kind,
+        DecodeErrorKind::UnsupportedForm {
+            mnemonic: "image_get_resinfo",
+            ..
+        }
+    ));
+}
+
+#[test]
 fn rejects_targets_at_eof_or_inside_a_literal() {
     for (words, target) in [
         ([0xbf82_0002u32, 0x7e04_02ff, 0x1234_5678], 12),
@@ -1701,6 +1787,65 @@ fn reference_op(instruction: Instruction) -> Op {
             src0,
             src1,
         ),
+        Instruction::ImageLoad {
+            dst,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageLoad {
+            dst,
+            coord,
+            resource,
+            dmask,
+            explicit_mip: false,
+        },
+        Instruction::ImageLoadMip {
+            dst,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageLoad {
+            dst,
+            coord,
+            resource,
+            dmask,
+            explicit_mip: true,
+        },
+        Instruction::ImageStore {
+            data,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageStore {
+            data,
+            coord,
+            resource,
+            dmask,
+            explicit_mip: false,
+        },
+        Instruction::ImageStoreMip {
+            data,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageStore {
+            data,
+            coord,
+            resource,
+            dmask,
+            explicit_mip: true,
+        },
+        Instruction::ImageGetResInfo {
+            dst,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageGetResInfo {
+            dst,
+            coord,
+            resource,
+            dmask,
+        },
         Instruction::ImageSampleLz {
             dst,
             coord,
@@ -1714,6 +1859,7 @@ fn reference_op(instruction: Instruction) -> Op {
             sampler,
             dmask,
             explicit_lod: false,
+            biased: false,
         },
         Instruction::ImageSampleL {
             dst,
@@ -1728,6 +1874,48 @@ fn reference_op(instruction: Instruction) -> Op {
             sampler,
             dmask,
             explicit_lod: true,
+            biased: false,
+        },
+        Instruction::ImageSampleB {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+        } => Op::ImageSample {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+            explicit_lod: true,
+            biased: true,
+        },
+        Instruction::ImageSampleD {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+        } => Op::ImageSampleD {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+        },
+        Instruction::ImageGather4 {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+        } => Op::ImageGather4 {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
         },
         Instruction::Export { .. } | Instruction::Interpolate { .. } => {
             panic!("compute reference matrix received a graphics instruction")
@@ -2189,6 +2377,46 @@ fn reference_op(instruction: Instruction) -> Op {
             addr,
             dwords: 4,
         },
+        Instruction::ScratchLoadDword { data, addr } => Op::ScratchLoad {
+            data,
+            addr,
+            dwords: 1,
+        },
+        Instruction::ScratchLoadDwordx2 { data, addr } => Op::ScratchLoad {
+            data,
+            addr,
+            dwords: 2,
+        },
+        Instruction::ScratchLoadDwordx3 { data, addr } => Op::ScratchLoad {
+            data,
+            addr,
+            dwords: 3,
+        },
+        Instruction::ScratchLoadDwordx4 { data, addr } => Op::ScratchLoad {
+            data,
+            addr,
+            dwords: 4,
+        },
+        Instruction::ScratchStoreDword { data, addr } => Op::ScratchStore {
+            data,
+            addr,
+            dwords: 1,
+        },
+        Instruction::ScratchStoreDwordx2 { data, addr } => Op::ScratchStore {
+            data,
+            addr,
+            dwords: 2,
+        },
+        Instruction::ScratchStoreDwordx3 { data, addr } => Op::ScratchStore {
+            data,
+            addr,
+            dwords: 3,
+        },
+        Instruction::ScratchStoreDwordx4 { data, addr } => Op::ScratchStore {
+            data,
+            addr,
+            dwords: 4,
+        },
         Instruction::EndProgram => Op::End,
     }
 }
@@ -2325,16 +2553,19 @@ fn displays_single_component_image_destination_like_llvm() {
             &include_bytes!("../../../fixtures/rdna2/image-sample-l-lod0.bin")[..],
             "image_sample_l v[5:8], v[2:4], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
         ),
+        (
+            &include_bytes!("../../../fixtures/rdna2/image-sample-d.bin")[..],
+            "image_sample_d v[8:11], v[1:6], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+        ),
+        (
+            &include_bytes!("../../../fixtures/rdna2/image-gather4.bin")[..],
+            "image_gather4 v[5:8], v[2:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+        ),
     ] {
         let decoded = decode(Architecture::Gfx1030, fixture).unwrap();
         let image = decoded
             .iter()
-            .find(|instruction| {
-                instruction
-                    .instruction
-                    .mnemonic()
-                    .starts_with("image_sample")
-            })
+            .find(|instruction| instruction.instruction.mnemonic().starts_with("image_"))
             .expect("image sample instruction");
         assert_eq!(image.instruction.to_string(), expected);
     }
@@ -2386,6 +2617,8 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/mubuf-load-x4.bin"),
         include_bytes!("../../../fixtures/rdna2/mubuf-store-x2.bin"),
         include_bytes!("../../../fixtures/rdna2/mubuf-store-x4.bin"),
+        include_bytes!("../../../fixtures/rdna2/scratch-private.bin"),
+        include_bytes!("../../../fixtures/rdna2/scratch-private-x3.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-compare-f32.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-float-arithmetic.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-unary-conversion.bin"),
@@ -2412,6 +2645,9 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmaskf.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod0.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod1.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-sample-b.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-sample-d.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-gather4.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b32.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b64.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-wide-compare.bin"),
@@ -2420,15 +2656,58 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    // Independently disassembling the 65 checked-in fixtures, high-register
+    // Independently disassembling the 68 checked-in fixtures, high-register
     // probe and 758-row assembled matrix with LLVM gfx1030 yields these
     // totals. Each mnemonic is checked against LLVM before it enters forms.
-    assert_eq!(count, 2397, "instructions compared");
-    assert_eq!(forms.len(), 396, "forms compared: {forms:?}");
+    assert_eq!(count, 2530, "instructions compared");
+    assert_eq!(forms.len(), 407, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()
     );
+}
+
+/// Graphics-only fixtures cannot use the production compute reference as a
+/// third decoder, but LLVM still independently checks their exact encodings,
+/// lengths, mnemonics and operand text.
+fn compare_graphics_fixture_against_llvm(fixture: &[u8]) {
+    let output = llvm_disassemble(fixture);
+    assert_llvm_success(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let llvm: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.split_once("; encoding: ["))
+        .collect();
+    let xenora = decode(Architecture::Gfx1030, fixture).unwrap();
+    assert_eq!(llvm.len(), xenora.len());
+    let mut offset = 0;
+    for ((assembly, encoding), decoded) in llvm.into_iter().zip(xenora) {
+        let bytes = encoding_bytes(encoding);
+        assert_eq!(decoded.offset, offset);
+        assert_eq!(usize::from(decoded.byte_len), bytes.len());
+        assert_eq!(bytes, fixture[offset..offset + bytes.len()]);
+        offset += bytes.len();
+        assert_eq!(
+            decoded.instruction.mnemonic(),
+            assembly.split_whitespace().next().expect("LLVM mnemonic")
+        );
+        assert_eq!(
+            decoded.instruction.to_string(),
+            normalize_llvm_assembly(assembly.trim(), offset)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires LLVM"]
+fn multivarying_graphics_fixtures_match_llvm() {
+    for fixture in [
+        include_bytes!("../../../fixtures/rdna2/x9-multivarying-vs.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/x9-multivarying-ps.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/x9-mrt-ps.bin").as_slice(),
+    ] {
+        compare_graphics_fixture_against_llvm(fixture);
+    }
 }
 
 #[test]
@@ -2453,6 +2732,38 @@ fn sopp_execnz_fixture_matches_llvm() {
         .flat_map(u32::to_le_bytes)
         .collect::<Vec<_>>();
     assert_eq!(compare_against_llvm(&backward, &mut forms), 2);
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn typed_mimg_fixtures_match_llvm() {
+    let fixtures: [&[u8]; 8] = [
+        include_bytes!("../../../fixtures/rdna2/image-load.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-load-mip.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-store.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-store-mip.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-store-dmask5.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-get-resinfo.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-sample-d.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-gather4.bin"),
+    ];
+    let mut forms = std::collections::BTreeSet::new();
+    let mut count = 0;
+    for fixture in fixtures {
+        count += compare_against_llvm(fixture, &mut forms);
+    }
+    for form in [
+        "image_load",
+        "image_load_mip",
+        "image_store",
+        "image_store_mip",
+        "image_get_resinfo",
+        "image_sample_d",
+        "image_gather4",
+    ] {
+        assert!(forms.contains(form), "missing {form}: {forms:?}");
+    }
+    eprintln!("{count} three-way typed MIMG fixture instruction comparisons");
 }
 
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]

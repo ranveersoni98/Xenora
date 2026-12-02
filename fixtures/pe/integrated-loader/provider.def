@@ -1,0 +1,5 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+LIBRARY xenora_integrated_provider.dll
+EXPORTS
+    NamedValue @1
+    OrdinalValue @7 NONAME

@@ -9,6 +9,7 @@
 typedef unsigned int u32;
 typedef unsigned long long u64;
 
+__declspec(dllimport) void *LoadLibraryExW(const unsigned short *name, void *file, u32 flags);
 __declspec(dllimport) void *LoadLibraryA(const char *name);
 __declspec(dllimport) void *GetProcAddress(void *module, const char *name);
 __declspec(dllimport) int FreeLibrary(void *module);
@@ -27,7 +28,13 @@ static XenoraTripleFn as_function(void *address) {
 }
 
 void entry(void) {
+#ifdef XENORA_SYSTEM_SCOPE
+    void *module = LoadLibraryExW(
+        L"xenora_loadlib.dll", 0, 0x800
+    );
+#else
     void *module = LoadLibraryA("xenora_loadlib.dll");
+#endif
     if (module == 0) {
         ExitProcess(21);
     }

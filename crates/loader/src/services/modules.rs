@@ -256,6 +256,7 @@ struct DynamicModules {
     ready_epoch: u64,
     /// Held from callback selection until all thread callbacks complete.
     notifying: bool,
+    initialization_order: Vec<u64>,
     // Non-root members of batches with a circular component. Their only
     // reference belongs to the batch; individual reference changes are refused.
     cycle_batch_members: BTreeSet<u64>,
@@ -564,6 +565,7 @@ impl Modules {
         // One count is the batch's own reference, matching Windows per-load
         // counting; batch modules are no longer pinned process-resident.
         references.counts.insert(base, 1);
+        dynamic.initialization_order.push(base);
         Ok(base)
     }
 
@@ -595,6 +597,11 @@ impl Modules {
                 dynamic.modules[index].ready_epoch = dynamic.ready_epoch;
             }
             dynamic.modules[index].phase = phase;
+            if phase == ModulePhase::Initializing {
+                dynamic
+                    .initialization_order
+                    .retain(|&initialized| initialized != base);
+            }
         }
     }
 
@@ -657,6 +664,52 @@ impl Modules {
             .lock()
             .expect("dynamic module catalog")
             .notifying = false;
+    }
+
+    /// Record completed initialization when the final attach callback of a module returns.
+    pub(crate) fn record_initialization(&self, base: u64) {
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        if dynamic.by_base.contains_key(&base) && !dynamic.initialization_order.contains(&base) {
+            dynamic.initialization_order.push(base);
+        }
+    }
+
+    /// Every runtime image whose own attach completed, in reverse completion
+    /// order. An unfinished attach has no record; a completed dependency may
+    /// still belong to an initializing batch. Images already unloading are
+    /// excluded to avoid a duplicate detach.
+    pub(crate) fn process_detach_order(&self) -> Vec<u64> {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        dynamic
+            .initialization_order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|base| {
+                dynamic
+                    .by_base
+                    .get(base)
+                    .is_some_and(|&index| dynamic.modules[index].phase != ModulePhase::Unloading)
+            })
+            .collect()
+    }
+
+    /// Reclaim nonexecuting module views as part of the same process lifetime.
+    pub(crate) fn release_process_data_mappings(&self, memory: &mut GuestMemory) {
+        let mut data = self.data.lock().expect("data module mappings");
+        for (_, base) in std::mem::take(&mut data.mappings) {
+            assert!(
+                memory.release_module_data(base),
+                "retained data mapping must be owned"
+            );
+        }
+    }
+
+    /// All runtime-owned images, including those partway through initialization
+    /// or unloading when the process exits.
+    pub(crate) fn runtime_bases(&self) -> Vec<u64> {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        dynamic.modules.iter().map(|module| module.base).collect()
     }
 
     fn restrict_cycle_batch_members(&self, bases: &[u64], root: u64) {
@@ -753,6 +806,9 @@ impl Modules {
         let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
         let index = dynamic.by_base.get(&base).copied()?;
         let removed = dynamic.modules.remove(index);
+        dynamic
+            .initialization_order
+            .retain(|&initialized| initialized != base);
         dynamic.cycle_batch_members.remove(&base);
         let entries: Vec<(u64, String)> = dynamic
             .modules
@@ -1042,7 +1098,7 @@ fn module_handle_ex(
         return state.fail(teb, MODULE_NOT_FOUND, false);
     };
     if flags & UNCHANGED_REFCOUNT == 0
-        && (modules.notifying() || !modules.can_acquire_dynamic_reference(handle))
+        && (modules.notifying() || state.process_shutdown_started() || !modules.can_acquire_dynamic_reference(handle))
     {
         return state.fail(teb, ERROR_NOT_SUPPORTED, false);
     }
@@ -1212,7 +1268,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             move |args, teb, memory, _scratch| {
                 let catalog_handle = modules.clone();
                 let modules = modules.get().expect("built-in module catalog");
-                if modules.notifying() {
+                if modules.notifying() || state.process_shutdown_started() {
                     return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
                 }
                 let flags = if extended { args.r8 as u32 } else { 0 };
@@ -1348,8 +1404,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     };
                 // Registration publishes each image in the catalog before its
                 // initializer runs, matching the visibility a `DllMain` expects
-                // of its own module. Registration pins the module process-resident;
-                // unloading does not exist.
+                // of its own module. Ownership is reference-counted, but another
+                // load cannot acquire the image until initialization completes.
                 let bases: Vec<u64> = preparation
                     .registrations
                     .iter()
@@ -1466,7 +1522,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, teb, memory, _scratch| {
             let catalog_handle = release.clone();
             let modules = release.get().expect("built-in module catalog");
-            if modules.notifying() {
+            if modules.notifying() || release_state.process_shutdown_started() {
                 return release_state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
             }
             {
@@ -2322,6 +2378,32 @@ mod tests {
             0,
         );
         assert_eq!(beyond_bound, 0);
+    }
+
+    #[test]
+    fn process_shutdown_reclaims_independent_module_data_views() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let catalog = registry.module_catalog.clone();
+        let modules = catalog.get().unwrap();
+        let mut memory = GuestMemory::new();
+        let file = memory.map_module_data(b"original file view").unwrap();
+        let image = memory.map_module_data(b"original image view").unwrap();
+        let unrelated = memory
+            .map_virtual_allocation(0, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        modules
+            .data
+            .lock()
+            .unwrap()
+            .mappings
+            .extend([(DATA_HANDLE_BASE | 1, file), (DATA_HANDLE_BASE + 6, image)]);
+        crate::module_runtime::release_process_modules(&catalog, &state, &mut memory);
+        assert!(modules.data.lock().unwrap().mappings.is_empty());
+        assert!(memory.read_u8(file).is_err());
+        assert!(memory.read_u8(image).is_err());
+        assert_eq!(memory.read_u8(unrelated), Ok(0));
     }
 
     #[test]

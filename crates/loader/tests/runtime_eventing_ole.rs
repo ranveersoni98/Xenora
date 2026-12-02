@@ -24,6 +24,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("oleaut32.dll", "VariantInit"),
     ("oleaut32.dll", "VariantClear"),
     ("oleaut32.dll", "VariantCopy"),
+    ("oleaut32.dll", "VariantChangeType"),
     ("oleaut32.dll", "VariantCopyInd"),
 ];
 const OUT: u64 = SCRATCH;
@@ -229,4 +230,152 @@ fn oleautomation_bstr_variant_copy_clear_lifecycle() {
     // Unsupported array/byref forms fail explicitly rather than fabricating ownership.
     g.memory.write_u16(OUT + 0x80, 0x2000 | 3).unwrap();
     assert_eq!(g.call("VariantClear", &[OUT + 0x80]), 0x8002_0008);
+}
+
+fn variant_u32(g: &mut Guest, address: u64, vt: u16, value: u32) {
+    g.memory.write_bytes(address, &[0; 24]).unwrap();
+    g.memory.write_u16(address, vt).unwrap();
+    g.memory.write_u32(address + 8, value).unwrap();
+}
+
+fn variant_u64(g: &mut Guest, address: u64, vt: u16, value: u64) {
+    g.memory.write_bytes(address, &[0; 24]).unwrap();
+    g.memory.write_u16(address, vt).unwrap();
+    g.memory.write_u64(address + 8, value).unwrap();
+}
+
+#[test]
+fn variant_change_type_numeric_boolean_and_inplace_semantics() {
+    let mut g = Guest::new(IMPORTS, &[]);
+    const TYPEMISMATCH: u64 = 0x8002_0005;
+    const OVERFLOW: u64 = 0x8002_000a;
+    const BADVARTYPE: u64 = 0x8002_0008;
+
+    // Widening and exact narrowing integer conversions succeed.
+    variant_u32(&mut g, OUT, 3, 1234); // VT_I4
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 2]), 0);
+    assert_eq!(g.u16_at(OUT + 0x40), 2);
+    assert_eq!(g.u16_at(OUT + 0x48), 1234);
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 21]), 0);
+    assert_eq!(g.u64_at(OUT + 0x48), 1234);
+
+    // Signed-to-unsigned and out-of-range integer conversions overflow.
+    variant_u32(&mut g, OUT, 3, -1i32 as u32);
+    assert_eq!(
+        g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 19]),
+        OVERFLOW
+    );
+    variant_u32(&mut g, OUT, 19, 4_000_000_000);
+    assert_eq!(
+        g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 3]),
+        OVERFLOW
+    );
+    assert_eq!(
+        g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 18]),
+        OVERFLOW
+    );
+
+    // Floating-point to integer conversion uses documented round-half-even
+    // (Dutch) behavior: 2.5 -> 2, 3.5 -> 4 and -2.5 -> -2.
+    variant_u64(&mut g, OUT, 5, 2.5f64.to_bits());
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 3]), 0);
+    assert_eq!(g.u32_at(OUT + 0x48) as i32, 2);
+    variant_u64(&mut g, OUT, 5, 3.5f64.to_bits());
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 3]), 0);
+    assert_eq!(g.u32_at(OUT + 0x48) as i32, 4);
+    variant_u64(&mut g, OUT, 5, (-2.5f64).to_bits());
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 3]), 0);
+    assert_eq!(g.u32_at(OUT + 0x48) as i32, -2);
+    variant_u64(&mut g, OUT, 5, 129.5f64.to_bits());
+    assert_eq!(
+        g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 16]),
+        OVERFLOW,
+        "129.5 rounds to 130 and cannot fit VT_I1"
+    );
+    variant_u64(&mut g, OUT, 5, f64::NAN.to_bits());
+    assert_eq!(
+        g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 3]),
+        OVERFLOW
+    );
+
+    // Numeric truth conversion normalizes VARIANT_TRUE to -1.
+    variant_u32(&mut g, OUT, 3, 0);
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 11]), 0);
+    assert_eq!(g.u16_at(OUT + 0x48), 0);
+    variant_u32(&mut g, OUT, 3, 42);
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 11]), 0);
+    assert_eq!(g.u16_at(OUT + 0x48), 0xffff);
+
+    // Boolean-to-signed numeric conversion preserves VARIANT_TRUE as -1.
+    g.memory.write_bytes(OUT, &[0; 24]).unwrap();
+    g.memory.write_u16(OUT, 11).unwrap();
+    g.memory.write_u16(OUT + 8, 0xffff).unwrap();
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 3]), 0);
+    assert_eq!(g.u32_at(OUT + 0x48) as i32, -1);
+    // The public contract does not establish whether true converts to unsigned
+    // types as 1 or as a sign-extended bit pattern; reject that boundary.
+    assert_eq!(
+        g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 19]),
+        TYPEMISMATCH
+    );
+
+    // Boolean-to-string supports the documented invariant numeric form and
+    // VARIANT_ALPHABOOL. Localized boolean text is not fabricated.
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 0, 8]), 0);
+    assert_eq!(g.u16_at(OUT + 0x40), 8);
+    let numeric_text = g.u64_at(OUT + 0x48);
+    assert_eq!(g.call("SysStringLen", &[numeric_text]), 2);
+    assert_eq!(g.u16_at(numeric_text), '-' as u16);
+    assert_eq!(g.u16_at(numeric_text + 2), '1' as u16);
+    assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0);
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 2, 8]), 0);
+    let alpha_text = g.u64_at(OUT + 0x48);
+    assert_eq!(g.call("SysStringLen", &[alpha_text]), 4);
+    assert_eq!(g.u16_at(alpha_text), 'T' as u16);
+    assert_eq!(g.u16_at(alpha_text + 2), 'r' as u16);
+    assert_eq!(g.u16_at(alpha_text + 4), 'u' as u16);
+    assert_eq!(g.u16_at(alpha_text + 6), 'e' as u16);
+    assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0);
+    assert_eq!(
+        g.call("VariantChangeType", &[OUT + 0x40, OUT, 0x10, 8]),
+        TYPEMISMATCH
+    );
+
+    // In-place scalar conversion preserves the source value before clearing.
+    variant_u32(&mut g, OUT + 0x80, 3, 77);
+    assert_eq!(
+        g.call("VariantChangeType", &[OUT + 0x80, OUT + 0x80, 0, 2]),
+        0
+    );
+    assert_eq!(g.u16_at(OUT + 0x80), 2);
+    assert_eq!(g.u16_at(OUT + 0x88), 77);
+
+    // Existing destination ownership is released only after conversion storage
+    // has been produced, including when producing a new owned BSTR.
+    wide(&mut g, OUT + 0x200, "old destination");
+    let old = g.call("SysAllocString", &[OUT + 0x200]);
+    g.memory.write_bytes(OUT + 0x40, &[0; 24]).unwrap();
+    g.memory.write_u16(OUT + 0x40, 8).unwrap();
+    g.memory.write_u64(OUT + 0x48, old).unwrap();
+    assert_eq!(g.call("VariantChangeType", &[OUT + 0x40, OUT, 2, 8]), 0);
+    let new_text = g.u64_at(OUT + 0x48);
+    assert_ne!(new_text, old);
+    assert!(g.memory.read_u64(old - 4).is_err());
+    assert_eq!(g.call("SysStringLen", &[new_text]), 4);
+    assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0);
+
+    // Numeric-to-string conversion beyond the boolean special case, invalid
+    // target flags/forms and object coercion are explicit unsupported failures.
+    variant_u32(&mut g, OUT + 0x80, 3, 42);
+    assert_eq!(
+        g.call("VariantChangeType", &[OUT + 0x40, OUT + 0x80, 0, 8]),
+        TYPEMISMATCH
+    );
+    assert_eq!(
+        g.call(
+            "VariantChangeType",
+            &[OUT + 0x40, OUT + 0x80, 0, 0x4000 | 3]
+        ),
+        BADVARTYPE
+    );
 }

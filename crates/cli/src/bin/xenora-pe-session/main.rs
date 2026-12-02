@@ -18,7 +18,7 @@ use xenora::startup_environment::EnvironmentOptions;
 use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
 use xenora_loader::services::MAX_PROGRAM_ARGUMENT_BYTES;
 
-const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--stdin-file <path>] [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels | --present] [--deterministic-clock] [--replay <path>] [-- <guest arguments>...]";
+const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--stdin-file <path>] [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels | --present] [--deterministic-clock] [--frame-profile] [--replay <path>] [-- <guest arguments>...]";
 const DEFAULT_STEPS: usize = 2_000_000;
 const MAX_STEPS: usize = 10_000_000;
 const DEFAULT_SECONDS: u64 = 15;
@@ -53,6 +53,7 @@ struct Options {
     /// with `--pixels`: the binary frame always carries its pixels.
     present: bool,
     deterministic_clock: bool,
+    frame_profile: bool,
     replay: Option<PathBuf>,
     worker: bool,
 }
@@ -63,6 +64,7 @@ impl Options {
         let (mut path, mut digest, mut seconds, mut steps) = (None, None, None, None);
         let (mut experimental, mut pixels, mut present, mut worker) = (false, false, false, false);
         let mut deterministic_clock = false;
+        let mut frame_profile = false;
         let mut companions = Vec::new();
         let mut environment = EnvironmentOptions::default();
         let mut arguments = Vec::new();
@@ -151,6 +153,7 @@ impl Options {
                 Some("--pixels") if !pixels => pixels = true,
                 Some("--present") if !present => present = true,
                 Some("--deterministic-clock") if !deterministic_clock => deterministic_clock = true,
+                Some("--frame-profile") if !frame_profile => frame_profile = true,
                 Some("--worker") if !worker => worker = true,
                 Some("--") => {
                     // Reserve at least the terminator of the executable name
@@ -210,6 +213,7 @@ impl Options {
             pixels,
             present,
             deterministic_clock: deterministic_clock || replay.is_some(),
+            frame_profile,
             replay,
             worker,
         })

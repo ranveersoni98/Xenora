@@ -453,6 +453,10 @@ pub fn generate_rust(services: &[Service]) -> String {
          pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {\n",
     );
     for service in services {
+        let fixture_guard = service.library == "xenora_fixture.dll";
+        if fixture_guard {
+            out.push_str("    if !registry.is_image_provider(\"xenora_fixture.dll\") {\n");
+        }
         if let Some(provider) = &service.provider {
             // A data import binds the variable cell the provider prepares in
             // guest memory; the slot never carries a dispatch trampoline.
@@ -463,6 +467,7 @@ pub fn generate_rust(services: &[Service]) -> String {
                 service.symbol,
                 status_variant(&service.status),
             );
+            if fixture_guard { out.push_str("    }\n"); }
             continue;
         }
         let count = service.parameters.len();
@@ -505,6 +510,7 @@ pub fn generate_rust(services: &[Service]) -> String {
                     service.library, service.symbol
                 );
             }
+            if fixture_guard { out.push_str("    }\n"); }
             continue;
         }
         if service.module_service {
@@ -584,8 +590,9 @@ pub fn generate_rust(services: &[Service]) -> String {
                 service.library, service.symbol
             );
         }
+        if fixture_guard { out.push_str("    }\n"); }
     }
-    out.push_str("    for service in &SERVICES {\n        for alias in service.aliases {\n            if let Err(error) = registry.try_alias(alias, service.library, service.symbol) {\n                panic!(\"{error}\");\n            }\n        }\n    }\n}\n");
+    out.push_str("    for service in &SERVICES {\n        if registry.is_image_provider(service.library) { continue; }\n        for alias in service.aliases {\n            if let Err(error) = registry.try_alias(alias, service.library, service.symbol) {\n                panic!(\"{error}\");\n            }\n        }\n    }\n}\n");
     out.replace(
         "        let _ = (args, &Call::new);\n",
         "        let _ = args;\n",

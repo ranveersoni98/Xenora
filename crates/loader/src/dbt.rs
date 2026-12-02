@@ -1872,7 +1872,38 @@ fn crc32_native_available() -> bool {
     }
 }
 
+/// The crypto subset accepts only the decoded legacy and 128-bit VEX forms.
+/// Arm AES and 64-bit polynomial multiplication have runtime feature checks.
+fn crypto_native(insn: &Insn) -> bool {
+    if insn.lock || insn.rm_size != 16 || insn.vex.is_some_and(|vex| vex.length != 16) {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match (insn.op, insn.encoding) {
+            (
+                Op::Aesenc | Op::Aesenclast | Op::Aesdec | Op::Aesdeclast | Op::Aesimc,
+                Encoding::XmmRm,
+            )
+            | (Op::Aeskeygenassist, Encoding::XmmRmImm) => {
+                std::arch::is_aarch64_feature_detected!("aes")
+            }
+            (Op::Pclmulqdq, Encoding::XmmRmImm) => {
+                std::arch::is_aarch64_feature_detected!("pmull")
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 pub fn is_native(insn: &Insn) -> bool {
+    if crypto_native(insn) {
+        return true;
+    }
     // Locked read-modify-writes stay on the shared semantics, the one place
     // atomicity has to be provided once guest threads run concurrently. So do
     // VEX-encoded forms other than the vector forms `vex_vector_native` accepts
@@ -2729,7 +2760,65 @@ impl Emitter<'_> {
         }
     }
 
+    /// Lower the AES-NI forms and selected-qword carry-less multiplication.
+    /// Read the complete checked ModRM operand before touching guest state.
+    fn crypto_vector(&mut self, insn: &Insn, completed: usize) {
+        self.load_vector_source(insn, completed);
+        let asm = &mut *self.asm;
+        let reg = insn.reg.index;
+        match insn.op {
+            Op::Aesimc => asm.aes_mix(0, 1, true),
+            Op::Aeskeygenassist => {
+                // AESE with zero key computes SubBytes and ShiftRows. Select
+                // the shifted positions for SubWord(X1), RotWord(SubWord(X1)),
+                // SubWord(X3) and RotWord(SubWord(X3)), then apply RCON.
+                asm.neon3(0x6e20_1c00, 2, 2, 2);
+                asm.aes_round(1, 2, false);
+                asm.load_imm_64(X9, 0x040b_0e01_0b0e_0104);
+                asm.load_imm_64(X10, 0x0c03_0609_0306_090c);
+                asm.fmov_d_from_x(2, X9);
+                asm.ins_d1_from_x(2, X10);
+                asm.table_lookup(0, 1, 2);
+                asm.load_imm_64(X9, (insn.imm & 0xff) << 32);
+                asm.fmov_d_from_x(2, X9);
+                asm.ins_d1_from_x(2, X9);
+                asm.neon3(0x6e20_1c00, 0, 0, 2);
+            }
+            op => {
+                let first = insn.vex.and_then(|vex| vex.source).unwrap_or(reg);
+                asm.ldr_q_uoff(0, X19, xmm_offset(first));
+                if op == Op::Pclmulqdq {
+                    if insn.imm & 1 != 0 {
+                        asm.swap_vector_qwords(0);
+                    }
+                    if insn.imm & 16 != 0 {
+                        asm.swap_vector_qwords(1);
+                    }
+                    asm.polynomial_multiply_qword(0, 0, 1);
+                } else {
+                    // Intel applies the round key last; Arm applies it first.
+                    // Use a zero key for the Arm round and XOR the real key
+                    // after the optional MixColumns step.
+                    let inverse = matches!(op, Op::Aesdec | Op::Aesdeclast);
+                    asm.neon3(0x6e20_1c00, 2, 2, 2);
+                    asm.aes_round(0, 2, inverse);
+                    if matches!(op, Op::Aesenc | Op::Aesdec) {
+                        asm.aes_mix(0, 0, inverse);
+                    }
+                    asm.neon3(0x6e20_1c00, 0, 0, 1);
+                }
+            }
+        }
+        asm.str_q_uoff(0, X19, xmm_offset(reg));
+        if insn.vex.is_some() {
+            self.clear_upper(reg);
+        }
+    }
+
     fn vector(&mut self, insn: &Insn, completed: usize, live: u8) {
+        if crypto_native(insn) {
+            return self.crypto_vector(insn, completed);
+        }
         if insn.vex.is_some() {
             return self.vex_vector(insn, completed);
         }

@@ -978,6 +978,9 @@ struct XenoraApp: App {
                     Button("Open MetalFX Temporal Fixture") {
                         openWindow(id: TemporalFixtureView.windowID)
                     }
+                    Button("Open Native Media Player") {
+                        openWindow(id: VideoMediaWindow.windowID)
+                    }
                 }
                 CommandGroup(after: .toolbar) {
                     Toggle("Show Metal HUD", isOn: Bindable(app.hud).enabled)
@@ -994,6 +997,11 @@ struct XenoraApp: App {
             TemporalFixtureView(capabilities: app.capabilities)
         }
         .defaultSize(width: 960, height: 720)
+
+        Window("Native Media Player", id: VideoMediaWindow.windowID) {
+            VideoMediaWindow()
+        }
+        .defaultSize(width: 900, height: 640)
     }
 }
 

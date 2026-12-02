@@ -18,6 +18,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Improved the Guest Presentation session window lifecycle. Restart now cancels and reaps the previous authored-session process before starting a replacement with a fresh session identity, preventing overlapping guests and stale transport statistics. The window adds explicit aspect-preserving or labelled stretch presentation, an optional measured-performance overlay, session information, and PNG screenshots encoded from exact unscaled guest frame bytes rather than host-composited window contents. This applies only to executables implementing the authored PE session protocol; arbitrary game execution is not claimed.
+
 - Added the native macOS application library and details view. The main window can add authorized local executables or bounded scan folders, persist security-scoped file references, scan metadata asynchronously, search/sort/filter grid and list presentations, mark favorites, identify exact SHA-256 duplicates, store bounded user artwork, notes and per-application arguments/backend settings, and preserve availability states for missing or external files. Details expose the evidence ladder without inflating it: static parsing is the only static level, while higher levels require validated runtime-observed session stages. Interactive execution is not inferred. This is library organization and evidence bookkeeping, not a claim that arbitrary games execute.
 
 - Add Wave32 Local Data Share reads and writes of two separately addressed

@@ -77,7 +77,8 @@ pub(super) struct AsyncOperations {
 
 impl AsyncOperations {
     pub(super) fn active_runtime_resources(&self) -> usize {
-        self.ops.values()
+        self.ops
+            .values()
             .filter(|op| op.result.is_none() || op.provider != 0)
             .count()
     }
@@ -690,4 +691,56 @@ mod tests {
         assert_eq!(memory.read_u64(data).unwrap(), block);
         assert!(state.xasync_ops.lock().unwrap().ops.contains_key(&block));
     }
+}
+
+pub(super) fn complete_native_offline(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    block: u64,
+    result: u64,
+) -> Result<u64, ExitReason> {
+    if block == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    memory
+        .validate_access(block, 56, "write")
+        .map_err(ExitReason::MemoryFault)?;
+    let queue = match resolve_queue(
+        state,
+        memory.read_u64(block).map_err(ExitReason::MemoryFault)?,
+    ) {
+        Ok(queue) => queue,
+        Err(error) => return Ok(error),
+    };
+    let callback = memory
+        .read_u64(block_field(block, BLOCK_CALLBACK)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if callback != 0 && memory.fetch_instruction_byte(callback).is_err() {
+        return Ok(E_INVALIDARG);
+    }
+    let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
+    if ops.ops.contains_key(&block) || ops.ops.len() >= 256 {
+        return Ok(E_INVALIDARG);
+    }
+    if callback != 0 {
+        let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+        if let Err(error) = queues.schedule_completion(block, queue, callback) {
+            return Ok(guest_hresult_err(error));
+        }
+    }
+    ops.ops.insert(
+        block,
+        AsyncOp {
+            provider: 0,
+            context: 0,
+            identity: 0,
+            result: Some(result),
+            result_size: 0,
+            queue,
+        },
+    );
+    drop(ops);
+    state.gdk_queue_changed.notify_all();
+    state.hooks.signal();
+    Ok(0)
 }

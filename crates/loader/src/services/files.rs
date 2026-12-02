@@ -2224,6 +2224,10 @@ pub(super) fn register(registry: &mut ImportRegistry, _state: &Arc<ServicesState
 #[derive(Default)]
 pub(crate) struct PipeState {
     pub buffer: std::collections::VecDeque<u8>,
+    /// The read and wait modes `SetNamedPipeHandleState` recorded. Byte mode
+    /// and blocking mode are zero, the defaults every pipe starts with.
+    pub read_mode: u32,
+    pub wait_mode: u32,
     pub write_open: bool,
     /// The mirror of `write_open` on the read side: once the last reference
     /// to the read end closes anywhere, writes fail broken instead of

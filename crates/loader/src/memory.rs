@@ -1613,6 +1613,17 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// True only for a nonempty writable span entirely backed by sparse
+    /// committed memory. Ordinary mappings keep the CRT transfer policy.
+    pub(crate) fn is_sparse_fill_span(&self, address: u64, len: u64) -> bool {
+        let Ok(len) = usize::try_from(len) else { return false; };
+        len != 0 && self.resolve(address, len, Some("write")).is_ok_and(|pieces| {
+            !pieces.is_empty() && pieces.iter().all(|&(index, _, _)| {
+                self.regions[index].allocation == AllocationKind::Wave49Committed
+            })
+        })
+    }
+
     /// Fill guest memory without allocating a temporary buffer of guest-selected size.
     /// Validate every destination byte and preflight new sparse backing before
     /// modifying anything, including when the fill crosses region boundaries.

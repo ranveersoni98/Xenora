@@ -17,6 +17,7 @@ const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_DEV_NOT_EXIST: u32 = 55;
+const ERROR_NO_DATA: u32 = 232;
 const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -1309,6 +1310,26 @@ pub(crate) fn convert_interface_guid_to_luid(
 }
 
 /// GetIpAddrTable serializes the one loopback IPv4 row.
+/// GetIpNetTable honestly reports an empty ARP/neighbor table on the loopback-only machine.
+pub(crate) fn get_ip_net_table(
+    context: &mut ServiceContext<'_>,
+    table: u64,
+    size: u64,
+    _sort: u32,
+) -> Outcome<u32> {
+    if size == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let capacity = context.memory.read_u32(size).map_err(fault)?;
+    const REQUIRED: u32 = 4;
+    if table == 0 || capacity < REQUIRED {
+        context.memory.write_u32(size, REQUIRED).map_err(fault)?;
+        return Ok(ERROR_INSUFFICIENT_BUFFER);
+    }
+    context.memory.write_u32(table, 0).map_err(fault)?;
+    Ok(ERROR_NO_DATA)
+}
+
 pub(crate) fn get_ip_addr_table(
     context: &mut ServiceContext<'_>,
     table: u64,

@@ -326,6 +326,36 @@ pub(crate) fn rtl_ipv6_address_to_string_ex_w(
     Ok(STATUS_SUCCESS)
 }
 
+/// RtlIpv4AddressToStringExW formats dotted IPv4 with an optional network-order port.
+pub(crate) fn rtl_ipv4_address_to_string_ex_w(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    port: u32,
+    output: u64,
+    length: u64,
+) -> Outcome<u32> {
+    if address == 0 || output == 0 || length == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let raw = context.memory.read_u32(address).map_err(fault)?;
+    let bytes = raw.to_le_bytes();
+    let mut text = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+    let port_host = u16::from_be(port as u16);
+    if port_host != 0 {
+        text.push_str(&format!(":{port_host}"));
+    }
+    let units: Vec<_> = text.encode_utf16().collect();
+    let required = units.len() as u32 + 1;
+    let capacity = context.memory.read_u32(length).map_err(fault)?;
+    if capacity < required {
+        context.memory.write_u32(length, required).map_err(fault)?;
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    write_wide(context.memory, output, &units)?;
+    context.memory.write_u32(length, required).map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
 /// RtlIpv4AddressToStringW writes dotted decimal and answers the terminator address.
 pub(crate) fn rtl_ipv4_address_to_string_w(
     context: &mut ServiceContext<'_>,

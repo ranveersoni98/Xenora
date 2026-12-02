@@ -648,7 +648,7 @@ final class InspectionModel {
         }
     }
 
-    private nonisolated static func compatJSON(_ bytes: UnsafePointer<UInt8>, count: Int) -> String? {
+    nonisolated static func compatJSON(_ bytes: UnsafePointer<UInt8>, count: Int) -> String? {
         var required: UInt64 = 0
         var probe: CChar = 0
         let probeStatus = xenora_compat_report_executable(bytes, UInt64(count), &probe, 1, &required)
@@ -760,30 +760,56 @@ struct ContentView: View {
 
     var body: some View {
         let inspection = app.inspection
-        Form {
-            InspectorView(model: inspection)
-            ProgramRunView(url: inspection.url, model: app.programRun, hud: app.hud)
-            AuthoredPESessionView(
-                inspectionURL: inspection.url,
-                inspectedExecutable: inspection.busy || inspection.failed ? nil : inspection.url,
-                model: authoredSession
-            )
-            HudSettingsSection(hud: app.hud)
-            TrustedFixtureSection(model: app.fixtures, hud: app.hud, connected: app.runtime.connected)
-            AudioVfsFixtureView(model: app.audio, connected: app.runtime.connected, hud: app.hud)
-            FrameLoopSection(loop: app.frameLoop, hud: app.hud, connected: app.runtime.connected)
-            RuntimeProbeSection(probe: app.runtime)
+        NavigationSplitView {
+            LibrarySidebarView(model: app.library)
+                .navigationSplitViewColumnWidth(min: 230, ideal: 280, max: 380)
+        } detail: {
+            Form {
+                LibraryDetailSection(app: app)
+                InspectorView(model: inspection)
+                ProgramRunView(url: inspection.url, model: app.programRun, hud: app.hud)
+                AuthoredPESessionView(
+                    inspectionURL: inspection.url,
+                    inspectedExecutable: inspection.busy || inspection.failed ? nil : inspection.url,
+                    model: authoredSession
+                )
+                HudSettingsSection(hud: app.hud)
+                TrustedFixtureSection(model: app.fixtures, hud: app.hud, connected: app.runtime.connected)
+                AudioVfsFixtureView(model: app.audio, connected: app.runtime.connected, hud: app.hud)
+                FrameLoopSection(loop: app.frameLoop, hud: app.hud, connected: app.runtime.connected)
+                RuntimeProbeSection(probe: app.runtime)
+            }
+            .formStyle(.grouped)
+            .dropDestination(for: URL.self) { urls, _ in
+                guard let url = urls.first, url.isFileURL else { return false }
+                inspection.inspect(url)
+                return true
+            }
         }
-        .formStyle(.grouped)
         .fileImporter(isPresented: Bindable(inspection).importing, allowedContentTypes: [.item]) { result in
             inspection.importFinished(result)
         }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first, url.isFileURL else { return false }
-            inspection.inspect(url)
-            return true
+        .fileImporter(
+            isPresented: Bindable(app.library).addingExecutables,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls): app.library.addExecutables(urls)
+            case .failure(let error):
+                app.library.noteImportFailure("executable selection", error: error)
+            }
         }
-        .frame(minWidth: 520, minHeight: 680)
+        .fileImporter(isPresented: Bindable(app.library).addingFolder, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let url): _ = app.library.addFolder(url)
+            case .failure(let error): app.library.noteImportFailure("folder selection", error: error)
+            }
+        }
+        .fileImporter(isPresented: Bindable(app.library).choosingArtwork, allowedContentTypes: [.image]) { result in
+            app.library.importArtworkFinished(result)
+        }
+        .frame(minWidth: 760, minHeight: 680)
         .onDisappear { authoredSession.cancel() }
     }
 }
@@ -940,6 +966,11 @@ struct XenoraApp: App {
                 CommandGroup(after: .newItem) {
                     Button("Open Executable…") { app.inspection.requestImport() }
                         .keyboardShortcut("o")
+                    Button("Add Executables to Library…") { app.library.requestAddExecutables() }
+                        .keyboardShortcut("o", modifiers: [.command, .shift])
+                    Button("Add Library Folder…") { app.library.requestAddFolder() }
+                    Button("Scan Library") { app.library.scanNow() }
+                        .keyboardShortcut("r", modifiers: [.command, .shift])
                     Button("Open Guest Presentation") {
                         openWindow(id: LiveGuestDisplayView.windowID)
                     }

@@ -276,7 +276,6 @@ private let twoTimesSupported: Bool = {
     return low <= 2 && 2 <= high
 }()
 
-@MainActor
 enum TemporalTestSupport {
     /// Reads a float, half-float or depth texture, private or not, as floats,
     /// `channels` per pixel.
@@ -343,7 +342,6 @@ enum TemporalTestSupport {
 }
 
 /// Drives the fixture and the temporal stage the way the window does.
-@MainActor
 struct TemporalHarness {
     let device: MTLDevice
     let queue: MTLCommandQueue
@@ -436,7 +434,6 @@ struct TemporalHarness {
 
 // MARK: - Fixture
 
-@MainActor
 @Suite(.enabled(if: temporalDevice != nil, "needs a Metal device"))
 struct TemporalFixtureRendererTests {
     let size = PixelSize(width: 128, height: 128)
@@ -500,7 +497,6 @@ struct TemporalFixtureRendererTests {
 
 // MARK: - MetalFX temporal stage
 
-@MainActor
 @Suite(.enabled(if: twoTimesSupported, "needs a GPU whose MetalFX temporal scaler accepts a scale of 2"))
 struct MetalFXTemporalStageTests {
     let render = PixelSize(width: 128, height: 128)

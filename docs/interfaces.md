@@ -2467,7 +2467,7 @@ are outside this interface.
 
 `compile_graphics` decodes two original gfx1030 byte streams and links
 one vertex position export, up to eight independent four-component parameter
-exports PARAM0-7, and one through four contiguous pixel color exports MRT0-3.
+exports PARAM0-7, and one through four contiguous pixel color exports MRT0-3, optionally with one MRTZ depth export whose X component is written to a Depth32Float attachment.
 Buffer 0 supplies positions to
 vertex vector registers 0–3 and buffer 1 supplies colors to registers 4–7.
 The pixel stage can consume exactly the exported parameter slots attr0-7
@@ -2495,7 +2495,7 @@ ABI also supports register and finite literal moves. Non-default selection, clam
 negate fields, binary32 arithmetic in the pixel stage and unsupported stage
 instructions or export combinations fail explicitly. The
 Xbox graphics ABI, hardware-specific floating-point modes, image instructions,
-more than eight varyings, MRT4-7, compressed exports, depth/mask exports,
+more than eight varyings, MRT4-7, compressed exports, stencil/sample-mask exports,
 other export targets and non-centered/non-perspective interpolation remain
 unsupported.
 
@@ -2534,7 +2534,11 @@ while fragment slots 0 through 3 are available. A pass writes one through four
 simultaneous color targets, each `RGBA8Unorm` or `RGBA16Float`, optionally with
 a stored `Depth32Float` attachment. Dimensions are bounded by 1920×1080 and a
 pass accepts at most 16 triangle draws. Color bytes are read back tightly
-packed; RGBA16Float readback preserves the exact binary16 channel bits. Stored
+packed; RGBA16Float readback preserves the exact binary16 channel bits. The
+pipeline is created with Metal binding reflection and every used constant-buffer
+slot must have a corresponding bound pass constant before encoding; used
+non-buffer bindings are rejected because this primitive does not bind textures
+or samplers. Attachment-count reflection is still not implemented. Stored
 depth is read back with a grid-stride compute dispatch, so depth readback is
 not limited to the older 4096-word fixture dispatch. This is a trusted-MSL
 primitive only: constant-buffer descriptors, guest command ordering and upload
@@ -2799,9 +2803,10 @@ run.
 | `create_committed_texture2d` | One level of `R8G8B8A8_UNORM` (28) or `BC1_UNORM` (71), 1–64 texels per side. BC1 sizes must be multiples of four. Rows are linear: 4 bytes per texel, or 8 bytes per 4×4 block. Xbox tiling is not handled. |
 | `create_shader_resource_view` | A `Texture2D` view of mip 0 of a single-level, single-slice 2D texture, in the resource's own format. |
 | `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), wrap, mirror, clamp, border or mirror-once addressing on U, V and W, no LOD bias and a minimum LOD of 0. Every other address mode is refused. A border address mode is accepted only with one of the three border colours a native Metal sampler can hold: transparent black (`0, 0, 0, 0`), opaque black (`0, 0, 0, 1`) or opaque white (`1, 1, 1, 1`). Any other colour, including one with a NaN component, is refused. The border colour is ignored when no axis uses border addressing, as in D3D12. |
-| `create_root_signature` | Exactly two pixel-visibility descriptor tables, in either order: one with a single SRV range for `t0`, and one with a single sampler range for `s0` (one descriptor each, space 0). Root constants, root descriptors, CBV and UAV ranges, extra tables or ranges and static samplers are unsupported. |
+| `create_root_signature` | Builds the same validated RTS0-shaped runtime model as the standalone payload path. The current executable shader ABI requires unambiguous pixel-visible SRV `t0` and sampler `s0` bindings in space 0. Tables may contain bounded multi-descriptor SRV or sampler ranges with explicit or `APPEND` offsets, and may include unused tables for other stages. Every range must fit within the 64-descriptor heap bound. Root constants, root descriptors, CBV/UAV ranges, static samplers, root flags and range flags remain unsupported. |
+| `create_root_signature_rts0` | Decodes and structurally revalidates a standalone RTS0 payload, rejecting trailing, gap or overlapping payload bytes. The live runtime enforces the same generalized bounded table contract as `create_root_signature`: unambiguous pixel `t0`/`s0` resolution, multi-descriptor SRV/sampler ranges, explicit/`APPEND` offsets, unused non-pixel tables and the 64-descriptor capacity bound. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags fail explicitly. The 64 KiB payload cap, parameter/range bounds, root-cost accounting and lifetime ownership are enforced by the shared codec/runtime path. |
 | `cmd_set_descriptor_heaps` | At most one heap of each type. |
-| `cmd_set_graphics_root_descriptor_table` | The base must be a GPU handle to a slot of the bound heap of the table's type. The slot must hold a descriptor when a draw reads it. Changing the heaps or binding a different root signature clears every table. Setting the same heaps or the same root signature again keeps them. |
+| `cmd_set_graphics_root_descriptor_table` | The base must be a GPU handle to a slot of the bound heap of the table's type, on the command list's device. The whole declared table, after explicit/`APPEND` range offsets are resolved, must fit in that heap from the base slot. The descriptor selected for register zero must be filled when a draw reads it. Changing the heaps or binding a different root signature clears every table. Setting the same heaps or the same root signature again keeps them. |
 
 Descriptor handles follow D3D12 pointer arithmetic: the heap start plus
 `index × GetDescriptorHandleIncrementSize` (32 here; guests must query the
@@ -2820,7 +2825,7 @@ bind it to fragment texture 0 and sampler 0, which are the `tex0` and `samp0` ar
 the translated `image_sample_lz` pixel stage. The shared hosted Metal adapter
 installs that renderer for both the CLI and XTRE: it uploads RGBA8 levels with
 `NativeCompute::render_rgba8_sampled` and BC1 levels with
-`NativeCompute::render_rgba8_sampled_bc1`, using the host command context's point-sampler address modes (clamp, wrap, mirror, border or mirror-once). The software reference has no
+`NativeCompute::render_rgba8_sampled_bc1`, using the host command context's point-sampler address modes (clamp, wrap, mirror, border or mirror-once). Both textured entry points create their render pipeline with Metal binding reflection. Before encoding, used vertex bindings must stay inside the fixed positions/colors buffer contract and used fragment bindings must stay inside texture/sampler slot zero when a texture is bound; an unbound sampled texture or any other resource is rejected explicitly. This validates the translated shader against the backend binding contract, but it does not yet reflectively compare arbitrary guest root-signature layouts. The software reference has no
 clipping or depth test. A pixel is covered when its centre lies inside or on
 an edge of the triangle. The texture coordinate is interpolated affinely, so
 `w = 1` is required, and point sampled with the sampler's address mode applied

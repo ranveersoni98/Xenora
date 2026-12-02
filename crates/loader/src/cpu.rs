@@ -10,6 +10,9 @@ use crate::x86_decode::{DecodeError, decode};
 use crate::x86_exec;
 use std::fmt;
 
+pub mod capabilities;
+pub mod x87_arithmetic;
+pub mod x87_conversion;
 pub mod x87_stack;
 pub mod xstate;
 
@@ -200,38 +203,10 @@ pub const CPUID_LONG_MODE: u32 = 1 << 29;
 
 /// What the guest's CPUID returns in EAX, EBX, ECX and EDX.
 ///
-/// The table is fixed and never reads the host. It names a synthetic
-/// processor, not an Intel or AMD product, and sets a feature bit only when
-/// every instruction of that feature is implemented. Leaves 2 through 6 are
-/// zero because Xenora models no cache, topology, monitor or power state. A
-/// leaf or subleaf that is not listed returns zeros.
+/// The fixed guest profile is independent of host CPU features. Instruction
+/// execution uses the baseline profile; optional profiles are not selected here.
 pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
-    let word = |text: &[u8; 4]| u32::from_le_bytes(*text);
-    match leaf {
-        // Highest basic leaf, then "Xenora guest" in EBX, EDX, ECX.
-        0 => [7, word(b"Xeno"), word(b"uest"), word(b"ra g")],
-        // No family, model or stepping: this is no shipped processor.
-        1 => [
-            0,
-            0,
-            CPUID_CMPXCHG16B | CPUID_MOVBE | CPUID_POPCNT,
-            CPUID_TSC | CPUID_CX8 | CPUID_CMOV,
-        ],
-        // Structured extended features. EAX is the maximum subleaf. BMI1
-        // and BMI2 are reported because every instruction of those bounded
-        // families runs; AVX2 and the other leaf-7 features remain partial
-        // or absent.
-        7 if subleaf == 0 => [0, CPUID_BMI1 | CPUID_BMI2, 0, 0],
-        // Highest extended leaf.
-        0x8000_0000 => [0x8000_0001, 0, 0, 0],
-        0x8000_0001 => [
-            0,
-            0,
-            CPUID_LAHF_SAHF | CPUID_LZCNT,
-            CPUID_RDTSCP | CPUID_LONG_MODE,
-        ],
-        _ => [0; 4],
-    }
+    capabilities::GuestCapabilities::baseline().cpuid(leaf, subleaf)
 }
 
 /// Termination reason for guest execution.

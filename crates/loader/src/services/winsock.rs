@@ -61,7 +61,7 @@ const SERVICES: [(&[u8], u16, &[u8]); 10] = [
 ];
 
 #[derive(Default)]
-pub(super) struct Winsock {
+pub(crate) struct Winsock {
     refs: u32,
     serial: u32,
     sockets: BTreeMap<u64, Socket>,
@@ -138,6 +138,15 @@ impl Winsock {
     /// Process exit: every socket is closed.
     pub(super) fn close_all(&mut self) {
         self.sockets.clear();
+    }
+
+    /// Bound UDP ports in ascending handle order for the IP Helper table.
+    pub(super) fn udp_ports(&self) -> Vec<u16> {
+        self.sockets
+            .values()
+            .filter(|socket| !socket.stream)
+            .filter_map(|socket| socket.port)
+            .collect()
     }
 
     fn socket(&self, handle: u64) -> Result<&Socket, u32> {

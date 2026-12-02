@@ -48,7 +48,20 @@ fn guest_com_extensions() {
         for (module, symbol) in [
             ("combase.dll", "RoInitialize"),
             ("combase.dll", "WindowsCreateString"),
+            ("oleaut32.dll", "VariantCopy"),
             ("oleaut32.dll", "VariantChangeType"),
+        ] {
+            assert!(
+                registry
+                    .resolve(module, &ImportName::Name(symbol.to_owned()))
+                    .is_some()
+            );
+        }
+        for (module, symbol) in [
+            ("xenora_winrt_fixture.dll", "RoInitialize"),
+            ("xenora_winrt_fixture.dll", "WindowsCreateString"),
+            ("xenora_automation_fixture.dll", "VariantChangeType"),
+            ("xenora_automation_fixture.dll", "SafeArrayCreateVector"),
             ("oleaut32.dll", "SafeArrayCreateVector"),
         ] {
             assert!(

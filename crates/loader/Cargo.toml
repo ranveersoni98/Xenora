@@ -19,6 +19,10 @@ sha2 = "0.10"
 xenora-texture = { path = "../texture" }
 xenora-xaudio2 = { path = "../xaudio2" }
 xenora-audio = { path = "../audio" }
+sha1 = "0.10.6"
+md-5 = "0.10.6"
+digest = "0.10.7"
+hmac = "0.12.1"
 
 [dev-dependencies]
 xenora-metal = { path = "../metal" }

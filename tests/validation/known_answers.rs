@@ -549,6 +549,9 @@ mod review {
         include_bytes!("../../fixtures/rdna2/image-sample-l-lod0.bin");
     const IMAGE_SAMPLE_L_LOD1: &[u8] =
         include_bytes!("../../fixtures/rdna2/image-sample-l-lod1.bin");
+    const IMAGE_SAMPLE_B: &[u8] = include_bytes!("../../fixtures/rdna2/image-sample-b.bin");
+    const IMAGE_SAMPLE_D: &[u8] = include_bytes!("../../fixtures/rdna2/image-sample-d.bin");
+    const IMAGE_GATHER4: &[u8] = include_bytes!("../../fixtures/rdna2/image-gather4.bin");
 
     /// The 20 per-lane (u, v) cases. Every value has a zero low 16-bit half so
     /// the fixture can pack both into one word (see `packed`).
@@ -1100,6 +1103,151 @@ mod review {
         }
     }
 
+    /// Independently derive one gather result in the documented Metal order:
+    /// (-,+), (+,+), (+,-), (-,-), with half-texel unnormalized deltas. The
+    /// gathered channel is fixed by DMASK; the four destination slots are the
+    /// four footprint positions.
+    fn image_gather4_expected(input: &[u32], component: usize, result: usize) -> Vec<u32> {
+        input
+            .iter()
+            .map(|&word| {
+                let u = f32::from_bits((word & 0xffff) << 16);
+                let v = f32::from_bits(word & 0xffff_0000);
+                let du = 0.5 / 4.0;
+                let dv = 0.5 / 4.0;
+                let (x, y) = match result {
+                    0 => (u - du, v + dv),
+                    1 => (u + du, v + dv),
+                    2 => (u + du, v - dv),
+                    3 => (u - du, v - dv),
+                    _ => unreachable!(),
+                };
+                let (x, y) = texel_index(x, y, 0);
+                (f32::from(texel_byte(0, x, y, component)) / 255.0).to_bits()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_gather4_matches_on_compiler_and_both_interpreters() {
+        let input = image_sample_input();
+        for (vgpr, result) in [(5, 0), (6, 1), (7, 2), (8, 3)] {
+            let code = store_destination(IMAGE_GATHER4, vgpr);
+            let expected = image_gather4_expected(&input, 0, result);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_gather4_rejects_multi_component_dmask_and_a_short_destination_span() {
+        let input = image_sample_input();
+        let mimg = IMAGE_GATHER4.len() - 24;
+        for (byte, value, _label) in [
+            (1, 0x3, "multi-component DMASK"),
+            (1, 0x0, "empty DMASK"),
+            (5, 253, "destination v[253:256]"),
+        ] {
+            let mut code = IMAGE_GATHER4.to_vec();
+            assert_eq!(code[mimg], 0x08, "gather MIMG first byte");
+            code[mimg + byte] = value;
+            verify(&code, &input, None);
+        }
+    }
+
+    #[test]
+    fn image_gather4_fixture_carries_the_expected_mimg_form() {
+        let program = xenora_ref::decode(IMAGE_GATHER4).expect("decode gather4 fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageGather4 {
+                dst: 5,
+                coord: 2,
+                resource: 8,
+                sampler: 16,
+                dmask: 0x1,
+            }
+        )));
+    }
+
+    /// Bounded IMAGE_SAMPLE_D: the explicit derivative constants produce a
+    /// maximum scaled footprint of exactly two texels, selecting mip 1 for
+    /// every lane while the lane coordinate body still selects the texel.
+    #[test]
+    fn image_sample_d_matches_on_compiler_and_both_interpreters() {
+        let input = image_sample_input();
+        for (vgpr, component) in [(8, 0), (9, 1), (10, 2), (11, 3)] {
+            let code = store_destination(IMAGE_SAMPLE_D, vgpr);
+            let expected = image_sample_expected(&input, 1, component);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_sample_d_fixture_carries_the_expected_mimg_form() {
+        let program = xenora_ref::decode(IMAGE_SAMPLE_D).expect("decode derivative sample fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageSampleD {
+                dst: 8,
+                coord: 1,
+                resource: 8,
+                sampler: 16,
+                dmask: 0xf,
+            }
+        )));
+    }
+
+    #[test]
+    fn image_sample_d_rejects_bad_masks_and_register_spans() {
+        let input = image_sample_input();
+        let mimg = IMAGE_SAMPLE_D.len() - 24;
+        for (byte, value, _label) in [
+            (1, 0x0, "empty DMASK"),
+            (5, 253, "destination span"),
+            (4, 251, "coordinate span"),
+        ] {
+            let mut code = IMAGE_SAMPLE_D.to_vec();
+            assert_eq!(code[mimg + 2], 0x88, "IMAGE_SAMPLE_D opcode byte");
+            code[mimg + byte] = value;
+            verify(&code, &input, None);
+        }
+    }
+
+    /// Bounded IMAGE_SAMPLE_B: wave-uniform u=0.25/v=0.75 make the derivative
+    /// LOD zero, and the leading address word is the instruction bias 1.0.
+    /// Every lane therefore samples mip 1 texel (0, 1), whose byte is
+    /// 0x50 + channel in the synthetic texture.
+    fn image_sample_b_expected(component: usize, lanes: usize) -> Vec<u32> {
+        vec![(f32::from(0x50 + component as u8) / 255.0).to_bits(); lanes]
+    }
+
+    #[test]
+    fn image_sample_b_matches_on_compiler_and_both_interpreters() {
+        let input = image_sample_input();
+        for (vgpr, component) in [(5, 0), (6, 1), (7, 2), (8, 3)] {
+            let code = store_destination(IMAGE_SAMPLE_B, vgpr);
+            let expected = image_sample_b_expected(component, input.len());
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_sample_b_fixture_carries_the_expected_mimg_form() {
+        let program = xenora_ref::decode(IMAGE_SAMPLE_B).expect("decode biased sample fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageSample {
+                dst: 5,
+                coord: 1,
+                resource: 8,
+                sampler: 16,
+                dmask: 0xf,
+                explicit_lod: true,
+                biased: true,
+            }
+        )));
+    }
+
     #[test]
     fn image_sample_lz_dmask_matrix_matches_independent_reference() {
         let input = image_sample_input();
@@ -1150,6 +1298,7 @@ mod review {
                     sampler: 16,
                     dmask: actual,
                     explicit_lod: actual_lod,
+                    ..
                 } if actual == dmask && actual_lod == explicit
             )));
         }
@@ -1260,7 +1409,7 @@ mod review {
     #[test]
     fn float_results_and_rejections_follow_the_guide_domain() {
         let fixture = include_bytes!("../../fixtures/rdna2/float-exact.bin");
-        let input = [
+        let input: [u32; 8] = [
             0,
             0x003f_ffff,
             0x0040_0000,
@@ -2861,6 +3010,166 @@ mod review {
                 vec![0xa5a5_a578, 0xa5a5_a5ef],
             ),
         ]
+    }
+
+    #[test]
+    fn scratch_private_fixture_roundtrips_dword_widths_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
+        let input: [u32; 8] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 31, 0xaaaa_bbbb, 5];
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| (*value).wrapping_add(0x40).wrapping_mul(3))
+            .collect();
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_subword_sign_and_zero_extensions_match_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-subword.bin");
+        let input: [u32; 8] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 31, 0xaaaa_bbbb, 5];
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(6)).collect();
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_subword_bounds_whole_accesses() {
+        let fixture = include_bytes!("../../fixtures/rdna2/scratch-private-subword.bin");
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+
+        // The byte access starts at offset 64: even one byte is wholly outside
+        // the bounded allocation, so its zero/sign-extended loads are zero while
+        // the in-range short access still contributes four.
+        let mut byte_out = fixture.to_vec();
+        byte_out[20] = 0xc0; // inline integer 64 in the v1 move
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(4)).collect();
+        verify(&byte_out, &input, Some(&expected));
+
+        // The short access starts at offset 63 and crosses the end, so it is
+        // ignored as one whole access while the byte access contributes two.
+        let mut short_out = fixture.to_vec();
+        short_out[40] = 0xbf; // inline integer 63 in the v4 move
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(2)).collect();
+        verify(&short_out, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_x3_roundtrips_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
+        let input: [u32; 6] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 5];
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
+            .collect();
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_supports_misaligned_accesses_and_bounds_whole_accesses() {
+        let fixture = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+        let base_expected = |value: u32, first_width: u32| {
+            let base = value.wrapping_add(0x40);
+            base.wrapping_mul(first_width)
+                .wrapping_add(base.wrapping_mul(2))
+        };
+
+        // Inline integer move encodings: the three scratch offsets occupy the
+        // low source byte at file offsets 52, 64 and 76. Move every access by
+        // one byte; the byte-addressed private memory still round-trips.
+        let mut misaligned = fixture.to_vec();
+        for (position, immediate) in [(52, 0x81), (64, 0x89), (76, 0x91)] {
+            misaligned[position] = immediate;
+        }
+        let expected: Vec<u32> = input.iter().map(|value| base_expected(*value, 1)).collect();
+        verify(&misaligned, &input, Some(&expected));
+
+        // A four-byte access at byte 61 crosses the end of the 64-byte bounded
+        // allocation. Xenora's documented whole-access rule ignores the store
+        // and makes the matching load zero; the x2/x4 accesses still succeed.
+        let mut out_of_range = fixture.to_vec();
+        out_of_range[52] = 0xbd; // inline integer 61
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2))
+            .collect();
+        verify(&out_of_range, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_x3_misaligns_and_bounds_whole_accesses() {
+        let fixture = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
+            .collect();
+
+        // The inline zero immediate in the v1 move starts at byte 44. A byte
+        // offset of one is misaligned but wholly inside the 64-byte private
+        // allocation for a twelve-byte x3 access.
+        let mut misaligned = fixture.to_vec();
+        misaligned[44] = 0x81;
+        verify(&misaligned, &input, Some(&expected));
+
+        // At byte 53 the twelve-byte access crosses the end. Xenora's
+        // whole-access rule ignores the store and makes every loaded word zero.
+        let mut out_of_range = fixture.to_vec();
+        out_of_range[44] = 0xb5; // inline integer 53
+        verify(&out_of_range, &input, Some(&[0; 4]));
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_x3_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 41 + 3).collect();
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
+            .collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_subword_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-subword.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 43 + 7).collect();
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(6)).collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 37 + 5).collect();
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(3))
+            .collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

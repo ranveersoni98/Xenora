@@ -558,6 +558,65 @@ fn register_wsa_byteorder(
     );
 }
 
+fn read_inet_text(memory: &GuestMemory, address: u64, unicode: bool) -> Result<String, u32> {
+    let mut text = String::new();
+    // No valid IPv4 or IPv6 presentation exceeds 45 characters. A string
+    // still unterminated after that point is simply not a valid address.
+    for index in 0..=45u64 {
+        let unit = if unicode {
+            memory
+                .read_u16(address + index * 2)
+                .map_err(|_| WSAEFAULT)?
+        } else {
+            u16::from(memory.read_u8(address + index).map_err(|_| WSAEFAULT)?)
+        };
+        if unit == 0 {
+            return Ok(text);
+        }
+        if unit > 0x7f {
+            text.push('\u{1}');
+        } else {
+            text.push(char::from(unit as u8));
+        }
+    }
+    Ok(text)
+}
+
+fn write_inet_output(
+    memory: &mut GuestMemory,
+    output: u64,
+    text: &str,
+    unicode: bool,
+    capacity: u64,
+) -> Result<(), u32> {
+    let required = text.len() as u64 + 1;
+    if capacity < required {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    if unicode {
+        let bytes = required.checked_mul(2).ok_or(ERROR_INVALID_PARAMETER)?;
+        memory
+            .check_write(output, bytes as usize)
+            .map_err(|_| WSAEFAULT)?;
+        for (index, unit) in text.encode_utf16().chain([0]).enumerate() {
+            memory
+                .write_u16(output + index as u64 * 2, unit)
+                .map_err(|_| WSAEFAULT)?;
+        }
+    } else {
+        memory
+            .check_write(output, required as usize)
+            .map_err(|_| WSAEFAULT)?;
+        memory
+            .write_bytes(output, text.as_bytes())
+            .map_err(|_| WSAEFAULT)?;
+        memory
+            .write_u8(output + text.len() as u64, 0)
+            .map_err(|_| WSAEFAULT)?;
+    }
+    Ok(())
+}
+
 fn register_address_conversion(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     for symbol in ["htons", "ntohs"] {
         registry.register(MODULE, symbol, |args, _, _| {
@@ -577,77 +636,89 @@ fn register_address_conversion(registry: &mut ImportRegistry, state: &Arc<Servic
     ] {
         register_wsa_byteorder(registry, state, symbol, wide);
     }
-    let format_state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "inet_ntop",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let fail = |error| format_state.fail(cpu.gs_base, error, 0);
-            if args.rcx as u32 != 2 {
-                return fail(WSAEAFNOSUPPORT);
-            }
-            if args.r8 == 0 || args.r9 == 0 {
-                return fail(ERROR_INVALID_PARAMETER);
-            }
-            let mut address = [0; 4];
-            if args.rdx == 0 || memory.read_bytes(args.rdx, &mut address).is_err() {
-                return fail(WSAEFAULT);
-            }
-            let mut text = std::net::Ipv4Addr::from(address).to_string().into_bytes();
-            text.push(0);
-            if (text.len() as u64) > args.r9 {
-                return fail(ERROR_INVALID_PARAMETER);
-            }
-            if memory.write_bytes(args.r8, &text).is_err() {
-                return fail(WSAEFAULT);
-            }
-            Ok(args.r8)
-        },
-    );
-    let state = Arc::clone(state);
-    registry.register_with_status(
-        MODULE,
-        "inet_pton",
-        ServiceStatus::Partial,
-        move |args, cpu, memory| {
-            let fail = |error| state.fail(cpu.gs_base, error, SOCKET_ERROR);
-            if args.rcx as u32 != 2 {
-                return fail(WSAEAFNOSUPPORT);
-            }
-            if args.rdx == 0 || args.r8 == 0 {
-                return fail(WSAEFAULT);
-            }
-            // The longest dotted decimal IPv4 spelling is 15 bytes plus NUL.
-            let mut text = [0; 15];
-            for len in 0..=text.len() {
-                let Some(address) = args.rdx.checked_add(len as u64) else {
-                    return fail(WSAEFAULT);
-                };
-                let Ok(byte) = memory.read_u8(address) else {
-                    return fail(WSAEFAULT);
-                };
-                if byte == 0 {
-                    let Some(ip) = std::str::from_utf8(&text[..len])
-                        .ok()
-                        .and_then(|text| text.parse::<std::net::Ipv4Addr>().ok())
-                    else {
+    for (symbol, unicode) in [("inet_ntop", false), ("InetNtopW", true)] {
+        let format_state = Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, cpu, memory| {
+                let result = (|| {
+                    let family = args.rcx as u32;
+                    if family != 2 && family != 23 {
+                        return Err(WSAEAFNOSUPPORT);
+                    }
+                    if args.r8 == 0 || args.r9 == 0 {
+                        return Err(ERROR_INVALID_PARAMETER);
+                    }
+                    if args.rdx == 0 {
+                        return Err(WSAEFAULT);
+                    }
+                    let text = match family {
+                        2 => {
+                            let mut address = [0; 4];
+                            memory
+                                .read_bytes(args.rdx, &mut address)
+                                .map_err(|_| WSAEFAULT)?;
+                            std::net::Ipv4Addr::from(address).to_string()
+                        }
+                        _ => {
+                            let mut address = [0; 16];
+                            memory
+                                .read_bytes(args.rdx, &mut address)
+                                .map_err(|_| WSAEFAULT)?;
+                            super::network::format_ipv6_windows(address)
+                        }
+                    };
+                    write_inet_output(memory, args.r8, &text, unicode, args.r9)?;
+                    Ok(args.r8)
+                })();
+                match result {
+                    Ok(value) => Ok(value),
+                    Err(error) => format_state.fail(cpu.gs_base, error, 0),
+                }
+            },
+        );
+    }
+    for (symbol, unicode) in [("inet_pton", false), ("InetPtonW", true)] {
+        let parse_state = Arc::clone(state);
+        registry.register_with_status(
+            MODULE,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, cpu, memory| {
+                let result = (|| {
+                    let family = args.rcx as u32;
+                    if family != 2 && family != 23 {
+                        return Err(WSAEAFNOSUPPORT);
+                    }
+                    if args.rdx == 0 || args.r8 == 0 {
+                        return Err(WSAEFAULT);
+                    }
+                    let text = read_inet_text(memory, args.rdx, unicode)?;
+                    let bytes = match family {
+                        2 => text
+                            .parse::<std::net::Ipv4Addr>()
+                            .ok()
+                            .map(|address| address.octets().to_vec()),
+                        _ => text
+                            .parse::<std::net::Ipv6Addr>()
+                            .ok()
+                            .map(|address| address.octets().to_vec()),
+                    };
+                    let Some(bytes) = bytes else {
                         return Ok(0);
                     };
-                    return if memory.write_bytes(args.r8, &ip.octets()).is_ok() {
-                        Ok(1)
-                    } else {
-                        fail(WSAEFAULT)
-                    };
+                    memory.write_bytes(args.r8, &bytes).map_err(|_| WSAEFAULT)?;
+                    Ok(1)
+                })();
+                match result {
+                    Ok(value) => Ok(value),
+                    Err(error) => parse_state.fail(cpu.gs_base, error, SOCKET_ERROR),
                 }
-                if len == text.len() {
-                    break;
-                }
-                text[len] = byte;
-            }
-            Ok(0)
-        },
-    );
+            },
+        );
+    }
 }
 
 fn connect_loopback(
@@ -3218,6 +3289,62 @@ fn sendto_recvfrom_hostname_and_inet_addr() {
         call(&mut memory, "inet_addr", &[0x1800]),
         u64::from(u32::MAX)
     );
+
+    // InetPton/Ntop handle strict IPv6 presentation in both ANSI and Unicode forms.
+    memory
+        .write_bytes(0x1800, b"2001:db8::ff00:42:8329\0")
+        .unwrap();
+    assert_eq!(call(&mut memory, "inet_pton", &[23, 0x1800, 0x1900]), 1);
+    let expected = "2001:db8::ff00:42:8329"
+        .parse::<std::net::Ipv6Addr>()
+        .unwrap()
+        .octets();
+    let mut actual = [0; 16];
+    memory.read_bytes(0x1900, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        call(&mut memory, "inet_ntop", &[23, 0x1900, 0x1a00, 46]),
+        0x1a00
+    );
+    let mut formatted = Vec::new();
+    for index in 0..23u64 {
+        let byte = memory.read_u8(0x1a00 + index).unwrap();
+        if byte == 0 {
+            break;
+        }
+        formatted.push(byte);
+    }
+    assert_eq!(formatted, b"2001:db8::ff00:42:8329");
+    for (index, unit) in "2001:db8::ff00:42:8329"
+        .encode_utf16()
+        .chain([0])
+        .enumerate()
+    {
+        memory.write_u16(0x1800 + index as u64 * 2, unit).unwrap();
+    }
+    assert_eq!(call(&mut memory, "InetPtonW", &[23, 0x1800, 0x1900]), 1);
+    memory.read_bytes(0x1900, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        call(&mut memory, "InetNtopW", &[23, 0x1900, 0x1c00, 23]),
+        0x1c00
+    );
+    for (index, unit) in "2001:db8::ff00:42:8329"
+        .encode_utf16()
+        .chain([0])
+        .enumerate()
+    {
+        assert_eq!(memory.read_u16(0x1c00 + index as u64 * 2).unwrap(), unit);
+    }
+    assert_eq!(call(&mut memory, "InetNtopW", &[23, 0x1900, 0x1c00, 22]), 0);
+    assert_eq!(
+        call(&mut memory, "WSAGetLastError", &[]),
+        u64::from(ERROR_INVALID_PARAMETER)
+    );
+    for (index, unit) in "2001:::1".encode_utf16().chain([0]).enumerate() {
+        memory.write_u16(0x1800 + index as u64 * 2, unit).unwrap();
+    }
+    assert_eq!(call(&mut memory, "InetPtonW", &[23, 0x1800, 0x1900]), 0);
 }
 
 #[cfg(test)]

@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2012 |
+| Canonical services | 2014 |
 | Typed registry services | 1140 |
-| Manual code registrations | 872 |
+| Manual code registrations | 874 |
 | Canonical libraries | 68 |
 | Implemented | 370 |
-| Partial | 1563 |
+| Partial | 1565 |
 | Stub | 79 |
 | Data-import services | 23 |
 | Aliases of every kind | 1209 |
@@ -67,7 +67,7 @@ independent acceptance or compatibility claims.
 | <code>vcruntime140_1.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>wintypes.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
-| <code>ws2_32.dll</code> | <code>windows-networking</code> | 68 | 3 | 65 | 0 | 7 | 61 | 0 | 6 |
+| <code>ws2_32.dll</code> | <code>windows-networking</code> | 70 | 3 | 67 | 0 | 7 | 63 | 0 | 6 |
 | <code>xapu.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>xboxbvhbuilder.dll</code> | <code>other</code> | 7 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |

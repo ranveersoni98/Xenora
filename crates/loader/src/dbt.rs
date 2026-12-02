@@ -25,6 +25,44 @@ use std::time::Instant;
 
 const MAX_BLOCK_INSTRUCTIONS: usize = 16;
 
+// A native code cache is separate from guest XMem and is not a process RSS cap.
+const JIT_MIB: usize = 1024 * 1024;
+
+fn hosted_jit_capacity(ram: Option<u64>, override_mib: Option<&str>) -> usize {
+    // One 256th of physical memory, bounded to 8-128 MiB by default.
+    let default = ram
+        .map(|bytes| (bytes / 256 / JIT_MIB as u64).clamp(8, 128) as usize)
+        .unwrap_or(16);
+    let mib = override_mib
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=256).contains(value))
+        .unwrap_or(default);
+    mib * JIT_MIB
+}
+
+#[cfg(target_os = "macos")]
+fn hosted_ram_bytes() -> Option<u64> {
+    let mut bytes = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: read-only sysctl, valid output and length buffers.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0 && len == std::mem::size_of::<u64>() && bytes != 0).then_some(bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hosted_ram_bytes() -> Option<u64> {
+    None
+}
+
+
 /// Registered guest host-service handler function.
 pub type HostServiceFn =
     Box<dyn Fn(&mut CpuState, &mut GuestMemory) -> Result<(), ExitReason> + Send + Sync>;
@@ -537,6 +575,8 @@ impl CachedBlock {
 /// keeps its lookup and byte check.
 pub struct DbtEngine {
     jit: JitMemory,
+    recycle_jit_on_exhaustion: bool,
+    jit_recycles: u64,
     block_cache: HashMap<u64, CachedBlock>,
     limited_block_cache: HashMap<(u64, usize), CachedBlock>,
     assembler: Arm64Assembler,
@@ -585,6 +625,8 @@ impl DbtEngine {
     pub fn new(capacity: usize) -> Result<Self, JitError> {
         Ok(Self {
             jit: JitMemory::new(capacity)?,
+            recycle_jit_on_exhaustion: false,
+            jit_recycles: 0,
             block_cache: HashMap::new(),
             limited_block_cache: HashMap::new(),
             assembler: Arm64Assembler::new(),
@@ -610,6 +652,57 @@ impl DbtEngine {
             cache_identity: None,
             last_persistent_cache_error: None,
         })
+    }
+
+    /// Hosted PE execution uses a bounded cache that can be recycled at dispatcher boundaries.
+    pub(crate) fn new_hosted() -> Result<Self, JitError> {
+        let override_mib = std::env::var("XENORA_JIT_CACHE_MIB").ok();
+        let capacity = hosted_jit_capacity(hosted_ram_bytes(), override_mib.as_deref());
+        let mut engine = Self::new(capacity)?;
+        engine.set_jit_recycling(true);
+        if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+            eprintln!(
+                "[jit-cache] capacity_bytes={} recycling=enabled",
+                engine.jit.capacity()
+            );
+        }
+        Ok(engine)
+    }
+
+    /// Opt in to one bounded retry after native-code cache exhaustion.
+    pub fn set_jit_recycling(&mut self, enabled: bool) {
+        self.recycle_jit_on_exhaustion = enabled;
+    }
+
+    pub fn jit_recycles(&self) -> u64 {
+        self.jit_recycles
+    }
+
+    /// No native block may be on the stack, and the dispatcher must discard
+    /// its pending LinkSlot pointer before calling this method. Old native
+    /// code and every host pointer embedded in it become unreachable together.
+    fn recycle_jit(&mut self) {
+        let used = self.jit.used();
+        self.advance_epoch();
+        self.block_cache.clear();
+        self.limited_block_cache.clear();
+        self.assembler.clear();
+        self.fault_guard_scratch.clear();
+        self.links = LinkArena::default();
+        self.decoded_blocks.clear();
+        self.code_pages = CodePages::default();
+        self.code_start = u64::MAX;
+        self.code_end = 0;
+        self.jit.clear();
+        self.jit_recycles = self.jit_recycles.saturating_add(1);
+        if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+            eprintln!(
+                "[jit-cache] recycled={} previous_used_bytes={} capacity_bytes={}",
+                self.jit_recycles,
+                used,
+                self.jit.capacity()
+            );
+        }
     }
 
     /// Experimental native branch publication for static successors.
@@ -928,7 +1021,9 @@ impl DbtEngine {
             } else {
                 MAX_BLOCK_INSTRUCTIONS
             };
-            let mut block = self.get_or_compile_block(cpu.rip, memory, block_limit);
+            let mut attempted_limit = block_limit;
+            let mut block =
+                self.get_or_compile_block(cpu.rip, memory, attempted_limit);
             // A decode failure can belong to a later instruction in the block.
             // Execute the current instruction alone so earlier effects retire
             // and an earlier data fault takes precedence over speculative fetch.
@@ -940,8 +1035,22 @@ impl DbtEngine {
                         | ExitReason::GeneralProtection)
                 )
             {
-                block = self.get_or_compile_block(cpu.rip, memory, 1);
+                attempted_limit = 1;
+                block = self.get_or_compile_block(
+                    cpu.rip, memory, attempted_limit
+                );
             }
+            if self.recycle_jit_on_exhaustion
+                && matches!(block, Err(ExitReason::JitCacheExhausted))
+                && self.jit.used() != 0
+            {
+                missed_slot = std::ptr::null_mut();
+                self.recycle_jit();
+                block = self.get_or_compile_block(
+                    cpu.rip, memory, attempted_limit
+                );
+            }
+
             let selected = match block {
                 Ok(selected) => selected,
                 Err(reason) => {
@@ -4557,6 +4666,103 @@ mod tests {
         );
         assert_eq!(cpu.get(Register::Rsp), 0x3078);
         assert_eq!(memory.read_u64(0x3078).unwrap(), ENTRY + 12);
+    }
+
+    #[test]
+    fn wave55_hosted_capacity_is_bounded_and_configurable() {
+        assert_eq!(hosted_jit_capacity(Some(8u64 << 30), None), 32 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(16u64 << 30), None), 64 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(24u64 << 30), None), 96 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(64u64 << 30), None), 128 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(Some(1), None), 8 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(None, None), 16 * JIT_MIB);
+        assert_eq!(hosted_jit_capacity(None, Some("1")), JIT_MIB);
+        assert_eq!(hosted_jit_capacity(None, Some("256")), 256 * JIT_MIB);
+        for invalid in ["0", "257", "garbage", "-1"] {
+            assert_eq!(hosted_jit_capacity(None, Some(invalid)), 16 * JIT_MIB);
+        }
+    }
+
+    #[test]
+    fn wave55_recycle_discards_link_targets_and_recompiles() {
+        let code = counted_loop(200);
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let first = engine.run(&mut cpu, &mut memory, 10_000);
+        assert_eq!(first.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 600);
+        assert!(engine.link_metrics.links_followed > 0);
+        engine.recycle_jit();
+        assert!(engine.block_cache.is_empty());
+        assert!(engine.limited_block_cache.is_empty());
+        assert!(engine.decoded_blocks.is_empty());
+        assert!(engine.links.chunks.is_empty());
+        assert!(engine.code_pages.runs.is_empty());
+        assert_eq!(engine.jit.used(), 0);
+        let mut fresh = CpuState::new(ENTRY, 0);
+        let second = engine.run(&mut fresh, &mut memory, 10_000);
+        assert_eq!(second.exit_reason, ExitReason::Halt);
+        assert_eq!(second.final_state, first.final_state);
+        assert_eq!(second.instructions_executed, first.instructions_executed);
+    }
+
+    #[test]
+    fn wave55_recycles_small_cache_without_losing_guest_state() {
+        const BLOCKS: usize = 128;
+        const ADDS: usize = 16;
+        let block_len = ADDS * 4 + 5;
+        let mut code = vec![0u8; BLOCKS * block_len];
+        for block in 0..BLOCKS {
+            let start = block * block_len;
+            for add in 0..ADDS {
+                let at = start + add * 4;
+                code[at..at + 4].copy_from_slice(&[0x48, 0x83, 0xC0, 0x01]);
+            }
+            let at = start + ADDS * 4;
+            if block + 1 == BLOCKS {
+                code[at] = 0xF4;
+            } else {
+                let next = (block + 1) * block_len;
+                let rel = next as i32 - (at + 5) as i32;
+                code[at] = 0xE9;
+                code[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
+            }
+        }
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut engine = DbtEngine::new(16 * 1024).unwrap();
+        engine.set_jit_recycling(true);
+        let mut cpu = CpuState::new(ENTRY, 0);
+        let result = engine.run(&mut cpu, &mut memory, BLOCKS * ADDS * 2);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), (BLOCKS * ADDS) as u64);
+        assert!(engine.jit_recycles() > 0);
+        assert!(engine.jit.used() <= engine.jit.capacity());
+    }
+
+    #[test]
+    fn wave90_native_branch_recycling_preserves_guest_state() {
+        let code = counted_loop(200);
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        engine.native_branch_publication = true;
+        let first = engine.run(&mut cpu, &mut memory, 10_000);
+        assert_eq!(first.exit_reason, ExitReason::Halt);
+        assert_eq!(cpu.get(Register::Rax), 600);
+        assert!(engine.link_metrics.links_followed > 0);
+        assert!(engine.native_branch_publications() > 0);
+        engine.recycle_jit();
+        assert!(engine.block_cache.is_empty());
+        assert!(engine.limited_block_cache.is_empty());
+        assert!(engine.decoded_blocks.is_empty());
+        assert!(engine.links.chunks.is_empty());
+        assert!(engine.code_pages.runs.is_empty());
+        assert_eq!(engine.jit.used(), 0);
+        let mut fresh = CpuState::new(ENTRY, 0);
+        let second = engine.run(&mut fresh, &mut memory, 10_000);
+        assert_eq!(second.exit_reason, ExitReason::Halt);
+        assert_eq!(second.final_state, first.final_state);
+        assert_eq!(second.instructions_executed, first.instructions_executed);
     }
 
     #[test]

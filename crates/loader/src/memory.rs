@@ -223,6 +223,11 @@ pub struct GuestMemory {
     /// EH3 catch plans that survive the unwind to their catch frame, by TEB
     /// and establisher frame.
     pub(crate) eh3_catches: std::collections::BTreeMap<(u64, u64), crate::exceptions::Eh3Catch>,
+    /// Standard-library exception objects constructed by the recovered MSVC
+    /// `_Throw_C_error` and `_X...` helpers, by their guest object address.
+    /// These are private Xenora objects, not guest-programmed class objects.
+    pub(crate) msvc_exceptions:
+        std::collections::BTreeMap<u64, crate::exceptions::RuntimeClassException>,
     /// The unmapped address the last failed checked write stopped at. A data
     /// fault at this address was a write, which an access-violation record
     /// reports; [`MemoryError::UnmappedAddress`] does not say.

@@ -45,3 +45,5 @@ expected input ^ 0x40008275) uses all sixteen forms, recording each compare's SC
 through an `s_cbranch_scc0`; its IR and MSL are pinned under
 `fixtures/golden/scalar-immediate.*`. Agreement with a spec-derived reference is
 not agreement with hardware.
+
+`tests/acceptance/tests/v9_scalar_immediate_unary_fixtures.rs` runs both scalar fixtures as one headless acceptance case: it recomputes the documented masks (`input ^ 0x40008275` and `input ^ 0x0f0080f5`), executes the fixtures on the production reference without a GPU, and reproduces the same images on native Metal with API and shader validation enabled (Apple M1 Max). That evidence promoted the sixteen SOPK and eleven SOP1 unary forms to `fixture verified`; independent review remains pending (#2569).

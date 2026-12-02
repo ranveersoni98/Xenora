@@ -85,6 +85,76 @@ pub const GLOBAL_STORE_DWORDX4: Opcode = Opcode {
     bits: 0xdc788000,
     bytes: 8,
 };
+pub const SCRATCH_LOAD_UBYTE: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc204000,
+    bytes: 8,
+};
+pub const SCRATCH_LOAD_SBYTE: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc244000,
+    bytes: 8,
+};
+pub const SCRATCH_LOAD_USHORT: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc284000,
+    bytes: 8,
+};
+pub const SCRATCH_LOAD_SSHORT: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc2c4000,
+    bytes: 8,
+};
+pub const SCRATCH_LOAD_DWORD: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc304000,
+    bytes: 8,
+};
+pub const SCRATCH_LOAD_DWORDX2: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc344000,
+    bytes: 8,
+};
+pub const SCRATCH_LOAD_DWORDX3: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc3c4000,
+    bytes: 8,
+};
+pub const SCRATCH_LOAD_DWORDX4: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc384000,
+    bytes: 8,
+};
+pub const SCRATCH_STORE_BYTE: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc604000,
+    bytes: 8,
+};
+pub const SCRATCH_STORE_SHORT: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc684000,
+    bytes: 8,
+};
+pub const SCRATCH_STORE_DWORD: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc704000,
+    bytes: 8,
+};
+pub const SCRATCH_STORE_DWORDX2: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc744000,
+    bytes: 8,
+};
+pub const SCRATCH_STORE_DWORDX3: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc7c4000,
+    bytes: 8,
+};
+pub const SCRATCH_STORE_DWORDX4: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc784000,
+    bytes: 8,
+};
 pub const S_WAITCNT: Opcode = Opcode {
     mask: 0xffff0000,
     bits: 0xbf8c0000,

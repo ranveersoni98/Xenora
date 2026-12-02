@@ -25,7 +25,7 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | SCRATCH | 22 | 14 | 0 | 14 | 14 | 14 | 14 | 14 | 0 |
 | SMEM | 14 | 3 | 0 | 3 | 3 | 3 | 3 | 3 | 0 |
 | SOP1 | 65 | 24 | 24 | 24 | 24 | 24 | 1 | 1 | 11 |
-| SOP2 | 51 | 33 | 33 | 33 | 33 | 33 | 0 | 0 | 12 |
+| SOP2 | 51 | 33 | 33 | 33 | 33 | 33 | 17 | 17 | 12 |
 | SOPC | 18 | 18 | 18 | 18 | 18 | 18 | 18 | 18 | 9 |
 | SOPK | 27 | 17 | 16 | 17 | 17 | 17 | 1 | 1 | 5 |
 | SOPP | 36 | 8 | 8 | 8 | 8 | 8 | 4 | 4 | 0 |
@@ -36,7 +36,7 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 0 | 0 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 0 | 0 | 10 |
-| **Total** | 1465 | 500 | 475 | 519 | 519 | 519 | 102 | 102 | 116 |
+| **Total** | 1465 | 500 | 475 | 519 | 519 | 519 | 119 | 119 | 116 |
 
 ## Unsupported operand variants
 

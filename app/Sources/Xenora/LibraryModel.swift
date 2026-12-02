@@ -9,6 +9,7 @@ import Observation
 import UniformTypeIdentifiers
 
 private let libraryTextLimit = 4 * 1024
+private let libraryEvidenceLimit = 64
 
 private func boundedLibraryText(_ text: String) -> String {
     text.count <= libraryTextLimit ? text : String(text.prefix(libraryTextLimit - 1)) + "…"
@@ -192,6 +193,8 @@ struct LibraryCompatibilityEvidence: Codable, Equatable, Sendable {
     var date: Date
     var source: String
     var detail: String
+    /// SHA-256 of the executable content this evidence describes, when known.
+    var sha256: String?
 }
 
 struct LibraryStageObservation: Codable, Equatable, Sendable {
@@ -202,6 +205,8 @@ struct LibraryStageObservation: Codable, Equatable, Sendable {
 struct LibraryLaunchRecord: Codable, Equatable, Sendable {
     var date: Date
     var summary: String
+    /// SHA-256 from the most recent scan when this launch was recorded.
+    var sha256: String?
     var workerExitStatus: Int32?
     var guestExitStatus: UInt32?
     var compatibilityLevel: LibraryCompatibilityLevel
@@ -1127,10 +1132,12 @@ final class LibraryModel {
     func recordLaunch(for url: URL, result: ProgramRunResult) {
         guard let index = items.firstIndex(where: { $0.executable.matches(url) }) else { return }
         var item = items[index]
+        let contentHash = item.sha256
         let level = compatibilityLevel(from: result.sessionCompatibility) ?? .notTested
         item.lastLaunch = LibraryLaunchRecord(
             date: Date(),
             summary: result.summary,
+            sha256: contentHash,
             workerExitStatus: result.exitStatus,
             guestExitStatus: result.guestExitStatus,
             compatibilityLevel: level,
@@ -1140,12 +1147,13 @@ final class LibraryModel {
         )
         if level > item.compatibilityLevel {
             item.compatibilityLevel = level
-            item.compatibilityEvidence.append(LibraryCompatibilityEvidence(
+            appendEvidence(LibraryCompatibilityEvidence(
                 level: level,
                 date: Date(),
                 source: "runtime-observed session",
-                detail: boundedLibraryText(sessionEvidenceDetail(result.sessionCompatibility))
-            ))
+                detail: boundedLibraryText(sessionEvidenceDetail(result.sessionCompatibility)),
+                sha256: contentHash
+            ), to: &item)
         }
         item.updatedAt = Date()
         items[index] = item
@@ -1232,7 +1240,11 @@ final class LibraryModel {
                 item.availability = file.availability
                 item.staticInspection = file.staticInspection
                 item.scanError = file.scanError
-                if file.parsingVerified { promote(&item, to: .parsingVerified, source: "static scan", detail: parsingDetail(file)) }
+                item.compatibilityLevel = compatibilityLevel(
+                    fromEvidence: item.compatibilityEvidence, contentHash: file.sha256)
+                if file.parsingVerified {
+                    promote(&item, to: .parsingVerified, source: "static scan", detail: parsingDetail(file), sha256: file.sha256)
+                }
                 item.updatedAt = Date()
                 updated[index] = item
             } else if updated.count < scanLimits.maximumItems {
@@ -1247,7 +1259,11 @@ final class LibraryModel {
                 item.availability = file.availability
                 item.staticInspection = file.staticInspection
                 item.scanError = file.scanError
-                if file.parsingVerified { promote(&item, to: .parsingVerified, source: "static scan", detail: parsingDetail(file)) }
+                item.compatibilityLevel = compatibilityLevel(
+                    fromEvidence: item.compatibilityEvidence, contentHash: file.sha256)
+                if file.parsingVerified {
+                    promote(&item, to: .parsingVerified, source: "static scan", detail: parsingDetail(file), sha256: file.sha256)
+                }
                 updated.append(item)
                 keyToIndex[file.resolvedKey] = updated.count - 1
             }
@@ -1269,20 +1285,39 @@ final class LibraryModel {
         return boundedLibraryText(inspection.summary)
     }
 
+    private func compatibilityLevel(
+        fromEvidence evidence: [LibraryCompatibilityEvidence],
+        contentHash: String?
+    ) -> LibraryCompatibilityLevel {
+        evidence.reduce(LibraryCompatibilityLevel.notTested) { highest, entry in
+            guard entry.sha256 == contentHash, contentHash != nil else { return highest }
+            return entry.level > highest ? entry.level : highest
+        }
+    }
+
+    private func appendEvidence(_ entry: LibraryCompatibilityEvidence, to item: inout LibraryItem) {
+        item.compatibilityEvidence.append(entry)
+        if item.compatibilityEvidence.count > libraryEvidenceLimit {
+            item.compatibilityEvidence.removeFirst(item.compatibilityEvidence.count - libraryEvidenceLimit)
+        }
+    }
+
     private func promote(
         _ item: inout LibraryItem,
         to level: LibraryCompatibilityLevel,
         source: String,
-        detail: String
+        detail: String,
+        sha256: String?
     ) {
         guard level > item.compatibilityLevel else { return }
         item.compatibilityLevel = level
-        item.compatibilityEvidence.append(LibraryCompatibilityEvidence(
+        appendEvidence(LibraryCompatibilityEvidence(
             level: level,
             date: Date(),
             source: source,
-            detail: boundedLibraryText(detail)
-        ))
+            detail: boundedLibraryText(detail),
+            sha256: sha256
+        ), to: &item)
     }
 
     private func compatibilityLevel(from report: SessionCompatibilityReport?) -> LibraryCompatibilityLevel? {

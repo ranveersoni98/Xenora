@@ -12,6 +12,7 @@ const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (BCRYPT, "BCryptOpenAlgorithmProvider"),
     (BCRYPT, "BCryptCreateHash"),
+    (BCRYPT, "BCryptHash"),
     (BCRYPT, "BCryptDuplicateHash"),
     (BCRYPT, "BCryptHashData"),
     (BCRYPT, "BCryptFinishHash"),
@@ -213,6 +214,57 @@ fn bcrypt_md5_sha1_and_reusable_sha256_known_answers() {
         "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
     );
     assert_eq!(guest.call("BCryptDestroyHash", &[hash]), STATUS_SUCCESS);
+    assert_eq!(
+        guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
+        STATUS_SUCCESS
+    );
+}
+
+#[test]
+fn bcrypt_hash_one_shot_matches_known_answers_and_validates_output() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    guest.memory.write_bytes(INPUT, b"abc").unwrap();
+
+    let provider = open(&mut guest, "SHA256", 0);
+    assert_eq!(
+        guest.call("BCryptHash", &[provider, 0, 0, INPUT, 3, OUTPUT, 32]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        guest.call("BCryptHash", &[provider, 0, 0, INPUT, 3, OUTPUT, 31]),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(
+        guest.call("BCryptHash", &[provider, INPUT, 1, INPUT, 3, OUTPUT, 32]),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(
+        guest.call("BCryptHash", &[provider, 0, 0, 0, 1, OUTPUT, 32]),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(
+        guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
+        STATUS_SUCCESS
+    );
+
+    guest.memory.write_bytes(INPUT, &[0x0b; 20]).unwrap();
+    guest.memory.write_bytes(INPUT + 0x20, b"Hi There").unwrap();
+    let provider = open(&mut guest, "SHA256", BCRYPT_ALG_HANDLE_HMAC_FLAG);
+    assert_eq!(
+        guest.call(
+            "BCryptHash",
+            &[provider, INPUT, 20, INPUT + 0x20, 8, OUTPUT, 32]
+        ),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
     assert_eq!(
         guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
         STATUS_SUCCESS

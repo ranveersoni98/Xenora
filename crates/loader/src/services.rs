@@ -3092,6 +3092,31 @@ pub(crate) mod handlers {
         )
     }
 
+    /// BCryptHash performs one complete hash or MAC operation.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
+    pub fn bcrypt_hash(
+        context: &mut ServiceContext<'_>,
+        algorithm: u64,
+        secret: u64,
+        secret_length: u32,
+        input: u64,
+        input_length: u32,
+        output: u64,
+        output_length: u32,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_hash_typed(
+            context.state,
+            context.memory,
+            algorithm,
+            secret,
+            secret_length,
+            input,
+            input_length,
+            output,
+            output_length,
+        )
+    }
+
     /// BCryptDuplicateHash clones all state of an existing hash object.
     pub fn bcrypt_duplicate_hash(
         context: &mut ServiceContext<'_>,

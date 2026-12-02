@@ -67,7 +67,7 @@ SHA512 through established RustCrypto digest implementations. Providers opened
 with the documented HMAC flag implement RFC 2104 keyed hashing over the same
 algorithms. Hashing supports incremental input, object memory supplied by the
 caller or runtime, reusable hash semantics, exact digest/block/object-size
-properties and independent duplication of live hash state. Tests use
+properties, independent duplication of live hash state and the documented one-shot `BCryptHash` convenience operation. Tests use
 independent published known-answer vectors. Symmetric encryption, asymmetric
 keys, secret agreement and CNG persistence are not implemented.
 

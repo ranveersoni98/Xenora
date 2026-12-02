@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1082 |
+| Services with a declared ABI | 1083 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1067 |
-| Unique handler implementations | 991 |
+| Generated adapters | 1068 |
+| Unique handler implementations | 992 |
 | Implemented | 262 |
-| Partial | 813 |
+| Partial | 814 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1082 |
+| Conformance-tested through guest dispatch | 1083 |
 | API-set aliases (not services) | 945 |
 | Independently accepted | 0 |
 
@@ -1042,6 +1042,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!WindowsTrimStringEnd` | `(string: handle, trim_string: handle, new_string: ptr) -> i32` | implemented | E_INVALIDARG for a null output, empty trim set, or unknown non-null string, or E_OUTOFMEMORY when allocation fails |
 | `combase.dll!WindowsStringHasEmbeddedNull` | `(string: handle, has_embedded_null: ptr) -> i32` | implemented | E_INVALIDARG for a null output or unknown non-null string |
 | `bcrypt.dll!BCryptCreateHash` | `(algorithm: handle, hash: ptr, object: ptr, object_length: u32, secret: ptr, secret_length: u32, flags: u64) -> u64` | partial | STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets supplied to unkeyed hashes or unknown flags; HMAC secrets are keyed material for promoted providers; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table |
+| `bcrypt.dll!BCryptHash` | `(algorithm: handle, secret: ptr, secret_length: u32, input: ptr, input_length: u32, output: ptr, output_length: u32) -> u64` | partial | STATUS_INVALID_PARAMETER for null or inconsistent input/output storage, keys supplied to unkeyed providers or exact output-length mismatches; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY when bounded host state or input cannot be allocated, exactly as documented within Xenora's process-local resource bounds |
 | `bcrypt.dll!BCryptDuplicateHash` | `(hash: handle, output: ptr, object: ptr, object_length: u32, flags: u64) -> u64` | implemented | STATUS_INVALID_PARAMETER for malformed output/object storage or nonzero flags, STATUS_INVALID_HANDLE for an unknown hash, or STATUS_NO_MEMORY at the bounded object limit; digest state is cloned exactly at duplication time |
 | `bcrypt.dll!BCryptHashData` | `(hash: handle, input: ptr, input_length: u32, flags: u64) -> u64` | implemented | STATUS_INVALID_PARAMETER for unknown flags, a null non-empty input or unreadable input; STATUS_INVALID_HANDLE for a foreign, destroyed or finished non-reusable hash |
 | `bcrypt.dll!BCryptFinishHash` | `(hash: handle, output: ptr, output_length: u32, flags: u64) -> u64` | implemented | STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable output, or any size other than the fixed digest length; STATUS_INVALID_HANDLE for a foreign, destroyed or finished non-reusable hash |

@@ -351,6 +351,8 @@ exact revision and known limitations.
   with packed outputs that overlap coordinates at v255, including dependent
   samples on a 2×2 texture that detect stale X or Y coordinates (#2151).
 
+- Wave32 pixel shaders can select a 2D texture mip level per fragment with `image_sample_l`. On a local Apple M1 Max, one synthetic draw sampled three distinct RGBA8 mip levels and preserved sparse channel packing. The native GPU gate now runs the packed-mask and explicit-mip pixel tests, including their device-only cases. On a resident texture, updating one mip changed only the fragment sampling that level. This does not add guest mipmapped resource creation (#2400).
+
 - Wave32 pixel shaders can sample any nonempty subset of RGBA with `image_sample_lz`. The compiler emits one Metal sample per instruction and packs selected channels into consecutive registers. Disassembly also handles valid results ending at v255 without overflowing (#2151).
 
 - Native render coverage now pins the translated graphics maximum paths:

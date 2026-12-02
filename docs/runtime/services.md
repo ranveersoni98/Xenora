@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1121 |
+| Services with a declared ABI | 1125 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1106 |
-| Unique handler implementations | 1030 |
-| Implemented | 285 |
-| Partial | 829 |
+| Generated adapters | 1110 |
+| Unique handler implementations | 1034 |
+| Implemented | 287 |
+| Partial | 831 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1121 |
+| Conformance-tested through guest dispatch | 1125 |
 | API-set aliases (not services) | 953 |
 | Independently accepted | 0 |
 
@@ -1114,6 +1114,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ntdll.dll!RtlIpv4StringToAddressW` | `(text: ptr, strict: u32, terminator: ptr, address: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed or out-of-range input; strict mode requires four decimal parts without octal or hexadecimal reinterpretation, while non-strict mode accepts the documented one-to-four-part legacy forms; success reports the first unconverted character |
 | `ntdll.dll!RtlIpv4StringToAddressExA` | `(text: ptr, strict: u32, address: ptr, port: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed or out-of-range input, trailing non-port text or null pointers |
 | `ntdll.dll!RtlIpv4StringToAddressExW` | `(text: ptr, strict: u32, address: ptr, port: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed input |
+| `ntdll.dll!RtlIpv6AddressToStringA` | `(address: ptr, output: ptr) -> ptr` | implemented | null input or output as an explicit memory fault |
+| `ntdll.dll!RtlIpv6AddressToStringExA` | `(address: ptr, scope: u32, port: u32, output: ptr, length: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required byte count including the terminator |
+| `ntdll.dll!RtlIpv6StringToAddressA` | `(text: ptr, terminator: ptr, address: ptr) -> u32` | partial | STATUS_INVALID_PARAMETER for malformed input; only a complete numeric IPv6 string is accepted and prefix terminator behavior is not yet modelled |
+| `ntdll.dll!RtlIpv6StringToAddressExA` | `(text: ptr, address: ptr, scope: ptr, port: ptr) -> u32` | partial | STATUS_INVALID_PARAMETER for malformed input; numeric scope identifiers and bracketed numeric ports are supported, but interface-name scopes are not resolved |
 | `ntdll.dll!RtlIpv6AddressToStringW` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |
 | `ntdll.dll!RtlIpv6StringToAddressW` | `(text: ptr, terminator: ptr, address: ptr) -> u32` | partial | STATUS_INVALID_PARAMETER for malformed input; scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW |
 | `ntdll.dll!RtlIpv6AddressToStringExW` | `(address: ptr, scope: u32, port: u32, output: ptr, length: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required character count including the terminator |

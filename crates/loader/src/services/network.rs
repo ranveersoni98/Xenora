@@ -323,6 +323,26 @@ fn parse_ipv6_exact(units: &[u16]) -> Option<[u8; 16]> {
         .map(|address| address.octets())
 }
 
+fn ipv6_scoped_port_text(bytes: [u8; 16], scope: u32, port: u16) -> String {
+    let address_text = format_ipv6_windows(bytes);
+    let scope_host = u32::from_be(scope);
+    let port_host = u16::from_be(port);
+    let scoped = if scope_host == 0 {
+        address_text
+    } else {
+        format!("{address_text}%{scope_host}")
+    };
+    if port_host == 0 {
+        scoped
+    } else {
+        format!("[{scoped}]:{port_host}")
+    }
+}
+
+fn narrow_units(bytes: &[u8]) -> Vec<u16> {
+    bytes.iter().map(|byte| u16::from(*byte)).collect()
+}
+
 /// RtlIpv6AddressToStringW writes compressed IPv6 text and answers the terminator.
 pub(crate) fn rtl_ipv6_address_to_string_w(
     context: &mut ServiceContext<'_>,
@@ -492,19 +512,7 @@ pub(crate) fn rtl_ipv6_address_to_string_ex_w(
         .memory
         .read_bytes(address, &mut bytes)
         .map_err(fault)?;
-    let address_text = format_ipv6_windows(bytes);
-    let scope_host = u32::from_be(scope);
-    let port_host = u16::from_be(port as u16);
-    let scoped = if scope_host == 0 {
-        address_text
-    } else {
-        format!("{address_text}%{scope_host}")
-    };
-    let text = if port_host == 0 {
-        scoped
-    } else {
-        format!("[{scoped}]:{port_host}")
-    };
+    let text = ipv6_scoped_port_text(bytes, scope, port as u16);
     let units: Vec<_> = text.encode_utf16().collect();
     let required = units.len() as u32 + 1;
     let capacity = context.memory.read_u32(length).map_err(fault)?;
@@ -514,6 +522,109 @@ pub(crate) fn rtl_ipv6_address_to_string_ex_w(
     }
     write_wide(context.memory, output, &units)?;
     context.memory.write_u32(length, required).map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
+/// RtlIpv6AddressToStringA writes ANSI compressed IPv6 text and answers the terminator.
+pub(crate) fn rtl_ipv6_address_to_string_a(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    if address == 0 || output == 0 {
+        return Err(fault(MemoryError::UnmappedAddress(address.max(output))));
+    }
+    let mut bytes = [0; 16];
+    context
+        .memory
+        .read_bytes(address, &mut bytes)
+        .map_err(fault)?;
+    let text = format_ipv6_windows(bytes);
+    write_narrow(context.memory, output, text.as_bytes())?;
+    Ok(output + text.len() as u64)
+}
+
+/// RtlIpv6AddressToStringExA formats ANSI IPv6 text with optional scope and port.
+pub(crate) fn rtl_ipv6_address_to_string_ex_a(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    scope: u32,
+    port: u32,
+    output: u64,
+    length: u64,
+) -> Outcome<u32> {
+    if address == 0 || output == 0 || length == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let mut bytes = [0; 16];
+    context
+        .memory
+        .read_bytes(address, &mut bytes)
+        .map_err(fault)?;
+    let text = ipv6_scoped_port_text(bytes, scope, port as u16);
+    let required = text.len() as u32 + 1;
+    let capacity = context.memory.read_u32(length).map_err(fault)?;
+    if capacity < required {
+        context.memory.write_u32(length, required).map_err(fault)?;
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    write_narrow(context.memory, output, text.as_bytes())?;
+    context.memory.write_u32(length, required).map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
+/// RtlIpv6StringToAddressA parses a complete numeric ANSI IPv6 string.
+pub(crate) fn rtl_ipv6_string_to_address_a(
+    context: &mut ServiceContext<'_>,
+    input: u64,
+    terminator: u64,
+    address: u64,
+) -> Outcome<u32> {
+    if input == 0 || terminator == 0 || address == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let bytes = read_narrow(context.memory, input, 46)?;
+    let end = input + bytes.len() as u64;
+    context.memory.write_u64(terminator, end).map_err(fault)?;
+    let units = narrow_units(&bytes);
+    let Some(address_bytes) = parse_ipv6_exact(&units) else {
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    context
+        .memory
+        .write_bytes(address, &address_bytes)
+        .map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
+/// RtlIpv6StringToAddressExA parses ANSI IPv6 text with optional numeric scope and port.
+pub(crate) fn rtl_ipv6_string_to_address_ex_a(
+    context: &mut ServiceContext<'_>,
+    input: u64,
+    address: u64,
+    scope: u64,
+    port: u64,
+) -> Outcome<u32> {
+    if input == 0 || address == 0 || scope == 0 || port == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let bytes = read_narrow(context.memory, input, 74)?;
+    let units = narrow_units(&bytes);
+    let Some((address_bytes, scope_value, port_value)) = parse_ipv6_ex(&units) else {
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    context
+        .memory
+        .write_bytes(address, &address_bytes)
+        .map_err(fault)?;
+    context
+        .memory
+        .write_u32(scope, scope_value.to_be())
+        .map_err(fault)?;
+    context
+        .memory
+        .write_u16(port, port_value.to_be())
+        .map_err(fault)?;
     Ok(STATUS_SUCCESS)
 }
 

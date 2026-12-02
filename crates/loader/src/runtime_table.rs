@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1143] = [
+pub static SERVICES: [ServiceMetadata; 1147] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12176,6 +12176,50 @@ pub static SERVICES: [ServiceMetadata; 1143] = [
     },
     ServiceMetadata {
         library: "ntdll.dll",
+        symbol: "RtlEthernetAddressToStringA",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "memory faults on unreadable input or unwritable output",
+        reference: "ip2string.h RtlEthernetAddressToStringA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlEthernetAddressToStringW",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "memory faults on unreadable input or unwritable output",
+        reference: "ip2string.h RtlEthernetAddressToStringW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlEthernetStringToAddressA",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "terminator", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null pointers or when no complete dash-notation EUI-48 prefix exists; success reports the first byte after the six hyphen-separated pairs",
+        reference: "ip2string.h RtlEthernetStringToAddressA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
+        symbol: "RtlEthernetStringToAddressW",
+        parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "terminator", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null pointers or when no complete dash-notation EUI-48 prefix exists; success reports the first UTF-16 unit after the six hyphen-separated pairs",
+        reference: "ip2string.h RtlEthernetStringToAddressW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
         symbol: "RtlIpv4AddressToStringA",
         parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
         result: "ptr",
@@ -22565,6 +22609,44 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_if_entry(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlEthernetAddressToStringA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rtl_ethernet_address_to_string_a(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlEthernetAddressToStringW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::rtl_ethernet_address_to_string_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlEthernetStringToAddressA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ethernet_string_to_address_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlEthernetStringToAddressW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ethernet_string_to_address_w(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

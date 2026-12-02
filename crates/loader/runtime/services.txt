@@ -9204,6 +9204,34 @@ service iphlpapi.dll GetIfEntry(row: ptr) -> u32
     ref iphlpapi.h GetIfEntry
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service ntdll.dll RtlEthernetAddressToStringA(address: ptr, output: ptr) -> ptr
+    handler rtl_ethernet_address_to_string_a
+    status implemented
+    fails memory faults on unreadable input or unwritable output
+    ref ip2string.h RtlEthernetAddressToStringA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlEthernetAddressToStringW(address: ptr, output: ptr) -> ptr
+    handler rtl_ethernet_address_to_string_w
+    status implemented
+    fails memory faults on unreadable input or unwritable output
+    ref ip2string.h RtlEthernetAddressToStringW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlEthernetStringToAddressA(text: ptr, terminator: ptr, address: ptr) -> u32
+    handler rtl_ethernet_string_to_address_a
+    status implemented
+    fails STATUS_INVALID_PARAMETER for null pointers or when no complete dash-notation EUI-48 prefix exists; success reports the first byte after the six hyphen-separated pairs
+    ref ip2string.h RtlEthernetStringToAddressA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlEthernetStringToAddressW(text: ptr, terminator: ptr, address: ptr) -> u32
+    handler rtl_ethernet_string_to_address_w
+    status implemented
+    fails STATUS_INVALID_PARAMETER for null pointers or when no complete dash-notation EUI-48 prefix exists; success reports the first UTF-16 unit after the six hyphen-separated pairs
+    ref ip2string.h RtlEthernetStringToAddressW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service ntdll.dll RtlIpv4AddressToStringA(address: ptr, output: ptr) -> ptr
     handler rtl_ipv4_address_to_string_a
     status implemented

@@ -11,7 +11,8 @@
 //!
 //! Set `XENORA_DBT_BENCH_WORKLOAD` to `add-chain` (the default),
 //! `branch-loop`, `call-return-loop`, `checked-memory`, `fp-loop`,
-//! `crypto-loop`, `indirect-call-loop`, `polymorphic-loop`, `frame-loop` or `compare-loop` to select an original
+//! `crypto-loop`, `indirect-call-loop`, `polymorphic-loop`, `frame-loop`, `compare-loop`,
+//! `gpr-cache-loop` or `xmm-cache-loop` to select an original
 //! synthetic guest workload. Set `XENORA_DBT_BENCH_LINKING=off` to disable block
 //! links (the default is `on`). Use `paired` to run both link modes each round,
 //! alternating their order. Paired JSON exports append `.off.json` and
@@ -119,6 +120,7 @@ const COMPUTE_ITERATIONS: usize = 1_000;
 const FRAME_ITERATIONS: usize = 60;
 const UPDATES_PER_FRAME: usize = 32;
 const COMPARE_ITERATIONS: usize = 3_000;
+const REGISTER_CACHE_ITERATIONS: usize = 1_000;
 const BUDGET: usize = 20_000;
 const STACK_TOP: u64 = 0x2000_8000;
 const DATA_BASE: u64 = 0x2000_4000;
@@ -373,6 +375,84 @@ fn compare_loop() -> Workload {
     }
 }
 
+/// Each iteration updates four dependent accumulators twice. The closed-form
+/// sums of the successive integer sequences supply the independent gate.
+fn register_cache_totals() -> [u64; 4] {
+    let n = (2 * REGISTER_CACHE_ITERATIONS) as u64;
+    [
+        n,
+        n * (n + 1) / 2,
+        n * (n + 1) * (n + 2) / 6,
+        n * (n + 1) * (n + 2) * (n + 3) / 24,
+    ]
+}
+
+fn gpr_cache_loop() -> Workload {
+    let mut code = vec![0xB9]; // mov ecx, iterations
+    code.extend_from_slice(&(REGISTER_CACHE_ITERATIONS as u32).to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xC0, 0x31, 0xDB, 0x31, 0xD2, 0x45, 0x31, 0xC0]); // xor eax,ebx,edx,r8d individually
+    let loop_at = code.len();
+    for _ in 0..2 {
+        // add rax,1; add rbx,rax; add rdx,rbx; add r8,rdx
+        code.extend_from_slice(&[
+            0x48, 0x83, 0xC0, 1, 0x48, 0x01, 0xC3, 0x48, 0x01, 0xDA, 0x49, 0x01, 0xD0,
+        ]);
+    }
+    // Keep the terminal CMP/Jcc on a separate path from the active register
+    // run, so this also checks that the deferred-flag path sees spilled state.
+    code.extend_from_slice(&[0x83, 0xE9, 1, 0x83, 0xF9, 0]); // sub ecx,1; cmp ecx,0
+    loop_backedge(&mut code, loop_at);
+    code.push(0xF4);
+    Workload {
+        name: "gpr-cache-loop",
+        code,
+        instructions: 5 + REGISTER_CACHE_ITERATIONS * 11 + 1,
+        final_rax: register_cache_totals()[0],
+        final_xmm: Vec::new(),
+    }
+}
+
+fn xmm_cache_loop() -> Workload {
+    let mut code = vec![0xB9]; // mov ecx, iterations
+    code.extend_from_slice(&(REGISTER_CACHE_ITERATIONS as u32).to_le_bytes());
+    code.extend_from_slice(&[
+        0xB8, 1, 0, 0, 0, 0x66, 0x0F, 0x6E, 0xE0, 0x66, 0x0F, 0x70, 0xE4, 0,
+    ]); // mov eax,1; movd xmm4,eax; pshufd xmm4,xmm4,0
+    for guest in 0..4u8 {
+        code.extend_from_slice(&[0x66, 0x0F, 0xEF, 0xC0 | (guest << 3) | guest]); // pxor xmmN,xmmN
+    }
+    let loop_at = code.len();
+    for _ in 0..2 {
+        // paddd xmm0,xmm4; paddd xmm1,xmm0; paddd xmm2,xmm1; paddd xmm3,xmm2
+        code.extend_from_slice(&[
+            0x66, 0x0F, 0xFE, 0xC4, 0x66, 0x0F, 0xFE, 0xC8, 0x66, 0x0F, 0xFE, 0xD1, 0x66, 0x0F,
+            0xFE, 0xDA,
+        ]);
+    }
+    code.extend_from_slice(&[0x83, 0xE9, 1]); // sub ecx,1
+    loop_backedge(&mut code, loop_at);
+    code.extend_from_slice(&[0x66, 0x0F, 0x7E, 0xD8, 0xF4]); // movd eax,xmm3; hlt
+    let totals = register_cache_totals();
+    let mut final_xmm: Vec<_> = totals
+        .into_iter()
+        .enumerate()
+        .map(|(guest, total)| {
+            (
+                guest,
+                u128::from(total as u32) * 0x0000_0001_0000_0001_0000_0001_0000_0001,
+            )
+        })
+        .collect();
+    final_xmm.push((4, 0x0000_0001_0000_0001_0000_0001_0000_0001));
+    Workload {
+        name: "xmm-cache-loop",
+        code,
+        instructions: 8 + REGISTER_CACHE_ITERATIONS * 10 + 2,
+        final_rax: u64::from(totals[3] as u32),
+        final_xmm,
+    }
+}
+
 fn workload(name: Option<&str>) -> Result<Workload, String> {
     match name.unwrap_or("add-chain") {
         "add-chain" => Ok(add_chain()),
@@ -384,9 +464,11 @@ fn workload(name: Option<&str>) -> Result<Workload, String> {
         "indirect-call-loop" => Ok(indirect_call_loop()),
         "frame-loop" => Ok(frame_loop()),
         "compare-loop" => Ok(compare_loop()),
+        "gpr-cache-loop" => Ok(gpr_cache_loop()),
+        "xmm-cache-loop" => Ok(xmm_cache_loop()),
         "polymorphic-loop" => Ok(polymorphic_loop()),
         other => Err(format!(
-            "unknown workload `{other}`; expected add-chain, branch-loop, call-return-loop, checked-memory, fp-loop, crypto-loop, indirect-call-loop, polymorphic-loop, frame-loop or compare-loop"
+            "unknown workload `{other}`; expected add-chain, branch-loop, call-return-loop, checked-memory, fp-loop, crypto-loop, indirect-call-loop, polymorphic-loop, frame-loop, compare-loop, gpr-cache-loop or xmm-cache-loop"
         )),
     }
 }
@@ -436,6 +518,30 @@ fn check(result: ExecutionResult, workload: &Workload, memory: &GuestMemory) {
                 ..Default::default()
             }
         );
+    }
+    if matches!(workload.name, "gpr-cache-loop" | "xmm-cache-loop") {
+        assert_eq!(result.final_state.get(Register::Rcx), 0);
+        assert_eq!(
+            result.final_state.flags,
+            RFlags {
+                zf: true,
+                pf: true,
+                ..Default::default()
+            }
+        );
+    }
+    if workload.name == "gpr-cache-loop" {
+        let totals = register_cache_totals();
+        for (guest, expected) in [
+            (Register::Rbx, totals[1]),
+            (Register::Rdx, totals[2]),
+            (Register::R8, totals[3]),
+        ] {
+            assert_eq!(result.final_state.get(guest), expected);
+        }
+    }
+    if workload.name == "xmm-cache-loop" {
+        assert_eq!(result.final_state.mxcsr.0, 0x1f80);
     }
     if workload.name == "checked-memory" {
         for index in 0..MEMORY_ITERATIONS {
@@ -1679,6 +1785,8 @@ fn bench_dbt_hot_loop(
             | "indirect-call-loop"
             | "polymorphic-loop"
             | "compare-loop"
+            | "gpr-cache-loop"
+            | "xmm-cache-loop"
     ) {
         assert_eq!(dbt.metrics.interpreter_fallbacks, 0);
         if mode.linking() {
@@ -2620,6 +2728,54 @@ mod tests {
     }
 
     #[test]
+    fn register_cache_workloads_have_exact_layout_and_accumulator_results() {
+        use super::{gpr_cache_loop, register_cache_totals, xmm_cache_loop};
+        assert_eq!(
+            register_cache_totals(),
+            [2_000, 2_001_000, 1_335_334_000, 668_668_500_500]
+        );
+        let gpr = gpr_cache_loop();
+        assert_eq!(gpr.instructions, 11_006);
+        assert_eq!(gpr.final_rax, 2_000);
+        assert_eq!(
+            &gpr.code[14..40],
+            [
+                0x48, 0x83, 0xc0, 1, 0x48, 0x01, 0xc3, 0x48, 0x01, 0xda, 0x49, 0x01, 0xd0
+            ]
+            .repeat(2)
+        );
+        assert_eq!(
+            &gpr.code[40..],
+            &[0x83, 0xe9, 1, 0x83, 0xf9, 0, 0x75, 0xde, 0xf4]
+        );
+        let xmm = xmm_cache_loop();
+        assert_eq!(xmm.instructions, 10_010);
+        assert_eq!(xmm.final_rax, 0xafbf_9a14);
+        assert_eq!(
+            xmm.final_xmm,
+            [
+                (0, 0x0000_07d0_0000_07d0_0000_07d0_0000_07d0),
+                (1, 0x001e_8868_001e_8868_001e_8868_001e_8868),
+                (2, 0x4f97_9470_4f97_9470_4f97_9470_4f97_9470),
+                (3, 0xafbf_9a14_afbf_9a14_afbf_9a14_afbf_9a14),
+                (4, 0x0000_0001_0000_0001_0000_0001_0000_0001),
+            ]
+        );
+        assert_eq!(
+            &xmm.code[35..67],
+            [
+                0x66, 0x0f, 0xfe, 0xc4, 0x66, 0x0f, 0xfe, 0xc8, 0x66, 0x0f, 0xfe, 0xd1, 0x66, 0x0f,
+                0xfe, 0xda
+            ]
+            .repeat(2)
+        );
+        assert_eq!(
+            &xmm.code[67..],
+            &[0x83, 0xe9, 1, 0x75, 0xdb, 0x66, 0x0f, 0x7e, 0xd8, 0xf4]
+        );
+    }
+
+    #[test]
     fn frame_loop_has_exact_guest_outputs_and_balanced_updates() {
         let workload = super::frame_loop();
         assert_eq!(workload.instructions, 17_469);
@@ -2961,6 +3117,14 @@ mod tests {
         }
         assert_eq!(workload(Some("frame-loop")).unwrap().name, "frame-loop");
         assert_eq!(workload(Some("compare-loop")).unwrap().name, "compare-loop");
+        assert_eq!(
+            workload(Some("gpr-cache-loop")).unwrap().name,
+            "gpr-cache-loop"
+        );
+        assert_eq!(
+            workload(Some("xmm-cache-loop")).unwrap().name,
+            "xmm-cache-loop"
+        );
         let error = workload(Some("branches")).unwrap_err();
         assert!(error.contains("unknown workload"), "{error}");
         assert!(error.contains("branch-loop"), "{error}");

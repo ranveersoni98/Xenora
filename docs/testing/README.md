@@ -191,6 +191,15 @@ conditional-edge workloads with the same correctness gate. The report and
 JSON include `flag_spills_elided` for complete CMP flag writebacks avoided
 on verified linked edges.
 
+The `gpr-cache-loop` and `xmm-cache-loop` workloads each perform 2,000
+updates of four dependent accumulators within 1,000 iterations. The scalar
+loop retires 11,006 instructions and checks RAX 2,000, RBX 2,001,000, RDX
+1,335,334,000 and R8 668,668,500,500, with a terminal CMP/Jcc and a balanced
+stack. The packed integer loop retires 10,010 instructions and checks all
+four lanes of XMM0–3 against the same closed-form sums modulo 2^32, the
+read-only all-one vector, RAX, RCX, flags and MXCSR. Each measured sample
+checks the original guest results.
+
 Run the same workload and build configuration on an idle host for a baseline
 and candidate comparison. The fallback count is per fully checked guest run.
 Each workload is an original synthetic PE32+ program.

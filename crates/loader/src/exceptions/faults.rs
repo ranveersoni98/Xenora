@@ -76,11 +76,7 @@ fn record_for(
             Some((STATUS_ACCESS_VIOLATION, vec![kind, address]))
         }
         ExitReason::IllegalInstruction(0xCC)
-            if fetch
-                && matches!(
-                    memory.fetch_instruction_byte(cpu.rip),
-                    Ok(0xCC)
-                ) =>
+            if fetch && matches!(memory.fetch_instruction_byte(cpu.rip), Ok(0xCC)) =>
         {
             Some((STATUS_BREAKPOINT, Vec::new()))
         }

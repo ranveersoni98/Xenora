@@ -3053,6 +3053,25 @@ mod review {
     }
 
     #[test]
+    fn scratch_private_signed_immediate_roundtrips_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-imm.bin");
+        let input: [u32; 8] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 31, 0xaaaa_bbbb, 5];
+        verify(code, &input, Some(&input));
+    }
+
+    #[test]
+    fn scratch_private_negative_effective_offset_reads_zero() {
+        let mut code = include_bytes!("../../fixtures/rdna2/scratch-private-imm.bin").to_vec();
+        // Change the load-time v3 base from 12 to zero. Its signed immediate
+        // -4 then produces the negative effective offset -4, which is outside
+        // Xenora's bounded allocation and reads zero as one whole access.
+        assert_eq!(code[24], 0x8c);
+        code[24] = 0x80;
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+        verify(&code, &input, Some(&[0; 4]));
+    }
+
+    #[test]
     fn scratch_private_x3_roundtrips_on_both_interpreters() {
         let code = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
         let input: [u32; 6] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 5];
@@ -3151,6 +3170,32 @@ mod review {
             .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
             .unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_immediate_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-imm.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 47 + 9).collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, input);
+
+        // The corresponding negative-effective-offset mutation must also be a
+        // whole-access zero on the native path rather than a wrapped index.
+        let mut negative = code.to_vec();
+        negative[24] = 0x80;
+        let compiled = compile(Architecture::Gfx1030, &negative).unwrap();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, vec![0; input.len()]);
     }
 
     #[test]

@@ -169,6 +169,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Explicit paging-file mapping flushes now reconcile only the checked byte span, with zero length extending to the logical view end (#2496). Disjoint snapshot flushes preserve previously reconciled bytes outside each span; private copies stay isolated. A local 16 MiB mapping probe on Apple M1 Max observed the incremental physical footprint of a one-byte flush fall from 16 MiB to 16 KiB. Full-view unmap/spawn reconciliation remains the existing snapshot approximation.
+
 - Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
 
 - Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.

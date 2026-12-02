@@ -153,6 +153,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
+
 - Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.
 
 - Restore runtime-support API-set aliases for context capture, function lookup, and virtual unwind.

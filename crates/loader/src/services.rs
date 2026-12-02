@@ -538,6 +538,7 @@ pub struct ServicesState {
     pub(crate) hooks: Arc<threads::SchedulerHooks>,
     /// Functions registered with `atexit`, run in reverse order by `_cexit`.
     atexit: Mutex<Vec<u64>>,
+    exe_tls_exit: Mutex<(bool, Option<u64>)>,
     /// The process environment the kernel32 services maintain, insertion
     /// ordered with the original name casing preserved. Lookups are
     /// case-insensitive, as the Windows environment is. Starts empty: no
@@ -756,6 +757,7 @@ impl ServicesState {
             threads: Mutex::default(),
             hooks: Arc::default(),
             atexit: Mutex::default(),
+            exe_tls_exit: Mutex::default(),
             environment: Mutex::default(),
             crt_environment: Mutex::default(),
             spawn_image: Mutex::new(None),

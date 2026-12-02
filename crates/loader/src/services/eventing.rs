@@ -120,6 +120,37 @@ fn validate_event_data(context: &mut ServiceContext<'_>, count: u32, data: u64) 
     Ok(ERROR_SUCCESS)
 }
 
+/// EventEnabled reports whether a session has enabled one event descriptor.
+/// Xenora has no ETW sessions, so every well-formed query is honestly disabled.
+pub(crate) fn event_enabled(
+    context: &mut ServiceContext<'_>,
+    handle: u64,
+    descriptor: u64,
+) -> Outcome<u32> {
+    if descriptor == 0 || !eventing(context.state).providers.contains_key(&handle) {
+        return Ok(0);
+    }
+    let mut bytes = [0; 16];
+    if context.memory.read_bytes(descriptor, &mut bytes).is_err() {
+        return Ok(0);
+    }
+    Ok(0)
+}
+
+/// EventProviderEnabled reports whether any session enables level/keyword.
+/// With no ETW session model the correct controlled result is false.
+pub(crate) fn event_provider_enabled(
+    context: &mut ServiceContext<'_>,
+    handle: u64,
+    _level: u32,
+    _keyword: u64,
+) -> Outcome<u32> {
+    if !eventing(context.state).providers.contains_key(&handle) {
+        return Ok(0);
+    }
+    Ok(0)
+}
+
 /// EventWriteString validates one NUL-terminated UTF-16 event string.
 /// The event is then discarded because Xenora has no ETW session model.
 pub(crate) fn event_write_string(

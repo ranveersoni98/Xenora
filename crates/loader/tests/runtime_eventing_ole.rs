@@ -4,6 +4,8 @@ mod support;
 use support::{Guest, SCRATCH};
 const IMPORTS: &[(&str, &str)] = &[
     ("combase.dll", "CreateStreamOnHGlobal"),
+    ("advapi32.dll", "EventEnabled"),
+    ("advapi32.dll", "EventProviderEnabled"),
     ("advapi32.dll", "EventRegister"),
     ("advapi32.dll", "EventUnregister"),
     ("advapi32.dll", "EventWrite"),
@@ -66,6 +68,8 @@ fn event_registration_activity_transfer_and_uuid_lifecycle() {
         ),
         0
     );
+    assert_eq!(g.call("EventEnabled", &[provider, OUT + 0x20]), 0);
+    assert_eq!(g.call("EventProviderEnabled", &[provider, 4, 0x20]), 0);
     wide(&mut g, OUT + 0x180, "event text");
     assert_eq!(
         g.call("EventWriteString", &[provider, 4, 0x20, OUT + 0x180]),

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1091] = [
+pub static SERVICES: [ServiceMetadata; 1093] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11890,6 +11890,28 @@ pub static SERVICES: [ServiceMetadata; 1091] = [
     },
     ServiceMetadata {
         library: "advapi32.dll",
+        symbol: "EventEnabled",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "descriptor", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling events",
+        reference: "evntprov.h EventEnabled",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
+        symbol: "EventProviderEnabled",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "level", kind: "u32" }, Parameter { name: "keyword", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling providers",
+        reference: "evntprov.h EventProviderEnabled",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
         symbol: "EventWriteString",
         parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "level", kind: "u32" }, Parameter { name: "keyword", kind: "u64" }, Parameter { name: "string", kind: "ptr" }],
         result: "u32",
@@ -21700,6 +21722,25 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::event_write(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventEnabled", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_enabled(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventProviderEnabled", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_provider_enabled(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

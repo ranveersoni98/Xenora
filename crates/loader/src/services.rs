@@ -2600,7 +2600,7 @@ pub(crate) mod handlers {
 
     // Event tracing and UUID services.
     pub(crate) use super::eventing::{
-        event_activity_id_control, event_register, event_set_information, event_unregister,
+        event_activity_id_control, event_enabled, event_provider_enabled, event_register, event_set_information, event_unregister,
         event_write, event_write_string, event_write_transfer, uuid_create,
     };
 

@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Bounded clean-room LZ4 frame decoding.
+//!
+//! The frame layout is the public LZ4 frame format description, and each
+//! compressed block uses the public LZ4 block format. This decoder accepts one
+//! frame exactly, including independent or linked blocks, uncompressed blocks,
+//! block checksums, content size and the content checksum. Concatenated and
+//! skippable frames are outside this bounded contract. Frames naming a
+//! dictionary are rejected because this interface has no dictionary input.
+//!
+//! The implementation is original safe Rust. XXH32 is implemented from the
+//! public xxHash specification for frame validation only; it is not a
+//! cryptographic integrity check.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+/// Maximum encoded input accepted by this one-shot decoder.
+pub const MAX_LZ4_FRAME_INPUT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum decoded output accepted by this one-shot decoder.
+pub const MAX_LZ4_FRAME_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+const MAGIC: u32 = 0x184d_2204;
+const BLOCK_SIZE_64KB: usize = 64 * 1024;
+const BLOCK_SIZE_256KB: usize = 256 * 1024;
+const BLOCK_SIZE_1MB: usize = 1024 * 1024;
+const BLOCK_SIZE_4MB: usize = 4 * 1024 * 1024;
+
+/// Reason an LZ4 frame could not be decoded exactly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lz4FrameError {
+    /// The input is not long enough for the field being read.
+    Truncated,
+    /// The magic number does not start a modern LZ4 frame.
+    InvalidMagic,
+    /// The frame uses a version other than the public version-one layout.
+    UnsupportedVersion,
+    /// A reserved descriptor bit is set.
+    ReservedBits,
+    /// The frame names an external dictionary, which this interface cannot supply.
+    UnsupportedDictionary,
+    /// The block maximum code is not one of the four public values.
+    UnsupportedBlockSize,
+    /// The frame-descriptor checksum does not match the descriptor bytes.
+    HeaderChecksum,
+    /// A block length exceeds the advertised block maximum or a decoder bound.
+    BlockSizeLimit,
+    /// A block checksum does not match its encoded block bytes.
+    BlockChecksum,
+    /// A compressed block is malformed or violates the block end conditions.
+    InvalidBlock,
+    /// The frame exceeds the decoder's decoded-output budget.
+    OutputSizeLimit,
+    /// The decoded length differs from an advertised content size.
+    ContentSizeMismatch,
+    /// The content checksum does not match the decoded bytes.
+    ContentChecksum,
+    /// Bytes follow the single frame this decoder accepts.
+    TrailingData,
+    /// The encoded frame exceeds the decoder input budget.
+    InputSizeLimit,
+    /// A bounded output allocation could not be reserved.
+    Allocation,
+}
+
+impl fmt::Display for Lz4FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("truncated LZ4 frame"),
+            Self::InvalidMagic => f.write_str("invalid LZ4 frame magic"),
+            Self::UnsupportedVersion => f.write_str("unsupported LZ4 frame version"),
+            Self::ReservedBits => f.write_str("reserved LZ4 frame descriptor bit is set"),
+            Self::UnsupportedDictionary => {
+                f.write_str("LZ4 frame dictionaries are not available to this decoder")
+            }
+            Self::UnsupportedBlockSize => f.write_str("unsupported LZ4 frame block size"),
+            Self::HeaderChecksum => f.write_str("LZ4 frame header checksum mismatch"),
+            Self::BlockSizeLimit => f.write_str("LZ4 frame block exceeds a size limit"),
+            Self::BlockChecksum => f.write_str("LZ4 frame block checksum mismatch"),
+            Self::InvalidBlock => f.write_str("invalid LZ4 compressed block"),
+            Self::OutputSizeLimit => f.write_str("LZ4 frame output exceeds the size limit"),
+            Self::ContentSizeMismatch => {
+                f.write_str("LZ4 frame decoded length differs from its content size")
+            }
+            Self::ContentChecksum => f.write_str("LZ4 frame content checksum mismatch"),
+            Self::TrailingData => f.write_str("trailing bytes after LZ4 frame"),
+            Self::InputSizeLimit => f.write_str("LZ4 frame input exceeds the size limit"),
+            Self::Allocation => f.write_str("could not allocate the bounded LZ4 frame output"),
+        }
+    }
+}
+
+impl std::error::Error for Lz4FrameError {}
+
+fn read_u32(input: &[u8], position: &mut usize) -> Result<u32, Lz4FrameError> {
+    let end = position.checked_add(4).ok_or(Lz4FrameError::Truncated)?;
+    let bytes = input.get(*position..end).ok_or(Lz4FrameError::Truncated)?;
+    *position = end;
+    Ok(u32::from_le_bytes(
+        bytes.try_into().expect("four input bytes"),
+    ))
+}
+
+fn read_u64(input: &[u8], position: &mut usize) -> Result<u64, Lz4FrameError> {
+    let end = position.checked_add(8).ok_or(Lz4FrameError::Truncated)?;
+    let bytes = input.get(*position..end).ok_or(Lz4FrameError::Truncated)?;
+    *position = end;
+    Ok(u64::from_le_bytes(
+        bytes.try_into().expect("eight input bytes"),
+    ))
+}
+
+fn round(mut accumulator: u32, lane: u32) -> u32 {
+    const PRIME32_1: u32 = 0x9e37_79b1;
+    const PRIME32_2: u32 = 0x85eb_ca77;
+    accumulator = accumulator.wrapping_add(lane.wrapping_mul(PRIME32_2));
+    accumulator = accumulator.rotate_left(13);
+    accumulator.wrapping_mul(PRIME32_1)
+}
+
+/// One-shot XXH32 from the public specification. The LZ4 frame format uses
+/// seed zero for header, block and content checksums.
+fn xxh32(input: &[u8], seed: u32) -> u32 {
+    const PRIME32_1: u32 = 0x9e37_79b1;
+    const PRIME32_2: u32 = 0x85eb_ca77;
+    const PRIME32_3: u32 = 0xc2b2_ae3d;
+    const PRIME32_4: u32 = 0x27d4_eb2f;
+    const PRIME32_5: u32 = 0x1656_67b1;
+
+    let mut position = 0usize;
+    let mut hash = if input.len() >= 16 {
+        let mut acc1 = seed.wrapping_add(PRIME32_1).wrapping_add(PRIME32_2);
+        let mut acc2 = seed.wrapping_add(PRIME32_2);
+        let mut acc3 = seed;
+        let mut acc4 = seed.wrapping_sub(PRIME32_1);
+        while position + 16 <= input.len() {
+            let stripe = &input[position..position + 16];
+            for (index, accumulator) in [&mut acc1, &mut acc2, &mut acc3, &mut acc4]
+                .into_iter()
+                .enumerate()
+            {
+                let lane = u32::from_le_bytes(
+                    stripe[index * 4..index * 4 + 4]
+                        .try_into()
+                        .expect("four stripe bytes"),
+                );
+                *accumulator = round(*accumulator, lane);
+            }
+            position += 16;
+        }
+        acc1.rotate_left(1)
+            .wrapping_add(acc2.rotate_left(7))
+            .wrapping_add(acc3.rotate_left(12))
+            .wrapping_add(acc4.rotate_left(18))
+    } else {
+        seed.wrapping_add(PRIME32_5)
+    };
+
+    hash = hash.wrapping_add(input.len() as u32);
+    while position + 4 <= input.len() {
+        let lane = u32::from_le_bytes(
+            input[position..position + 4]
+                .try_into()
+                .expect("four tail bytes"),
+        );
+        hash = hash.wrapping_add(lane.wrapping_mul(PRIME32_3));
+        hash = hash.rotate_left(17).wrapping_mul(PRIME32_4);
+        position += 4;
+    }
+    while position < input.len() {
+        hash = hash.wrapping_add(u32::from(input[position]).wrapping_mul(PRIME32_5));
+        hash = hash.rotate_left(11).wrapping_mul(PRIME32_1);
+        position += 1;
+    }
+
+    hash ^= hash >> 15;
+    hash = hash.wrapping_mul(PRIME32_2);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(PRIME32_3);
+    hash ^ (hash >> 16)
+}
+
+/// Read an LZ4 extended length without allowing arithmetic or output overflow.
+fn lz4_length(input: &mut &[u8], nibble: usize, limit: usize) -> Option<usize> {
+    let mut length = nibble;
+    if length > limit {
+        return None;
+    }
+    if nibble == 15 {
+        loop {
+            let (&extra, rest) = input.split_first()?;
+            *input = rest;
+            length = length.checked_add(usize::from(extra))?;
+            if length > limit {
+                return None;
+            }
+            if extra != 255 {
+                break;
+            }
+        }
+    }
+    Some(length)
+}
+
+/// Decode one compressed block into up to `output.len()` bytes. `prefix` is
+/// the already decoded history available to a linked block; independent blocks
+/// pass an empty slice. The prefix and the beginning of `output` form one
+/// logical history window. The function returns the exact byte count produced.
+fn lz4_block_bounded(mut input: &[u8], output: &mut [u8], prefix: &[u8]) -> Option<usize> {
+    let mut written = 0usize;
+    let mut last_match_write_start = None;
+    while let Some((&token, rest)) = input.split_first() {
+        input = rest;
+        let literal_limit = output.len().checked_sub(written)?;
+        let literals = lz4_length(&mut input, usize::from(token >> 4), literal_limit)?;
+        let (literal_bytes, rest) = input.split_at_checked(literals)?;
+        input = rest;
+        output[written..written + literals].copy_from_slice(literal_bytes);
+        written += literals;
+
+        if input.is_empty() {
+            // The final sequence is literal-only. Blocks of five or more
+            // decoded bytes end with at least five literals. Smaller blocks
+            // are valid only when the whole block is that one literal sequence.
+            let final_literals = literals >= 5 || written == literals;
+            let match_end = last_match_write_start.is_none_or(|start| written - start >= 12);
+            return (final_literals && match_end).then_some(written);
+        }
+
+        let (offset, rest) = input.split_at_checked(2)?;
+        input = rest;
+        let distance = usize::from(u16::from_le_bytes(
+            offset.try_into().expect("two offset bytes"),
+        ));
+        if distance == 0 || distance > prefix.len() + written {
+            return None;
+        }
+        let remaining = output.len().checked_sub(written)?;
+        if remaining < 4 {
+            return None;
+        }
+        let extra = lz4_length(&mut input, usize::from(token & 15), remaining - 4)?;
+        let length = 4 + extra;
+        let match_write_start = written;
+        // Matches are copied forward one byte at a time, so an overlapping
+        // match repeats bytes produced earlier in the same copy operation.
+        for index in written..written + length {
+            let logical_source = prefix.len() + index - distance;
+            let byte = if logical_source < prefix.len() {
+                prefix[logical_source]
+            } else {
+                output[logical_source - prefix.len()]
+            };
+            output[index] = byte;
+        }
+        written += length;
+        last_match_write_start = Some(match_write_start);
+    }
+    None
+}
+
+fn reserve_bytes(bytes: &mut Vec<u8>, additional: usize) -> Result<(), Lz4FrameError> {
+    bytes
+        .try_reserve_exact(additional)
+        .map_err(|_| Lz4FrameError::Allocation)
+}
+
+fn block_maximum(code: u8) -> Option<usize> {
+    match code {
+        4 => Some(BLOCK_SIZE_64KB),
+        5 => Some(BLOCK_SIZE_256KB),
+        6 => Some(BLOCK_SIZE_1MB),
+        7 => Some(BLOCK_SIZE_4MB),
+        _ => None,
+    }
+}
+
+/// Decode exactly one LZ4 frame and return its complete decoded contents.
+///
+/// The decoder enforces exact input consumption, declared output limits and
+/// every enabled checksum. It accepts both independent and linked blocks. A
+/// frame with a dictionary identifier is rejected rather than silently using
+/// an empty dictionary. Concatenated frames are reported as trailing data.
+pub fn decode_lz4_frame(input: &[u8]) -> Result<Vec<u8>, Lz4FrameError> {
+    if input.len() > MAX_LZ4_FRAME_INPUT_BYTES {
+        return Err(Lz4FrameError::InputSizeLimit);
+    }
+    let mut position = 0usize;
+    if read_u32(input, &mut position)? != MAGIC {
+        return Err(Lz4FrameError::InvalidMagic);
+    }
+
+    let descriptor_start = position;
+    let flags = *input.get(position).ok_or(Lz4FrameError::Truncated)?;
+    position += 1;
+    let block_descriptor = *input.get(position).ok_or(Lz4FrameError::Truncated)?;
+    position += 1;
+
+    if flags >> 6 != 1 {
+        return Err(Lz4FrameError::UnsupportedVersion);
+    }
+    if flags & 0x02 != 0 || block_descriptor & 0x8f != 0 {
+        return Err(Lz4FrameError::ReservedBits);
+    }
+    if flags & 0x01 != 0 {
+        return Err(Lz4FrameError::UnsupportedDictionary);
+    }
+
+    let block_independent = flags & 0x20 != 0;
+    let block_checksum = flags & 0x10 != 0;
+    let has_content_size = flags & 0x08 != 0;
+    let content_checksum = flags & 0x04 != 0;
+    let block_maximum =
+        block_maximum((block_descriptor >> 4) & 7).ok_or(Lz4FrameError::UnsupportedBlockSize)?;
+
+    let content_size = if has_content_size {
+        let size = read_u64(input, &mut position)?;
+        if size > MAX_LZ4_FRAME_OUTPUT_BYTES as u64 {
+            return Err(Lz4FrameError::OutputSizeLimit);
+        }
+        Some(size as usize)
+    } else {
+        None
+    };
+
+    let descriptor_end = position;
+    let expected_header_checksum = *input.get(position).ok_or(Lz4FrameError::Truncated)?;
+    position += 1;
+    let header_checksum = ((xxh32(&input[descriptor_start..descriptor_end], 0) >> 8) & 0xff) as u8;
+    if header_checksum != expected_header_checksum {
+        return Err(Lz4FrameError::HeaderChecksum);
+    }
+
+    let output_limit = content_size.unwrap_or(MAX_LZ4_FRAME_OUTPUT_BYTES);
+    let mut output = Vec::new();
+    if let Some(size) = content_size {
+        reserve_bytes(&mut output, size)?;
+    }
+
+    loop {
+        let block_header = read_u32(input, &mut position)?;
+        if block_header == 0 {
+            break;
+        }
+        let uncompressed = block_header & 0x8000_0000 != 0;
+        let block_len = (block_header & 0x7fff_ffff) as usize;
+        if block_len > block_maximum {
+            return Err(Lz4FrameError::BlockSizeLimit);
+        }
+        let end = position
+            .checked_add(block_len)
+            .ok_or(Lz4FrameError::Truncated)?;
+        let encoded = input.get(position..end).ok_or(Lz4FrameError::Truncated)?;
+        position = end;
+        if block_checksum {
+            let expected = read_u32(input, &mut position)?;
+            if xxh32(encoded, 0) != expected {
+                return Err(Lz4FrameError::BlockChecksum);
+            }
+        }
+
+        let remaining = output_limit
+            .checked_sub(output.len())
+            .ok_or(Lz4FrameError::OutputSizeLimit)?;
+        if uncompressed {
+            if block_len > remaining {
+                return Err(Lz4FrameError::OutputSizeLimit);
+            }
+            reserve_bytes(&mut output, block_len)?;
+            output.extend_from_slice(encoded);
+            continue;
+        }
+
+        let capacity = block_maximum.min(remaining);
+        let mut decoded = Vec::new();
+        reserve_bytes(&mut decoded, capacity)?;
+        decoded.resize(capacity, 0);
+        let prefix_len = if block_independent {
+            0
+        } else {
+            output.len().min(65_535)
+        };
+        let prefix = &output[output.len() - prefix_len..];
+        let decoded_len =
+            lz4_block_bounded(encoded, &mut decoded, prefix).ok_or(Lz4FrameError::InvalidBlock)?;
+        reserve_bytes(&mut output, decoded_len)?;
+        output.extend_from_slice(&decoded[..decoded_len]);
+    }
+
+    if content_checksum {
+        let expected = read_u32(input, &mut position)?;
+        if xxh32(&output, 0) != expected {
+            return Err(Lz4FrameError::ContentChecksum);
+        }
+    }
+    if position != input.len() {
+        return Err(Lz4FrameError::TrailingData);
+    }
+    if content_size.is_some_and(|size| size != output.len()) {
+        return Err(Lz4FrameError::ContentSizeMismatch);
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xxh32_public_known_answers() {
+        assert_eq!(xxh32(b"", 0), 0x02cc_5d05);
+        assert_eq!(xxh32(b"a", 0), 0x550d_7456);
+        assert_eq!(xxh32(b"abc", 0), 0x32d1_53ff);
+        assert_eq!(
+            xxh32(b"The quick brown fox jumps over the lazy dog", 0),
+            0xe85e_a4de
+        );
+        assert_eq!(xxh32(b"", 42), 0xd5be_6eb8);
+    }
+
+    #[test]
+    fn block_decoder_accepts_overlap_and_linked_history() {
+        // Three literals, an eight-byte overlapping match at distance three,
+        // then the mandatory five final literals.
+        let compressed = b"\x34abc\x03\x00\x50ABCDE";
+        let mut output = [0u8; 16];
+        assert_eq!(lz4_block_bounded(compressed, &mut output, b""), Some(16));
+        assert_eq!(&output, b"abcabcabcabABCDE");
+
+        // In a linked block the first match reaches two bytes into the prior
+        // block's history, then the block finishes with eight literals so
+        // the match start is exactly twelve bytes before the end.
+        let linked = b"\x00\x02\x00\x80VWXYZ123";
+        let mut linked_output = [0u8; 12];
+        assert_eq!(
+            lz4_block_bounded(linked, &mut linked_output, b"ab"),
+            Some(12)
+        );
+        assert_eq!(&linked_output, b"ababVWXYZ123");
+    }
+}

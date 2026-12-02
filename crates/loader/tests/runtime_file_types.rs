@@ -2698,3 +2698,458 @@ fn wave17_storage_factory_identity() {
     assert_eq!(g.call("StorageRelease", &[f]), 0);
     assert_eq!(g.call("DStorageGetFactory", &[iid, 0]), 0x80004003);
 }
+#[test]
+fn wave28_bink_fixture_packet_lifecycle() {
+    static IMPORTS: &[(&str, &str)] = &[
+        ("xenora_bink_fixture.dll", "OpenMemory"),
+        ("xenora_bink_fixture.dll", "Close"),
+        ("xenora_bink_fixture.dll", "InspectFrame"),
+        ("xenora_bink_fixture.dll", "RegisterPacketBuffer"),
+        ("xenora_bink_fixture.dll", "CopyVideoPacket"),
+        ("xenora_bink_fixture.dll", "NextFrame"),
+        ("xenora_bink_fixture.dll", "Goto"),
+        ("xenora_bink_fixture.dll", "FreeGlobals"),
+        ("xenora_bink_fixture.dll", "StartWorker"),
+        ("xenora_bink_fixture.dll", "SubmitPacketJob"),
+        ("xenora_bink_fixture.dll", "WaitPacketJob"),
+        ("xenora_bink_fixture.dll", "RequestStopWorkers"),
+        ("xenora_bink_fixture.dll", "JoinWorkers"),
+    ];
+    let mut g = support::Guest::new(IMPORTS, &[]);
+    let p = support::SCRATCH;
+    let o = p + 128;
+    let dst = p + 256;
+    let workers = p + 512;
+    let mut b = vec![0; 72];
+    b[..4].copy_from_slice(b"KB2f");
+    for (pos, v) in [
+        (4, 64u32),
+        (8, 3),
+        (12, 4),
+        (16, 3),
+        (20, 16),
+        (24, 16),
+        (28, 25),
+        (32, 1),
+        (44, 61),
+        (48, 64),
+        (52, 69),
+        (56, 72),
+    ] {
+        b[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[60..72].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    g.memory.write_bytes(p, &b).unwrap();
+    assert_eq!(g.call("OpenMemory", &[p, 72, o]), 0);
+    let h = g.u64_at(o);
+    assert_eq!(g.call("FreeGlobals", &[]), 0x800700aa);
+    assert_eq!(g.call("RegisterPacketBuffer", &[h, dst, 8]), 0);
+    assert_eq!(g.call("CopyVideoPacket", &[h, o]), 0x80070103);
+    assert_eq!(g.call("InspectFrame", &[h]), 0);
+    assert_eq!(g.call("CopyVideoPacket", &[h, o]), 0);
+    assert_eq!(g.u64_at(o), 4);
+    assert_eq!(g.u32_at(dst), 0x04030201);
+    assert_eq!(g.call("NextFrame", &[h, o]), 0);
+    assert_eq!(g.u64_at(o), 1);
+    g.memory.write_u32(workers, 3).unwrap();
+    assert_eq!(g.call("StartWorker", &[3]), 0);
+    assert_eq!(g.call("SubmitPacketJob", &[h, workers, 1]), 0);
+    assert_eq!(g.call("Close", &[h]), 0x800700aa);
+    assert_eq!(g.call("RequestStopWorkers", &[workers, 1]), 0);
+    assert_eq!(g.call("JoinWorkers", &[workers, 1]), 0x800700aa);
+    assert_eq!(g.call("WaitPacketJob", &[h]), 0);
+    assert_eq!(g.call("JoinWorkers", &[workers, 1]), 0);
+    assert_eq!(g.call("CopyVideoPacket", &[h, o]), 0);
+    assert_eq!(g.u32_at(dst), 0x08070605);
+    assert_eq!(g.call("Goto", &[h, 0, o]), 0);
+    assert_eq!(g.call("CopyVideoPacket", &[h, o]), 0x80070103);
+    assert_eq!(g.call("Close", &[h]), 0);
+    assert_eq!(g.call("FreeGlobals", &[]), 0);
+}
+
+#[test]
+fn wave35_native_bink_worker_lifecycle() {
+    const DLL: &str = "Bink2Scarlett.dll";
+    let mut g = Guest::new(
+        &[
+            (DLL, "BinkStartAsyncThread"),
+            (DLL, "BinkRequestStopAsyncThread"),
+            (DLL, "BinkWaitStopAsyncThread"),
+            (DLL, "BinkFreeGlobals"),
+        ],
+        &[],
+    );
+    assert_eq!(g.call("BinkStartAsyncThread", &[2, 0]), 1);
+    assert_eq!(g.call("BinkStartAsyncThread", &[2, 0]), 0);
+    assert_eq!(g.call("BinkStartAsyncThread", &[3, 1]), 0);
+    assert_eq!(g.call("BinkWaitStopAsyncThread", &[2]), 0);
+    assert_eq!(g.call("BinkRequestStopAsyncThread", &[2]), 1);
+    assert_eq!(g.call("BinkWaitStopAsyncThread", &[2]), 1);
+    assert_eq!(g.call("BinkStartAsyncThread", &[2, 0]), 1);
+    g.call("BinkFreeGlobals", &[]);
+    assert_eq!(g.call("BinkStartAsyncThread", &[2, 0]), 1);
+    g.call("BinkFreeGlobals", &[]);
+}
+
+#[test]
+fn wave36_bink_multi_workers() {
+    const DLL: &str = "Bink2Scarlett.dll";
+    let mut g = Guest::new(
+        &[
+            (DLL, "BinkStartAsyncThread"),
+            (DLL, "BinkRequestStopAsyncThreadsMulti"),
+            (DLL, "BinkWaitStopAsyncThreadsMulti"),
+            (DLL, "BinkFreeGlobals"),
+        ],
+        &[],
+    );
+    let p = SCRATCH;
+    assert_eq!(g.call("BinkStartAsyncThread", &[1, 0]), 1);
+    assert_eq!(g.call("BinkStartAsyncThread", &[2, 0]), 1);
+    g.memory.write_u32(p, 1).unwrap();
+    g.memory.write_u32(p + 4, 1).unwrap();
+    assert_eq!(g.call("BinkRequestStopAsyncThreadsMulti", &[p, 2]), 0);
+    g.memory.write_u32(p + 4, 2).unwrap();
+    assert_eq!(g.call("BinkWaitStopAsyncThreadsMulti", &[p, 2]), 0);
+    assert_eq!(g.call("BinkRequestStopAsyncThreadsMulti", &[p, 2]), 1);
+    assert_eq!(g.call("BinkWaitStopAsyncThreadsMulti", &[p, 2]), 1);
+    assert_eq!(g.call("BinkStartAsyncThread", &[1, 0]), 1);
+    g.call("BinkFreeGlobals", &[]);
+}
+
+#[test]
+fn wave36_bink_allocator_callbacks() {
+    const DLL: &str = "Bink2Scarlett.dll";
+    let p = SCRATCH + 0x100;
+    let mut alloc = vec![0x48, 0xb8];
+    alloc.extend_from_slice(&p.to_le_bytes());
+    alloc.push(0xc3);
+    let free = vec![0xc6, 0x01, 0x5a, 0xc3];
+    let mut g = Guest::new(
+        &[
+            (DLL, "BinkSetMemory"),
+            (DLL, "BinkUtilMalloc"),
+            (DLL, "BinkUtilFree"),
+            (DLL, "BinkFreeGlobals"),
+        ],
+        &[alloc, free],
+    );
+    let default = g.call("BinkUtilMalloc", &[64]);
+    assert_ne!(default, 0);
+    g.call("BinkUtilFree", &[default]);
+    g.call("BinkSetMemory", &[support::routine(0), support::routine(1)]);
+    assert_eq!(g.call("BinkUtilMalloc", &[16]), p);
+    g.call("BinkUtilFree", &[p]);
+    assert_eq!(g.u32_at(p) & 255, 0x5a);
+    g.call("BinkFreeGlobals", &[]);
+    let default = g.call("BinkUtilMalloc", &[64]);
+    assert_ne!(default, 0);
+    assert_ne!(default, p);
+    g.call("BinkUtilFree", &[default]);
+}
+
+#[test]
+fn wave37_bink_control_exports() {
+    const N: &str = "Bink2Scarlett.dll";
+    const F: &str = "xenora_bink_fixture.dll";
+    let mut g = Guest::new(
+        &[
+            (F, "OpenMemory"),
+            (F, "InspectFrame"),
+            (F, "MovieInfo"),
+            (N, "BinkClose"),
+            (N, "BinkGetKeyFrame"),
+            (N, "BinkNextFrame"),
+            (N, "BinkPause"),
+            (N, "BinkSetWillLoop"),
+            (N, "BinkWait"),
+            (N, "BinkShouldSkip"),
+        ],
+        &[],
+    );
+    let p = SCRATCH;
+    let o = p + 128;
+    let mut b = vec![0; 72];
+    b[..4].copy_from_slice(b"KB2f");
+    for (pos, v) in [
+        (4, 64u32),
+        (8, 3),
+        (12, 4),
+        (16, 3),
+        (20, 16),
+        (24, 16),
+        (28, 25),
+        (32, 1),
+        (44, 61),
+        (48, 64),
+        (52, 69),
+        (56, 72),
+    ] {
+        b[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[60..72].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    g.memory.write_bytes(p, &b).unwrap();
+    assert_eq!(g.call("OpenMemory", &[p, 72, o]), 0);
+    let h = g.u64_at(o);
+    assert_eq!(g.call("BinkGetKeyFrame", &[h, 2, 0]), 1);
+    assert_eq!(g.call("BinkGetKeyFrame", &[h, 2, 1]), 3);
+    assert_eq!(g.call("BinkSetWillLoop", &[h, 1]), 0);
+    assert_eq!(g.call("BinkPause", &[h, 1]), 0);
+    assert_eq!(g.call("BinkWait", &[h]), 1);
+    assert_eq!(g.call("BinkShouldSkip", &[h]), 0);
+    assert_eq!(g.call("BinkPause", &[h, 0]), 1);
+    assert_eq!(g.call("InspectFrame", &[h]), 0);
+    g.call("BinkNextFrame", &[h]);
+    assert_eq!(g.call("MovieInfo", &[h, o]), 0);
+    assert_eq!(g.u64_at(o + 40), 1);
+    g.call("BinkClose", &[h]);
+}
+
+#[test]
+fn wave38_bink_seek_and_volume_exports() {
+    const N: &str = "Bink2Scarlett.dll";
+    const F: &str = "xenora_bink_fixture.dll";
+    let mut g = Guest::new(
+        &[
+            (F, "OpenMemory"),
+            (F, "MovieInfo"),
+            (F, "InspectFrame"),
+            (F, "GetVolume"),
+            (N, "BinkGoto"),
+            (N, "BinkSetVolume"),
+            (N, "BinkPause"),
+            (N, "BinkWait"),
+            (N, "BinkClose"),
+        ],
+        &[],
+    );
+    let p = SCRATCH;
+    let o = p + 256;
+    let mut b = vec![0; 108];
+    b[..4].copy_from_slice(b"KB2f");
+    for (pos, v) in [
+        (4, 100u32),
+        (8, 3),
+        (12, 12),
+        (16, 3),
+        (20, 16),
+        (24, 16),
+        (28, 25),
+        (32, 1),
+        (40, 1),
+        (44, 16),
+        (52, 7),
+        (56, 73),
+        (60, 84),
+        (64, 97),
+        (68, 108),
+    ] {
+        b[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[48..50].copy_from_slice(&8000u16.to_le_bytes());
+    for i in 0..3 {
+        let pos = 72 + 12 * i;
+        b[pos..pos + 4].copy_from_slice(&6u32.to_le_bytes());
+        b[pos + 4..pos + 8].copy_from_slice(&8u32.to_le_bytes());
+        b[pos + 8..pos + 12].copy_from_slice(&[8, 9, i as u8, 42]);
+    }
+    g.memory.write_bytes(p, &b).unwrap();
+    assert_eq!(g.call("OpenMemory", &[p, 108, o]), 0);
+    let h = g.u64_at(o);
+    assert_eq!(g.call("GetVolume", &[h, 7, o]), 0);
+    assert_eq!(g.u64_at(o), 32768);
+    g.call("BinkSetVolume", &[h, 7, 8192]);
+    assert_eq!(g.call("GetVolume", &[h, 7, o]), 0);
+    assert_eq!(g.u64_at(o), 8192);
+    assert_eq!(g.call("InspectFrame", &[h]), 0);
+    g.call("BinkPause", &[h, 1]);
+    g.call("BinkGoto", &[h, 3, 0]);
+    assert_eq!(g.call("MovieInfo", &[h, o]), 0);
+    assert_eq!(g.u64_at(o + 40), 2);
+    assert_eq!(g.call("BinkWait", &[h]), 1);
+    g.call("BinkPause", &[h, 0]);
+    g.call("BinkGoto", &[h, 1, 0]);
+    assert_eq!(g.call("MovieInfo", &[h, o]), 0);
+    assert_eq!(g.u64_at(o + 40), 0);
+    g.call("BinkClose", &[h]);
+}
+
+#[test]
+fn wave46_bink_packet_bridge() {
+    use support::{Guest, SCRATCH};
+    const N: &str = "Bink2Scarlett.dll";
+    const F: &str = "xenora_bink_fixture.dll";
+    let mut g = Guest::new(
+        &[
+            (N, "BinkOpenWithOptions"),
+            (N, "BinkDoFrame"),
+            (N, "BinkDoFrameAsyncMulti"),
+            (N, "BinkDoFrameAsyncWait"),
+            (N, "BinkGetPlatformInfo"),
+            (N, "BinkNextFrame"),
+            (N, "BinkClose"),
+            (F, "StartWorker"),
+            (F, "RequestStopWorkers"),
+            (F, "JoinWorkers"),
+            (F, "PacketInfo"),
+            (F, "RegisterPacketBuffer"),
+            (F, "CopyVideoPacket"),
+        ],
+        &[],
+    );
+    let src = SCRATCH;
+    let opt = src + 128;
+    let info = src + 192;
+    let workers = src + 256;
+    let packet = src + 320;
+    let len = src + 384;
+    let mut b = vec![0; 72];
+    b[..4].copy_from_slice(b"KB2f");
+    for (p, v) in [
+        (4, 64u32),
+        (8, 3),
+        (12, 4),
+        (16, 3),
+        (20, 16),
+        (24, 16),
+        (28, 25),
+        (32, 1),
+        (44, 61),
+        (48, 64),
+        (52, 69),
+        (56, 72),
+    ] {
+        b[p..p + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[60..72].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    g.memory.write_bytes(src, &b).unwrap();
+    g.memory.write_u32(opt, 0x5842_3436).unwrap();
+    g.memory.write_u32(opt + 4, 1).unwrap();
+    g.memory.write_u64(opt + 8, 72).unwrap();
+    assert_eq!(g.call("BinkOpenWithOptions", &[src, opt, 0]), 0);
+    g.memory.write_u32(opt + 4, 2).unwrap();
+    assert_eq!(g.call("BinkOpenWithOptions", &[src, opt, 0x5842_3436]), 0);
+    g.memory.write_u32(opt + 4, 1).unwrap();
+    let h = g.call("BinkOpenWithOptions", &[src, opt, 0x5842_3436]);
+    assert_ne!(h, 0);
+    assert_eq!(g.call("BinkGetPlatformInfo", &[0, info]), 0);
+    assert_eq!(g.call("BinkGetPlatformInfo", &[0x5842_5049, info]), 1);
+    assert_eq!(g.u64_at(info + 32), 0); // decoder unavailable
+    assert_eq!(g.call("RegisterPacketBuffer", &[h, packet, 16]), 0);
+    g.fails("BinkDoFrame", &[0]);
+    assert_eq!(g.call("BinkDoFrame", &[h]), 0);
+    assert_eq!(g.call("CopyVideoPacket", &[h, len]), 0);
+    assert_eq!(g.u64_at(len), 4);
+    assert_eq!(g.u32_at(packet), 0x0403_0201);
+    g.call("BinkNextFrame", &[h]);
+    g.memory.write_u32(workers, 1).unwrap();
+    assert_eq!(g.call("BinkDoFrameAsyncMulti", &[h, workers, 1]), 0);
+    assert_eq!(g.call("StartWorker", &[1]), 0);
+    assert_eq!(g.call("BinkDoFrameAsyncMulti", &[h, workers, 1]), 1);
+    assert_eq!(g.call("BinkDoFrameAsyncWait", &[h, 0]), 0);
+    g.fails("BinkDoFrame", &[h]);
+    assert_eq!(g.call("BinkDoFrameAsyncWait", &[h, u32::MAX as u64]), 1);
+    assert_eq!(g.call("PacketInfo", &[h, info]), 0);
+    assert_eq!(g.call("CopyVideoPacket", &[h, len]), 0);
+    assert_eq!(g.u32_at(packet), 0x0807_0605);
+    assert_eq!(g.call("RequestStopWorkers", &[workers, 1]), 0);
+    assert_eq!(g.call("JoinWorkers", &[workers, 1]), 0);
+    g.call("BinkClose", &[h]);
+    assert_eq!(g.call("BinkDoFrameAsyncWait", &[h, 0]), 0);
+}
+
+#[test]
+fn wave47_bink_framebuffer_and_callbacks() {
+    use support::{Guest, SCRATCH, routine};
+    const N: &str = "Bink2Scarlett.dll";
+    const F: &str = "xenora_bink_fixture.dll";
+    // Guest file callback supplies the missing magic and records invocation.
+    let file = vec![
+        0xc7, 0x02, 0x4b, 0x42, 0x32, 0x66, 0xc7, 0x01, 0x2a, 0, 0, 0, 0x4c, 0x89, 0xc0, 0xc3,
+    ];
+    // Guest PCM sink copies first two PCM16 samples to context, returns frames.
+    let pcm = vec![0x8b, 0x02, 0x89, 0x01, 0x4c, 0x89, 0xc0, 0xc3];
+    let mut g = Guest::new(
+        &[
+            (N, "BinkSetOSFileCallbacks"),
+            (N, "BinkSetSoundSystem"),
+            (N, "BinkGetFrameBuffersInfo"),
+            (N, "BinkRegisterFrameBuffers"),
+            (N, "BinkDoFrame"),
+            (N, "BinkClose"),
+            (F, "OpenCallbackMemory"),
+            (F, "SubmitExternalRgba"),
+            (F, "SubmitExternalPcm"),
+            (F, "FreeGlobals"),
+        ],
+        &[file, pcm],
+    );
+    let src = SCRATCH;
+    let marker = src + 80;
+    let info = src + 96;
+    let desc = src + 160;
+    let raw = src + 256;
+    let dst = src + 1536;
+    let samples = src + 3000;
+    let mut b = vec![0; 72];
+    b[..4].copy_from_slice(b"KB2f");
+    for (p, v) in [
+        (4, 64u32),
+        (8, 3),
+        (12, 4),
+        (16, 3),
+        (20, 16),
+        (24, 16),
+        (28, 25),
+        (32, 1),
+        (44, 61),
+        (48, 64),
+        (52, 69),
+        (56, 72),
+    ] {
+        b[p..p + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[60..72].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    b[..4].fill(0); // callback must supply valid magic before parsing
+    g.memory.write_bytes(src, &b).unwrap();
+    assert_eq!(g.call("OpenCallbackMemory", &[src, 72]), 0);
+    g.fails("BinkSetOSFileCallbacks", &[0, routine(0), marker]);
+    g.call("BinkSetOSFileCallbacks", &[0x58424931, routine(0), marker]);
+    g.call("BinkSetSoundSystem", &[0x58425331, routine(1), marker + 4]);
+    let h = g.call("OpenCallbackMemory", &[src, 72]);
+    assert_ne!(h, 0);
+    assert_eq!(g.u32_at(marker), 42);
+    g.fails("BinkGetFrameBuffersInfo", &[h, info, 0]);
+    g.call("BinkGetFrameBuffersInfo", &[h, info, 0x58424631]);
+    assert_eq!(g.u64_at(info + 16), 16);
+    assert_eq!(g.u64_at(info + 32), 64);
+    assert_eq!(g.u64_at(info + 40), 1024);
+    for (i, v) in [0x58424631u64, dst, 68, 1083].into_iter().enumerate() {
+        g.memory.write_u64(desc + i as u64 * 8, v).unwrap();
+    }
+    g.fails("BinkRegisterFrameBuffers", &[h, desc, 0x58424631]);
+    g.memory.write_u64(desc + 24, 1084).unwrap();
+    g.call("BinkRegisterFrameBuffers", &[h, desc, 0x58424631]);
+    let mut rgba = vec![0; 1024];
+    rgba[..4].copy_from_slice(&[1, 2, 3, 4]);
+    rgba[64..68].copy_from_slice(&[5, 6, 7, 8]);
+    g.memory.write_bytes(raw, &rgba).unwrap();
+    assert_eq!(g.call("SubmitExternalRgba", &[h, raw, 1024]), 0x80070103);
+    g.call("BinkDoFrame", &[h]);
+    assert_eq!(g.call("SubmitExternalRgba", &[h, raw, 1023]), 0x80070057);
+    assert_eq!(g.call("SubmitExternalRgba", &[h, dst, 1024]), 0x80070057);
+    g.memory.write_u32(dst + 64, 0xdeadbeef).unwrap();
+    assert_eq!(g.call("SubmitExternalRgba", &[h, raw, 1024]), 0);
+    assert_eq!(g.u32_at(dst), 0x04030201);
+    assert_eq!(g.u32_at(dst + 68), 0x08070605);
+    assert_eq!(g.u32_at(dst + 64), 0xdeadbeef);
+    g.memory.write_u32(samples, 0x12345678).unwrap();
+    assert_eq!(g.call("SubmitExternalPcm", &[samples, 1, 3, 48000]), 0);
+    assert_eq!(g.call("SubmitExternalPcm", &[samples, 1, 2, 48000]), 1);
+    assert_eq!(g.u32_at(marker + 4), 0x12345678);
+    g.fails("BinkSetSoundSystem", &[0x58425331, 0, 0]);
+    g.call("BinkClose", &[h]);
+    assert_eq!(g.call("FreeGlobals", &[]), 0);
+    assert_eq!(g.call("SubmitExternalPcm", &[samples, 1, 2, 48000]), 0);
+    assert_eq!(g.call("OpenCallbackMemory", &[src, 72]), 0);
+}

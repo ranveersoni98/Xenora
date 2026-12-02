@@ -1184,6 +1184,110 @@ impl CallbackTask for RuntimeProcessExitTask {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wave79_standard_services_provider_selection() {
+        let name = "xenora_fixture.dll";
+
+        for image_selected in [false, true] {
+            let mut registry = if image_selected {
+                ImportRegistry::with_image_providers(&[name]).unwrap()
+            } else {
+                ImportRegistry::new()
+            };
+
+            register_standard_services(
+                &mut registry,
+                Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+            );
+
+            for symbol in [
+                "CreateGraphicsDevice",
+                "SubmitGuestDraw",
+                "SubmitFixtureTask",
+                "OpenFixturePlatform",
+                "GetFixtureApplicationId",
+            ] {
+                assert_eq!(
+                    registry.has_binding(name, symbol),
+                    !image_selected,
+                    "unexpected provider for {symbol}"
+                );
+            }
+
+            // Essential system services remain unaffected.
+            for symbol in [
+                "LoadLibraryExW",
+                "GetProcAddress",
+                "FreeLibrary",
+                "ExitProcess",
+                "GetCurrentThreadId",
+            ] {
+                assert!(
+                    registry.has_binding("kernel32.dll", symbol),
+                    "lost essential service {symbol}"
+                );
+            }
+
+            let keys = RuntimeServiceKeys::capture(&registry);
+
+            assert_eq!(keys.owns_module(name), !image_selected);
+
+            let mut store = ProvisionedModuleStore::new();
+
+            let admission =
+                store.insert_system_fixture(name, fixture_bytes("xenora_loadlib.dll"), &registry);
+
+            if !image_selected {
+                assert!(admission.is_err());
+                assert!(store.is_empty());
+                continue;
+            }
+
+            admission.expect("selected image admission");
+
+            assert!(store.is_system_fixture(name));
+            assert_eq!(store.len(), 1);
+
+            let catalog = registry.module_catalog.clone();
+            let modules = catalog.get().unwrap();
+
+            let mut memory = GuestMemory::new();
+
+            memory
+                .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+
+            let prepared =
+                prepare_runtime_module_load(&store, name, &keys, modules, 0x30000, &[], &mut memory)
+                    .expect("selected image preparation");
+
+            assert_ne!(prepared.root_handle, 0);
+        }
+    }
+
+    #[test]
+    fn wave79_provider_selection_is_registry_local() {
+        let name = "xenora_fixture.dll";
+
+        let mut image_registry = ImportRegistry::with_image_providers(&[name]).unwrap();
+
+        let mut host_registry = ImportRegistry::new();
+
+        register_standard_services(
+            &mut image_registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+
+        register_standard_services(
+            &mut host_registry,
+            Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+        );
+
+        assert!(!image_registry.has_binding(name, "OpenFixturePlatform"));
+
+        assert!(host_registry.has_binding(name, "OpenFixturePlatform"));
+    }
+
     use super::*;
     use crate::memory::MemoryPermissions;
     use crate::services::MockClock;

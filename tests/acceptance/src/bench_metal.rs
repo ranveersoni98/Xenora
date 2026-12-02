@@ -116,30 +116,43 @@ pub fn run(quick: bool) -> Vec<Metric> {
         .map_err(error);
     let queue = device.newCommandQueue().ok_or("no command queue");
 
+    let (warmup, count) = if quick { (1, 3) } else { (WARMUP, SAMPLES) };
+    let pair_metric = |name: &str, workload: &str, samples: Result<Vec<f64>, String>| Metric {
+        name: name.into(),
+        unit: "us",
+        workload: workload.into(),
+        warmup,
+        samples,
+    };
+    let (render_host, render_gpu) = crate::bench::collect_pair(warmup, count, || {
+        let (host, gpu_time) = render()?;
+        Ok((Ok(host), gpu_time.ok_or_else(|| "no GPU timestamps".into())))
+    });
+    let (compute_host, compute_gpu) = crate::bench::collect_pair(warmup, count, || {
+        let (host, gpu_time) = dispatch()?;
+        Ok((Ok(host), Ok(gpu_time)))
+    });
+
     vec![
-        metric(
+        pair_metric(
             "metal/render-64x64/host",
             "translated flat stages, draw and readback",
-            quick,
-            || render().map(|(host, _)| host),
+            render_host,
         ),
-        metric(
+        pair_metric(
             "metal/render-64x64/gpu",
             "GPU command time of the same draw",
-            quick,
-            || render()?.1.ok_or_else(|| "no GPU timestamps".into()),
+            render_gpu,
         ),
-        metric(
+        pair_metric(
             "metal/compute-4096-words/host",
             "translated gfx1030 add, submit to completion",
-            quick,
-            || dispatch().map(|(host, _)| host),
+            compute_host,
         ),
-        metric(
+        pair_metric(
             "metal/compute-4096-words/gpu",
             "GPU command time of the same dispatch",
-            quick,
-            || dispatch().map(|(_, gpu)| gpu),
+            compute_gpu,
         ),
         metric(
             "metal/texture-readback-64x64",

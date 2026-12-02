@@ -51,6 +51,11 @@ timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test dbt
 cargo test --locked -p xenora-acceptance --test v9_mubuf_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_mubuf_fixtures -- \
     --ignored --nocapture --test-threads=1
+# Checked-in SOPC fixtures against hand-derived compare results (#2514).
+cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures -- \
+    --ignored --nocapture --test-threads=1
+
 
 cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload --no-run
 timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload -- \

@@ -954,6 +954,49 @@ pub(super) fn register(registry: &mut ImportRegistry) {
     );
 }
 
+// Wave 22 uses the existing EH3 return sentinel to resume an EH4 cleanup
+// sequence. It never changes an EH3 catch plan or its unwind-help storage.
+pub(super) fn begin_eh4_cleanup(
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    establisher: u64,
+    mut actions: Vec<(u64, u8, u64)>,
+) -> Result<(), ExitReason> {
+    // Pop from the end to preserve the already validated unwind order.
+    actions.reverse();
+    let frame = Eh3Frame {
+        entry: cpu.clone(),
+        establisher,
+        kind: Eh3Kind::Eh4Cleanup(actions),
+    };
+    step_eh4_cleanup(frame, cpu, memory)
+}
+
+fn step_eh4_cleanup(
+    mut frame: Eh3Frame,
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+) -> Result<(), ExitReason> {
+    let Eh3Kind::Eh4Cleanup(mut actions) = frame.kind.clone() else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    let Some((function, kind, offset)) = actions.pop() else {
+        return finish(&frame.entry, DISPOSITION_CONTINUE_SEARCH, cpu, memory);
+    };
+    let establisher = frame.establisher;
+    let argument = match kind {
+        1 => at(establisher, offset)?,
+        2 => read_u64(memory, at(establisher, offset)?)?,
+        3 => 0,
+        _ => return Err(ExitReason::InvalidUnwind),
+    };
+    if kind != 3 && argument == 0 {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    frame.kind = Eh3Kind::Eh4Cleanup(actions);
+    call_funclet_with_argument(frame, function, establisher, argument, cpu, memory)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1208,47 +1251,4 @@ mod tests {
         let result = run_rethrow("msvc-eh3-noactive.exe").expect("no-active witness startup");
         assert_eq!(result.execution.exit_reason, ExitReason::InvalidUnwind);
     }
-}
-
-// Wave 22 uses the existing EH3 return sentinel to resume an EH4 cleanup
-// sequence. It never changes an EH3 catch plan or its unwind-help storage.
-pub(super) fn begin_eh4_cleanup(
-    cpu: &mut CpuState,
-    memory: &mut GuestMemory,
-    establisher: u64,
-    mut actions: Vec<(u64, u8, u64)>,
-) -> Result<(), ExitReason> {
-    // Pop from the end to preserve the already validated unwind order.
-    actions.reverse();
-    let frame = Eh3Frame {
-        entry: cpu.clone(),
-        establisher,
-        kind: Eh3Kind::Eh4Cleanup(actions),
-    };
-    step_eh4_cleanup(frame, cpu, memory)
-}
-
-fn step_eh4_cleanup(
-    mut frame: Eh3Frame,
-    cpu: &mut CpuState,
-    memory: &mut GuestMemory,
-) -> Result<(), ExitReason> {
-    let Eh3Kind::Eh4Cleanup(mut actions) = frame.kind.clone() else {
-        return Err(ExitReason::InvalidUnwind);
-    };
-    let Some((function, kind, offset)) = actions.pop() else {
-        return finish(&frame.entry, DISPOSITION_CONTINUE_SEARCH, cpu, memory);
-    };
-    let establisher = frame.establisher;
-    let argument = match kind {
-        1 => at(establisher, offset)?,
-        2 => read_u64(memory, at(establisher, offset)?)?,
-        3 => 0,
-        _ => return Err(ExitReason::InvalidUnwind),
-    };
-    if kind != 3 && argument == 0 {
-        return Err(ExitReason::InvalidUnwind);
-    }
-    frame.kind = Eh3Kind::Eh4Cleanup(actions);
-    call_funclet_with_argument(frame, function, establisher, argument, cpu, memory)
 }

@@ -74,8 +74,8 @@ fn layout(d: Desc) -> R<Layout> {
         for m in 0..d.mips {
             let width = u64::from((d.width >> m).max(1));
             let height = u64::from((d.height >> m).max(1));
-            let rows = (height + side - 1) / side;
-            let row_bytes = ((width + side - 1) / side) * bytes;
+            let rows = height.div_ceil(side);
+            let row_bytes = width.div_ceil(side) * bytes;
             let pitch = align(row_bytes, 256)?;
             let offset = align(l.padded, 512)?;
             let tight_offset = l.tight;

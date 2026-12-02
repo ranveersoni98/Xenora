@@ -1,0 +1,126 @@
+# Historical runtime recovery manifest
+
+Comparison: `wave63-boot` against main `3dbe95d28`; this is an inventory of changed files, not a claim that every difference is a regression. Statuses marked pending have not been fully audited. Historical inventory labels and trap lists do not prove runtime behavior.
+
+The selected PE reached relocation before an unresolved import stopped startup. The complete live registry comparison at that checkpoint found 140 missing keys and one stub among 587 distinct imports. Synthetic fixture namespaces are not evidence of console execution.
+
+| File | Status, scope and verification |
+| --- | --- |
+| `crates/loader/src/arm64.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/bvh_reference.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/cpu.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/cpu/x87_stack.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/cpu/xstate.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/dbt.rs` | Pending semantic audit; preserve newer dynamic binary translation changes. |
+| `crates/loader/src/exceptions.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/exceptions/msvc_class_throw.rs` | Pending: historical implementation depends on removed exception-arena state and needs integration with current EH3. |
+| `crates/loader/src/exceptions/msvc_eh3.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/exceptions/msvc_eh3_metadata.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/exceptions/msvc_eh4.rs` | Pending: historical cleanup requires an EH3 entry point removed by newer EH3 changes; do not overwrite newer exception handling. |
+| `crates/loader/src/graphics.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/imports.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/jit.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/lib.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/memory.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/module_iat.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/module_runtime.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/module_store.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/module_tls.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/package.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/parallel/dispatch.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/parallel/shared_memory.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/parallel/translation_cache.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/pe.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/pe/resources.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/pe/resources/guest.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/pe/resources/guest/activation.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/pe/resources/guest/enumeration.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/pe/resources/guest/version.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/pe/resources/manifest.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/pe/resources/strings.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/pe/resources/version.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/root_signature_codec.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/runtime_table.rs` | Regenerated from typed service declarations; MSVC ios destructor and wide state spellings recovered. Tests: runtime_file_types recovered_ cases. |
+| `crates/loader/src/scheduler.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services.rs` | Partially integrated historical service registrations and reuse of newer typed handlers. Tests: runtime_file_types wave and recovered_ cases. Remaining registration differences require review. |
+| `crates/loader/src/services/advapi.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/advapi/bcrypt.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/apu_memory.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/audio_hal_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/bink_allocator.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/bink_container.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/bink_playback_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/bink_workers.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/bvh_fixture_bridge.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/chad_dsp.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/com.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/console.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/crt.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/crt_callbacks.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/crt_legacy.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/crt_math.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/crt_probe_strings.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/crt_scan.rs` | Recovered bounded wide scanning. Test: runtime_file_types wave4_wide_numeric_scan. |
+| `crates/loader/src/services/crt_streams.rs` | Recovered bounded Fiopen, wide formatting and wide stat. Tests: runtime_file_types wave3, wave4 and wave5. |
+| `crates/loader/src/services/d3d12_xs_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/d3d_root_blob.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/dstorage_identity.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/environment.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/errors.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/events.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/ffx_loader_public.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/file_mapping.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/files.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/gameinput_v0.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/gaming_runtime.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/gdk_queue.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/graphics.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/heap.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/http_request.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/iocp.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/mapped_section.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/media_foundation.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/mf_attributes.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/modules.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/msvc_condition.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/msvc_exception_data.rs` | Restored bounded exception data and pure-call services. Test: runtime_file_types wave8. |
+| `crates/loader/src/services/msvc_exception_query.rs` | Restored idle exception queries; active exception state is refused. Test: runtime_file_types wave13. |
+| `crates/loader/src/services/msvc_ios_lifecycle.rs` | Newer typed implementation retained; historical ios_base destructor spelling restored through the existing handler. Test: runtime_file_types recovered_ios_base_dtor_binding. |
+| `crates/loader/src/services/msvc_locale.rs` | Partially recovered: category queries, locale copies and bounded ownership; facet construction remains unsupported. Tests: runtime_file_types wave5c, wave10 and wave24; msvc_locale_lifetime. |
+| `crates/loader/src/services/msvc_ostream_insert.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/msvc_rtti.rs` | Restored non-virtual primary single-inheritance RTTI; other forms are refused. Test: runtime_file_types wave14. |
+| `crates/loader/src/services/msvc_stl.rs` | Partially recovered: locale data and codecvt guest virtual dispatch. Tests: runtime_file_types wave5b, wave10 and wave11. |
+| `crates/loader/src/services/msvc_streambuf.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/msvc_yarn.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/platform_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/pointer.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/process.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/registry.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/static_cxx.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/synch.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/sysinfo.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/task_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/texture_layout_fixture.rs` | Restored synthetic fixture only, not a console graphics ABI. Test: texture_layout_fixture unit tests. |
+| `crates/loader/src/services/threads.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/wasapi.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/winsock.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xapu_queue.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xasync.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xaudio2.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xaudio2_audio.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xaudio2_engine.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xaudio2_source.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xaudio2_voice.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xg_linear.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xg_linear_computer.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xnetworking.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/startup.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/tls.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/trap_hits.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/trap_stubs.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/virtual_reservations.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/x86_avx.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/x86_decode.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/x86_exec.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/x86_simd.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/x86_table.rs` | Pending source and contract review; no recovery or verification claim. |

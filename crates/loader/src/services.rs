@@ -50,6 +50,9 @@ mod locale;
 pub(crate) mod modules;
 mod msvc_basic_ios;
 mod msvc_condition;
+mod msvc_exception_query;
+mod msvc_exception_data;
+mod msvc_rtti;
 mod msvc_ctype;
 mod msvc_ios_lifecycle;
 mod msvc_ios_storage;
@@ -1301,6 +1304,9 @@ fn cell_memory(result: Result<u64, ExitReason>) -> Result<u64, MemoryError> {
 /// Register the services generated from `runtime/services.txt` and the
 /// hand-written fixture services.
 pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
+    msvc_exception_query::register(registry);
+    msvc_exception_data::register(registry);
+    msvc_rtti::register(registry);
     crate::runtime_table::register(registry, &state);
     xaudio2::register(registry, &state);
     wasapi::register(registry, &state);

@@ -16,7 +16,7 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | Family | Identified | Encoding-validated | Declared | Decoder-supported | IR | MSL | Reference-verified | Metal-verified | Unsupported operand variants |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | DS | 123 | 6 | 6 | 6 | 6 | 6 | 0 | 0 | 0 |
-| EXP | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| EXP | 1 | 0 | 0 | 1 | 1 | 1 | 0 | 0 | 0 |
 | FLAT | 54 | 4 | 0 | 4 | 4 | 4 | 4 | 4 | 0 |
 | GLOBAL | 57 | 4 | 0 | 4 | 4 | 4 | 4 | 4 | 0 |
 | MIMG | 130 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 0 |
@@ -29,14 +29,14 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | SOPC | 18 | 18 | 18 | 18 | 18 | 18 | 1 | 1 | 9 |
 | SOPK | 27 | 17 | 16 | 17 | 17 | 17 | 1 | 1 | 5 |
 | SOPP | 36 | 8 | 8 | 8 | 8 | 8 | 4 | 4 | 0 |
-| VINTRP | 3 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| VINTRP | 3 | 0 | 0 | 2 | 2 | 2 | 0 | 0 | 0 |
 | VOP1 | 81 | 39 | 38 | 39 | 39 | 39 | 1 | 1 | 12 |
 | VOP2 | 47 | 37 | 37 | 37 | 37 | 37 | 7 | 7 | 12 |
 | VOP3 | 416 | 150 | 150 | 150 | 150 | 150 | 1 | 1 | 21 |
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 0 | 0 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 0 | 0 | 10 |
-| **Total** | 1465 | 439 | 428 | 458 | 455 | 455 | 36 | 36 | 116 |
+| **Total** | 1465 | 439 | 428 | 458 | 458 | 458 | 36 | 36 | 116 |
 
 ## Unsupported operand variants
 

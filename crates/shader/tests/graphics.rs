@@ -114,6 +114,41 @@ fn links_two_independent_parameter_exports_and_interpolation_slots() {
 }
 
 #[test]
+fn links_contiguous_mrt0_to_mrt2_exports_and_requires_final_done() {
+    let pixel = include_bytes!("../../../fixtures/rdna2/x9-mrt-ps.bin");
+    let compiled = compile_graphics(Gfx1030, CONSTANT_VS, pixel).expect("compile MRT fixture");
+    for index in 0..3 {
+        assert!(
+            compiled
+                .msl
+                .contains(&format!("float4 color{index} [[color({index})]]")),
+            "{}",
+            compiled.msl
+        );
+        assert!(
+            compiled.ir.contains(&format!("export.f32x4 mrt{index},")),
+            "{}",
+            compiled.ir
+        );
+    }
+    assert!(
+        !compiled.msl.contains("color3 [[color(3)]]"),
+        "{}",
+        compiled.msl
+    );
+
+    let mut early_done = pixel.to_vec();
+    early_done[9] |= 0x08; // Set DONE on the first, non-final MRT export.
+    let error = compile_graphics(Gfx1030, CONSTANT_VS, &early_done).unwrap_err();
+    assert!(error.to_string().contains("DONE"), "{error}");
+
+    let mut missing_done = pixel.to_vec();
+    missing_done[25] &= !0x08; // Clear DONE on the final MRT export.
+    let error = compile_graphics(Gfx1030, CONSTANT_VS, &missing_done).unwrap_err();
+    assert!(error.to_string().contains("DONE"), "{error}");
+}
+
+#[test]
 fn compiles_vop3_unary_graphics_and_refuses_reserved_pixel_registers() {
     let fixture = include_bytes!("../../../fixtures/rdna2/x9-vop3-unary-ps.bin");
     let shader = compile_graphics(Gfx1030, VARYING_VS, fixture).unwrap();

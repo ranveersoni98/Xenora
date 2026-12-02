@@ -2425,12 +2425,16 @@ are outside this interface.
 
 `compile_graphics` decodes two original gfx1030 byte streams and links
 one vertex position export, up to eight independent four-component parameter
-exports PARAM0-7, and one pixel color export. Buffer 0 supplies positions to
+exports PARAM0-7, and one through four contiguous pixel color exports MRT0-3.
+Buffer 0 supplies positions to
 vertex vector registers 0–3 and buffer 1 supplies colors to registers 4–7.
 The pixel stage can consume exactly the exported parameter slots attr0-7
 through matching, adjacent interpolation phase pairs; unused or unexported
-slots are rejected at link time. This maps to center-perspective interpolation
-in Metal.
+slots are rejected at link time. Every bounded MRT export carries VM; DONE
+must be set only on the final pixel export in program order, matching AMD
+RDNA 2 ISA guide Table 56. Color exports map to contiguous Metal
+`[[color(0)]]` through `[[color(3)]]` fields. Parameter interpolation maps to
+center-perspective interpolation in Metal.
 The vertex stage supports a bounded set of 32-bit floating-point add and
 multiply forms. Both stages support the VOP1 unary operations whose semantics
 the compute path implements (the bitwise complement, bit reverse, bit scans,
@@ -2449,8 +2453,9 @@ ABI also supports register and finite literal moves. Non-default selection, clam
 negate fields, binary32 arithmetic in the pixel stage and unsupported stage
 instructions or export combinations fail explicitly. The
 Xbox graphics ABI, hardware-specific floating-point modes, image instructions,
-more than eight varyings, compressed exports, other export targets and
-non-centered/non-perspective interpolation remain unsupported.
+more than eight varyings, MRT4-7, compressed exports, depth/mask exports,
+other export targets and non-centered/non-perspective interpolation remain
+unsupported.
 
 ## Graphics draw and blend contracts
 
@@ -2469,6 +2474,15 @@ independently from the public Metal blend equations.
 `NativeCompute::render_depth` draws up to 16 triangles in order with an
 optional `Depth32Float` attachment, a chosen clear depth and a per-draw depth
 compare function. Colour and the stored depth are both read back.
+
+`NativeCompute::render_rgba8_mrt` executes the same trusted translated
+vertex/pixel MSL ABI as `render_rgba8`, but enables one through four contiguous
+RGBA8 color attachments and returns each tightly packed readback in attachment
+order. The caller chooses the attachment count; reflection-based validation of
+that count against the shader is not yet implemented. Unwritten enabled
+attachments keep their clear color. Formats other than RGBA8, sparse target
+sets, independent clear colors, blending state and depth remain outside this
+translated-shader convenience API.
 
 `NativeCompute::render_graphics_pass` is the bounded native primitive prepared
 for the guest constant-buffer and multi-target ABI. Trusted MSL may read up to

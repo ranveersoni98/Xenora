@@ -20,6 +20,7 @@ mod bvh_fixture_bridge;
 mod chad_dsp;
 mod codepages;
 mod com;
+mod com_ext;
 pub mod com_fixture;
 mod compare;
 mod console;
@@ -49,6 +50,7 @@ mod datetime;
 mod dstorage_identity;
 mod environment;
 mod errors;
+mod eventing;
 mod events;
 mod ffx_loader_public;
 mod file_mapping;
@@ -87,6 +89,8 @@ mod msvc_thread_create;
 mod msvc_xnotify;
 mod msvc_xtime;
 mod msvc_yarn;
+mod network;
+mod oleauto;
 mod platform_fixture;
 mod pointer;
 mod process;
@@ -100,17 +104,19 @@ mod texture_layout_fixture;
 mod threadpool;
 pub(crate) mod threads;
 mod user32;
-mod xapu_queue;
-mod xg_linear_computer;
 pub mod wasapi;
 mod winhttp;
+mod winrt;
+mod winrt_activation;
 mod winsock;
+mod xapu_queue;
 mod xasync;
 pub mod xaudio2;
 mod xaudio2_engine;
 mod xaudio2_source;
 mod xaudio2_voice;
 mod xg_linear;
+mod xg_linear_computer;
 mod xinput;
 mod xnetworking;
 
@@ -486,6 +492,11 @@ pub struct ServicesState {
     /// The COM apartment of each guest thread and the task allocator.
     com: Mutex<com::Com>,
     com_fixture: Mutex<com_fixture::Fixture>,
+    pub(crate) com_ext: Mutex<com_ext::ComExt>,
+    pub(crate) oleauto: Mutex<oleauto::OleAuto>,
+    pub(crate) network: Mutex<network::Network>,
+    pub(crate) eventing: Mutex<eventing::Eventing>,
+    pub(crate) winrt: Mutex<winrt::WinRt>,
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
@@ -538,7 +549,7 @@ pub struct ServicesState {
     /// The live CNG random-generation provider tokens of the process. The
     /// token values come from a machine-wide atomic so a handle from one
     /// process can never equal a handle in another's table.
-    pub(crate) cng_providers: Mutex<std::collections::BTreeSet<u64>>,
+    pub(crate) cng: Mutex<advapi::CngState>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
@@ -652,6 +663,10 @@ impl ServicesState {
         &self.threadpool
     }
 
+    pub(crate) fn winsock(&self) -> std::sync::MutexGuard<'_, winsock::Winsock> {
+        self.winsock.lock().expect("Winsock state")
+    }
+
     /// Record the static TLS templates of the initial package images.
     /// Replacing an earlier batch is correct because a state object belongs
     /// to one package run at a time.
@@ -748,7 +763,7 @@ impl ServicesState {
             local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             narrow_environment_heap: Mutex::new(None),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
-            cng_providers: Mutex::new(std::collections::BTreeSet::new()),
+            cng: Mutex::default(),
             crt_rand_legacy: crt_legacy::RandState::default(),
             crt_rand_ucrt: crt_legacy::RandState::default(),
             crt_umask: Mutex::new(0),
@@ -776,6 +791,11 @@ impl ServicesState {
             console: Mutex::default(),
             com: Mutex::default(),
             com_fixture: Mutex::default(),
+            com_ext: Mutex::default(),
+            oleauto: Mutex::default(),
+            network: Mutex::default(),
+            eventing: Mutex::default(),
+            winrt: Mutex::default(),
             threads: Mutex::default(),
             hooks: Arc::default(),
             atexit: Mutex::default(),
@@ -1348,6 +1368,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_exception_data::register(registry);
     msvc_rtti::register(registry);
     crate::runtime_table::register(registry, &state);
+    com_ext::register_object_methods(registry, &state);
     xaudio2::register(registry, &state);
     wasapi::register(registry, &state);
     bink_workers::register(registry);
@@ -1732,135 +1753,137 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         );
     }
 
-    // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)
-    // Prototype graphics device creation for original integration fixtures.
-    // In guest ABI: ppDevice is Arg 3 (R9). Writes generation-checked device handle.
-    let s_gfx = state.graphics.clone();
-    let handler = move |args: &crate::imports::Win64Args,
-                        _cpu: &mut crate::cpu::CpuState,
-                        mem: &mut GuestMemory|
-          -> Result<u64, ExitReason> {
-        let pp_device = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
-        if pp_device == 0 {
-            return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
-        }
-        let mut gfx = s_gfx
-            .lock()
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        match gfx.create_device() {
-            Ok(handle) => {
-                mem.write_u64(pp_device, handle.to_u64())
-                    .map_err(ExitReason::MemoryFault)?;
-                Ok(HResult::OK.guest_return())
+    if !registry.is_image_provider("xenora_fixture.dll") {
+        // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)
+        // Prototype graphics device creation for original integration fixtures.
+        // In guest ABI: ppDevice is Arg 3 (R9). Writes generation-checked device handle.
+        let s_gfx = state.graphics.clone();
+        let handler = move |args: &crate::imports::Win64Args,
+                            _cpu: &mut crate::cpu::CpuState,
+                            mem: &mut GuestMemory|
+              -> Result<u64, ExitReason> {
+            let pp_device = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
+            if pp_device == 0 {
+                return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
             }
-            Err(_) => Ok(HResult::FAIL.guest_return()),
-        }
-    };
-    registry.register("xenora_fixture.dll", "CreateGraphicsDevice", handler);
-    registry.set_status(
-        "xenora_fixture.dll",
-        "CreateGraphicsDevice",
-        ServiceStatus::Implemented,
-    );
-
-    // 11. Synthetic Test Command Submission & Presentation (xenora_fixture.dll)
-    // Prototype graphics submission service:
-    // Arg 0 (RCX): Guest address of vertex buffer (12 x f32 coordinates)
-    // Arg 1 (RDX): Clear color packed as RGBA u32 or pointer to 4 floats
-    // Arg 2 (R8): Viewport dimensions (width in lower 32 bits, height in upper 32 bits)
-    // Arg 3 (R9): Optional guest output pointer for readback status or frame index
-    let s_gfx = state.graphics.clone();
-    let handler = move |args: &crate::imports::Win64Args,
-                        _cpu: &mut crate::cpu::CpuState,
-                        mem: &mut GuestMemory|
-          -> Result<u64, ExitReason> {
-        let vtx_addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-        if vtx_addr == 0 {
-            return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
-        }
-        let clear_raw = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32;
-        let clear_color = [
-            (clear_raw & 0xFF) as u8,
-            ((clear_raw >> 8) & 0xFF) as u8,
-            ((clear_raw >> 16) & 0xFF) as u8,
-            ((clear_raw >> 24) & 0xFF) as u8,
-        ];
-        let dims_raw = args.get(2, mem).map_err(ExitReason::MemoryFault)?;
-        let width = (dims_raw as u32) as usize;
-        let height = ((dims_raw >> 32) as u32) as usize;
-        let (vp_w, vp_h) = if width > 0 && height > 0 {
-            (width, height)
-        } else {
-            (4, 3)
+            let mut gfx = s_gfx
+                .lock()
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            match gfx.create_device() {
+                Ok(handle) => {
+                    mem.write_u64(pp_device, handle.to_u64())
+                        .map_err(ExitReason::MemoryFault)?;
+                    Ok(HResult::OK.guest_return())
+                }
+                Err(_) => Ok(HResult::FAIL.guest_return()),
+            }
         };
+        registry.register("xenora_fixture.dll", "CreateGraphicsDevice", handler);
+        registry.set_status(
+            "xenora_fixture.dll",
+            "CreateGraphicsDevice",
+            ServiceStatus::Implemented,
+        );
 
-        let mut gfx = s_gfx
-            .lock()
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+        // 11. Synthetic Test Command Submission & Presentation (xenora_fixture.dll)
+        // Prototype graphics submission service:
+        // Arg 0 (RCX): Guest address of vertex buffer (12 x f32 coordinates)
+        // Arg 1 (RDX): Clear color packed as RGBA u32 or pointer to 4 floats
+        // Arg 2 (R8): Viewport dimensions (width in lower 32 bits, height in upper 32 bits)
+        // Arg 3 (R9): Optional guest output pointer for readback status or frame index
+        let s_gfx = state.graphics.clone();
+        let handler = move |args: &crate::imports::Win64Args,
+                            _cpu: &mut crate::cpu::CpuState,
+                            mem: &mut GuestMemory|
+              -> Result<u64, ExitReason> {
+            let vtx_addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
+            if vtx_addr == 0 {
+                return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
+            }
+            let clear_raw = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32;
+            let clear_color = [
+                (clear_raw & 0xFF) as u8,
+                ((clear_raw >> 8) & 0xFF) as u8,
+                ((clear_raw >> 16) & 0xFF) as u8,
+                ((clear_raw >> 24) & 0xFF) as u8,
+            ];
+            let dims_raw = args.get(2, mem).map_err(ExitReason::MemoryFault)?;
+            let width = (dims_raw as u32) as usize;
+            let height = ((dims_raw >> 32) as u32) as usize;
+            let (vp_w, vp_h) = if width > 0 && height > 0 {
+                (width, height)
+            } else {
+                (4, 3)
+            };
 
-        // Build and execute guest command list through GraphicsContext
-        let dev = gfx
-            .create_device()
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        let queue = gfx
-            .create_command_queue(dev, crate::graphics::CommandListType::Direct)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        let alloc = gfx
-            .create_command_allocator(dev, crate::graphics::CommandListType::Direct)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        let list = gfx
-            .create_command_list(dev, alloc, crate::graphics::CommandListType::Direct)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let mut gfx = s_gfx
+                .lock()
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
 
-        let vb_desc = crate::graphics::ResourceDesc {
-            dimension: crate::graphics::ResourceDimension::Buffer,
-            width: 48,
-            height: 1,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format_rgba8: false,
+            // Build and execute guest command list through GraphicsContext
+            let dev = gfx
+                .create_device()
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let queue = gfx
+                .create_command_queue(dev, crate::graphics::CommandListType::Direct)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let alloc = gfx
+                .create_command_allocator(dev, crate::graphics::CommandListType::Direct)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let list = gfx
+                .create_command_list(dev, alloc, crate::graphics::CommandListType::Direct)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+
+            let vb_desc = crate::graphics::ResourceDesc {
+                dimension: crate::graphics::ResourceDimension::Buffer,
+                width: 48,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            };
+            let vb = gfx
+                .create_committed_resource(
+                    dev,
+                    vb_desc,
+                    crate::graphics::ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                    Some(vtx_addr),
+                )
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+
+            gfx.cmd_set_viewport(list, vp_w, vp_h)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.cmd_set_render_targets(list, None, clear_color)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.cmd_set_vertex_buffer(list, vb, 0, 16)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.cmd_draw_instanced(list, 3, 1, 0, 0)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.close_command_list(list)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+
+            let outcome = gfx.execute_command_list(queue, list, mem).map_err(|e| {
+                ExitReason::IllegalInstruction(match e {
+                    crate::graphics::GraphicsError::NativeMetalRequired => 0xFE,
+                    _ => 0xFF,
+                })
+            })?;
+
+            let pp_out = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
+            if pp_out != 0 {
+                mem.write_u64(pp_out, outcome.pixels.len() as u64)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+
+            Ok(HResult::OK.guest_return())
         };
-        let vb = gfx
-            .create_committed_resource(
-                dev,
-                vb_desc,
-                crate::graphics::ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
-                Some(vtx_addr),
-            )
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-
-        gfx.cmd_set_viewport(list, vp_w, vp_h)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_set_render_targets(list, None, clear_color)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_set_vertex_buffer(list, vb, 0, 16)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_draw_instanced(list, 3, 1, 0, 0)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.close_command_list(list)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-
-        let outcome = gfx.execute_command_list(queue, list, mem).map_err(|e| {
-            ExitReason::IllegalInstruction(match e {
-                crate::graphics::GraphicsError::NativeMetalRequired => 0xFE,
-                _ => 0xFF,
-            })
-        })?;
-
-        let pp_out = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
-        if pp_out != 0 {
-            mem.write_u64(pp_out, outcome.pixels.len() as u64)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-
-        Ok(HResult::OK.guest_return())
-    };
-    registry.register("xenora_fixture.dll", "SubmitGuestDraw", handler);
-    registry.set_status(
-        "xenora_fixture.dll",
-        "SubmitGuestDraw",
-        ServiceStatus::Implemented,
-    );
+        registry.register("xenora_fixture.dll", "SubmitGuestDraw", handler);
+        registry.set_status(
+            "xenora_fixture.dll",
+            "SubmitGuestDraw",
+            ServiceStatus::Implemented,
+        );
+    }
     winsock::register(registry, &state);
     winhttp::register(registry, &state);
     http_request::register(registry, &state);
@@ -2652,6 +2675,53 @@ pub(crate) mod handlers {
         string_from_guid2,
     };
 
+    // Event tracing and UUID services.
+    pub(crate) use super::eventing::{
+        event_activity_id_control, event_register, event_set_information, event_unregister,
+        event_write_transfer, uuid_create,
+    };
+
+    // Controlled networking and IP Helper services.
+    pub(crate) use super::network::{
+        convert_interface_index_to_luid, convert_interface_luid_to_guid, free_addr_info_w,
+        free_mib_table, get_adapters_addresses, get_addr_info_w, get_extended_udp_table,
+        get_ip_addr_table, get_name_info_w, rtl_ipv4_address_to_string_w,
+        rtl_ipv4_string_to_address_ex_w,
+    };
+
+    // OLE Automation string services.
+    pub(crate) use super::oleauto::{
+        sys_add_ref_string, sys_alloc_string, sys_alloc_string_byte_len, sys_alloc_string_len,
+        sys_free_string, sys_realloc_string, sys_realloc_string_len, sys_release_string,
+        sys_string_byte_len, sys_string_len, variant_clear, variant_copy, variant_copy_ind,
+        variant_init,
+    };
+
+    // Extended COM infrastructure services.
+    pub(crate) use super::com_ext::{
+        co_create_free_threaded_marshaler, co_decrement_mta_usage, co_get_apartment_type,
+        co_get_interface_and_release_stream, co_increment_mta_usage, co_marshal_interface,
+        co_release_marshal_data, co_wait_for_multiple_handles, create_stream_on_hglobal,
+        ro_get_agile_reference,
+    };
+
+    // WinRT activation and restricted-error services.
+    pub(crate) use super::winrt_activation::{
+        get_restricted_error_info, is_error_propagation_enabled, ro_activate_instance,
+        ro_get_activation_factory, ro_get_buffer_marshaler, ro_get_matching_restricted_error_info,
+        ro_initialize, ro_originate_error, ro_originate_error_w, ro_report_failed_delegate,
+        ro_transform_error, ro_uninitialize, set_restricted_error_info,
+    };
+
+    // WinRT HSTRING services.
+    pub(crate) use super::winrt::{
+        windows_compare_string_ordinal, windows_concat_string, windows_create_string,
+        windows_create_string_reference, windows_delete_string, windows_delete_string_buffer,
+        windows_duplicate_string, windows_get_string_len, windows_get_string_raw_buffer,
+        windows_is_string_empty, windows_preallocate_string_buffer, windows_promote_string_buffer,
+        windows_string_has_embedded_null, windows_trim_string_end, windows_trim_string_start,
+    };
+
     /// The XInput controller-state services; ordinal 100 stays handwritten.
     pub(crate) use super::xinput::{
         xinput_enable, xinput_get_audio_device_ids, xinput_get_battery_information,
@@ -3074,6 +3144,94 @@ pub(crate) mod handlers {
         super::advapi::bcrypt_close_algorithm_provider_typed(context.state, provider, flags)
     }
 
+    /// BCryptCreateHash creates independent incremental hash state.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
+    pub fn bcrypt_create_hash(
+        context: &mut ServiceContext<'_>,
+        algorithm: u64,
+        output: u64,
+        object: u64,
+        object_length: u32,
+        secret: u64,
+        secret_length: u32,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_create_hash_typed(
+            context.state,
+            context.memory,
+            algorithm,
+            output,
+            object,
+            object_length,
+            secret,
+            secret_length,
+            flags,
+        )
+    }
+
+    /// BCryptHashData appends bytes to a live hash.
+    pub fn bcrypt_hash_data(
+        context: &mut ServiceContext<'_>,
+        hash: u64,
+        input: u64,
+        input_length: u32,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_hash_data_typed(
+            context.state,
+            context.memory,
+            hash,
+            input,
+            input_length,
+            flags,
+        )
+    }
+
+    /// BCryptFinishHash writes the exact digest length.
+    pub fn bcrypt_finish_hash(
+        context: &mut ServiceContext<'_>,
+        hash: u64,
+        output: u64,
+        output_length: u32,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_finish_hash_typed(
+            context.state,
+            context.memory,
+            hash,
+            output,
+            output_length,
+            flags,
+        )
+    }
+
+    /// BCryptDestroyHash destroys one hash handle.
+    pub fn bcrypt_destroy_hash(context: &mut ServiceContext<'_>, hash: u64) -> Outcome<u64> {
+        super::advapi::bcrypt_destroy_hash_typed(context.state, context.memory, hash)
+    }
+
+    /// BCryptGetProperty reports documented CNG properties.
+    pub fn bcrypt_get_property(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        property: u64,
+        output: u64,
+        output_length: u32,
+        result_length: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_get_property_typed(
+            context.state,
+            context.memory,
+            object,
+            property,
+            output,
+            output_length,
+            result_length,
+            flags,
+        )
+    }
+
     /// CreateToolhelp32Snapshot opens the process enumeration.
     pub fn create_toolhelp32_snapshot(
         context: &mut ServiceContext<'_>,
@@ -3397,31 +3555,26 @@ pub(crate) mod handlers {
         let teb = context.teb;
         let _ = (out_buffer, in_buffer, timeout, security);
         if name == 0 {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         let Some(key) = named_pipe_name(context.memory, name, false)? else {
             return context.state.fail(teb, ERROR_INVALID_NAME, u64::MAX);
         };
         let access = open_mode & 3;
         if access == 0 || open_mode & !(3 | 0x0008_0000 | 0x4000_0000 | 0x8000_0000) != 0 {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         if access == 3 {
             return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
         }
         if pipe_mode & !0x0f != 0 {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        if pipe_mode & 0x6 != 0 {
+            return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
         }
         if !(1..=255).contains(&instances) {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         let mut objects = context.state.objects.lock().expect("guest object state");
         if objects.named_pipes.contains_key(&key) {
@@ -3442,9 +3595,7 @@ pub(crate) mod handlers {
             ..files::PipeState::default()
         }));
         let Some(handle) = objects.next_handle() else {
-            return context
-                .state
-                .fail(teb, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
+            return context.state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
         };
         objects.insert_handle(
             handle,
@@ -3513,6 +3664,9 @@ pub(crate) mod handlers {
                 .map_err(ExitReason::MemoryFault)?;
             if value & !0x3 != 0 || value == 0x3 {
                 return context.state.fail(teb, ERROR_INVALID_PARAMETER, false);
+            }
+            if value & 0x2 != 0 {
+                return context.state.fail(teb, ERROR_NOT_SUPPORTED, false);
             }
             let mut pipe = state.lock().expect("pipe state");
             pipe.read_mode = value & 0x2;

@@ -34,6 +34,7 @@ pub(super) struct QueueHandles {
     /// zero until set: the queue an XAsyncBlock with no queue of its own
     /// schedules on, exactly as the documentation describes the fallback.
     process_queue: u64,
+    process_queue_configured: bool,
     queues: BTreeMap<u64, Queue>,
     terminated: BTreeSet<u64>,
     terminations: BTreeMap<u64, QueueTermination>,
@@ -99,11 +100,22 @@ fn pool_worker_finished(worker: &PoolWorker) -> bool {
 
 impl QueueHandles {
     pub(super) fn active_runtime_resources(&self) -> usize {
-        let pending: usize = self.pending.values().map(|queue| queue.len()).sum();
-        let workers = self.pool_workers.iter()
+        let internal =
+            usize::from(self.process_queue != 0 && self.queues.contains_key(&self.process_queue));
+
+        let guest_handles = self.queues.len().saturating_sub(internal);
+
+        let pending_callbacks: usize = self.pending.values().map(|queue| queue.len()).sum();
+
+        let running_workers = self
+            .pool_workers
+            .iter()
             .filter(|worker| !worker.finished && !pool_worker_finished(worker))
             .count();
-        self.queues.len().saturating_add(pending).saturating_add(workers)
+
+        guest_handles
+            .saturating_add(pending_callbacks)
+            .saturating_add(running_workers)
     }
 
     /// Task-queue handles the guest has open.
@@ -113,6 +125,8 @@ impl QueueHandles {
 
     /// Process exit: every handle is closed and nothing stays scheduled.
     pub(super) fn close_all(&mut self) {
+        self.process_queue = 0;
+        self.process_queue_configured = true;
         self.queues.clear();
         self.terminated.clear();
         self.terminations.clear();
@@ -178,8 +192,81 @@ impl QueueHandles {
         self.process_queue
     }
 
-    pub(super) fn set_process_queue(&mut self, handle: u64) {
+    pub(super) fn ensure_process_queue(&mut self) -> u64 {
+        if self.process_queue_configured {
+            return self.process_queue;
+        }
+
+        if self.queues.len() >= MAX_HANDLES {
+            return 0;
+        }
+
+        let Some(next) = self.last_id.checked_add(1).filter(|id| *id < (1 << 48)) else {
+            return 0;
+        };
+
+        let handle = 0x5144_0000_0000_0000 | next;
+
+        self.last_id = next;
+
+        self.queues.insert(
+            handle,
+            Queue {
+                id: handle,
+                ports: [0x5157_0000_0000_0000 | next, 0x5143_0000_0000_0000 | next],
+                modes: [THREAD_POOL, THREAD_POOL],
+            },
+        );
+
         self.process_queue = handle;
+        self.process_queue_configured = true;
+
+        handle
+    }
+
+    pub(super) fn set_process_queue(&mut self, handle: u64) {
+        if handle == 0 {
+            self.process_queue_configured = true;
+            let previous = std::mem::take(&mut self.process_queue);
+            self.close(previous);
+            return;
+        }
+
+        let Some(&queue) = self.queues.get(&handle) else {
+            return;
+        };
+
+        if self.queues.len() >= MAX_HANDLES {
+            return;
+        }
+
+        let Some(next) = self.last_id.checked_add(1).filter(|id| *id < (1 << 48)) else {
+            return;
+        };
+
+        let owned = 0x5144_0000_0000_0000 | next;
+        self.last_id = next;
+        self.queues.insert(owned, queue);
+
+        self.process_queue_configured = true;
+        let previous = std::mem::replace(&mut self.process_queue, owned);
+
+        self.close(previous);
+    }
+
+    fn get_process_queue(&mut self, output: u64, memory: &mut GuestMemory) -> bool {
+        if output == 0 || memory.check_write(output, 8).is_err() {
+            return false;
+        }
+
+        let process = self.ensure_process_queue();
+        let Some(&queue) = self.queues.get(&process) else {
+            let _ = memory.write_u64(output, 0);
+            return false;
+        };
+
+        self.open(Some(queue), None, queue.modes, output, memory)
+            .is_ok()
     }
 
     /// XAsync schedules a provider invocation: the callback is the provider
@@ -227,8 +314,11 @@ impl QueueHandles {
         handle: u64,
         entry: u64,
     ) -> Result<(), u32> {
-        if !self.queues.contains_key(&handle) {
+        let Some(queue) = self.queues.get(&handle) else {
             return Err(ERROR_INVALID_HANDLE);
+        };
+        if queue.modes[1] != MANUAL {
+            return Err(ERROR_NOT_SUPPORTED);
         }
         let callback = ScheduledCallback {
             owner: 0,
@@ -935,13 +1025,10 @@ pub fn xtask_queue_create_composite(
 /// XAsync operations fall back to, zero when nothing was set.
 pub fn xtask_queue_get_current_process(
     context: &mut ServiceContext<'_>,
-) -> Result<u64, ExitReason> {
-    let queues = context
-        .state
-        .gdk_queues
-        .lock()
-        .expect("GDK queue handle table");
-    Ok(queues.process_queue())
+    output: u64,
+) -> Result<bool, ExitReason> {
+    let mut queues = context.state.gdk_queues.lock().expect("GDK queue handle table");
+    Ok(queues.get_process_queue(output, context.memory))
 }
 
 /// XTaskQueueSetCurrentProcessTaskQueue: store the handle as given; a dead
@@ -958,6 +1045,121 @@ pub fn xtask_queue_set_current_process(
         .expect("GDK queue handle table")
         .set_process_queue(handle);
     Ok(())
+}
+
+pub(super) fn schedule_async_callback(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    port: u32,
+    entry: u64,
+    args: [u64; 4],
+    delay_ms: u32,
+) -> Result<Result<(), u32>, ExitReason> {
+    if port > 1 || entry == 0 || memory.fetch_instruction_byte(entry).is_err() {
+        return Ok(Err(ERROR_INVALID_PARAMETER));
+    }
+
+    let owner = {
+        let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+
+        let Some(&queue) = queues.queues.get(&handle) else {
+            return Ok(Err(ERROR_INVALID_HANDLE));
+        };
+
+        if queues.terminated.contains(&queue.id) {
+            return Ok(Err(995));
+        }
+
+        match queue.modes[port as usize] {
+            MANUAL => {
+                let result = if port == 0 {
+                    queues.schedule_provider(0, handle, entry, args[1], args[0], delay_ms)
+                } else {
+                    queues.schedule_completion(args[0], handle, entry)
+                };
+
+                if result.is_ok() {
+                    state.gdk_queue_changed.notify_all();
+                }
+
+                return Ok(result);
+            }
+            THREAD_POOL => queue.id,
+            _ => return Ok(Err(ERROR_NOT_SUPPORTED)),
+        }
+    };
+
+    // Do not claim delayed execution or run a worker without a scheduler.
+    if delay_ms != 0 || !state.hooks.is_attached() {
+        return Ok(Err(ERROR_NOT_SUPPORTED));
+    }
+
+    let request = ThreadRequest {
+        stack: 0,
+        start: entry,
+        parameter: args[0],
+        suspended: false,
+        reservation: false,
+        id_output: 0,
+    };
+
+    let worker_handle = state.create_thread(teb, memory, &request)?;
+
+    if worker_handle == 0 {
+        return Ok(Err(ERROR_OUTOFMEMORY));
+    }
+
+    let (object, _) = state
+        .thread_handle(teb, worker_handle)
+        .map_err(|_| ExitReason::ServiceAbiViolation)?;
+
+    let worker_id = {
+        let guard = object.lock().expect("guest thread object");
+        match *guard {
+            Waitable::Thread { id, .. } => id,
+            _ => return Err(ExitReason::ServiceAbiViolation),
+        }
+    };
+
+    // create_thread initializes RCX. Populate the remaining ABI arguments
+    // before the cooperative scheduler can execute the new worker.
+    {
+        let mut table = state.threads.lock().expect("guest thread table");
+
+        let cpu = table
+            .threads
+            .get_mut(&worker_id)
+            .and_then(|thread| thread.cpu.as_mut())
+            .ok_or(ExitReason::ServiceAbiViolation)?;
+
+        cpu.set(Register::Rcx, args[0]);
+        cpu.set(Register::Rdx, args[1]);
+        cpu.set(Register::R8, args[2]);
+        cpu.set(Register::R9, args[3]);
+    }
+
+    if !state.close_thread_waitable(worker_handle) {
+        return Err(ExitReason::ServiceAbiViolation);
+    }
+
+    state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table")
+        .pool_workers
+        .push(PoolWorker {
+            id: worker_id,
+            owner,
+            port,
+            object,
+            finished: false,
+        });
+
+    state.hooks.signal();
+
+    Ok(Ok(()))
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
@@ -1160,4 +1362,130 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         ServiceStatus::Partial,
         move |args, teb, memory, _| dispatch_start(&dispatch, args, teb, memory),
     );
+}
+
+#[cfg(test)]
+mod wave73_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn wave73_process_queue_owns_independent_handles() {
+        let mut queues = QueueHandles::default();
+        let mut memory = GuestMemory::new();
+
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        queues.set_process_queue(0);
+        assert!(!queues.get_process_queue(0x1000, &mut memory));
+        assert_eq!(memory.read_u64(0x1000).unwrap(), 0);
+
+        queues
+            .open(None, None, [MANUAL, MANUAL], 0x1000, &mut memory)
+            .unwrap();
+
+        let original = memory.read_u64(0x1000).unwrap();
+        let object = queues.queues[&original].id;
+
+        queues.set_process_queue(original);
+
+        let owned = queues.process_queue();
+
+        assert_ne!(original, owned);
+        assert_eq!(queues.queues[&owned].id, object);
+
+        queues.close(original);
+
+        assert!(queues.contains(owned));
+
+        assert!(queues.get_process_queue(0x1008, &mut memory));
+
+        let returned = memory.read_u64(0x1008).unwrap();
+
+        assert_ne!(returned, owned);
+        assert_eq!(queues.queues[&returned].id, object);
+
+        queues.close(returned);
+
+        assert!(queues.contains(owned));
+
+        queues.set_process_queue(0);
+
+        assert_eq!(queues.open_count(), 0);
+        assert_eq!(queues.process_queue(), 0);
+
+        assert!(!queues.get_process_queue(0x1008, &mut memory));
+        assert_eq!(memory.read_u64(0x1008).unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod wave74_tests {
+    use super::*;
+
+    #[test]
+    fn wave74_default_queue_initializes_once() {
+        let mut queues = QueueHandles::default();
+        let handle = queues.ensure_process_queue();
+
+        assert_ne!(handle, 0);
+        assert_eq!(queues.queues[&handle].modes, [THREAD_POOL, THREAD_POOL]);
+
+        assert_eq!(queues.ensure_process_queue(), handle);
+        assert_eq!(queues.open_count(), 1);
+
+        queues.set_process_queue(0);
+        assert_eq!(queues.ensure_process_queue(), 0);
+        assert_eq!(queues.open_count(), 0);
+    }
+
+    #[test]
+    fn wave74_explicit_null_prevents_default_creation() {
+        let mut queues = QueueHandles::default();
+
+        queues.set_process_queue(0);
+
+        assert_eq!(queues.ensure_process_queue(), 0);
+        assert_eq!(queues.open_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod wave80_lifecycle_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn wave80_internal_process_queue_is_not_guest_leak() {
+        let mut queues = QueueHandles::default();
+
+        let internal = queues.ensure_process_queue();
+        assert_ne!(internal, 0);
+
+        assert_eq!(queues.active_runtime_resources(), 0);
+
+        let mut memory = GuestMemory::new();
+
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        assert!(queues.get_process_queue(0x1000, &mut memory));
+
+        let duplicate = memory.read_u64(0x1000).unwrap();
+
+        assert_ne!(duplicate, 0);
+        assert_ne!(duplicate, internal);
+        assert_eq!(queues.active_runtime_resources(), 1);
+
+        queues.close(duplicate);
+
+        assert_eq!(queues.active_runtime_resources(), 0);
+
+        queues.close_all();
+
+        assert_eq!(queues.active_runtime_resources(), 0);
+    }
 }

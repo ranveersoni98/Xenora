@@ -946,9 +946,10 @@ impl ImportRegistry {
             return Err(ImportError::Table(error));
         }
 
-        // Resolve everything first: a refused image must leave memory unbound.
-        let mut slots = Vec::with_capacity(entries.len());
-        for entry in entries {
+        // Report every unresolved slot before touching guest memory. Retain the
+        // first error for callers depending on the original error contract.
+        let mut first_missing = None;
+        for entry in &entries {
             if self.index(&entry.module, &entry.name).is_none() {
                 self.record_diagnostic(ImportDiagnostic {
                     module: entry.module.clone(),
@@ -958,11 +959,20 @@ impl ImportRegistry {
                     iat_rva: Some(entry.iat_rva),
                     status: ImportDiagnosticStatus::Missing,
                 });
-                return Err(ImportError::UnresolvedImport {
-                    module: entry.module,
-                    symbol: entry.name.to_string(),
-                });
+                if first_missing.is_none() {
+                    first_missing = Some(ImportError::UnresolvedImport {
+                        module: entry.module.clone(),
+                        symbol: entry.name.to_string(),
+                    });
+                }
             }
+        }
+        if let Some(error) = first_missing {
+            return Err(error);
+        }
+        // Preflight all mapped slots before performing any binding.
+        let mut slots = Vec::with_capacity(entries.len());
+        for entry in entries {
             let address = loaded_base
                 .checked_add(u64::from(entry.iat_rva))
                 .ok_or(MemoryError::Overflow)?;

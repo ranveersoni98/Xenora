@@ -3652,7 +3652,7 @@ fn wave32_native_xg_linear_and_aliasing() {
 }
 
 #[test]
-fn wave32_missing_imports_fail_closed_without_iat_writes() {
+fn wave106_all_missing_slots_reported_without_iat_writes() {
     use xenora_loader::{ImportRegistry, ParsedPe};
     let (bytes, slots) = support::build_image(
         &[
@@ -3671,16 +3671,13 @@ fn wave32_missing_imports_fail_closed_without_iat_writes() {
         .collect();
     let mut registry = ImportRegistry::new();
     registry.register("known-fixture.dll", "Known", |_, _, _| Ok(7));
-    assert!(
-        registry
-            .bind_imports(&pe, &bytes, base, &mut memory)
-            .is_err()
-    );
-    // Resolution is fail-closed: the first unresolved import stops the bind
-    // and is reported, and no later slot is inspected or written.
+    let error = registry.bind_imports(&pe, &bytes, base, &mut memory).unwrap_err();
+    assert!(error.to_string().contains("MissingFirst"), "{error}");
+    // All missing slots are reported, but no IAT slot is written.
     let missing = registry.diagnostics();
-    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing.len(), 2, "{missing:?}");
     assert_eq!(missing[0].symbol, "MissingFirst");
+    assert_eq!(missing[1].symbol, "MissingSecond");
     let after: Vec<_> = slots
         .iter()
         .map(|rva| memory.read_u64(base + u64::from(*rva)).unwrap())
@@ -4489,4 +4486,106 @@ fn wave98_unknown_native_vm_descriptor_is_unchanged() {
     let mut after = [0u8; 32];
     g.memory.read_bytes(SCRATCH, &mut after).unwrap();
     assert_eq!(after, bytes);
+}
+
+
+// Independently authored sparse-memory fixture, not a native Xbox ABI.
+#[test]
+fn wave101_reserved_sparse_guest_lifecycle() {
+    use support::Guest;
+    const F: &str = "xenora_d3d12_xs_fixture.dll";
+    let mut g = Guest::new(&[
+        (F, "ConfigureSparseFixture"),
+        (F, "ReserveSparseFixture"),
+        (F, "CommitReservedSparseFixture"),
+        (F, "ReleaseSparseReservation"),
+        ("ucrtbase.dll", "memset"),
+    ], &[]);
+    let size = 2u64 << 20;
+    assert_eq!(g.call("ConfigureSparseFixture", &[0x314d5658, 4]), 0);
+    let base = g.call("ReserveSparseFixture", &[0, size]);
+    assert_ne!(base, 0);
+    assert!(g.memory.read_u8(base).is_err());
+    assert_eq!(g.call("CommitReservedSparseFixture", &[base + 65536]), 0);
+    assert_eq!(g.call("ReserveSparseFixture", &[base, size]), 0);
+    assert_eq!(g.call("CommitReservedSparseFixture", &[base]), base);
+    assert_eq!(g.call("CommitReservedSparseFixture", &[base]), 0);
+    assert_eq!(g.u64_at(base + 4093), 0);
+    assert_eq!(g.call("memset", &[base + 4093, 0x5a, 8]), base + 4093);
+    assert_eq!(g.u64_at(base + 4093), 0x5a5a5a5a5a5a5a5a);
+    assert_eq!(g.call("memset", &[base, 0, size]), base);
+    assert_eq!(g.u64_at(base + 4093), 0);
+    assert_eq!(g.call("ReleaseSparseReservation", &[base + 1]), 0);
+    assert_eq!(g.call("ReleaseSparseReservation", &[base]), 1);
+    assert!(g.memory.read_u8(base).is_err());
+    assert_eq!(g.call("ReserveSparseFixture", &[base, size]), base);
+    assert_eq!(g.call("ReleaseSparseReservation", &[base]), 1);
+}
+
+
+#[test]
+fn wave103_sparse_decommit_and_usage_fixture() {
+    use support::{Guest, SCRATCH};
+    const F: &str = "xenora_d3d12_xs_fixture.dll";
+    let mut g = Guest::new(&[
+        (F, "ConfigureSparseFixture"), (F, "CommitSparseFixture"),
+        (F, "CommitReservedSparseFixture"), (F, "DecommitSparseFixture"),
+        (F, "QuerySparseUsageFixture"), (F, "ReleaseSparseReservation"),
+    ], &[]);
+    let out = SCRATCH + 128;
+    let size = 2u64 << 20;
+    assert_eq!(g.call("ConfigureSparseFixture", &[0x314d5658, 4]), 0);
+    let p = g.call("CommitSparseFixture", &[size]);
+    assert_ne!(p, 0);
+    g.memory.write_u64(p + 4093, u64::MAX).unwrap();
+    assert_eq!(g.call("QuerySparseUsageFixture", &[out]), 0);
+    assert_eq!((g.u64_at(out), g.u64_at(out + 8)), (size, 8192));
+    assert_eq!(g.call("QuerySparseUsageFixture", &[0]), 0x80070057);
+    assert_eq!(g.call("DecommitSparseFixture", &[p + 1]), 0);
+    assert_eq!(g.u64_at(p + 4093), u64::MAX);
+    assert_eq!(g.call("DecommitSparseFixture", &[p]), 1);
+    assert!(g.memory.read_u8(p).is_err());
+    assert_eq!(g.call("QuerySparseUsageFixture", &[out]), 0);
+    assert_eq!((g.u64_at(out), g.u64_at(out + 8)), (0, 0));
+    assert_eq!(g.call("CommitReservedSparseFixture", &[p]), p);
+    assert_eq!(g.u64_at(p + 4093), 0);
+    assert_eq!(g.call("ReleaseSparseReservation", &[p]), 1);
+}
+
+
+#[test]
+fn wave107_sparse_bounds_transaction() {
+    use support::{Guest, SCRATCH};
+    const F: &str = "xenora_d3d12_xs_fixture.dll";
+    let mut g = Guest::new(&[
+        (F, "ConfigureSparseBoundsFixture"),
+        (F, "ReserveSparseFixture"),
+        (F, "CommitSparseFixture"),
+        (F, "ReleaseSparseReservation"),
+    ], &[]);
+    let out = SCRATCH + 128;
+    let tag = 0x314d5658;
+    g.memory.write_bytes(out - 8, &[0xa5; 32]).unwrap();
+    assert_ne!(g.call("ConfigureSparseBoundsFixture", &[tag, 3, 0]), 0);
+    assert_eq!(g.call("ReserveSparseFixture", &[0, 65536]), 0);
+    assert_ne!(g.call("ConfigureSparseBoundsFixture", &[0, 3, out]), 0);
+    assert_ne!(g.call("ConfigureSparseBoundsFixture", &[tag, 5, out]), 0);
+    assert_eq!(g.u64_at(out), 0xa5a5a5a5a5a5a5a5);
+    assert_eq!(g.u64_at(out + 8), 0xa5a5a5a5a5a5a5a5);
+    assert_eq!(g.call("ConfigureSparseBoundsFixture", &[tag, 4, out]), 0);
+    let low = g.u64_at(out);
+    let high = g.u64_at(out + 8);
+    assert_eq!((low, high), (0x10_0000_0000, 0x20_0000_0000 - 1));
+    assert_eq!(g.u64_at(out - 8), 0xa5a5a5a5a5a5a5a5);
+    assert_eq!(g.u64_at(out + 16), 0xa5a5a5a5a5a5a5a5);
+    assert_eq!(g.call("ConfigureSparseBoundsFixture", &[tag, 3, out]), 0x800700aa);
+    assert_eq!((g.u64_at(out), g.u64_at(out+8)), (low, high));
+    let p = g.call("ReserveSparseFixture", &[low, 65536]);
+    assert_eq!(p, low);
+    assert!(g.memory.read_u8(p).is_err());
+    let q = g.call("CommitSparseFixture", &[65536]);
+    assert!(q >= low + 65536 && q <= high);
+    assert_eq!(g.u64_at(q), 0);
+    assert_eq!(g.call("ReleaseSparseReservation", &[q]), 1);
+    assert_eq!(g.call("ReleaseSparseReservation", &[p]), 1);
 }

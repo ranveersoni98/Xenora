@@ -188,6 +188,7 @@ impl QueueHandles {
         self.queues.contains_key(&handle)
     }
 
+    #[cfg(test)]
     pub(super) fn process_queue(&self) -> u64 {
         self.process_queue
     }

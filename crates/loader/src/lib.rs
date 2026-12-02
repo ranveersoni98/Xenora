@@ -6,6 +6,7 @@
 //! execution bootstrap, and read-only binary triage.
 
 pub mod arm64;
+pub(crate) mod bvh_reference;
 pub mod compat_report;
 pub mod cpu;
 pub mod dbt;
@@ -32,6 +33,7 @@ pub mod package;
 pub mod pe;
 pub mod probe;
 pub mod reloc;
+pub(crate) mod root_signature_codec;
 pub mod runtime;
 #[rustfmt::skip]
 pub mod runtime_table;

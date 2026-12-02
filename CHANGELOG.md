@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Added
 
+- Restore bounded MSVC stream prefix, read, sentry, and seek/tell callback services.
+
+- Restore bounded offline libHttpClient request objects and asynchronous network-unreachable completion.
+
 - Restore bounded MSVC exception data, idle exception queries, and single-inheritance runtime type checks.
 
 - Restore bounded MSVC locale category and ownership operations, locale ID data, and codecvt virtual dispatch; facet construction remains unsupported.

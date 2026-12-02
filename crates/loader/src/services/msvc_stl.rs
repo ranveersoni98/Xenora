@@ -71,6 +71,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     register_ostream_put(registry);
     register_istream_input(registry);
     register_codecvt_dispatch(registry);
+    register_wave9_streams(registry);
+    register_wave11_streams(registry);
     // x64 ios_base stores its iostate after the vptr and _Stdstr. These
     // accessors inspect only that field; construction remains unsupported.
 }
@@ -1373,4 +1375,442 @@ fn register_codecvt_dispatch(registry: &mut ImportRegistry) {
         ServiceStatus::Partial,
         |a, c, m| wave11_facet_tail(a, c, m, 8),
     );
+}
+
+fn wave9_ios(memory: &GuestMemory, stream: u64) -> Result<u64, ExitReason> {
+    let table = memory.read_u64(stream).map_err(ExitReason::MemoryFault)?;
+    let offset = memory
+        .read_u32(field(table, 4)?)
+        .map_err(ExitReason::MemoryFault)? as i32;
+    stream
+        .checked_add_signed(i64::from(offset))
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))
+}
+
+struct Wave9Sync {
+    ios: u64,
+}
+impl CallbackTask for Wave9Sync {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        if result as u32 == u32::MAX {
+            merge_state(memory, self.ios, 4)?;
+        }
+        Ok(CallbackStep::Return(0))
+    }
+}
+
+struct Wave9Read {
+    stream: u64,
+    ios: u64,
+    buffer: u64,
+    target: u64,
+    count: u64,
+    phase: u8,
+}
+impl Wave9Read {
+    fn unlock(&mut self, memory: &GuestMemory) -> Result<CallbackStep, ExitReason> {
+        self.phase = 2;
+        Ok(CallbackStep::Call {
+            entry: stream_virtual(memory, self.buffer, 2)?,
+            args: [self.buffer, 0, 0, 0],
+        })
+    }
+}
+impl CallbackTask for Wave9Read {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        match self.phase {
+            0 => {
+                if read_state(memory, self.ios)? != 0 {
+                    merge_state(memory, self.ios, 2)?;
+                    return self.unlock(memory);
+                }
+                if self.count == 0 {
+                    return self.unlock(memory);
+                }
+                self.phase = 1;
+                Ok(CallbackStep::Call {
+                    entry: stream_virtual(memory, self.buffer, 8)?,
+                    args: [self.buffer, self.target, self.count, 0],
+                })
+            }
+            1 => {
+                if result > self.count {
+                    return Err(LIMIT);
+                }
+                memory
+                    .write_u64(field(self.stream, 8)?, result)
+                    .map_err(ExitReason::MemoryFault)?;
+                if result != self.count {
+                    merge_state(memory, self.ios, 3)?;
+                }
+                self.unlock(memory)
+            }
+            2 => Ok(CallbackStep::Return(self.stream)),
+            _ => Err(LIMIT),
+        }
+    }
+}
+
+fn register_wave9_streams(registry: &mut ImportRegistry) {
+    // _Osfx is the unitbuf epilogue, not a second sentry or flush operation.
+    // The caller owns any stream-buffer lock. Exception propagation through
+    // callbacks is not modeled; throwing masks are explicit boundaries.
+    for symbol in [
+        "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+        "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ",
+    ] {
+        registry.register_callback_task(
+            MODULE,
+            symbol,
+            ServiceStatus::Partial,
+            |args, _, memory, _| {
+                let ios = wave9_ios(memory, args.rcx)?;
+                let flags = memory
+                    .read_u32(field(ios, 24)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                if read_state(memory, ios)? != 0 || flags & 2 == 0 {
+                    return Ok(CallbackStart::Return(0));
+                }
+                let mask = memory
+                    .read_u32(field(ios, 20)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let buffer = memory
+                    .read_u64(field(ios, 72)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                if mask != 0 || buffer == 0 {
+                    return Err(LIMIT);
+                }
+                Ok(CallbackStart::Call {
+                    task: Box::new(Wave9Sync { ios }),
+                    entry: stream_virtual(memory, buffer, 13)?,
+                    args: [buffer, 0, 0, 0],
+                })
+            },
+        );
+    }
+    // The input sentry prefix without tie flushing or locale whitespace
+    // classification. Noskip and skipws-disabled callers are supported.
+    registry.register_with_status(
+        MODULE,
+        "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+        ServiceStatus::Partial,
+        |args, _, memory| {
+            let ios = wave9_ios(memory, args.rcx)?;
+            let mask = memory
+                .read_u32(field(ios, 20)?)
+                .map_err(ExitReason::MemoryFault)?;
+            if mask != 0 {
+                return Err(LIMIT);
+            }
+            if read_state(memory, ios)? != 0 {
+                merge_state(memory, ios, 2)?;
+                return Ok(0);
+            }
+            let flags = memory
+                .read_u32(field(ios, 24)?)
+                .map_err(ExitReason::MemoryFault)?;
+            let tie = memory
+                .read_u64(field(ios, 80)?)
+                .map_err(ExitReason::MemoryFault)?;
+            let buffer = memory
+                .read_u64(field(ios, 72)?)
+                .map_err(ExitReason::MemoryFault)?;
+            if tie != 0 || buffer == 0 || (args.rdx as u8 == 0 && flags & 1 != 0) {
+                return Err(LIMIT);
+            }
+            Ok(1)
+        },
+    );
+    // basic_istream::read uses the guest xsgetn virtual method. Maintain
+    // gcount and EOF/fail bits, and balance the sentry's lock on normal paths.
+    registry.register_callback_task(
+        MODULE,
+        "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z",
+        ServiceStatus::Partial,
+        |args, _, memory, _| {
+            let stream = args.rcx;
+            let ios = wave9_ios(memory, stream)?;
+            let buffer = memory
+                .read_u64(field(ios, 72)?)
+                .map_err(ExitReason::MemoryFault)?;
+            let tie = memory
+                .read_u64(field(ios, 80)?)
+                .map_err(ExitReason::MemoryFault)?;
+            let mask = memory
+                .read_u32(field(ios, 20)?)
+                .map_err(ExitReason::MemoryFault)?;
+            if tie != 0 || mask != 0 || args.r8 > (1 << 20) {
+                return Err(LIMIT);
+            }
+            if read_state(memory, ios)? == 0 && buffer != 0 && args.r8 != 0 {
+                memory
+                    .validate_access(args.rdx, args.r8 as usize, "write")
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+            memory
+                .write_u64(field(stream, 8)?, 0)
+                .map_err(ExitReason::MemoryFault)?;
+            if buffer == 0 {
+                merge_state(memory, ios, 2)?;
+                return Ok(CallbackStart::Return(stream));
+            }
+            Ok(CallbackStart::Call {
+                task: Box::new(Wave9Read {
+                    stream,
+                    ios,
+                    buffer,
+                    target: args.rdx,
+                    count: args.r8,
+                    phase: 0,
+                }),
+                entry: stream_virtual(memory, buffer, 1)?,
+                args: [buffer, 0, 0, 0],
+            })
+        },
+    );
+}
+
+fn wave11_failed_position(memory: &mut GuestMemory, result: u64) -> Result<(), ExitReason> {
+    memory
+        .validate_access(result, 24, "write")
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(result, u64::MAX)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(field(result, 8)?, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    memory
+        .write_u64(field(result, 16)?, 0)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(())
+}
+
+struct Wave11Position {
+    stream: u64,
+    ios: u64,
+    buffer: u64,
+    result: u64,
+    position_copy: u64,
+    offset: u64,
+    way: u64,
+    which: u64,
+    scratch: u64,
+    tell: bool,
+    phase: u8,
+    failed: bool,
+}
+impl CallbackTask for Wave11Position {
+    fn resume(
+        &mut self,
+        value: u64,
+        _: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        match self.phase {
+            0 => {
+                self.phase = 1;
+                if self.position_copy != 0 {
+                    Ok(CallbackStep::Call {
+                        entry: stream_virtual(memory, self.buffer, 11)?,
+                        args: [self.buffer, self.result, self.position_copy, self.which],
+                    })
+                } else {
+                    // The callback task's scratch begins at RSP+40, the
+                    // Win64 fifth argument slot. Populate it after locking,
+                    // immediately before dispatching seekoff.
+                    memory
+                        .write_u64(self.scratch, self.which)
+                        .map_err(ExitReason::MemoryFault)?;
+                    Ok(CallbackStep::Call {
+                        entry: stream_virtual(memory, self.buffer, 10)?,
+                        args: [self.buffer, self.result, self.offset, self.way],
+                    })
+                }
+            }
+            1 => {
+                if value != self.result {
+                    return Err(LIMIT);
+                }
+                let a = memory
+                    .read_u64(self.result)
+                    .map_err(ExitReason::MemoryFault)?;
+                let b = memory
+                    .read_u64(field(self.result, 8)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                self.failed = a.wrapping_add(b) == u64::MAX;
+                self.phase = 2;
+                Ok(CallbackStep::Call {
+                    entry: stream_virtual(memory, self.buffer, 2)?,
+                    args: [self.buffer, 0, 0, 0],
+                })
+            }
+            2 => {
+                if self.tell {
+                    return Ok(CallbackStep::Return(self.result));
+                }
+                if self.position_copy != 0
+                    && !memory.release_heap_allocation(PROCESS_HEAP, self.position_copy)
+                {
+                    return Err(LIMIT);
+                }
+                if !memory.release_heap_allocation(PROCESS_HEAP, self.result) {
+                    return Err(LIMIT);
+                }
+                if self.failed {
+                    merge_state(memory, self.ios, 2)?;
+                }
+                Ok(CallbackStep::Return(self.stream))
+            }
+            _ => Err(LIMIT),
+        }
+    }
+}
+
+fn register_wave11_streams(registry: &mut ImportRegistry) {
+    for (symbol, tell, by_pos, which) in [
+        (
+            "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
+            false,
+            true,
+            1u64,
+        ),
+        (
+            "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z",
+            false,
+            false,
+            1,
+        ),
+        (
+            "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+            true,
+            false,
+            1,
+        ),
+        (
+            "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+            true,
+            false,
+            2,
+        ),
+    ] {
+        registry.register_callback_task(
+            MODULE,
+            symbol,
+            ServiceStatus::Partial,
+            move |args, _, memory, scratch| {
+                let stream = args.rcx;
+                let ios = wave9_ios(memory, stream)?;
+                let buffer = memory
+                    .read_u64(field(ios, 72)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let tie = memory
+                    .read_u64(field(ios, 80)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let mask = memory
+                    .read_u32(field(ios, 20)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let flags = memory
+                    .read_u32(field(ios, 24)?)
+                    .map_err(ExitReason::MemoryFault)?;
+                let state = read_state(memory, ios)?;
+                // Tied streams, throwing masks and unitbuf epilogues require
+                // more callbacks; don't claim those paths are supported.
+                if tie != 0 || mask != 0 || (which == 2 && flags & 2 != 0) {
+                    return Err(LIMIT);
+                }
+                if tell && (state & 6 != 0 || buffer == 0) {
+                    wave11_failed_position(memory, args.rdx)?;
+                    return Ok(CallbackStart::Return(args.rdx));
+                }
+                if !tell && state & 6 != 0 {
+                    memory
+                        .write_u32(field(ios, 16)?, state & !1)
+                        .map_err(ExitReason::MemoryFault)?;
+                    return Ok(CallbackStart::Return(stream));
+                }
+                if buffer == 0 || (tell && state != 0) || (!tell && state & !1 != 0) {
+                    return Err(LIMIT);
+                }
+                let way = if tell {
+                    1
+                } else if by_pos {
+                    0
+                } else {
+                    args.r8 as u32 as u64
+                };
+                if way > 2 {
+                    return Err(LIMIT);
+                }
+                let lock = stream_virtual(memory, buffer, 1)?;
+                let mut copy = [0u8; 24];
+                if by_pos {
+                    memory
+                        .read_bytes(args.rdx, &mut copy)
+                        .map_err(ExitReason::MemoryFault)?;
+                }
+                if tell {
+                    memory
+                        .validate_access(args.rdx, 24, "write")
+                        .map_err(ExitReason::MemoryFault)?;
+                }
+                let result = if tell {
+                    args.rdx
+                } else {
+                    memory
+                        .map_heap_allocation(PROCESS_HEAP, 24)
+                        .map_err(ExitReason::MemoryFault)?
+                };
+                let position_copy = if by_pos {
+                    match memory.map_heap_allocation(PROCESS_HEAP, 24) {
+                        Ok(p) => {
+                            memory
+                                .write_bytes(p, &copy)
+                                .map_err(ExitReason::MemoryFault)?;
+                            p
+                        }
+                        Err(e) => {
+                            memory.release_heap_allocation(PROCESS_HEAP, result);
+                            return Err(ExitReason::MemoryFault(e));
+                        }
+                    }
+                } else {
+                    0
+                };
+                if !tell {
+                    memory
+                        .write_u32(field(ios, 16)?, state & !1)
+                        .map_err(ExitReason::MemoryFault)?;
+                }
+                Ok(CallbackStart::Call {
+                    task: Box::new(Wave11Position {
+                        stream,
+                        ios,
+                        buffer,
+                        result,
+                        position_copy,
+                        offset: if tell { 0 } else { args.rdx },
+                        way,
+                        which,
+                        scratch,
+                        tell,
+                        phase: 0,
+                        failed: false,
+                    }),
+                    entry: lock,
+                    args: [buffer, 0, 0, 0],
+                })
+            },
+        );
+    }
 }

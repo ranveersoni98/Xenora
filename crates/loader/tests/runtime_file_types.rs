@@ -1693,7 +1693,6 @@ fn recovered_ios_base_dtor_binding() {
     guest.call(DTOR, &[object]);
 }
 
-
 #[test]
 fn wave8_exception_message_lifetime_and_type_order() {
     const DLL: &str = "vcruntime140.dll";
@@ -1738,7 +1737,6 @@ fn wave8_exception_message_lifetime_and_type_order() {
     assert_eq!(guest.call(CMP, &[a, b]) as i32, 0);
 }
 
-
 #[test]
 fn wave8_purecall_handler_and_terminal_path() {
     const DLL: &str = "vcruntime140.dll";
@@ -1770,7 +1768,6 @@ fn wave8_purecall_handler_and_terminal_path() {
     );
 }
 
-
 #[test]
 fn wave13_idle_exception_state_is_thread_local() {
     const EX: &str = "__current_exception";
@@ -1801,7 +1798,6 @@ fn wave13_idle_exception_state_is_thread_local() {
     g.on(support::THREAD_A);
     assert_eq!(g.call(EX, &[]), a);
 }
-
 
 #[test]
 fn wave14_public_primary_rtti_chain() {
@@ -1866,4 +1862,381 @@ fn recovered_wide_ios_setstate_preserves_existing_bits() {
     guest.memory.write_u64(ios + 72, 0).unwrap();
     guest.call(SET, &[ios, 2, 0]);
     assert_eq!(guest.memory.read_u32(ios + 16).unwrap(), 7);
+}
+
+#[test]
+fn wave6_offline_http_request_contract() {
+    const DLL: &str = "libHttpClient.GDK.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        (DLL, "HCInitialize"),
+        (DLL, "HCHttpCallCreate"),
+        (DLL, "HCHttpCallDuplicateHandle"),
+        (DLL, "HCHttpCallCloseHandle"),
+        (DLL, "HCHttpCallRequestGetRetryAllowed"),
+        (DLL, "HCHttpCallRequestSetRetryAllowed"),
+        (DLL, "HCHttpCallRequestGetRetryCacheId"),
+        (DLL, "HCHttpCallRequestSetRetryCacheId"),
+        (DLL, "HCHttpCallRequestGetRetryDelay"),
+        (DLL, "HCHttpCallRequestSetRetryDelay"),
+        (DLL, "HCHttpCallRequestGetTimeout"),
+        (DLL, "HCHttpCallRequestSetTimeout"),
+        (DLL, "HCHttpCallRequestGetTimeoutWindow"),
+        (DLL, "HCHttpCallRequestSetTimeoutWindow"),
+        (DLL, "HCHttpCallRequestSetUrl"),
+        (DLL, "HCHttpCallGetRequestUrl"),
+        (DLL, "HCHttpCallRequestGetUrl"),
+        (DLL, "HCHttpCallRequestSetRequestBodyBytes"),
+        (DLL, "HCHttpCallRequestSetRequestBodyString"),
+        (DLL, "HCHttpCallRequestGetRequestBodyBytes"),
+        (DLL, "HCHttpCallRequestSetHeader"),
+        (DLL, "HCHttpCallRequestGetNumHeaders"),
+        (DLL, "HCHttpCallRequestGetHeaderAtIndex"),
+        (DLL, "HCHttpCallRequestGetHeader"),
+        (DLL, "HCHttpCallSetTracing"),
+        (DLL, "HCSettingsGetTraceLevel"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let out = SCRATCH + 0x100;
+    let aux = SCRATCH + 0x110;
+    let method = SCRATCH + 0x200;
+    let url = SCRATCH + 0x240;
+    let name = SCRATCH + 0x300;
+    let value = SCRATCH + 0x340;
+    let body = SCRATCH + 0x400;
+    const INVALID: u64 = 0x80070057;
+    assert_eq!(g.call("HCHttpCallCreate", &[out]), 0x80004005);
+    assert_eq!(g.call("HCInitialize", &[0]), 0);
+    assert_eq!(g.call("HCHttpCallCreate", &[out]), 0);
+    let h = g.memory.read_u64(out).unwrap();
+    assert_ne!(h, 0);
+    assert_eq!(g.call("HCHttpCallDuplicateHandle", &[h]), h);
+    assert_eq!(g.call("HCHttpCallCloseHandle", &[h]), 0);
+    for (i, get, set, default, new) in [
+        (
+            0,
+            "HCHttpCallRequestGetRetryAllowed",
+            "HCHttpCallRequestSetRetryAllowed",
+            1,
+            0,
+        ),
+        (
+            1,
+            "HCHttpCallRequestGetRetryCacheId",
+            "HCHttpCallRequestSetRetryCacheId",
+            0,
+            42,
+        ),
+        (
+            2,
+            "HCHttpCallRequestGetRetryDelay",
+            "HCHttpCallRequestSetRetryDelay",
+            2,
+            5,
+        ),
+        (
+            3,
+            "HCHttpCallRequestGetTimeout",
+            "HCHttpCallRequestSetTimeout",
+            30,
+            55,
+        ),
+        (
+            4,
+            "HCHttpCallRequestGetTimeoutWindow",
+            "HCHttpCallRequestSetTimeoutWindow",
+            20,
+            66,
+        ),
+    ] {
+        g.memory.write_u32(out, 0xaabbccdd).unwrap();
+        assert_eq!(g.call(get, &[h, out]), 0);
+        let read = if i == 0 {
+            u32::from(g.memory.read_u8(out).unwrap())
+        } else {
+            g.memory.read_u32(out).unwrap()
+        };
+        assert_eq!(read, default);
+        if i == 0 {
+            assert_eq!(g.memory.read_u8(out + 1).unwrap(), 0xcc);
+        }
+        assert_eq!(g.call(set, &[h, u64::from(new)]), 0);
+        assert_eq!(g.call(get, &[h, out]), 0);
+        let read = if i == 0 {
+            u32::from(g.memory.read_u8(out).unwrap())
+        } else {
+            g.memory.read_u32(out).unwrap()
+        };
+        assert_eq!(read, new);
+    }
+    assert_eq!(g.call("HCHttpCallRequestSetTimeout", &[0, 99]), 0);
+    assert_eq!(g.call("HCHttpCallCreate", &[out]), 0);
+    let h2 = g.memory.read_u64(out).unwrap();
+    assert_ne!(h, h2);
+    assert_eq!(g.call("HCHttpCallRequestGetTimeout", &[h2, out]), 0);
+    assert_eq!(g.memory.read_u32(out).unwrap(), 99);
+    assert_eq!(g.call("HCHttpCallRequestGetTimeout", &[h, out]), 0);
+    assert_eq!(g.memory.read_u32(out).unwrap(), 55);
+    g.memory.write_bytes(method, b"POST\0").unwrap();
+    g.memory
+        .write_bytes(url, b"https://example.invalid/test\0")
+        .unwrap();
+    assert_eq!(g.call("HCHttpCallRequestSetUrl", &[h, method, url]), 0);
+    g.memory.write_u8(url, b'X').unwrap();
+    assert_eq!(g.call("HCHttpCallRequestGetUrl", &[h, out, aux]), 0);
+    let mp = g.memory.read_u64(out).unwrap();
+    let up = g.memory.read_u64(aux).unwrap();
+    assert_eq!(g.memory.read_u8(mp).unwrap(), b'P');
+    assert_eq!(g.memory.read_u8(up).unwrap(), b'h');
+    assert_eq!(g.call("HCHttpCallGetRequestUrl", &[h, out]), 0);
+    assert_eq!(g.memory.read_u64(out).unwrap(), up);
+    g.memory.write_bytes(body, &[1, 0, 3]).unwrap();
+    assert_eq!(
+        g.call("HCHttpCallRequestSetRequestBodyBytes", &[h, body, 3]),
+        0
+    );
+    g.memory.write_u8(body, 9).unwrap();
+    assert_eq!(
+        g.call("HCHttpCallRequestGetRequestBodyBytes", &[h, out, aux]),
+        0
+    );
+    let bp = g.memory.read_u64(out).unwrap();
+    assert_eq!(g.memory.read_u32(aux).unwrap(), 3);
+    assert_eq!(g.memory.read_u8(bp).unwrap(), 1);
+    assert_eq!(g.memory.read_u8(bp + 1).unwrap(), 0);
+    g.memory.write_bytes(body, b"hi\0").unwrap();
+    assert_eq!(
+        g.call("HCHttpCallRequestSetRequestBodyString", &[h, body]),
+        0
+    );
+    assert_eq!(
+        g.call("HCHttpCallRequestGetRequestBodyBytes", &[h, out, aux]),
+        0
+    );
+    assert_eq!(g.memory.read_u32(aux).unwrap(), 2);
+    let bp = g.memory.read_u64(out).unwrap();
+    assert_eq!(g.memory.read_u8(bp + 1).unwrap(), b'i');
+    g.memory.write_bytes(name, b"X-Test\0").unwrap();
+    g.memory.write_bytes(value, b"one\0").unwrap();
+    assert_eq!(
+        g.call("HCHttpCallRequestSetHeader", &[h, name, value, 0]),
+        0
+    );
+    g.memory.write_bytes(name, b"x-test\0").unwrap();
+    g.memory.write_bytes(value, b"two\0").unwrap();
+    assert_eq!(
+        g.call("HCHttpCallRequestSetHeader", &[h, name, value, 0]),
+        0
+    );
+    assert_eq!(g.call("HCHttpCallRequestGetNumHeaders", &[h, out]), 0);
+    assert_eq!(g.memory.read_u32(out).unwrap(), 1);
+    assert_eq!(
+        g.call("HCHttpCallRequestGetHeaderAtIndex", &[h, 0, out, aux]),
+        0
+    );
+    let vp = g.memory.read_u64(aux).unwrap();
+    assert_eq!(g.memory.read_u8(vp).unwrap(), b't');
+    assert_eq!(g.call("HCHttpCallRequestGetHeader", &[h, name, out]), 0);
+    assert_eq!(g.memory.read_u64(out).unwrap(), vp);
+    assert_eq!(
+        g.call("HCHttpCallRequestGetHeaderAtIndex", &[h, 1, out, aux]),
+        INVALID
+    );
+    assert_eq!(g.call("HCHttpCallSetTracing", &[h, 0]), 0);
+    assert_eq!(g.call("HCSettingsGetTraceLevel", &[out]), 0);
+    assert_eq!(g.memory.read_u32(out).unwrap(), 0);
+    assert_eq!(g.call("HCHttpCallCloseHandle", &[h]), 0);
+    assert_eq!(g.call("HCHttpCallCloseHandle", &[h]), INVALID);
+    assert_eq!(g.call("HCHttpCallGetRequestUrl", &[h, out]), INVALID);
+    assert_eq!(g.call("HCHttpCallCloseHandle", &[h2]), 0);
+}
+
+#[test]
+fn wave14_http_async_offline_and_cleanup() {
+    const IMPORTS: &[(&str, &str)] = &[
+        ("libHttpClient.GDK.dll", "HCInitialize"),
+        ("libHttpClient.GDK.dll", "HCIsInitialized"),
+        ("libHttpClient.GDK.dll", "HCHttpCallCreate"),
+        ("libHttpClient.GDK.dll", "HCHttpCallRequestSetUrl"),
+        ("libHttpClient.GDK.dll", "HCHttpCallPerformAsync"),
+        (
+            "libHttpClient.GDK.dll",
+            "HCHttpCallResponseGetNetworkErrorCode",
+        ),
+        ("libHttpClient.GDK.dll", "HCHttpCallCloseHandle"),
+        ("libHttpClient.GDK.dll", "HCCleanupAsync"),
+        ("xgameruntime.dll", "XTaskQueueCreate"),
+        ("xgameruntime.dll", "XTaskQueueDispatch"),
+        ("xgameruntime.dll", "XAsyncGetStatus"),
+    ];
+    // Completion callback writes one to the caller-owned counter, then returns.
+    let callback = vec![0x48, 0x8b, 0x41, 0x08, 0xc7, 0x00, 1, 0, 0, 0, 0xc3];
+    let mut g = Guest::new(IMPORTS, &[callback]);
+    let queue_out = SCRATCH + 0x10;
+    let handle_out = SCRATCH + 0x20;
+    let block = SCRATCH + 0x100;
+    let cleanup = SCRATCH + 0x180;
+    let flag = SCRATCH + 0x200;
+    let method = SCRATCH + 0x300;
+    let url = SCRATCH + 0x400;
+    assert_eq!(g.call("XTaskQueueCreate", &[0, 0, queue_out]), 0);
+    let q = g.u64_at(queue_out);
+    for b in [block, cleanup] {
+        g.memory.write_bytes(b, &[0; 56]).unwrap();
+        g.memory.write_u64(b, q).unwrap();
+    }
+    g.memory.write_u64(block + 8, flag).unwrap();
+    g.memory.write_u64(block + 16, support::routine(0)).unwrap();
+    g.memory.write_bytes(method, b"GET\0").unwrap();
+    g.memory
+        .write_bytes(url, b"https://example.invalid/fixture\0")
+        .unwrap();
+    assert_eq!(g.call("HCInitialize", &[0]), 0);
+    assert_eq!(g.call("HCHttpCallCreate", &[handle_out]), 0);
+    let call = g.u64_at(handle_out);
+    assert_eq!(g.call("HCHttpCallRequestSetUrl", &[call, method, url]), 0);
+    assert_eq!(g.call("HCCleanupAsync", &[cleanup]), 0x80004005);
+    assert_eq!(g.call("HCHttpCallPerformAsync", &[call, block]), 0);
+    assert_eq!(g.call("XAsyncGetStatus", &[block, 0]), 0x800704cf);
+    assert_eq!(g.u32_at(flag), 0);
+    assert_eq!(g.call("XTaskQueueDispatch", &[q, 1, 0]), 1);
+    assert_eq!(g.u32_at(flag), 1);
+    assert_eq!(
+        g.call(
+            "HCHttpCallResponseGetNetworkErrorCode",
+            &[call, flag + 8, flag + 12]
+        ),
+        0
+    );
+    assert_eq!(g.u32_at(flag + 8), 0x800704cf);
+    assert_eq!(g.call("HCHttpCallPerformAsync", &[call, block]), 0x80070057);
+    assert_eq!(g.call("HCHttpCallCloseHandle", &[call]), 0);
+    assert_eq!(g.call("HCCleanupAsync", &[cleanup]), 0);
+    assert_eq!(g.call("XAsyncGetStatus", &[cleanup, 0]), 0);
+    assert_eq!(g.call("HCIsInitialized", &[]), 0);
+}
+
+#[test]
+fn wave9_stream_read_prefix_and_epilogue() {
+    const READ: &str = "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z";
+    const PREFIX: &str = "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z";
+    const NARROW: &str = "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ";
+    const WIDE: &str = "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ";
+    const FACET: &str = "?always_noconv@codecvt_base@std@@QEBA_NXZ";
+    const IMPORTS: &[(&str, &str)] = &[
+        ("msvcp140.dll", READ),
+        ("msvcp140.dll", PREFIX),
+        ("msvcp140.dll", NARROW),
+        ("msvcp140.dll", WIDE),
+        ("msvcp140.dll", FACET),
+    ];
+    // Independently authored guest callbacks: no-op lock/unlock, a read
+    // that writes one byte, sync failure, and true facet query.
+    let routines = [
+        vec![0x31, 0xc0, 0xc3],
+        vec![0xc6, 0x02, 0x41, 0xb8, 1, 0, 0, 0, 0xc3],
+        vec![0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3],
+        vec![0xb8, 1, 0, 0, 0, 0xc3],
+    ];
+    let mut guest = Guest::new(IMPORTS, &routines);
+    let stream = SCRATCH + 0x100;
+    let ios = stream + 0x20;
+    let vb = SCRATCH + 0x200;
+    let buffer = SCRATCH + 0x300;
+    let table = SCRATCH + 0x400;
+    let output = SCRATCH + 0x600;
+    guest.memory.write_u64(stream, vb).unwrap();
+    guest.memory.write_u32(vb + 4, 0x20).unwrap();
+    guest.memory.write_u64(ios + 72, buffer).unwrap();
+    guest.memory.write_u64(buffer, table).unwrap();
+    for (slot, routine) in [(1, 0), (2, 0), (3, 3), (8, 1), (13, 2)] {
+        guest
+            .memory
+            .write_u64(table + slot * 8, support::routine(routine))
+            .unwrap();
+    }
+    assert_eq!(guest.call(PREFIX, &[stream, 1]), 1);
+    assert_eq!(guest.call(READ, &[stream, output, 1]), stream);
+    assert_eq!(guest.u64_at(stream + 8), 1);
+    assert_eq!(guest.memory.read_u8(output).unwrap(), b'A');
+    assert_eq!(guest.u32_at(ios + 16), 0);
+    assert_eq!(guest.call(READ, &[stream, output, 2]), stream);
+    assert_eq!(guest.u64_at(stream + 8), 1);
+    assert_eq!(guest.u32_at(ios + 16), 3);
+    assert_eq!(guest.call(PREFIX, &[stream, 1]), 0);
+    for symbol in [NARROW, WIDE] {
+        guest.memory.write_u32(ios + 16, 0).unwrap();
+        guest.memory.write_u32(ios + 24, 0).unwrap();
+        guest.call(symbol, &[stream]);
+        assert_eq!(guest.u32_at(ios + 16), 0);
+        guest.memory.write_u32(ios + 24, 2).unwrap();
+        guest.call(symbol, &[stream]);
+        assert_eq!(guest.u32_at(ios + 16), 4);
+    }
+    assert_eq!(guest.call(FACET, &[buffer]), 1);
+    guest
+        .memory
+        .write_u64(table + 3 * 8, support::routine(0))
+        .unwrap();
+    assert_eq!(guest.call(FACET, &[buffer]), 0);
+}
+
+#[test]
+fn wave11_stream_position_callbacks() {
+    const SEEK: &str = "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z";
+    const POS: &str =
+        "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z";
+    const G: &str =
+        "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ";
+    const P: &str =
+        "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ";
+    const IMPORTS: &[(&str, &str)] = &[
+        ("msvcp140.dll", SEEK),
+        ("msvcp140.dll", POS),
+        ("msvcp140.dll", G),
+        ("msvcp140.dll", P),
+    ];
+    // seekoff records the fifth argument into fpos; seekpos returns its
+    // incoming position. Both callbacks write the hidden result object.
+    let off = vec![
+        0x48, 0x8b, 0x44, 0x24, 0x28, 0x48, 0x89, 0x02, 0x31, 0xc0, 0x48, 0x89, 0x42, 8, 0x48,
+        0x89, 0x42, 16, 0x48, 0x89, 0xd0, 0xc3,
+    ];
+    let pos = vec![
+        0x49, 0x8b, 0x00, 0x48, 0x89, 0x02, 0x31, 0xc0, 0x48, 0x89, 0x42, 8, 0x48, 0x89, 0x42, 16,
+        0x48, 0x89, 0xd0, 0xc3,
+    ];
+    let mut g = Guest::new(IMPORTS, &[vec![0xc3], off, pos]);
+    let stream = SCRATCH + 0x100;
+    let ios = stream + 16;
+    let vb = SCRATCH + 0x200;
+    let buf = SCRATCH + 0x300;
+    let table = SCRATCH + 0x400;
+    let result = SCRATCH + 0x600;
+    g.memory.write_u64(stream, vb).unwrap();
+    g.memory.write_u32(vb + 4, 16).unwrap();
+    g.memory.write_u64(ios + 72, buf).unwrap();
+    g.memory.write_u64(buf, table).unwrap();
+    for slot in [1, 2] {
+        g.memory
+            .write_u64(table + slot * 8, support::routine(0))
+            .unwrap();
+    }
+    g.memory
+        .write_u64(table + 10 * 8, support::routine(1))
+        .unwrap();
+    g.memory
+        .write_u64(table + 11 * 8, support::routine(2))
+        .unwrap();
+    assert_eq!(g.call(G, &[stream, result]), result);
+    assert_eq!(g.u64_at(result), 1);
+    assert_eq!(g.call(P, &[stream, result]), result);
+    assert_eq!(g.u64_at(result), 2);
+    g.memory.write_u32(ios + 16, 1).unwrap();
+    assert_eq!(g.call(SEEK, &[stream, 12, 0]), stream);
+    assert_eq!(g.u32_at(ios + 16), 0);
+    g.memory.write_u64(result, u64::MAX).unwrap();
+    assert_eq!(g.call(POS, &[stream, result]), stream);
+    assert_eq!(g.u32_at(ios + 16), 2);
+    assert_eq!(g.call(G, &[stream, result]), result);
+    assert_eq!(g.u64_at(result), u64::MAX);
 }

@@ -45,15 +45,15 @@ pub mod gaming_runtime;
 mod gdk_queue;
 mod graphics;
 mod heap;
+mod http_request;
 mod iocp;
 mod locale;
 pub(crate) mod modules;
 mod msvc_basic_ios;
 mod msvc_condition;
-mod msvc_exception_query;
-mod msvc_exception_data;
-mod msvc_rtti;
 mod msvc_ctype;
+mod msvc_exception_data;
+mod msvc_exception_query;
 mod msvc_ios_lifecycle;
 mod msvc_ios_storage;
 mod msvc_istream_extract;
@@ -64,6 +64,7 @@ mod msvc_math;
 mod msvc_mutex;
 mod msvc_ostream_insert;
 mod msvc_ostream_lifecycle;
+mod msvc_rtti;
 mod msvc_stl;
 mod msvc_streambuf;
 mod msvc_thread;
@@ -78,9 +79,9 @@ mod registry;
 mod startup_info;
 mod static_cxx;
 mod synch;
-mod texture_layout_fixture;
 pub mod sysinfo;
 mod task_fixture;
+mod texture_layout_fixture;
 mod threadpool;
 pub(crate) mod threads;
 mod user32;
@@ -1799,6 +1800,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     );
     winsock::register(registry, &state);
     winhttp::register(registry, &state);
+    http_request::register(registry, &state);
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
     process::register(registry, &state);
@@ -6536,7 +6538,6 @@ pub(crate) mod handlers {
         };
         or_errno(context, outcome)
     }
-
 
     pub fn _wstat64i32(context: &mut ServiceContext<'_>, name: u64, output: u64) -> Outcome<i32> {
         let outcome = {

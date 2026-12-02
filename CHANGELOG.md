@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Add an original host-only `xenora-media` audio/video synchronization core. It uses exact integer conversion from a bounded audio sample clock, validates timestamped video frames in a bounded queue, and makes deterministic hold, present, drop, pause, seek, end-of-stream and loop decisions. The safe-Rust crate has no guest Media Foundation ABI, decoder, container parser or AVFoundation integration; local tests cover malformed timestamps, zero-duration streams, concurrency and 10,000 frame-decision cycles (#2452).
+
 - Add an original compiler-linked C++ PE32+ executable and two provisioned DLLs as an integrated loader witness. The TLS-bearing root is loaded by a worker, refuses one attach before retry, resolves delayed named and ordinal exports on first use, tests independent old/new thread storage and notifications, and repeats DLL and data-view release/reload before normal process shutdown. The same guest-observable checks pass on the native ARM64 DBT and interpreted scheduler at quanta 1, 7, 64 and 1024. Local Apple Silicon synthetic evidence; no Windows or Xbox execution claim (#2410).
 
 - Normal synthetic guest process shutdown notifies initialized runtime-loaded DLLs in reverse completion order, including pinned modules and shared providers, before releasing their images, TLS storage and references. Abrupt self-termination releases runtime ownership without detach notifications. The completed Win32 process-shutdown path refuses new owning module loads, signals its caller and preserves the first explicit exit status. Independent source review accepted the bounded Win32 path; callbacks that fault can leave shutdown incomplete (#2384).

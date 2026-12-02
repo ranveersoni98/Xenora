@@ -312,3 +312,13 @@ retrieved = "2026-12-01"
 architecture = "Apple M1 Max, macOS 27.2.1, native ARM64"
 test = "cargo test --locked -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored (actual device access)"
 uncertainty = "One local default output device and a silent PCM test waveform. Ring consumption and successful owner cleanup were observed; physical waveform and other device behavior were not measured."
+
+[[claim]]
+id = "CLAIM-HOST-MEDIA-SYNC"
+class = "A"
+claim = "Xenora's original host media synchronization core converts an audio sample clock to 100-nanosecond media time with non-accumulating integer arithmetic, validates bounded timestamped frame input, and produces deterministic hold, present, drop, pause, seek, EOF and loop decisions."
+sources = ["crates/media/src/lib.rs", "crates/media/tests/sync.rs", "docs/runtime/media-sync.md"]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64, Rust 1.100.0"
+test = "cargo test --locked -p xenora-media"
+uncertainty = "Original synthetic timestamp input on one local host only. No Media Foundation ABI, decoder, compressed media stream, AVFoundation integration, real-time guarantee, Windows behavior, Xbox hardware behavior or commercial-title compatibility is claimed."

@@ -9077,6 +9077,13 @@ service ntdll.dll RtlIpv4AddressToStringExW(address: ptr, port: u32, output: ptr
     ref ip2string.h RtlIpv4AddressToStringExW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service ntdll.dll RtlIpv4StringToAddressW(text: ptr, strict: u32, terminator: ptr, address: ptr) -> u32
+    handler rtl_ipv4_string_to_address_w
+    status implemented
+    fails STATUS_INVALID_PARAMETER for malformed or out-of-range input; strict mode requires four decimal parts without octal or hexadecimal reinterpretation, while non-strict mode accepts the documented one-to-four-part legacy forms; success reports the first unconverted character
+    ref ip2string.h RtlIpv4StringToAddressW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service ntdll.dll RtlIpv4StringToAddressExW(text: ptr, strict: u32, address: ptr, port: ptr) -> u32
     handler rtl_ipv4_string_to_address_ex_w
     status implemented

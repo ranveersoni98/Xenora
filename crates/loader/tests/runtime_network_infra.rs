@@ -27,6 +27,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetIpAddrTable"),
     ("ntdll.dll", "RtlIpv4AddressToStringW"),
     ("ntdll.dll", "RtlIpv4AddressToStringExW"),
+    ("ntdll.dll", "RtlIpv4StringToAddressW"),
     ("ntdll.dll", "RtlIpv4StringToAddressExW"),
     ("ntdll.dll", "RtlIpv6AddressToStringW"),
     ("ntdll.dll", "RtlIpv6AddressToStringExW"),
@@ -87,6 +88,88 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     wide(&mut g, TEXT, "127.00.0.1:443");
     assert_eq!(
         g.call("RtlIpv4StringToAddressExW", &[TEXT, 1, OUT, OUT + 8]),
+        0xC000_000D
+    );
+    wide(&mut g, TEXT, "127.0.0.1:443");
+
+    // The non-Ex IPv4 parser reports the first unconverted character and accepts
+    // legacy radix and shortened forms when strict mode is disabled.
+    wide(&mut g, TEXT, "1.1.1.0xff");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x50), TEXT + 20);
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 1);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 255);
+    wide(&mut g, TEXT, "017700000001");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x50), TEXT + 24);
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 127);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 1);
+    wide(&mut g, TEXT, "203569230");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 12);
+    assert_eq!(g.memory.read_u8(OUT + 1).unwrap(), 34);
+    assert_eq!(g.memory.read_u8(OUT + 2).unwrap(), 56);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 78);
+    wide(&mut g, TEXT, "1.223756");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 1);
+    assert_eq!(g.memory.read_u8(OUT + 1).unwrap(), 3);
+    assert_eq!(g.memory.read_u8(OUT + 2).unwrap(), 106);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 12);
+    wide(&mut g, TEXT, "3.4.756");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 0, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT + 2).unwrap(), 2);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 244);
+    wide(&mut g, TEXT, "3.4.5.6 trailing");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 1, OUT + 0x50, OUT]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x50), TEXT + 14);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 6);
+    wide(&mut g, TEXT, "1.1.1.010");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressW", &[TEXT, 1, OUT + 0x50, OUT]),
+        0xC000_000D
+    );
+
+    // Ex accepts those documented shortened forms in non-strict mode, but
+    // unlike the non-Ex entry point it rejects trailing non-port text.
+    wide(&mut g, TEXT, "1.2.3");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressExW", &[TEXT, 0, OUT, OUT + 8]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 1);
+    assert_eq!(g.memory.read_u8(OUT + 1).unwrap(), 2);
+    assert_eq!(g.memory.read_u8(OUT + 2).unwrap(), 0);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 3);
+    assert_eq!(g.u16_at(OUT + 8), 0);
+    wide(&mut g, TEXT, "0x7f000001");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressExW", &[TEXT, 0, OUT, OUT + 8]),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT).unwrap(), 127);
+    assert_eq!(g.memory.read_u8(OUT + 3).unwrap(), 1);
+    wide(&mut g, TEXT, "3.4.5.6 trailing");
+    assert_eq!(
+        g.call("RtlIpv4StringToAddressExW", &[TEXT, 0, OUT, OUT + 8]),
         0xC000_000D
     );
     wide(&mut g, TEXT, "127.0.0.1:443");

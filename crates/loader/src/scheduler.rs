@@ -264,7 +264,8 @@ impl Scheduler {
             .imports()
             .and_then(|registry| registry.module_catalog.get())
             .is_some_and(|modules| modules.notifying());
-        if !notifying && !self.all_ended()
+        if !notifying
+            && !self.all_ended()
             && let Err(reason) = self.state.schedule_audio_pump(memory)
         {
             return Turn::Stop(Outcome::Fault {

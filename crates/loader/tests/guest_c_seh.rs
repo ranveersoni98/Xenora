@@ -219,7 +219,6 @@ fn an_exception_inside_the_filter_takes_the_default_action() {
     check("filter_nested", ExitReason::ProcessExit(0xE000_5EA7), &[66]);
 }
 
-
 #[test]
 fn wave65_instruction_breakpoint_is_caught() {
     check(

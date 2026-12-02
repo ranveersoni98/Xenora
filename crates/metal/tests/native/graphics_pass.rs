@@ -298,3 +298,45 @@ fn graphics_pass_rejects_out_of_contract_bindings() {
         .expect_err("duplicate fragment constant slot");
     assert_eq!(error.operation, "fragment constant buffer");
 }
+
+#[test]
+fn reflected_used_constant_buffer_must_be_bound() {
+    let gpu = context();
+    let targets = [GraphicsColorTarget {
+        format: GraphicsColorFormat::Rgba8Unorm,
+        clear: [0.0, 0.0, 0.0, 1.0],
+    }];
+    let draws = [GraphicsPassDraw {
+        positions: fullscreen(0.25),
+        depth: depth_state(),
+    }];
+    let tint = f32x4([0.0, 1.0, 0.0, 1.0]);
+    let base = f32x4([1.0, 0.0, 0.0, 1.0]);
+    let vertex_constants = [ConstantBufferBinding {
+        slot: 1,
+        bytes: &tint,
+    }];
+    let fragment_constants = [ConstantBufferBinding {
+        slot: 0,
+        bytes: &base,
+    }];
+    let error = gpu
+        .render_graphics_pass(&GraphicsPass {
+            source: MRT_SOURCE,
+            entries: ["mrt_vertex", "mrt_fragment"],
+            width: 4,
+            height: 4,
+            color_targets: &targets,
+            clear_depth: Some(1.0),
+            draws: &draws,
+            vertex_constants: &vertex_constants,
+            fragment_constants: &fragment_constants,
+        })
+        .expect_err("missing reflected fragment constant must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("fragment constant buffer slot 1 is used but unbound"),
+        "unexpected error: {error}"
+    );
+}

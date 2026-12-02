@@ -215,6 +215,7 @@ dependencies = [
  "xenora",
  "xenora-loader",
  "xenora-metal",
+ "xenora-ref",
  "xenora-shader",
  "xenora-texture",
  "xenora-xtre",

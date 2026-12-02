@@ -47,6 +47,11 @@ timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test dbt
     --nocapture --test-threads=1
 
 # A synthetic guest loop is checked on the CPU and its words are dispatched to Metal (#147).
+# Checked-in MUBUF multi-word and atomic fixtures against hand-derived words (#2511).
+cargo test --locked -p xenora-acceptance --test v9_mubuf_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_mubuf_fixtures -- \
+    --ignored --nocapture --test-threads=1
+
 cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload --no-run
 timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload -- \
     --nocapture --test-threads=1

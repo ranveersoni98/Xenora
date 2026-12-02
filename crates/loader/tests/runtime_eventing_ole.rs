@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod support;
-use support::{Guest, SCRATCH};
+use support::{Guest, SCRATCH, routine as guest_routine};
 const IMPORTS: &[(&str, &str)] = &[
     ("combase.dll", "CreateStreamOnHGlobal"),
     ("advapi32.dll", "EventEnabled"),
@@ -28,6 +28,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("oleaut32.dll", "VariantCopy"),
     ("oleaut32.dll", "VariantChangeType"),
     ("oleaut32.dll", "VariantChangeTypeEx"),
+    ("oleaut32.dll", "SystemTimeToVariantTime"),
+    ("oleaut32.dll", "VariantTimeToSystemTime"),
     ("oleaut32.dll", "VariantCopyInd"),
 ];
 const OUT: u64 = SCRATCH;
@@ -398,4 +400,107 @@ fn variant_change_type_numeric_boolean_and_inplace_semantics() {
         ),
         BADVARTYPE
     );
+}
+
+fn write_system_time(g: &mut Guest, address: u64, parts: [u16; 8]) {
+    for (index, value) in parts.iter().enumerate() {
+        g.memory
+            .write_u16(address + 2 * index as u64, *value)
+            .unwrap();
+    }
+}
+
+fn read_system_time(g: &Guest, address: u64) -> [u16; 8] {
+    let mut out = [0; 8];
+    for (index, value) in out.iter_mut().enumerate() {
+        *value = g.u16_at(address + 2 * index as u64);
+    }
+    out
+}
+
+fn variant_time_invocation() -> Vec<u8> {
+    let target = support::BASE + u64::from(support::CODE_RVA) + 16 * 26;
+    let mut code = vec![0x48, 0xa1];
+    code.extend_from_slice(&(OUT + 0x60).to_le_bytes()); // mov rax,[bits]
+    code.extend_from_slice(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // movq xmm0,rax
+    code.extend_from_slice(&[0x48, 0xba]);
+    code.extend_from_slice(&(OUT + 0x40).to_le_bytes()); // mov rdx,output
+    code.extend_from_slice(&[0x48, 0xb8]);
+    code.extend_from_slice(&target.to_le_bytes()); // mov rax,import stub
+    code.extend_from_slice(&[0xff, 0xd0, 0xf4]); // call rax; hlt
+    code
+}
+
+fn call_variant_time_to_system_time(g: &mut Guest, value: f64) -> u64 {
+    g.memory.write_u64(OUT + 0x60, value.to_bits()).unwrap();
+    let (cpu, exit) = g.execute(guest_routine(0), 1000);
+    assert_eq!(exit, xenora_loader::cpu::ExitReason::Halt);
+    cpu.get(xenora_loader::cpu::Register::Rax)
+}
+
+#[test]
+fn variant_time_system_time_round_trip_and_validation() {
+    let mut g = Guest::new(IMPORTS, &[variant_time_invocation()]);
+    // 1970-01-01 00:00:00 is OLE DATE day 25569. Thursday is weekday 4.
+    write_system_time(&mut g, OUT, [1970, 1, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 1);
+    assert_eq!(f64::from_bits(g.u64_at(OUT + 0x20)), 25569.0);
+    assert_eq!(call_variant_time_to_system_time(&mut g, 25569.0), 1);
+    assert_eq!(
+        read_system_time(&g, OUT + 0x40),
+        [1970, 1, 4, 1, 0, 0, 0, 0]
+    );
+
+    // Negative OLE dates keep the fractional time magnitude separate from the
+    // signed whole-day component: -1.25 is 06:00 on day -1 (1899-12-29).
+    assert_eq!(call_variant_time_to_system_time(&mut g, -1.25), 1);
+    assert_eq!(
+        read_system_time(&g, OUT + 0x40),
+        [1899, 12, 5, 29, 6, 0, 0, 0]
+    );
+    write_system_time(&mut g, OUT, [1899, 12, 0, 29, 6, 0, 0, 0]);
+    assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 1);
+    assert_eq!(f64::from_bits(g.u64_at(OUT + 0x20)), -1.25);
+
+    // Input milliseconds are ignored because variant time resolves to seconds.
+    write_system_time(&mut g, OUT, [2024, 2, 0, 29, 23, 59, 58, 987]);
+    assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 1);
+    let roundtrip = f64::from_bits(g.u64_at(OUT + 0x20));
+    assert_eq!(call_variant_time_to_system_time(&mut g, roundtrip), 1);
+    let parts = read_system_time(&g, OUT + 0x40);
+    assert_eq!(&parts[..2], &[2024, 2]);
+    assert_eq!(&parts[3..], &[29, 23, 59, 58, 0]);
+    // Documented day repair rolls day overflow and day zero across month
+    // boundaries, while invalid months, days over 31 and invalid times fail.
+    write_system_time(&mut g, OUT, [2001, 2, 0, 29, 0, 0, 0, 0]);
+    assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 1);
+    let repaired_overflow = f64::from_bits(g.u64_at(OUT + 0x20));
+    assert_eq!(
+        call_variant_time_to_system_time(&mut g, repaired_overflow),
+        1
+    );
+    assert_eq!(read_system_time(&g, OUT + 0x40)[..4], [2001, 3, 4, 1]);
+    write_system_time(&mut g, OUT, [2001, 2, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 1);
+    let repaired_zero = f64::from_bits(g.u64_at(OUT + 0x20));
+    assert_eq!(call_variant_time_to_system_time(&mut g, repaired_zero), 1);
+    assert_eq!(read_system_time(&g, OUT + 0x40)[..4], [2001, 1, 3, 31]);
+    write_system_time(&mut g, OUT, [2001, 13, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 0);
+    write_system_time(&mut g, OUT, [2001, 1, 0, 32, 0, 0, 0, 0]);
+    assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 0);
+    write_system_time(&mut g, OUT, [2001, 1, 0, 1, 24, 0, 0, 0]);
+    assert_eq!(g.call("SystemTimeToVariantTime", &[OUT, OUT + 0x20]), 0);
+
+    // Inverse conversion rounds fractional time to the nearest whole second
+    // and always reports zero milliseconds.
+    assert_eq!(
+        call_variant_time_to_system_time(&mut g, 25569.0 + 0.6 / 86_400.0),
+        1
+    );
+    assert_eq!(
+        read_system_time(&g, OUT + 0x40),
+        [1970, 1, 4, 1, 0, 0, 1, 0]
+    );
+    assert_eq!(call_variant_time_to_system_time(&mut g, f64::NAN), 0);
 }

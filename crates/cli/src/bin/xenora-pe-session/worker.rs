@@ -2,13 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
+use xenora::frame_profile::{FrameProfiler, MetalRenderProfile, session_profile_line};
 use xenora::guest_file_export::{GuestExport, from_inherited, stage_copy};
-use xenora::hosted_graphics::{Backend, install_metal};
+use xenora::hosted_graphics::{Backend, install_metal, install_metal_profiled};
 use xenora::persistent_session::{
     MAX_FRAMES, MODULE, REPLAY_TICKS_PER_INPUT, SessionHost, SessionProtocol,
     SessionProtocolConfig, SessionRequest, check_open_handles, new_replay_clock,
@@ -41,6 +43,7 @@ const LAYOUT: StartupLayout = StartupLayout {
 const MAIN_TEB: u64 = LAYOUT.tls_base + 0x10000;
 
 pub(super) fn run(options: &Options) -> Result<(), String> {
+    let session_started = options.frame_profile.then(Instant::now);
     let guest_export = if let Some(GuestExport::Worker {
         guest_path,
         descriptor,
@@ -114,8 +117,14 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     if let Some(path) = &options.standard_input {
         services.set_standard_input(&input::read_startup_input(path)?);
     }
+    let metal_profile = (options.frame_profile && matches!(options.backend, Backend::Metal))
+        .then(|| Arc::new(MetalRenderProfile::default()));
     if matches!(options.backend, Backend::Metal) {
-        install_metal(&services).map_err(|error| format!("could not start Metal: {error}"))?;
+        match &metal_profile {
+            Some(profile) => install_metal_profiled(&services, Arc::clone(profile)),
+            None => install_metal(&services),
+        }
+        .map_err(|error| format!("could not start Metal: {error}"))?;
     }
     let presentation = services
         .graphics
@@ -126,7 +135,11 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     let mut protocol = SessionProtocol::new(
         presentation,
         Arc::clone(&services),
-        WorkerHost,
+        WorkerHost {
+            profiler: options
+                .frame_profile
+                .then(|| Mutex::new(FrameProfiler::new(metal_profile))),
+        },
         SessionProtocolConfig {
             backend: options.backend.id(),
             backend_name: options.backend.name(),
@@ -155,7 +168,7 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
                 }
             },
         )
-        .map(|result| (result.execution, None))
+        .map(|result| (result.execution, result.dbt_metrics, None))
         .map_err(|error| format!("guest startup: {error}"))
     } else {
         let package: Vec<_> = std::iter::once(PackageModule {
@@ -188,14 +201,20 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
                 });
             },
         )
-        .map(|result| (result.execution, Some(result.diagnostics)))
+        .map(|result| {
+            (
+                result.execution,
+                result.dbt_metrics,
+                Some(result.diagnostics),
+            )
+        })
         .map_err(|error| format!("guest package startup: {error}"))
     };
 
     if let Some(error) = protocol.failure() {
         return Err(error);
     }
-    let (execution, diagnostics) = result?;
+    let (execution, metrics, diagnostics) = result?;
     match execution.exit_reason {
         ExitReason::ProcessExit(0) if services.exit_status() == Some(0) => {}
         ExitReason::ProcessExit(status) => {
@@ -217,6 +236,13 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     if let Some((guest_path, file)) = guest_export {
         stage_copy(file, &services, guest_path)
             .map_err(|error| format!("cannot stage guest file export: {error}"))?;
+    }
+    if let Some(started) = session_started {
+        profile_line(&session_profile_line(
+            execution.instructions_executed,
+            metrics,
+            started.elapsed(),
+        ))?;
     }
     send(&Reply::Done)
 }
@@ -320,7 +346,14 @@ fn send(reply: &Reply) -> Result<(), String> {
         .map_err(|error| format!("could not send session reply: {error}"))
 }
 
-struct WorkerHost;
+fn profile_line(line: &str) -> Result<(), String> {
+    writeln!(io::stderr().lock(), "{line}")
+        .map_err(|error| format!("could not report session profile: {error}"))
+}
+
+struct WorkerHost {
+    profiler: Option<Mutex<FrameProfiler>>,
+}
 
 impl SessionHost for WorkerHost {
     fn ready(&self) -> Result<(), String> {
@@ -332,18 +365,44 @@ impl SessionHost for WorkerHost {
             u32::try_from(frame.width).map_err(|_| "frame width is out of range".to_owned())?;
         let height =
             u32::try_from(frame.height).map_err(|_| "frame height is out of range".to_owned())?;
+        // SessionProtocol has already validated the frame. Record its arrival
+        // before cloning the pixels or writing the worker's transport reply.
+        let timing = if let Some(profiler) = &self.profiler {
+            let presented = Instant::now();
+            Some(
+                profiler
+                    .lock()
+                    .map_err(|_| "the frame profiler is poisoned")?
+                    .present(frame.frame_index, presented)?,
+            )
+        } else {
+            None
+        };
         send(&Reply::Frame {
             width,
             height,
             rgba: frame.pixels.clone(),
-        })
+        })?;
+        if let Some(timing) = timing {
+            profile_line(&timing.report_line())?;
+        }
+        Ok(())
     }
 
     fn request(&self) -> Result<SessionRequest, String> {
         match read_request(io::stdin().lock())
             .map_err(|error| format!("could not read session request: {error}"))?
         {
-            Request::Input(input) => Ok(SessionRequest::Input(input)),
+            Request::Input(input) => {
+                if let Some(profiler) = &self.profiler {
+                    let received = Instant::now();
+                    profiler
+                        .lock()
+                        .map_err(|_| "the frame profiler is poisoned")?
+                        .begin_input(received)?;
+                }
+                Ok(SessionRequest::Input(input))
+            }
             Request::Stop => Ok(SessionRequest::Stop),
         }
     }

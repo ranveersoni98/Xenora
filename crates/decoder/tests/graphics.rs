@@ -66,7 +66,9 @@ fn rejects_truncated_export_and_each_invalid_operand_field() {
             },
         },
     );
-    for bit in (0..26).filter(|bit| ![4, 5, 11].contains(bit)) {
+    // Flipping bit 4, 5 or 7 selects another bounded valid target (MRT1,
+    // MRT2 or MRTZ); flipping bit 11 only clears DONE on a valid MRT0 export.
+    for bit in (0..26).filter(|bit| ![4, 5, 7, 11].contains(bit)) {
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&(valid ^ (1 << bit)).to_le_bytes());
         assert!(

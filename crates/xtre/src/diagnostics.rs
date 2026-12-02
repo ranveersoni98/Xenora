@@ -363,3 +363,33 @@ pub(crate) fn json_string(value: &str) -> String {
     out.push('"');
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{FailurePhase, FirstFailure, json_string};
+
+    #[test]
+    fn json_string_escapes_quotes_and_backslashes() {
+        assert_eq!(json_string(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn json_string_escapes_control_characters() {
+        assert_eq!(json_string("a\nb\rc\td"), r#""a\nb\rc\td""#);
+        assert_eq!(json_string("\u{0001}\u{001f}"), r#""\u0001\u001f""#);
+    }
+
+    #[test]
+    fn json_string_preserves_non_ascii_text() {
+        assert_eq!(json_string("café — 世界"), "\"café — 世界\"");
+    }
+
+    #[test]
+    fn first_failure_json_is_valid_for_a_hostile_message() {
+        let failure = FirstFailure::new(FailurePhase::Execution, "bad-exit", "quote\" newline\n");
+        assert_eq!(
+            failure.to_json(),
+            "{\"phase\":\"execution\",\"code\":\"bad-exit\",\"message\":\"quote\\\" newline\\n\"}"
+        );
+    }
+}

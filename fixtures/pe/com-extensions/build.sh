@@ -50,7 +50,7 @@ EXPORTS
     DllCanUnloadNow
 DEF
 cat > combase.def <<'DEF'
-LIBRARY combase.dll
+LIBRARY xenora_winrt_fixture.dll
 EXPORTS
     RoInitialize
     RoUninitialize
@@ -65,7 +65,7 @@ EXPORTS
     WindowsCompareStringOrdinal
 DEF
 cat > oleaut32.def <<'DEF'
-LIBRARY oleaut32.dll
+LIBRARY xenora_automation_fixture.dll
 EXPORTS
     SysAllocStringLen
     SysStringLen

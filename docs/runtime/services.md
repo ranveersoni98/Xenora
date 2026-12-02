@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1111 |
+| Services with a declared ABI | 1113 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1096 |
-| Unique handler implementations | 1020 |
-| Implemented | 276 |
+| Generated adapters | 1098 |
+| Unique handler implementations | 1022 |
+| Implemented | 278 |
 | Partial | 828 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1111 |
+| Conformance-tested through guest dispatch | 1113 |
 | API-set aliases (not services) | 951 |
 | Independently accepted | 0 |
 
@@ -1092,6 +1092,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `iphlpapi.dll!ConvertInterfaceLuidToGuid` | `(luid: ptr, guid: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null input/output or ERROR_FILE_NOT_FOUND for unknown LUIDs |
 | `iphlpapi.dll!ConvertInterfaceLuidToIndex` | `(luid: ptr, index: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null pointers or an unknown LUID; failed conversion writes index zero |
 | `iphlpapi.dll!ConvertInterfaceGuidToLuid` | `(guid: ptr, luid: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null pointers or an unknown GUID; failed conversion writes LUID zero |
+| `iphlpapi.dll!ConvertInterfaceLuidToAlias` | `(luid: ptr, alias: ptr, length: u64) -> u32` | implemented | ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer |
+| `iphlpapi.dll!ConvertInterfaceAliasToLuid` | `(alias: ptr, luid: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER outside Xenora's exact loopback alias and writes a zero LUID on failure when output is valid |
 | `iphlpapi.dll!ConvertInterfaceLuidToNameW` | `(luid: ptr, name: ptr, length: u64) -> u32` | implemented | ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer |
 | `iphlpapi.dll!ConvertInterfaceLuidToNameA` | `(luid: ptr, name: ptr, length: u64) -> u32` | implemented | ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer |
 | `iphlpapi.dll!ConvertInterfaceNameToLuidW` | `(name: ptr, luid: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null output or ERROR_INVALID_NAME outside Xenora's exact loopback interface name |

@@ -2607,7 +2607,8 @@ pub(crate) mod handlers {
 
     // Controlled networking and IP Helper services.
     pub(crate) use super::network::{
-        convert_interface_guid_to_luid, convert_interface_index_to_luid,
+        convert_interface_alias_to_luid, convert_interface_guid_to_luid,
+        convert_interface_index_to_luid, convert_interface_luid_to_alias,
         convert_ipv4_mask_to_length, convert_length_to_ipv4_mask,
         convert_interface_luid_to_guid, convert_interface_luid_to_index,
         convert_interface_luid_to_name_a, convert_interface_luid_to_name_w,

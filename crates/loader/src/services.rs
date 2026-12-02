@@ -132,6 +132,7 @@ use std::time::Instant;
 
 const CURRENT_PROCESS: u64 = u64::MAX;
 const CURRENT_THREAD: u64 = u64::MAX - 1;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
@@ -140,6 +141,7 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 pub(crate) const ERROR_LOCK_VIOLATION: u32 = 33;
 pub(crate) const ERROR_NOT_LOCKED: u32 = 158;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INVALID_NAME: u32 = 123;
 /// ERROR_ENVVAR_NOT_FOUND (winerror.h).
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -341,6 +343,9 @@ struct ObjectState {
     /// Machine-wide pipe end references by handle value, standing in for
     /// the per-process handle tables the machine-wide object table is not.
     pipe_refs: BTreeMap<u64, u32>,
+    /// Named-pipe server instances by normalized `\\.\pipe\<name>` key.
+    /// Only one instance per name is modeled; the value is its server handle.
+    named_pipes: BTreeMap<String, u64>,
     /// The clock file times stamp from: the process clock inside the
     /// machine, none in a bare drive as the tests build one - file times
     /// then stamp at the fixed Unix epoch, exactly the answer they report
@@ -378,6 +383,7 @@ impl ObjectState {
             return None;
         }
         let removed = self.handles.remove(&handle)?;
+        self.named_pipes.retain(|_, server| *server != handle);
         let GuestObject::Pipe { state, write } = &removed else {
             unreachable!("close_pipe_handle requires a pipe handle");
         };
@@ -3346,6 +3352,36 @@ pub(crate) mod handlers {
         super::process::cross_process_unsupported_typed(context.state, teb)
     }
 
+    /// Normalize a local named-pipe path to the key the machine indexes.
+    /// Only the local `\\.\pipe\<name>` form is modeled; remote pipes have
+    /// no second machine to reach.
+    fn named_pipe_key(name: &str) -> Option<String> {
+        let lower = name.to_ascii_lowercase();
+        let suffix = lower.strip_prefix("\\\\.\\pipe\\")?;
+        if suffix.is_empty() || suffix.len() > 256 {
+            return None;
+        }
+        Some(lower)
+    }
+
+    fn named_pipe_name(
+        memory: &crate::memory::GuestMemory,
+        address: u64,
+        wide: bool,
+    ) -> Result<Option<String>, crate::cpu::ExitReason> {
+        let text = if wide {
+            let units = read_wide_units(memory, address, -1)?;
+            String::from_utf16(&units).ok()
+        } else {
+            let bytes = read_narrow_string(memory, address)?;
+            String::from_utf8(bytes).ok()
+        };
+        Ok(text.and_then(|text| named_pipe_key(&text)))
+    }
+
+    /// `CreateNamedPipeA` creates one inbound or outbound server instance.
+    /// Duplex access, multiple instances and a connected client are not
+    /// modeled: those forms report honest errors instead of a false handle.
     #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn create_named_pipe_a(
         context: &mut ServiceContext<'_>,
@@ -3359,10 +3395,130 @@ pub(crate) mod handlers {
         security: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        let _ = (
-            name, open_mode, pipe_mode, instances, out_buffer, in_buffer, timeout, security,
+        let _ = (out_buffer, in_buffer, timeout, security);
+        if name == 0 {
+            return context
+                .state
+                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        let Some(key) = named_pipe_name(context.memory, name, false)? else {
+            return context.state.fail(teb, ERROR_INVALID_NAME, u64::MAX);
+        };
+        let access = open_mode & 3;
+        if access == 0 || open_mode & !(3 | 0x0008_0000 | 0x4000_0000 | 0x8000_0000) != 0 {
+            return context
+                .state
+                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        if access == 3 {
+            return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
+        }
+        if pipe_mode & !0x0f != 0 {
+            return context
+                .state
+                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        if !(1..=255).contains(&instances) {
+            return context
+                .state
+                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        let mut objects = context.state.objects.lock().expect("guest object state");
+        if objects.named_pipes.contains_key(&key) {
+            let error = if open_mode & 0x0008_0000 != 0 {
+                ERROR_ACCESS_DENIED
+            } else {
+                // Additional instances need ConnectNamedPipe and a client
+                // pool; one server instance is the documented subset.
+                ERROR_NOT_SUPPORTED
+            };
+            return context.state.fail(teb, error, u64::MAX);
+        }
+        let state = std::sync::Arc::new(std::sync::Mutex::new(files::PipeState {
+            write_open: access == 2,
+            read_open: access == 1,
+            read_mode: (pipe_mode & 0x2) as u32,
+            wait_mode: (pipe_mode & 0x1) as u32,
+            ..files::PipeState::default()
+        }));
+        let Some(handle) = objects.next_handle() else {
+            return context
+                .state
+                .fail(teb, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::Pipe {
+                state,
+                write: access == 2,
+            },
         );
-        super::process::cross_process_unsupported_typed(context.state, teb)
+        objects.pipe_ref_add(handle);
+        objects.named_pipes.insert(key, handle);
+        Ok(handle)
+    }
+
+    /// `WaitNamedPipeW` answers whether a server instance with that name
+    /// exists. A synchronous machine cannot wait for a future instance, so an
+    /// absent name fails at once instead of sleeping.
+    pub fn wait_named_pipe_w(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        timeout: u32,
+    ) -> Outcome<bool> {
+        let teb = context.teb;
+        let _ = timeout;
+        if name == 0 {
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, false);
+        }
+        let Some(key) = named_pipe_name(context.memory, name, true)? else {
+            return context.state.fail(teb, ERROR_INVALID_NAME, false);
+        };
+        let objects = context.state.objects.lock().expect("guest object state");
+        if objects.named_pipes.contains_key(&key) {
+            Ok(true)
+        } else {
+            context.state.fail(teb, ERROR_FILE_NOT_FOUND, false)
+        }
+    }
+
+    /// `SetNamedPipeHandleState` records the byte/message read mode and the
+    /// blocking/nonblocking wait mode on a live pipe end. Client-only
+    /// collection parameters are refused.
+    pub fn set_named_pipe_handle_state(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        mode: u64,
+        max_collection: u64,
+        collect_timeout: u64,
+    ) -> Outcome<bool> {
+        let teb = context.teb;
+        if max_collection != 0 || collect_timeout != 0 {
+            return context.state.fail(teb, ERROR_NOT_SUPPORTED, false);
+        }
+        let state = {
+            let objects = context.state.objects.lock().expect("guest object state");
+            match objects.handles.get(&handle) {
+                Some(GuestObject::Pipe { state, .. }) => Some(std::sync::Arc::clone(state)),
+                _ => None,
+            }
+        };
+        let Some(state) = state else {
+            return context.state.fail(teb, ERROR_INVALID_HANDLE, false);
+        };
+        if mode != 0 {
+            let value = context
+                .memory
+                .read_u32(mode)
+                .map_err(ExitReason::MemoryFault)?;
+            if value & !0x3 != 0 || value == 0x3 {
+                return context.state.fail(teb, ERROR_INVALID_PARAMETER, false);
+            }
+            let mut pipe = state.lock().expect("pipe state");
+            pipe.read_mode = value & 0x2;
+            pipe.wait_mode = value & 0x1;
+        }
+        Ok(true)
     }
 
     /// UnhandledExceptionFilter answers the fail-safe zero.

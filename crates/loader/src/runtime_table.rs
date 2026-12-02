@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1016] = [
+pub static SERVICES: [ServiceMetadata; 1018] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -136,7 +136,7 @@ pub static SERVICES: [ServiceMetadata; 1016] = [
         parameters: &[Parameter { name: "read_end", kind: "ptr" }, Parameter { name: "write_end", kind: "ptr" }, Parameter { name: "attributes", kind: "ptr" }, Parameter { name: "size", kind: "u32" }],
         result: "bool32",
         status: ServiceStatus::Implemented,
-        aliases: &[],
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
         failure: "ERROR_NOT_SUPPORTED for security attributes, ERROR_INVALID_PARAMETER for a null output, ERROR_NOACCESS for memory it cannot write",
         reference: "namedpipeapi.h CreatePipe",
         tests: &["osfhandle_interop_wraps_a_kernel_pipe"],
@@ -6060,7 +6060,7 @@ pub static SERVICES: [ServiceMetadata; 1016] = [
         parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "buffer", kind: "ptr" }, Parameter { name: "buffer_size", kind: "u64" }, Parameter { name: "copied_out", kind: "ptr" }, Parameter { name: "total_out", kind: "ptr" }, Parameter { name: "left_out", kind: "ptr" }],
         result: "u64",
         status: ServiceStatus::Partial,
-        aliases: &[],
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
         failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented",
         reference: "namedpipeapi.h PeekNamedPipe",
         tests: &["runtime_pipes::peek_reports_without_taking"],
@@ -10361,11 +10361,33 @@ pub static SERVICES: [ServiceMetadata; 1016] = [
         symbol: "CreateNamedPipeA",
         parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "open_mode", kind: "u64" }, Parameter { name: "pipe_mode", kind: "u64" }, Parameter { name: "instances", kind: "u64" }, Parameter { name: "out_buffer", kind: "u64" }, Parameter { name: "in_buffer", kind: "u64" }, Parameter { name: "timeout", kind: "u64" }, Parameter { name: "security", kind: "ptr" }],
         result: "u64",
-        status: ServiceStatus::Stub,
-        aliases: &["api-ms-win-core-processthreads-l1-1-0.dll"],
-        failure: "with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
+        failure: "with the invalid handle value and ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for unknown access, mode or instance counts, ERROR_ACCESS_DENIED for a duplicate first instance, and ERROR_NOT_SUPPORTED for duplex access or a second instance",
         reference: "namedpipeapi.h CreateNamedPipeA",
-        tests: &["runtime_snapshot::cross_process_machinery_is_honestly_unsupported"],
+        tests: &["runtime_pipes::named_pipe_server_instance_and_modes"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "WaitNamedPipeW",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "timeout", kind: "u32" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for a null name and ERROR_FILE_NOT_FOUND when no server instance exists; a synchronous machine cannot wait for a future instance",
+        reference: "namedpipeapi.h WaitNamedPipeW",
+        tests: &["runtime_pipes::named_pipe_server_instance_and_modes"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "SetNamedPipeHandleState",
+        parameters: &[Parameter { name: "handle", kind: "ptr" }, Parameter { name: "mode", kind: "ptr" }, Parameter { name: "max_collection", kind: "ptr" }, Parameter { name: "collect_timeout", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-namedpipe-l1-1-0.dll"],
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a pipe, ERROR_INVALID_PARAMETER for unknown mode bits, and ERROR_NOT_SUPPORTED for client-only collection parameters",
+        reference: "namedpipeapi.h SetNamedPipeHandleState",
+        tests: &["runtime_pipes::named_pipe_server_instance_and_modes"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -19476,7 +19498,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "CreateNamedPipeA", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "CreateNamedPipeA", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let a1 = call.u64(1)?;
@@ -19488,6 +19510,26 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a7 = call.u64(7)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::create_named_pipe_a(&mut context, a0, a1, a2, a3, a4, a5, a6, a7)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "WaitNamedPipeW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::wait_named_pipe_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "SetNamedPipeHandleState", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::set_named_pipe_handle_state(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

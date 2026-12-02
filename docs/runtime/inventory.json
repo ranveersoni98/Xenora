@@ -3074,6 +3074,56 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateNamedPipeA",
+      "kind": "name",
+      "library": "api-ms-win-core-namedpipe-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateNamedPipeA"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreatePipe",
+      "kind": "name",
+      "library": "api-ms-win-core-namedpipe-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "CreatePipe"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "PeekNamedPipe",
+      "kind": "name",
+      "library": "api-ms-win-core-namedpipe-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "PeekNamedPipe"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "SetNamedPipeHandleState",
+      "kind": "name",
+      "library": "api-ms-win-core-namedpipe-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "SetNamedPipeHandleState"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "WaitNamedPipeW",
+      "kind": "name",
+      "library": "api-ms-win-core-namedpipe-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WaitNamedPipeW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "ExpandEnvironmentStringsA",
       "kind": "name",
       "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
@@ -3229,16 +3279,6 @@
       "library": "api-ms-win-core-processenvironment-l1-2-0.dll",
       "status": "partial",
       "symbol": "GetCommandLineW"
-    },
-    {
-      "api_set": true,
-      "canonical_kind": "name",
-      "canonical_library": "kernel32.dll",
-      "canonical_symbol": "CreateNamedPipeA",
-      "kind": "name",
-      "library": "api-ms-win-core-processthreads-l1-1-0.dll",
-      "status": "stub",
-      "symbol": "CreateNamedPipeA"
     },
     {
       "api_set": true,
@@ -12949,7 +12989,7 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "CreateNamedPipeA"
     },
@@ -15761,6 +15801,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "SetNamedPipeHandleState"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "SetProcessPriorityBoost"
     },
     {
@@ -16192,6 +16242,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "WaitForThreadpoolWorkCallbacks"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WaitNamedPipeW"
     },
     {
       "data_import": false,
@@ -30165,9 +30225,9 @@
     }
   ],
   "summary": {
-    "aliases": 1150,
-    "api_set_aliases": 931,
-    "canonical_services": 1847,
+    "aliases": 1154,
+    "api_set_aliases": 935,
+    "canonical_services": 1849,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 298,
@@ -30175,11 +30235,11 @@
     "libraries": 62,
     "manual_services": 831,
     "ordinal_aliases": 36,
-    "partial": 1469,
+    "partial": 1472,
     "structural_consistency_findings": 6,
-    "stub": 80,
-    "typed_registry_entries": 1016,
-    "typed_services": 1016,
+    "stub": 79,
+    "typed_registry_entries": 1018,
+    "typed_services": 1018,
     "wanted_imports": null,
     "wanted_missing": null
   },

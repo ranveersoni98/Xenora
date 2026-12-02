@@ -259,7 +259,49 @@ enum Insn {
     /// DS indexed forms: (operation shape, address source, first data/dest,
     /// second data, combined or first offset, second offset). Shape 0 write,
     /// 1 write2, 2 read, 3 read2, 4 add, 5 add-return.
-    Ds(u8, u8, u8, u8, u16, u8),
+    Ds(u8, u8, u8, u8, u16, u16),
+    DsWide {
+        addr: u8,
+        data: u8,
+        byte_offset: u16,
+        words: u8,
+        load: bool,
+    },
+    DsQwordPair {
+        addr: u8,
+        data: u8,
+        second_input: Option<u8>,
+        byte_offsets: [u32; 2],
+    },
+    DsExchangePair {
+        addr: u8,
+        dst: u8,
+        input: [u8; 2],
+        byte_offsets: [u16; 2],
+    },
+    /// LDS single-dword atomic with one or two data sources.
+    DsAtomic32 {
+        addr: u8,
+        data: u8,
+        extra: Option<u8>,
+        dst: Option<u8>,
+        offset: u16,
+        opcode: u8,
+    },
+    /// Single-result LDS read with an 8- or 16-bit memory operand.
+    DsNarrow {
+        addr: u8,
+        dst: u8,
+        offset: u16,
+        opcode: u8,
+    },
+    /// Single-result LDS write with an 8- or 16-bit memory operand.
+    DsWriteNarrow {
+        addr: u8,
+        data: u8,
+        offset: u16,
+        bytes: u8,
+    },
     /// `s_barrier`: the bounded workgroup is one wave, so execution is already synchronized.
     Barrier,
     /// MIMG 2D integer-coordinate image load into `dst..` with one VGPR per
@@ -392,7 +434,7 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
     Ok(memory)
 }
 
-type PendingDsValue = Option<(u8, u32, Option<(u8, u32)>)>;
+type PendingDsValue = Option<(u8, [Option<u32>; 4])>;
 
 /// Per-lane vector and memory state of one wave lane.
 struct Lane {
@@ -590,6 +632,31 @@ impl WriteProof {
             }
             Insn::Ds(shape @ (2 | 3 | 5), _, dst, ..) => {
                 self.clear(dst, if shape == 3 { 2 } else { 1 });
+                return Ok(());
+            }
+            Insn::DsWide {
+                data,
+                words,
+                load: true,
+                ..
+            } => {
+                self.clear(data, usize::from(words));
+                return Ok(());
+            }
+            Insn::DsQwordPair {
+                data,
+                second_input: None,
+                ..
+            } => {
+                self.clear(data, 4);
+                return Ok(());
+            }
+            Insn::DsExchangePair { dst, .. } => {
+                self.clear(dst, 2);
+                return Ok(());
+            }
+            Insn::DsNarrow { dst, .. } | Insn::DsAtomic32 { dst: Some(dst), .. } => {
+                self.clear(dst, 1);
                 return Ok(());
             }
             Insn::ImageSample { dst, dmask, .. }
@@ -803,9 +870,15 @@ fn run_wave(
                     | Insn::WaitWrite
                     | Insn::WaitScalar
                     | Insn::ImageSample { .. }
+                    | Insn::DsNarrow { .. }
                     | Insn::ImageLoad { .. }
                     | Insn::ImageStore { .. }
                     | Insn::Ds(..)
+                    | Insn::DsWide { .. }
+                    | Insn::DsQwordPair { .. }
+                    | Insn::DsExchangePair { .. }
+                    | Insn::DsWriteNarrow { .. }
+                    | Insn::DsAtomic32 { .. }
                     | Insn::Barrier
             )
         {
@@ -1118,10 +1191,11 @@ fn run_wave(
             }
             Insn::WaitScalar => {
                 for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
-                    if let Some((dst, value, second)) = lane.pending_ds.take() {
-                        lane.vgpr[dst as usize] = Some(value);
-                        if let Some((dst, value)) = second {
-                            lane.vgpr[dst as usize] = Some(value);
+                    if let Some((dst, words)) = lane.pending_ds.take() {
+                        for (component, word) in words.into_iter().enumerate() {
+                            if let Some(word) = word {
+                                lane.vgpr[usize::from(dst) + component] = Some(word);
+                            }
                         }
                     }
                 }
@@ -1282,7 +1356,7 @@ fn run_wave(
                         format!("{offset:#x}: incomplete EXEC on a data-share instruction"),
                     ));
                 }
-                let access = |address: u32| -> Result<Option<usize>, String> {
+                let access = |address: u64| -> Result<Option<usize>, String> {
                     if address & 3 != 0 {
                         return Err(format!("{offset:#x}: misaligned data-share address"));
                     }
@@ -1337,7 +1411,7 @@ fn run_wave(
                                     continue;
                                 }
                             };
-                            let at = base.wrapping_add(u32::from(off0));
+                            let at = u64::from(base.wrapping_add(u32::from(off0)));
                             if shape == 0 {
                                 if let Err(error) = write(&mut lds, &mut writes, at, value) {
                                     lane.error = Some(error);
@@ -1358,8 +1432,8 @@ fn run_wave(
                                     continue;
                                 }
                             };
-                            let first = base.wrapping_add(u32::from(off0) * 4);
-                            let second = base.wrapping_add(u32::from(off1) * 4);
+                            let first = u64::from(base) + u64::from(off0);
+                            let second = u64::from(base) + u64::from(off1);
                             // Equal offsets issue only one access and use DATA0.
                             let v1 = if first == second {
                                 v0
@@ -1384,9 +1458,9 @@ fn run_wave(
                         }
                         2 | 3 | 5 => {
                             let at = if shape == 3 {
-                                base.wrapping_add(u32::from(off0) * 4)
+                                u64::from(base) + u64::from(off0)
                             } else {
-                                base.wrapping_add(u32::from(off0))
+                                u64::from(base.wrapping_add(u32::from(off0)))
                             };
                             let read = |at| match access(at) {
                                 Ok(Some(i)) => Ok(lds[i]),
@@ -1407,11 +1481,13 @@ fn run_wave(
                                             let old = lds[i];
                                             lds[i] = old.wrapping_add(add);
                                             lane.vgpr[x as usize] = None;
-                                            lane.pending_ds = Some((x, old, None));
+                                            lane.pending_ds =
+                                                Some((x, [Some(old), None, None, None]));
                                         }
                                         Ok(None) => {
                                             lane.vgpr[x as usize] = None;
-                                            lane.pending_ds = Some((x, 0, None));
+                                            lane.pending_ds =
+                                                Some((x, [Some(0), None, None, None]));
                                         }
                                         Err(e) => lane.error = Some(e),
                                     }
@@ -1419,12 +1495,12 @@ fn run_wave(
                                 2 => match read(at) {
                                     Ok(v) => {
                                         lane.vgpr[x as usize] = None;
-                                        lane.pending_ds = Some((x, v, None));
+                                        lane.pending_ds = Some((x, [Some(v), None, None, None]));
                                     }
                                     Err(e) => lane.error = Some(e),
                                 },
                                 _ => {
-                                    let second_at = base.wrapping_add(u32::from(off1) * 4);
+                                    let second_at = u64::from(base) + u64::from(off1);
                                     let first = read(at);
                                     let second = if at == second_at {
                                         first.clone()
@@ -1435,7 +1511,8 @@ fn run_wave(
                                         (Ok(v0), Ok(v1)) => {
                                             lane.vgpr[x as usize] = None;
                                             lane.vgpr[(x as usize) + 1] = None;
-                                            lane.pending_ds = Some((x, v0, Some((x + 1, v1))));
+                                            lane.pending_ds =
+                                                Some((x, [Some(v0), Some(v1), None, None]));
                                         }
                                         (Err(e), _) | (_, Err(e)) => lane.error = Some(e),
                                     }
@@ -1444,6 +1521,344 @@ fn run_wave(
                         }
                         _ => unreachable!(),
                     }
+                }
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                Ok(None)
+            }
+            Insn::DsWide {
+                addr,
+                data,
+                byte_offset,
+                words,
+                load,
+            } => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on a wide data-share instruction"),
+                    ));
+                }
+                let mut occupied = [false; 256];
+                let count = usize::from(words);
+                for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
+                    let base = u64::from(read_vgpr(lane, addr, offset)?) + u64::from(byte_offset);
+                    if !base.is_multiple_of(4) {
+                        return Err(format!("{offset:#x}: misaligned wide data-share access"));
+                    }
+                    let start = usize::try_from(base / 4).unwrap();
+                    let slots = start..start + count;
+                    if start < lds.len() && slots.end > lds.len() {
+                        return Err(format!(
+                            "{offset:#x}: wide data-share access crosses the LDS allocation"
+                        ));
+                    }
+                    if load {
+                        if lane.pending_ds.is_some() {
+                            return Err(format!("{offset:#x}: overlapping data-share return"));
+                        }
+                        let mut returned = [None; 4];
+                        for (component, word) in returned[..count].iter_mut().enumerate() {
+                            let dst = data + component as u8;
+                            check_destination(dst, lane.pending_read, lane.pending_ds, offset)?;
+                            *word = Some(lds.get(start + component).copied().unwrap_or(0));
+                        }
+                        let first = usize::from(data);
+                        lane.vgpr[first..first + count].fill(None);
+                        lane.pending_ds = Some((data, returned));
+                    } else {
+                        let mut source = [0; 4];
+                        for (component, word) in source[..count].iter_mut().enumerate() {
+                            *word = read_vgpr(lane, data + component as u8, offset)?;
+                        }
+                        if let Some(written) = occupied.get_mut(slots.clone()) {
+                            if written.iter().any(|&value| value) {
+                                return Err(format!(
+                                    "{offset:#x}: overlapping wide data-share writes"
+                                ));
+                            }
+                            written.fill(true);
+                            lds[slots].copy_from_slice(&source[..count]);
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Insn::DsQwordPair {
+                addr,
+                data,
+                second_input,
+                byte_offsets,
+            } => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on paired qwords"),
+                    ));
+                }
+                let mut occupied = [false; 256];
+                let equal = byte_offsets[0] == byte_offsets[1];
+                for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
+                    let address = u64::from(read_vgpr(lane, addr, offset)?);
+                    let words_at = |difference: u32| -> Result<std::ops::Range<usize>, String> {
+                        let target = address + u64::from(difference);
+                        if !target.is_multiple_of(4) {
+                            return Err(format!("{offset:#x}: misaligned data-share qword"));
+                        }
+                        let first = (target / 4) as usize;
+                        if first == lds.len() - 1 {
+                            return Err(format!(
+                                "{offset:#x}: data-share qword crosses the LDS allocation"
+                            ));
+                        }
+                        Ok(first..first + 2)
+                    };
+                    let low = words_at(byte_offsets[0])?;
+                    let high = words_at(byte_offsets[1])?;
+                    if let Some(second) = second_input {
+                        let mut stores = [(data, low), (second, high)].into_iter().take(if equal {
+                            1
+                        } else {
+                            2
+                        });
+                        for (source, range) in &mut stores {
+                            let words = [
+                                read_vgpr(lane, source, offset)?,
+                                read_vgpr(lane, source + 1, offset)?,
+                            ];
+                            if let Some(previous) = occupied.get_mut(range.clone()) {
+                                if previous.iter().any(|&used| used) {
+                                    return Err(format!(
+                                        "{offset:#x}: overlapping writes to a data-share qword"
+                                    ));
+                                }
+                                previous.fill(true);
+                                lds[range].copy_from_slice(&words);
+                            }
+                        }
+                    } else {
+                        if lane.pending_ds.is_some() {
+                            return Err(format!("{offset:#x}: overlapping data-share return"));
+                        }
+                        for component in 0..4 {
+                            check_destination(
+                                data + component,
+                                lane.pending_read,
+                                lane.pending_ds,
+                                offset,
+                            )?;
+                        }
+                        let first = lds.get(low).unwrap_or(&[0; 2]);
+                        let last = if equal {
+                            first
+                        } else {
+                            lds.get(high).unwrap_or(&[0; 2])
+                        };
+                        let values = [first[0], first[1], last[0], last[1]].map(Some);
+                        lane.vgpr[usize::from(data)..usize::from(data) + 4].fill(None);
+                        lane.pending_ds = Some((data, values));
+                    }
+                }
+                Ok(None)
+            }
+            Insn::DsExchangePair {
+                addr,
+                dst,
+                input,
+                byte_offsets,
+            } => {
+                if execution_mask != u32::MAX || byte_offsets[0] == byte_offsets[1] {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!(
+                            "{offset:#x}: pair exchange requires full EXEC and distinct addresses"
+                        ),
+                    ));
+                }
+                for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
+                    let exchange = (|| {
+                        if lane.pending_ds.is_some() {
+                            return Err(format!("{offset:#x}: overlapping data-share return"));
+                        }
+                        check_destination(dst, lane.pending_read, lane.pending_ds, offset)?;
+                        check_destination(dst + 1, lane.pending_read, lane.pending_ds, offset)?;
+                        let base = read_vgpr(lane, addr, offset)?;
+                        let original =
+                            byte_offsets.map(|difference| u64::from(base) + u64::from(difference));
+                        if original.iter().any(|at| at % 4 != 0) {
+                            return Err(format!(
+                                "{offset:#x}: misaligned data-share exchange address"
+                            ));
+                        }
+                        let replacement = [
+                            read_vgpr(lane, input[0], offset)?,
+                            read_vgpr(lane, input[1], offset)?,
+                        ];
+                        let mut prior = [0; 2];
+                        for (component, (&at, new)) in original.iter().zip(replacement).enumerate()
+                        {
+                            if let Some(word) = lds.get_mut((at / 4) as usize) {
+                                prior[component] = std::mem::replace(word, new);
+                            }
+                        }
+                        Ok(prior)
+                    })();
+                    match exchange {
+                        Ok([low, high]) => {
+                            lane.vgpr[usize::from(dst)] = None;
+                            lane.vgpr[usize::from(dst) + 1] = None;
+                            lane.pending_ds = Some((dst, [Some(low), Some(high), None, None]));
+                        }
+                        Err(error) => lane.error = Some(error),
+                    }
+                }
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                Ok(None)
+            }
+            Insn::DsAtomic32 {
+                addr,
+                data,
+                extra,
+                dst,
+                offset: immediate,
+                opcode,
+            } => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on a data-share instruction"),
+                    ));
+                }
+                for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
+                    if let Some(dst) = dst {
+                        if lane.pending_ds.is_some() {
+                            return Err(format!("{offset:#x}: overlapping data-share return"));
+                        }
+                        check_destination(dst, lane.pending_read, lane.pending_ds, offset)?;
+                    }
+                    let address = u64::from(read_vgpr(lane, addr, offset)?) + u64::from(immediate);
+                    let operand = read_vgpr(lane, data, offset)?;
+                    let second = extra.map(|reg| read_vgpr(lane, reg, offset)).transpose()?;
+                    if address & 3 != 0 {
+                        return Err(format!("{offset:#x}: misaligned data-share address"));
+                    }
+                    let old = if address < 1024 {
+                        let word = &mut lds[(address / 4) as usize];
+                        let old = *word;
+                        *word = match opcode {
+                            9 | 41 => old & operand,
+                            10 | 42 => old | operand,
+                            11 | 43 => old ^ operand,
+                            5..=8 | 37..=40 => ds_minmax_word(opcode, old, operand)
+                                .expect("only min/max opcodes reach this branch"),
+                            1..=4 | 33..=36 => ds_arithmetic_word(opcode, old, operand)
+                                .expect("only arithmetic opcodes reach this branch"),
+                            12 | 44 => {
+                                (old & !operand) | second.expect("MSKOR has a second source")
+                            }
+                            16 | 48 if old == operand => second.expect("CMPST has a replacement"),
+                            16 | 48 => old,
+                            45 => operand,
+                            _ => unreachable!("only DS dword atomics decode here"),
+                        };
+                        old
+                    } else {
+                        0
+                    };
+                    if let Some(dst) = dst {
+                        lane.vgpr[usize::from(dst)] = None;
+                        lane.pending_ds = Some((dst, [Some(old), None, None, None]));
+                    }
+                }
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                Ok(None)
+            }
+            Insn::DsWriteNarrow {
+                addr,
+                data,
+                offset: immediate,
+                bytes,
+            } => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on a data-share instruction"),
+                    ));
+                }
+                let mut occupied = [false; 1024];
+                for lane in lanes.iter().filter(|lane| lane.error.is_none()) {
+                    let address = u64::from(read_vgpr(lane, addr, offset)?) + u64::from(immediate);
+                    let value = read_vgpr(lane, data, offset)?;
+                    if bytes == 2 && address & 1 != 0 {
+                        return Err(format!("{offset:#x}: misaligned data-share halfword store"));
+                    }
+                    if address + u64::from(bytes) > 1024 {
+                        continue;
+                    }
+                    let address = address as usize;
+                    let count = usize::from(bytes);
+                    let written = &mut occupied[address..address + count];
+                    if written.iter().any(|&byte| byte) {
+                        return Err(format!("{offset:#x}: overlapping data-share store bytes"));
+                    }
+                    written.fill(true);
+                    let word = &mut lds[address / 4];
+                    let mut contents = word.to_le_bytes();
+                    let byte = address % 4;
+                    contents[byte..byte + count].copy_from_slice(&value.to_le_bytes()[..count]);
+                    *word = u32::from_le_bytes(contents);
+                }
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                Ok(None)
+            }
+            Insn::DsNarrow {
+                addr,
+                dst,
+                offset: immediate,
+                opcode,
+            } => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on a data-share instruction"),
+                    ));
+                }
+                for lane in lanes.iter_mut().filter(|lane| lane.error.is_none()) {
+                    if lane.pending_ds.is_some() {
+                        return Err(format!("{offset:#x}: overlapping data-share return"));
+                    }
+                    check_destination(dst, lane.pending_read, lane.pending_ds, offset)?;
+                    let address = u64::from(read_vgpr(lane, addr, offset)?) + u64::from(immediate);
+                    let halfword = matches!(opcode, 59 | 60);
+                    if halfword && address & 1 != 0 {
+                        return Err(format!("{offset:#x}: misaligned data-share halfword"));
+                    }
+                    let width = u64::from(halfword) + 1;
+                    let value = if address <= 1024u64 - width {
+                        let address = address as usize;
+                        let word = lds[address / 4].to_le_bytes();
+                        let byte = address % 4;
+                        match opcode {
+                            57 => i32::from(i8::from_ne_bytes([word[byte]])) as u32,
+                            58 => u32::from(word[byte]),
+                            59 => {
+                                i32::from(i16::from_le_bytes([word[byte], word[byte + 1]])) as u32
+                            }
+                            60 => u32::from(u16::from_le_bytes([word[byte], word[byte + 1]])),
+                            _ => unreachable!("only narrow LDS opcodes decode"),
+                        }
+                    } else {
+                        0
+                    };
+                    lane.vgpr[usize::from(dst)] = None;
+                    lane.pending_ds = Some((dst, [Some(value), None, None, None]));
                 }
                 if let Some(error) = first_error(&lanes) {
                     return Err(error);
@@ -3863,14 +4278,88 @@ fn ripple(a: u32, b: u32, carry_in: bool) -> (u32, bool) {
     (sum, carry)
 }
 
+fn ds_minmax_word(opcode: u8, word: u32, input: u32) -> Option<u32> {
+    match opcode {
+        5 | 37 => {
+            // Signed min: compare using unsigned keys with XOR 0x80000000.
+            let key_word = word ^ 0x8000_0000;
+            let key_input = input ^ 0x8000_0000;
+            // Priority preserving original high-bit word match: if keys are
+            // equal, return `word`.
+            if key_word <= key_input {
+                Some(word)
+            } else {
+                Some(input)
+            }
+        }
+        6 | 38 => {
+            // Signed max: compare using unsigned keys with XOR 0x80000000.
+            let key_word = word ^ 0x8000_0000;
+            let key_input = input ^ 0x8000_0000;
+            // Priority preserving original high-bit word match: if keys are
+            // equal, return `word`.
+            if key_word >= key_input {
+                Some(word)
+            } else {
+                Some(input)
+            }
+        }
+        7 | 39 => {
+            // Unsigned min: raw u32 comparison.
+            if word <= input {
+                Some(word)
+            } else {
+                Some(input)
+            }
+        }
+        8 | 40 => {
+            // Unsigned max: raw u32 comparison.
+            if word >= input {
+                Some(word)
+            } else {
+                Some(input)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn ds_arithmetic_word(opcode: u8, old: u32, operand: u32) -> Option<u32> {
+    match opcode {
+        // DS_SUB_U32 / DS_SUB_RTN_U32
+        1 | 33 => Some(old.overflowing_sub(operand).0),
+        // DS_RSUB_U32 / DS_RSUB_RTN_U32
+        2 | 34 => Some(operand.overflowing_sub(old).0),
+        // DS_INC_U32 / DS_INC_RTN_U32
+        3 | 35 => {
+            if old < operand {
+                Some(old.wrapping_add(1))
+            } else {
+                Some(0)
+            }
+        }
+        // DS_DEC_U32 / DS_DEC_RTN_U32
+        4 | 36 => {
+            if old == 0 || old > operand {
+                Some(operand)
+            } else {
+                Some(old.overflowing_sub(1).0)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn check_destination(
     dst: u8,
     load: Option<PendingRead>,
     ds: PendingDsValue,
     offset: usize,
 ) -> Result<(), String> {
-    let ds_pending = ds.is_some_and(|(first, _, second)| {
-        first == dst || second.is_some_and(|(register, _)| register == dst)
+    let ds_pending = ds.is_some_and(|(first, words)| {
+        dst.checked_sub(first)
+            .and_then(|component| words.get(usize::from(component)))
+            .is_some_and(Option::is_some)
     });
     if dst == 0 || load.is_some_and(|pending| pending.contains(dst)) || ds_pending {
         return Err(format!("{offset:#x}: write to the index or pending VGPR"));
@@ -5436,7 +5925,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         ));
     }
     // DS (guide 13.5): LDS only, reserved bit 16 and GDS bit 17 clear.
-    if first >> 24 == 0xd8 {
+    if first >> 26 == 0x36 {
         if first & 0x0003_0000 != 0 {
             return Err(fail("unsupported DS encoding"));
         }
@@ -5447,12 +5936,117 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let off1 = ((first >> 8) & 0xff) as u8;
         let combined = (first & 0xffff) as u16;
         let insn = match opcode {
+            1..=11 | 33..=43 | 45 if data1 == 0 && (opcode >= 33 || vdst == 0) => {
+                Insn::DsAtomic32 {
+                    addr,
+                    data: data0,
+                    extra: None,
+                    dst: (opcode >= 33).then_some(vdst),
+                    offset: combined,
+                    opcode,
+                }
+            }
+            12 | 16 | 44 | 48 if opcode >= 44 || vdst == 0 => Insn::DsAtomic32 {
+                addr,
+                data: data0,
+                extra: Some(data1),
+                dst: (opcode >= 44).then_some(vdst),
+                offset: combined,
+                opcode,
+            },
+            78 | 79 | 119 | 120 => {
+                let load = opcode >= 119;
+                if load && (vdst > 252 || data0 != 0 || data1 != 0)
+                    || !load
+                        && (vdst != 0 || data0 == u8::MAX || (off0 != off1 && data1 == u8::MAX))
+                {
+                    return Err(fail(
+                        "unsupported qword pair operand span or unused DS field",
+                    ));
+                }
+                let scale = if matches!(opcode, 79 | 120) { 512 } else { 8 };
+                Insn::DsQwordPair {
+                    addr,
+                    data: if load { vdst } else { data0 },
+                    second_input: (!load).then_some(data1),
+                    byte_offsets: [u32::from(off0), u32::from(off1)].map(|raw| raw * scale),
+                }
+            }
+            77 | 118 | 222..=223 | 254..=255 => {
+                let load = matches!(opcode, 118 | 254 | 255);
+                if data1 != 0 || (load && data0 != 0) || (!load && vdst != 0) {
+                    return Err(fail("unused wide DS field is nonzero"));
+                }
+                let words = match opcode {
+                    77 | 118 => 2,
+                    222 | 254 => 3,
+                    _ => 4,
+                };
+                let data = if load { vdst } else { data0 };
+                if u16::from(data) + u16::from(words) > 256 {
+                    return Err(fail("wide DS register span exceeds v255"));
+                }
+                Insn::DsWide {
+                    addr,
+                    data,
+                    byte_offset: combined,
+                    words,
+                    load,
+                }
+            }
             0 => Insn::Ds(4, addr, data0, 0, combined, 0),
             13 => Insn::Ds(0, addr, data0, 0, combined, 0),
-            14 => Insn::Ds(1, addr, data0, data1, u16::from(off0), off1),
+            14 => Insn::Ds(
+                1,
+                addr,
+                data0,
+                data1,
+                u16::from(off0) << 2,
+                u16::from(off1) << 2,
+            ),
+            15 if vdst == 0 => Insn::Ds(
+                1,
+                addr,
+                data0,
+                data1,
+                u16::from(off0) << 8,
+                u16::from(off1) << 8,
+            ),
+            30 if data1 == 0 && vdst == 0 => Insn::DsWriteNarrow {
+                addr,
+                data: data0,
+                offset: combined,
+                bytes: 1,
+            },
+            31 if data1 == 0 && vdst == 0 => Insn::DsWriteNarrow {
+                addr,
+                data: data0,
+                offset: combined,
+                bytes: 2,
+            },
             32 => Insn::Ds(5, addr, vdst, data0, combined, 0),
             54 => Insn::Ds(2, addr, vdst, 0, combined, 0),
-            55 if vdst != u8::MAX => Insn::Ds(3, addr, vdst, 0, u16::from(off0), off1),
+            46 | 47 if vdst != u8::MAX => {
+                let shift = if opcode == 46 { 2 } else { 8 };
+                Insn::DsExchangePair {
+                    addr,
+                    dst: vdst,
+                    input: [data0, data1],
+                    byte_offsets: [u16::from(off0) << shift, u16::from(off1) << shift],
+                }
+            }
+            55 if vdst != u8::MAX => {
+                Insn::Ds(3, addr, vdst, 0, u16::from(off0) << 2, u16::from(off1) << 2)
+            }
+            56 if vdst != u8::MAX && data0 == 0 && data1 == 0 => {
+                Insn::Ds(3, addr, vdst, 0, u16::from(off0) << 8, u16::from(off1) << 8)
+            }
+            57..=60 if data0 == 0 && data1 == 0 => Insn::DsNarrow {
+                addr,
+                dst: vdst,
+                offset: combined,
+                opcode,
+            },
             _ => return Err(fail("unsupported DS opcode or destination")),
         };
         return Ok((insn, 8));

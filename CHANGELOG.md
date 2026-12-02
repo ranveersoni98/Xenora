@@ -16,6 +16,55 @@ exact revision and known limitations.
 
 ### Added
 
+- Add Wave32 Local Data Share reads and writes of two separately addressed
+  64-bit words. Both offset scales and equal-offset behavior passed synthetic
+  tests against the CPU references and native Metal readback on an Apple M1
+  Max. Independent acceptance is pending.
+
+- Add Wave32 Local Data Share reads and writes of 64, 96 and 128 bits. The
+  compiler checks the complete memory span and returns consecutive registers
+  together at the LGKM wait. Three synthetic shaders matched both CPU
+  references and native Metal readback on an Apple M1 Max. Independent
+  acceptance is pending.
+
+- Add four Wave32 Local Data Share dword-pair forms. Strided reads and writes
+  use two independently scaled offsets, and returning exchanges report both
+  previous words from distinct addresses. Six synthetic shaders matched both
+  CPU references and native Metal readback on an Apple M1 Max. Independent
+  acceptance is pending.
+
+- Add five Wave32 Local Data Share dword forms for masked OR, compare and store,
+  and exchange. Synthetic shaders matched both CPU references and native Metal
+  readback on an Apple M1 Max, including a return register that aliases the
+  replacement source. Independent acceptance is pending.
+
+- Add eight Wave32 Local Data Share dword atomics for subtraction, reverse
+  subtraction, and bounded increment and decrement, with and without a register
+  return. The synthetic shaders matched both CPU references and native Metal
+  readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add eight Wave32 Local Data Share dword atomics for signed and unsigned
+  minimum and maximum, with and without a register return. Contended
+  reductions and disjoint returning shaders matched both CPU references and
+  native Metal readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add the six Wave32 Local Data Share dword atomics for AND, OR and XOR
+  with and without a register return. Contended reductions and disjoint
+  returning forms matched both CPU references and native Metal readback on
+  an Apple M1 Max. Independent acceptance is pending.
+
+- Add bounded Wave32 `ds_write_b8` and `ds_write_b16` to update disjoint
+  bytes within Local Data Share. Metal uses relaxed atomic word updates, and
+  the CPU references reject overlapping store bytes in one instruction.
+  Two packed-write shaders matched both CPU references and native Metal
+  readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add four gfx1030 Local Data Share reads for signed and unsigned 8-bit and
+  16-bit values in Wave32 shaders. Xenora checks alignment and bounds before
+  emitting a relaxed atomic Metal word load and extends the extracted result
+  to a 32-bit register. Six synthetic shaders matched both CPU references
+  and native readback on an Apple M1 Max. Independent acceptance is pending.
+
 - Guest programs can bind point samplers from a checked `D3D12_SAMPLER_DESC`, including wrap and the three supported border colours. The older scalar-argument sampler retains its historical addressing codes (#2540).
 
 - Guest 2D point samplers can mirror U and V independently or mirror each axis once before clamping. Both existing guest clamp codes remain unchanged; W remains clamp-only (#2529).

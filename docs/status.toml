@@ -199,6 +199,30 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "ds_write_b8"
+encoding = "DS, LDS mode, VGPR byte address and source, unsigned 16-bit byte offset, unused data and destination fields clear, full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange preserving adjacent bytes for a byte store"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write_b16"
+encoding = "DS, LDS mode, VGPR byte address and source, unsigned 16-bit byte offset, unused data and destination fields clear, full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange preserving adjacent bytes for a halfword store"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "ds_write2_b32"
 encoding = "DS, LDS mode, VGPR byte address and two VGPR data words; OFFSET0/OFFSET1 scaled to dwords; equal offsets perform only the first write; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
 representation = "8 B"
@@ -223,6 +247,54 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "ds_read_i8"
+encoding = "DS, LDS mode, VGPR byte address, single VGPR destination, unsigned 16-bit byte offset, unused data fields clear, full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word load with signed 8-bit extraction into 32 bits"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_u8"
+encoding = "DS, LDS mode, VGPR byte address, single VGPR destination, unsigned 16-bit byte offset, unused data fields clear, full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word load with unsigned 8-bit extraction into 32 bits"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_i16"
+encoding = "DS, LDS mode, VGPR byte address, single VGPR destination, unsigned 16-bit byte offset, unused data fields clear, full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word load with signed 16-bit extraction into 32 bits"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_u16"
+encoding = "DS, LDS mode, VGPR byte address, single VGPR destination, unsigned 16-bit byte offset, unused data fields clear, full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word load with unsigned 16-bit extraction into 32 bits"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "ds_read2_b32"
 encoding = "DS, LDS mode, VGPR byte address, a consecutive VGPR destination pair and OFFSET0/OFFSET1 scaled to dwords; equal offsets return the same word twice; one outstanding return completed only by `s_waitcnt lgkmcnt(0)`; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
 representation = "8 B"
@@ -230,6 +302,174 @@ lowering = "MSL relaxed atomic loads in the wave partition; one load for equal o
 reference = "implemented"
 cpu = "fixture verified"
 gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write2st64_b32"
+encoding = "DS, LDS mode, two VGPR data words with two offsets scaled by 256 bytes, VDST clear, full Wave32 EXEC. Equal offsets use the first data word"
+representation = "8 B"
+lowering = "MSL relaxed atomic stores in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read2st64_b32"
+encoding = "DS, LDS mode, consecutive destination VGPRs, two offsets scaled by 256 bytes, unused data operands clear, full Wave32 EXEC. Equal offsets return the same word twice"
+representation = "8 B"
+lowering = "MSL relaxed atomic loads in the wave partition and one LGKM wait for both results"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_wrxchg2_rtn_b32"
+encoding = "DS, LDS mode, offsets scaled by four bytes, distinct aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic exchange at each address with paired results published at one LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_wrxchg2st64_rtn_b32"
+encoding = "DS, LDS mode, offsets scaled by 256 bytes, distinct aligned in-range addresses and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic exchange at each address with paired results published at one LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_b64"
+encoding = "DS in LDS mode with a bounded 64-bit span, 2 consecutive destination VGPRs, a 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word loads followed by an LGKM wait before all destinations become available"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write_b64"
+encoding = "DS in LDS mode with a bounded 64-bit span, 2 consecutive source VGPRs, a 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word stores to a contiguous span in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_b96"
+encoding = "DS in LDS mode with a bounded 96-bit span, 3 consecutive destination VGPRs, a 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word loads followed by an LGKM wait before all destinations become available"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write_b96"
+encoding = "DS in LDS mode with a bounded 96-bit span, 3 consecutive source VGPRs, a 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word stores to a contiguous span in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_b128"
+encoding = "DS in LDS mode with a bounded 128-bit span, 4 consecutive destination VGPRs, a 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word loads followed by an LGKM wait before all destinations become available"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write_b128"
+encoding = "DS in LDS mode with a bounded 128-bit span, 4 consecutive source VGPRs, a 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic word stores to a contiguous span in the wave partition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read2_b64"
+encoding = "DS in LDS mode with two offsets scaled by 8 bytes, four consecutive destination VGPRs and full Wave32 EXEC. With reads, equal offsets duplicate the first 64-bit word"
+representation = "8 B"
+lowering = "MSL relaxed atomic word loads followed by an LGKM wait for all four destinations"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write2_b64"
+encoding = "DS in LDS mode with two offsets scaled by 8 bytes, two pairs of consecutive source VGPRs and full Wave32 EXEC. With writes, equal offsets use the first source pair"
+representation = "8 B"
+lowering = "MSL relaxed atomic word stores for each addressed 64-bit word, with duplicate offsets coalesced"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read2st64_b64"
+encoding = "DS in LDS mode with two offsets scaled by 512 bytes, four consecutive destination VGPRs and full Wave32 EXEC. With reads, equal offsets duplicate the first 64-bit word"
+representation = "8 B"
+lowering = "MSL relaxed atomic word loads followed by an LGKM wait for all four destinations"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write2st64_b64"
+encoding = "DS in LDS mode with two offsets scaled by 512 bytes, two pairs of consecutive source VGPRs and full Wave32 EXEC. With writes, equal offsets use the first source pair"
+representation = "8 B"
+lowering = "MSL relaxed atomic word stores for each addressed 64-bit word, with duplicate offsets coalesced"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -254,6 +494,330 @@ lowering = "MSL threadgroup atomic fetch-add with returned old value"
 reference = "implemented"
 cpu = "fixture verified"
 gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_and_b32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-and"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_or_b32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-or"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_xor_b32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-xor"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_and_rtn_b32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-and returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_or_rtn_b32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-or returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_xor_rtn_b32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-xor returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_min_i32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL signed min selection with relaxed atomic load and compare-and-exchange"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_max_i32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL signed max selection with relaxed atomic load and compare-and-exchange"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_min_u32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-min"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_max_u32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-max"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_min_rtn_i32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL signed min selection with relaxed atomic load and compare-and-exchange returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_max_rtn_i32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL signed max selection with relaxed atomic load and compare-and-exchange returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_min_rtn_u32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-min returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_max_rtn_u32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-max returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_sub_u32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-subtract"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_rsub_u32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange for reversed subtraction"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_inc_u32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange for bounded increment"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_dec_u32"
+encoding = "DS, LDS mode, VGPR byte address and source; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange for bounded decrement"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_sub_rtn_u32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed threadgroup atomic fetch-subtract returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_rsub_rtn_u32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange for reversed subtraction returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_inc_rtn_u32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange for bounded increment returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_dec_rtn_u32"
+encoding = "DS, LDS mode, VGPR byte address and source, one destination VGPR and one return completed by `s_waitcnt lgkmcnt(0)`; 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange for bounded decrement returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_mskor_b32"
+encoding = "DS, LDS mode, VGPR byte address, two data VGPRs. 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC."
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange with masked clear and OR"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_cmpst_b32"
+encoding = "DS, LDS mode, VGPR byte address, two data VGPRs. 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC."
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange with DATA0 as comparison and DATA1 as replacement"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_mskor_rtn_b32"
+encoding = "DS, LDS mode, VGPR byte address, two data VGPRs and one destination VGPR. 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC. The previous word becomes visible after `s_waitcnt lgkmcnt(0)`."
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange with masked clear and OR returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_cmpst_rtn_b32"
+encoding = "DS, LDS mode, VGPR byte address, two data VGPRs and one destination VGPR. 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC. The previous word becomes visible after `s_waitcnt lgkmcnt(0)`."
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange with DATA0 as comparison and DATA1 as replacement returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_wrxchg_rtn_b32"
+encoding = "DS, LDS mode, VGPR byte address, one data VGPR and one destination VGPR. 16-bit byte offset, provably aligned in-range dword access and full Wave32 EXEC. The previous word becomes visible after `s_waitcnt lgkmcnt(0)`."
+representation = "8 B"
+lowering = "MSL relaxed atomic exchange with DATA0 returning the previous word"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"

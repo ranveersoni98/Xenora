@@ -75,7 +75,7 @@ fn load_args() -> Vec<u8> {
         } else {
             code.extend_from_slice(&[0x48, 0x8b, reg, 0x25])
         }
-        code.extend_from_slice(&(SCRATCH + slot).to_le_bytes()[..4].to_vec());
+        code.extend_from_slice(&(SCRATCH + slot).to_le_bytes()[..4]);
     }
     code.extend_from_slice(&[0x48, 0x8b, 0x01]); // mov rax,[rcx]
     code

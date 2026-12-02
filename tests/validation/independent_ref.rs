@@ -3125,6 +3125,7 @@ fn lane_step(
                 base: data,
                 width: match dwords {
                     2 => LoadWidth::Dwordx2,
+                    3 => LoadWidth::Dwordx3,
                     4 => LoadWidth::Dwordx4,
                     _ => LoadWidth::Dword,
                 },
@@ -3228,7 +3229,7 @@ fn lane_step(
         Insn::WaitRead => {
             if let Some(pending) = lane.pending_read.take() {
                 match pending.width {
-                    LoadWidth::Dwordx2 | LoadWidth::Dwordx4 => {
+                    LoadWidth::Dwordx2 | LoadWidth::Dwordx3 | LoadWidth::Dwordx4 => {
                         for component in 0..pending.width.span() {
                             lane.vgpr[usize::from(pending.base + component)] =
                                 Some(pending.values[usize::from(component)]);
@@ -4528,9 +4529,11 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let (load, dwords) = match op {
             12 => (true, 1_u8),
             13 => (true, 2),
+            15 => (true, 3),
             14 => (true, 4),
             28 => (false, 1),
             29 => (false, 2),
+            31 => (false, 3),
             30 => (false, 4),
             _ => return Err(fail("unsupported scratch opcode")),
         };
@@ -6292,6 +6295,7 @@ enum LoadWidth {
     S16,
     Dword,
     Dwordx2,
+    Dwordx3,
     Dwordx4,
 }
 
@@ -6300,6 +6304,7 @@ impl LoadWidth {
     fn span(self) -> u8 {
         match self {
             LoadWidth::Dwordx2 => 2,
+            LoadWidth::Dwordx3 => 3,
             LoadWidth::Dwordx4 => 4,
             _ => 1,
         }
@@ -6345,7 +6350,7 @@ fn load_part(width: LoadWidth, word: u32) -> u32 {
                 low
             }
         }
-        LoadWidth::Dword | LoadWidth::Dwordx2 | LoadWidth::Dwordx4 => word,
+        LoadWidth::Dword | LoadWidth::Dwordx2 | LoadWidth::Dwordx3 | LoadWidth::Dwordx4 => word,
     }
 }
 

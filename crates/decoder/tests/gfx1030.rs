@@ -2200,6 +2200,11 @@ fn reference_op(instruction: Instruction) -> Op {
             addr,
             dwords: 2,
         },
+        Instruction::ScratchLoadDwordx3 { data, addr } => Op::ScratchLoad {
+            data,
+            addr,
+            dwords: 3,
+        },
         Instruction::ScratchLoadDwordx4 { data, addr } => Op::ScratchLoad {
             data,
             addr,
@@ -2214,6 +2219,11 @@ fn reference_op(instruction: Instruction) -> Op {
             data,
             addr,
             dwords: 2,
+        },
+        Instruction::ScratchStoreDwordx3 { data, addr } => Op::ScratchStore {
+            data,
+            addr,
+            dwords: 3,
         },
         Instruction::ScratchStoreDwordx4 { data, addr } => Op::ScratchStore {
             data,
@@ -2421,6 +2431,7 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/mubuf-store-x2.bin"),
         include_bytes!("../../../fixtures/rdna2/mubuf-store-x4.bin"),
         include_bytes!("../../../fixtures/rdna2/scratch-private.bin"),
+        include_bytes!("../../../fixtures/rdna2/scratch-private-x3.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-compare-f32.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-float-arithmetic.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-unary-conversion.bin"),
@@ -2458,11 +2469,11 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    // Independently disassembling the 67 checked-in fixtures, high-register
+    // Independently disassembling the 68 checked-in fixtures, high-register
     // probe and 758-row assembled matrix with LLVM gfx1030 yields these
     // totals. Each mnemonic is checked against LLVM before it enters forms.
-    assert_eq!(count, 2514, "instructions compared");
-    assert_eq!(forms.len(), 405, "forms compared: {forms:?}");
+    assert_eq!(count, 2530, "instructions compared");
+    assert_eq!(forms.len(), 407, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()

@@ -74,6 +74,7 @@ retired prototype's fixture and coverage record is in
 - [DirectStorage-style host streaming](runtime/directstorage.md) — Bounded host queues, status/fence/event markers, cancellation, memory reads and LZ4 frame decompression, with explicit guest-ABI exclusions.
 - [Host save containers](runtime/save.md) — Bounded local provider/container/blob persistence with atomic multi-blob updates, quotas, corruption detection and explicit cloud and guest-ABI limits.
 - [Deterministic local user profiles](runtime/profiles.md) — Host-only local profile fixtures, session-local IDs, gamertag components, handle lifecycle and explicit Xbox Live/network limits.
+- [Read-only package VFS](runtime/package-vfs.md) — Bounded multi-drive host package mounts, case-insensitive Windows-style path resolution, traversal refusal and concurrent read-only handles.
 - [Guest CPU research](research/cpu-boundary.md) — Public specifications and unresolved console requirements.
 - [Runtime DLL process shutdown fixture](../fixtures/pe/runtime-process-detach/README.md) — Ordered termination notifications, shared and pinned dependencies, worker initiation and abrupt self-termination.
 - [Integrated PE loader fixture](../fixtures/pe/integrated-loader/README.md) — Original C++ executable and DLLs exercising delay imports, static TLS, worker notifications, resource views, repeated loads and process shutdown on both CPU engines.

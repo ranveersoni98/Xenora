@@ -3774,7 +3774,16 @@ mod tests {
                 >= profile.decode_ns + profile.codegen_ns + profile.jit_publish_ns
         );
         assert!(profile.translation_ns > 0);
-        assert!(profile.dispatch_ns > 0);
+        // Very short native dispatches can fall below clock resolution.
+        // Accumulate additional verified executions before requiring
+        // a nonzero elapsed duration.
+        for _ in 0..1024 {
+            if engine.profile().dispatch_ns > 0 {
+                break;
+            }
+            assert_eq!(rax_after_run(&mut engine, &mut memory, 16), 1);
+        }
+        assert!(engine.profile().dispatch_ns > 0);
     }
 
     /// `mov eax, 1`: no helper call, memory operand or static successor. With

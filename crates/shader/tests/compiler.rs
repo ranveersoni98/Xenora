@@ -3004,3 +3004,25 @@ fn scratch_private_subword_fixture_compiles_to_thread_private_memory() {
     assert!(compiled.ir.contains("scratch.store.u8 private"));
     assert!(compiled.ir.contains("scratch.store.u16 private"));
 }
+
+#[test]
+fn scratch_private_immediate_fixture_compiles_to_thread_private_memory() {
+    let code = include_bytes!("../../../fixtures/rdna2/scratch-private-imm.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.compute_output,
+        Some(ComputeOutputMemory::LaneLocal)
+    );
+    assert!(
+        compiled.ir.contains("scratch.load.u32 private"),
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled.ir.contains("scratch.store.u32 private"),
+        "{}",
+        compiled.ir
+    );
+    assert!(compiled.msl.contains("long(4)"), "{}", compiled.msl);
+    assert!(compiled.msl.contains("long(-4)"), "{}", compiled.msl);
+}

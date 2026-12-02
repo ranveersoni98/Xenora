@@ -10,6 +10,43 @@ exact revision and known limitations.
 
 - Add an original host-only `xenora-media` audio/video synchronization core. It uses exact integer conversion from a bounded audio sample clock, validates timestamped video frames in a bounded queue, and makes deterministic hold, present, drop, pause, seek, end-of-stream and loop decisions. The safe-Rust crate has no guest Media Foundation ABI, decoder, container parser or AVFoundation integration; local tests cover malformed timestamps, zero-duration streams, concurrency and 10,000 frame-decision cycles (#2452).
 
+- Recover the local named-pipe subset: `CreateNamedPipeA` now creates one inbound or outbound server instance instead of reporting every call unsupported, and `WaitNamedPipeW` and `SetNamedPipeHandleState` move from stub to bounded implementations. Names are indexed only in the local `\\.\pipe\<name>` namespace; one server instance per name is modeled, while duplex access, additional instances and client collection parameters return documented errors rather than a false handle. The three services and the existing `CreatePipe`/`PeekNamedPipe` entries now also resolve through `api-ms-win-core-namedpipe-l1-1-0.dll`. Tests: runtime_pipes::named_pipe_server_instance_and_modes.
+
+- Recover the graphics and input boundary: `D3D12ConfigureVirtualMemoryX`, `D3D12XboxCreateDevice`, versioned root-signature serialization, seven `XboxBvhBuilder` methods including batched build/rehydrate, `XGCreateTextureComputer` and the GameInput v0 ordinal-1 factory. Device objects, the common root-signature blob subset, the CPU BVH reference builder, linear texture-computer layout and an empty GameInput device set are bounded; GPU execution, console BVH hardware, tiled resource layouts and real input devices remain unsupported. Tests: module units and runtime_file_types wave19/20/32/34/40/42/45.
+
+- Recover the audio/APU subsystem: nine `AcpHal.dll` memory and SHAPE-context imports, five `chad.dll` DSP commands and five `xapu.dll` tagged-queue imports, plus the synthetic audio fixture. HEAP and SHAPE ownership, tagged FIFO queues and DSP stream limits are bounded; real APU hardware, audio decode and console DSP execution remain unsupported. Tests: services::apu_memory/chad_dsp/xapu_queue/audio_hal_fixture units and runtime_file_types wave26/39/41/43/44.
+
+- Recover the Bink2Scarlett playback surface: 23 native imports covering the container/cursor model, packet bridge, frame buffers, guest file callbacks, volume/seek/pause controls, allocator callbacks and the multi-worker lifecycle. The implementation parses synthetic Bink containers and serves compressed packets only; it does not decode video or audio. Honest bounds: native `HBINK` layouts, real media decoding, GPU presentation and console-specific worker affinity remain unsupported. Tests: services::bink_* unit tests and runtime_file_types wave28/35/36/37/38/46/47.
+
+- Recover the seven MSVC standard-library throw imports (`_Throw_C_error` and six `_X...` helpers) plus `_Throw_Cpp_error`, backed by a private exception arena that supports guest reference catches and `what()` dispatch through EH3. Recover bounded `__RTtypeid`, `__RTCastToVoid` and non-virtual `__RTDynamicCast` for public non-ambiguous inheritance, including secondary-base adjustment. New compiler-linked fixtures exercise the throw helpers at `-O2` and the three RTTI helpers at `-O0` and `-O2` on the native ARM64 DBT. By-value standard-exception catches, guest copy/destructor calls, nested class throws, virtual bases, private or ambiguous paths, and `bad_cast`/`bad_typeid` construction remain unsupported. Local synthetic evidence only; no Windows or Xbox execution claim.
+
+- Restore bounded DirectStorage factory identity and reference counting; console-specific factory interfaces remain unsupported.
+
+- Restore action-free MSVC FH4 frame handling, bounded FidelityFX loader queries, and a linear XG layout suggestion. Frames requiring actions and unavailable effect providers remain unsupported.
+
+- Restore the default non-returning MSVC terminate path.
+
+- Restore bounded Media Foundation attribute objects and synthetic PCM source-reader services; unsupported methods report not implemented.
+
+- Restore bounded Media Foundation lite startup accounting and system-time reporting.
+
+- Restore MSVC random-device, bounded error mapping, and wide-stream flush bindings.
+
+- Restore bounded MSVC stream prefix, read, sentry, and seek/tell callback services.
+
+- Restore bounded offline libHttpClient request objects and asynchronous network-unreachable completion.
+
+- Restore bounded MSVC exception data, idle exception queries, and single-inheritance runtime type checks.
+
+- Restore bounded MSVC locale category and ownership operations, locale ID data, and codecvt virtual dispatch; facet construction remains unsupported.
+
+- Add a historical runtime inventory audit that requires explicit explanations for missing resolution keys.
+
+- Restore the synthetic linear texture-layout fixture and its four service registrations for guest tests.
+
+- Restore bounded narrow and wide MSVC file-stream opening, wide formatted I/O and scanning, and 64-bit wide file status with their runtime bindings.
+
+
 - Add an original compiler-linked C++ PE32+ executable and two provisioned DLLs as an integrated loader witness. The TLS-bearing root is loaded by a worker, refuses one attach before retry, resolves delayed named and ordinal exports on first use, tests independent old/new thread storage and notifications, and repeats DLL and data-view release/reload before normal process shutdown. The same guest-observable checks pass on the native ARM64 DBT and interpreted scheduler at quanta 1, 7, 64 and 1024. Local Apple Silicon synthetic evidence; no Windows or Xbox execution claim (#2410).
 
 - Normal synthetic guest process shutdown notifies initialized runtime-loaded DLLs in reverse completion order, including pinned modules and shared providers, before releasing their images, TLS storage and references. Abrupt self-termination releases runtime ownership without detach notifications. The completed Win32 process-shutdown path refuses new owning module loads, signals its caller and preserves the first explicit exit status. Independent source review accepted the bounded Win32 path; callbacks that fault can leave shutdown incomplete (#2384).
@@ -133,6 +170,12 @@ exact revision and known limitations.
 - An original freestanding streaming-archive guest now exercises multi-megabyte chunked I/O end to end: explicit-offset overlapped writes and reads, FIFO completion packets, a paging-backed shared memory view, four cooperative guest threads decompressing disjoint chunks, and independently derived RFC 9923 64-bit FNV-1a checksum validation at scheduler quanta 1 and 64. The reader validates the archive header before using its chunk lengths and checks for extra completion packets after each transfer batch. Both quanta passed locally on Apple Silicon, along with the file, completion-port, mapping and thread regressions. The current overlapped service completes transfers immediately before queueing packets, so this is API/completion integration evidence rather than deferred device-I/O or host-parallel proof (#2331).
 
 ### Fixed
+
+- Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
+
+- Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.
+
+- Restore runtime-support API-set aliases for context capture, function lookup, and virtual unwind.
 
 - A runtime DLL that refuses process attachment receives the documented process-detach notification before unload. The failure status remains `ERROR_DLL_INIT_FAILED` after unwind callbacks.
 

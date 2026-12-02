@@ -178,10 +178,9 @@ fn exit_loop_before_the_loop_region_is_a_noop() {
         rt.consume(voice, 80).unwrap(),
         [Event::BufferEnd { context: 8 }]
     );
-    assert!(matches!(
-        rt.exit_loop(voice, 9),
-        Err(xenora_xaudio2::Error::NotImplemented(_))
-    ));
+    rt.exit_loop(voice, 9).unwrap();
+    rt.commit_changes(engine, 9).unwrap();
+    assert!(rt.consume(voice, 1).unwrap().is_empty());
 }
 
 #[test]

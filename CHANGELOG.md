@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Recover the seven MSVC standard-library throw imports (`_Throw_C_error` and six `_X...` helpers) plus `_Throw_Cpp_error`, backed by a private exception arena that supports guest reference catches and `what()` dispatch through EH3. Recover bounded `__RTtypeid`, `__RTCastToVoid` and non-virtual `__RTDynamicCast` for public non-ambiguous inheritance, including secondary-base adjustment. New compiler-linked fixtures exercise the throw helpers at `-O2` and the three RTTI helpers at `-O0` and `-O2` on the native ARM64 DBT. By-value standard-exception catches, guest copy/destructor calls, nested class throws, virtual bases, private or ambiguous paths, and `bad_cast`/`bad_typeid` construction remain unsupported. Local synthetic evidence only; no Windows or Xbox execution claim.
+
 - Restore bounded DirectStorage factory identity and reference counting; console-specific factory interfaces remain unsupported.
 
 - Restore action-free MSVC FH4 frame handling, bounded FidelityFX loader queries, and a linear XG layout suggestion. Frames requiring actions and unavailable effect providers remain unsupported.

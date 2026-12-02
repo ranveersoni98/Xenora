@@ -1845,7 +1845,7 @@ fn wave14_public_primary_rtti_chain() {
         g.fails(CAST, &[object, 0, parent, unrelated, 1]),
         support::RUNTIME_LIMIT
     );
-    g.memory.write_u32(hierarchy + 4, 1).unwrap();
+    g.memory.write_u32(hierarchy, 2).unwrap();
     assert_eq!(
         g.fails(CAST, &[object, 0, parent, derived, 0]),
         support::RUNTIME_LIMIT
@@ -2650,7 +2650,6 @@ fn wave24_fidelityfx_public_queries_and_unavailable_provider() {
     assert_eq!(g.call("ffxDispatch", &[ctx, d]), 6);
     assert_eq!(g.call("ffxQuery", &[0, 0]), 6);
 }
-
 
 #[test]
 fn wave17_storage_factory_identity() {

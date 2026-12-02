@@ -4,6 +4,8 @@ Comparison: `wave63-boot` against main `3dbe95d28`; this is an inventory of chan
 
 The selected PE reached relocation before an unresolved import stopped startup. The complete live registry comparison at that checkpoint found 140 missing keys and one stub among 587 distinct imports. Synthetic fixture namespaces are not evidence of console execution.
 
+After the standard class-throw and RTTI recovery, the generated live inventory reports 1692 canonical services: 298 implemented, 1314 partial and 80 stub. A partial status means the registered handler implements only its documented subset; it is not a claim of complete library compatibility.
+
 | File | Status, scope and verification |
 | --- | --- |
 | `crates/loader/src/arm64.rs` | Pending source and contract review; no recovery or verification claim. |
@@ -12,16 +14,16 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/cpu/x87_stack.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/cpu/xstate.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/dbt.rs` | Pending semantic audit; preserve newer dynamic binary translation changes. |
-| `crates/loader/src/exceptions.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/exceptions/msvc_class_throw.rs` | Pending: historical implementation depends on removed exception-arena state and needs integration with current EH3. |
-| `crates/loader/src/exceptions/msvc_eh3.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/exceptions.rs` | Registers the recovered standard class-throw module alongside the existing EH3 and FH4 personalities. |
+| `crates/loader/src/exceptions/msvc_class_throw.rs` | Recovered `_Throw_C_error`, `_Throw_Cpp_error` and the six `_X...` helpers with a private exception arena, reference catches, `what()` dispatch and bounded retirement; guest copy/destructor calls, by-value standard-exception catches and nested class throws remain unsupported. Tests: exceptions::msvc_class_throw::tests and guest_msvc_class_throw. |
+| `crates/loader/src/exceptions/msvc_eh3.rs` | Added private standard-exception identification, host-side hierarchy matching, reference-only binding and retirement through existing catch records. Scalar behavior is unchanged. Tests: exceptions::msvc_eh3::tests and guest_msvc_class_throw. |
 | `crates/loader/src/exceptions/msvc_eh3_metadata.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/exceptions/msvc_eh4.rs` | Partially recovered action-free FH4 parsing and continue-search behavior. Active cleanup and catch handling remain unsupported. Tests: exceptions::msvc_eh4::tests. |
 | `crates/loader/src/graphics.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/imports.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/imports.rs` | Added context-service registration for captured per-registry handlers; existing function-pointer registration and dispatcher behavior are unchanged. |
 | `crates/loader/src/jit.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/lib.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/memory.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/memory.rs` | Added the private standard-exception object map used by the recovered class-throw and EH3 paths. |
 | `crates/loader/src/module_iat.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/module_runtime.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/module_store.rs` | Pending source and contract review; no recovery or verification claim. |
@@ -88,7 +90,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/msvc_ios_lifecycle.rs` | Newer typed implementation retained; historical ios_base destructor spelling restored through the existing handler. Test: runtime_file_types recovered_ios_base_dtor_binding. |
 | `crates/loader/src/services/msvc_locale.rs` | Partially recovered: category queries, locale copies and bounded ownership; facet construction remains unsupported. Tests: runtime_file_types wave5c, wave10 and wave24; msvc_locale_lifetime. |
 | `crates/loader/src/services/msvc_ostream_insert.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/msvc_rtti.rs` | Restored non-virtual primary single-inheritance RTTI; other forms are refused. Test: runtime_file_types wave14. |
+| `crates/loader/src/services/msvc_rtti.rs` | Recovered `__RTtypeid`, `__RTCastToVoid` and non-virtual, public, non-ambiguous `__RTDynamicCast` with base adjustment; virtual bases, private or ambiguous paths and `bad_cast`/`bad_typeid` construction are refused. Tests: services::msvc_rtti::tests, runtime_file_types wave14 and guest_msvc_rtti_boundary. |
 | `crates/loader/src/services/msvc_stl.rs` | Partially recovered: locale data, codecvt guest virtual dispatch, stream prefix/read/sentry, seek/tell and wide flush callbacks, random-device and bounded error mapping. Tests: runtime_file_types wave2, wave5b, wave9, wave10 and wave11. |
 | `crates/loader/src/services/msvc_streambuf.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/msvc_yarn.rs` | Pending source and contract review; no recovery or verification claim. |

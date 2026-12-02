@@ -8994,14 +8994,14 @@ service oleaut32.dll VariantInit(variant: ptr) -> void
 service oleaut32.dll VariantClear(variant: ptr) -> i32
     handler variant_clear
     status partial
-    fails E_INVALIDARG for null input or DISP_E_BADVARTYPE for interface, array, vector, or by-reference forms whose ownership Xenora cannot prove
+    fails E_INVALIDARG for null input or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms whose ownership Xenora cannot prove
     ref oleauto.h VariantClear
     test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
 
 service oleaut32.dll VariantCopy(output: ptr, input: ptr) -> i32
     handler variant_copy
     status partial
-    fails E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for interface, array, vector, or by-reference forms; scalar payloads are copied bitwise and BSTRs deeply
+    fails E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms; scalar payloads are copied bitwise, BSTRs deeply, and Xenora interfaces by reference count
     ref oleauto.h VariantCopy
     test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
 

@@ -86,6 +86,11 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_scalar_immediate_
 
 
 
+# Checked-in VOP1 conversion fixtures against the documented conversion rules (#2578).
+cargo test --locked -p xenora-acceptance --test v9_convert_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_convert_fixtures -- \
+    --ignored --nocapture --test-threads=1
+
 
 
 # Checked-in VOP3P integer and dot-product fixtures against the documented replay (#2574).

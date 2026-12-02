@@ -24,6 +24,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "if_nametoindex"),
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
+    ("iphlpapi.dll", "GetIpNetTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
     ("iphlpapi.dll", "InitializeUnicastIpAddressEntry"),
     ("iphlpapi.dll", "GetAdapterIndex"),
@@ -638,6 +639,13 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         g.call("ConvertIpv4MaskToLength", &[0x00ff_ff7f, OUT + 0x91]),
         87
     );
+    // The loopback-only machine has no ARP neighbor rows; the empty table is still sized and counted.
+    g.memory.write_u32(OUT + 0x78, 3).unwrap();
+    assert_eq!(g.call("GetIpNetTable", &[OUT + 0x300, OUT + 0x78, 0]), 122);
+    assert_eq!(g.u32_at(OUT + 0x78), 4);
+    assert_eq!(g.call("GetIpNetTable", &[OUT + 0x300, OUT + 0x78, 0]), 232);
+    assert_eq!(g.u32_at(OUT + 0x300), 0);
+
     // IPv4 table has one loopback row.
     g.memory.write_u32(OUT + 0x78, 4).unwrap();
     assert_eq!(g.call("GetIpAddrTable", &[OUT + 0x80, OUT + 0x78, 0]), 122);

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1148] = [
+pub static SERVICES: [ServiceMetadata; 1149] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12088,6 +12088,17 @@ pub static SERVICES: [ServiceMetadata; 1148] = [
     },
     ServiceMetadata {
         library: "iphlpapi.dll",
+        symbol: "GetIpNetTable",
+        parameters: &[Parameter { name: "table", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }, Parameter { name: "sort", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null size, ERROR_INSUFFICIENT_BUFFER with the four-byte empty-table size, and ERROR_NO_DATA after writing a zero entry count because the loopback-only machine has no ARP neighbors",
+        reference: "iphlpapi.h GetIpNetTable",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
         symbol: "GetIpAddrTable",
         parameters: &[Parameter { name: "table", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }, Parameter { name: "sorted", kind: "u32" }],
         result: "u32",
@@ -22550,6 +22561,16 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::free_mib_table(&mut context, a0)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetIpNetTable", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_ip_net_table(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("iphlpapi.dll", "GetIpAddrTable", ServiceStatus::Implemented, move |args, cpu, memory| {

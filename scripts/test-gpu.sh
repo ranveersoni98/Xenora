@@ -59,6 +59,11 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures -- 
 cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures -- \
     --ignored --nocapture --test-threads=1
+# Checked-in data-share fixtures against collision-free lane inputs (#2521).
+cargo test --locked -p xenora-acceptance --test v9_ds_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_ds_fixtures -- \
+    --ignored --nocapture --test-threads=1
+
 
 
 

@@ -241,6 +241,60 @@ fn self_disjoint(base: AffineIndex, width: u8) -> bool {
     base.coefficient >= u64::from(width)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScratchLoadKind {
+    U8,
+    S8,
+    U16,
+    S16,
+    Dword,
+}
+
+impl ScratchLoadKind {
+    fn bytes(self) -> u8 {
+        match self {
+            Self::U8 | Self::S8 => 1,
+            Self::U16 | Self::S16 => 2,
+            Self::Dword => 4,
+        }
+    }
+
+    fn mnemonic(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::S8 => "s8",
+            Self::U16 => "u16",
+            Self::S16 => "s16",
+            Self::Dword => "u32",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScratchStoreKind {
+    Byte,
+    Short,
+    Dword,
+}
+
+impl ScratchStoreKind {
+    fn bytes(self) -> u8 {
+        match self {
+            Self::Byte => 1,
+            Self::Short => 2,
+            Self::Dword => 4,
+        }
+    }
+
+    fn mnemonic(self) -> &'static str {
+        match self {
+            Self::Byte => "u8",
+            Self::Short => "u16",
+            Self::Dword => "u32",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Op {
     Load(BufferLoadWidth),
@@ -281,22 +335,25 @@ enum Op {
         value: Value,
         component: u8,
     },
-    /// One dword component of a scratch private-memory read at byte offset
-    /// `offset + component * 4`. `width_bytes` is the whole instruction's
-    /// access width; the bounded model returns zero for the whole access when
-    /// any part is outside the 64-byte per-thread allocation.
+    /// One component of a scratch private-memory read. Dword accesses read at
+    /// byte offset `offset + component * 4`; subword accesses have only
+    /// component zero. `width_bytes` is the whole instruction's access width;
+    /// the bounded model returns zero for the whole access when any part is
+    /// outside the 64-byte per-thread allocation.
     ScratchLoad {
         offset: Value,
         component: u8,
         width_bytes: u8,
+        kind: ScratchLoadKind,
     },
-    /// One dword component of a scratch private-memory write under the same
+    /// One component of a scratch private-memory write under the same
     /// whole-access bounds rule as [`Op::ScratchLoad`].
     ScratchStore {
         offset: Value,
         value: Value,
         component: u8,
         width_bytes: u8,
+        kind: ScratchStoreKind,
     },
     /// One word of a scalar buffer load: `input[word]`, or the register's old
     /// value where the dispatch has no such word. Wave-uniform.
@@ -733,18 +790,29 @@ impl Op {
                 offset,
                 component,
                 width_bytes,
+                kind,
             } => {
                 let base = format!("ulong({})", name(offset));
                 let in_range = format!("({base} + {width_bytes}ul <= 64ul)");
                 let mut bytes = Vec::new();
-                for byte in 0..4u8 {
+                for byte in 0..kind.bytes() {
                     let index = format!(
                         "uint({base} + {}ul)",
                         u32::from(component) * 4 + u32::from(byte)
                     );
                     bytes.push(format!("(uint(xenora_scratch[{index}]) << {}u)", byte * 8));
                 }
-                format!("{in_range} ? ({}) : 0u", bytes.join(" | "))
+                let raw = bytes.join(" | ");
+                let value = match kind {
+                    ScratchLoadKind::S8 => {
+                        format!("((({raw}) & 0x80u) != 0u ? (({raw}) | 0xffffff00u) : ({raw}))")
+                    }
+                    ScratchLoadKind::S16 => {
+                        format!("((({raw}) & 0x8000u) != 0u ? (({raw}) | 0xffff0000u) : ({raw}))")
+                    }
+                    ScratchLoadKind::U8 | ScratchLoadKind::U16 | ScratchLoadKind::Dword => raw,
+                };
+                format!("{in_range} ? ({value}) : 0u")
             }
             Self::ScratchStore { .. } => {
                 unreachable!("scratch memory writes have no pure expression")
@@ -2480,8 +2548,8 @@ pub fn compile_with(
                     "{{ uint flatw{dest} = (({offset}) >> 2) + {component}u; if (flatw{dest} < grid * 4u) {{ output[flatw{dest}] = {value}; }} }}"
                 ),
             ),
-            Op::ScratchLoad { .. } => (
-                format!("{dest} = scratch.load.u32 private"),
+            Op::ScratchLoad { kind, .. } => (
+                format!("{dest} = scratch.load.{} private", kind.mnemonic()),
                 format!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::ScratchStore {
@@ -2489,10 +2557,11 @@ pub fn compile_with(
                 value,
                 component,
                 width_bytes,
+                kind,
             } => {
                 let base = format!("ulong({offset})");
                 let mut stores = String::new();
-                for byte in 0..4u8 {
+                for byte in 0..kind.bytes() {
                     let shift = byte * 8;
                     let index = u32::from(component) * 4 + u32::from(byte);
                     stores.push_str(&format!(
@@ -2500,7 +2569,7 @@ pub fn compile_with(
                     ));
                 }
                 (
-                    format!("scratch.store.u32 private, {value}"),
+                    format!("scratch.store.{} private, {value}", kind.mnemonic()),
                     format!("if ({base} + {width_bytes}ul <= 64ul) {{{stores} }}"),
                 )
             }
@@ -4293,10 +4362,16 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     | Instruction::GlobalLoadDwordx4 { .. }
                     | Instruction::GlobalStoreDword { .. }
                     | Instruction::GlobalStoreDwordx4 { .. }
+                    | Instruction::ScratchLoadUbyte { .. }
+                    | Instruction::ScratchLoadSbyte { .. }
+                    | Instruction::ScratchLoadUshort { .. }
+                    | Instruction::ScratchLoadSshort { .. }
                     | Instruction::ScratchLoadDword { .. }
                     | Instruction::ScratchLoadDwordx2 { .. }
                     | Instruction::ScratchLoadDwordx3 { .. }
                     | Instruction::ScratchLoadDwordx4 { .. }
+                    | Instruction::ScratchStoreByte { .. }
+                    | Instruction::ScratchStoreShort { .. }
                     | Instruction::ScratchStoreDword { .. }
                     | Instruction::ScratchStoreDwordx2 { .. }
                     | Instruction::ScratchStoreDwordx3 { .. }
@@ -4495,15 +4570,23 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 store_pending = true;
                 continue;
             }
-            Instruction::ScratchLoadDword { data, addr }
+            Instruction::ScratchLoadUbyte { data, addr }
+            | Instruction::ScratchLoadSbyte { data, addr }
+            | Instruction::ScratchLoadUshort { data, addr }
+            | Instruction::ScratchLoadSshort { data, addr }
+            | Instruction::ScratchLoadDword { data, addr }
             | Instruction::ScratchLoadDwordx2 { data, addr }
             | Instruction::ScratchLoadDwordx3 { data, addr }
             | Instruction::ScratchLoadDwordx4 { data, addr } => {
-                let dwords = match instruction.instruction {
-                    Instruction::ScratchLoadDword { .. } => 1_u8,
-                    Instruction::ScratchLoadDwordx2 { .. } => 2,
-                    Instruction::ScratchLoadDwordx3 { .. } => 3,
-                    _ => 4,
+                let (components, kind) = match instruction.instruction {
+                    Instruction::ScratchLoadUbyte { .. } => (1_u8, ScratchLoadKind::U8),
+                    Instruction::ScratchLoadSbyte { .. } => (1, ScratchLoadKind::S8),
+                    Instruction::ScratchLoadUshort { .. } => (1, ScratchLoadKind::U16),
+                    Instruction::ScratchLoadSshort { .. } => (1, ScratchLoadKind::S16),
+                    Instruction::ScratchLoadDword { .. } => (1, ScratchLoadKind::Dword),
+                    Instruction::ScratchLoadDwordx2 { .. } => (2, ScratchLoadKind::Dword),
+                    Instruction::ScratchLoadDwordx3 { .. } => (3, ScratchLoadKind::Dword),
+                    _ => (4, ScratchLoadKind::Dword),
                 };
                 if data == 0 || pending_load.is_some() {
                     return Err(error(
@@ -4516,9 +4599,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     ));
                 }
                 let address = read(addr)?;
-                let width_bytes = dwords * 4;
+                let width_bytes = components * kind.bytes();
                 let mut writes = Vec::new();
-                for component in 0..dwords {
+                for component in 0..components {
                     let slot = usize::from(data) + usize::from(component);
                     if slot == 0 || pending_ds_contains(pending_ds_return, slot) {
                         return Err(error(
@@ -4532,6 +4615,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             offset: address,
                             component,
                             width_bytes,
+                            kind,
                         },
                     ));
                     facts.push(KnownBits::UNKNOWN);
@@ -4543,15 +4627,19 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 pending_load = Some(writes);
                 continue;
             }
-            Instruction::ScratchStoreDword { data, addr }
+            Instruction::ScratchStoreByte { data, addr }
+            | Instruction::ScratchStoreShort { data, addr }
+            | Instruction::ScratchStoreDword { data, addr }
             | Instruction::ScratchStoreDwordx2 { data, addr }
             | Instruction::ScratchStoreDwordx3 { data, addr }
             | Instruction::ScratchStoreDwordx4 { data, addr } => {
-                let dwords = match instruction.instruction {
-                    Instruction::ScratchStoreDword { .. } => 1_u8,
-                    Instruction::ScratchStoreDwordx2 { .. } => 2,
-                    Instruction::ScratchStoreDwordx3 { .. } => 3,
-                    _ => 4,
+                let (components, kind) = match instruction.instruction {
+                    Instruction::ScratchStoreByte { .. } => (1_u8, ScratchStoreKind::Byte),
+                    Instruction::ScratchStoreShort { .. } => (1, ScratchStoreKind::Short),
+                    Instruction::ScratchStoreDword { .. } => (1, ScratchStoreKind::Dword),
+                    Instruction::ScratchStoreDwordx2 { .. } => (2, ScratchStoreKind::Dword),
+                    Instruction::ScratchStoreDwordx3 { .. } => (3, ScratchStoreKind::Dword),
+                    _ => (4, ScratchStoreKind::Dword),
                 };
                 if pending_load.is_some() {
                     return Err(error(
@@ -4559,9 +4647,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     ));
                 }
                 let address = read(addr)?;
-                let width_bytes = dwords * 4;
+                let width_bytes = components * kind.bytes();
                 let mut values = Vec::new();
-                for component in 0..dwords {
+                for component in 0..components {
                     values.push(read(data + component)?);
                 }
                 for (component, value) in values.into_iter().enumerate() {
@@ -4572,6 +4660,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             value,
                             component: component as u8,
                             width_bytes,
+                            kind,
                         },
                     ));
                     facts.push(KnownBits::UNKNOWN);
@@ -6867,21 +6956,25 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             offset,
             component,
             width_bytes,
+            kind,
         } => Op::ScratchLoad {
             offset: map(offset),
             component,
             width_bytes,
+            kind,
         },
         Op::ScratchStore {
             offset,
             value,
             component,
             width_bytes,
+            kind,
         } => Op::ScratchStore {
             offset: map(offset),
             value: map(value),
             component,
             width_bytes,
+            kind,
         },
         Op::ScalarLoad { word, old } => Op::ScalarLoad {
             word,

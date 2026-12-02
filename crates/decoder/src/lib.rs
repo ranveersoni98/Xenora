@@ -17,9 +17,10 @@ use xenora_isa::{
     BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP, FLAT_LOAD_DWORD, FLAT_LOAD_DWORDX4,
     FLAT_STORE_DWORD, FLAT_STORE_DWORDX4, GLOBAL_LOAD_DWORD, GLOBAL_LOAD_DWORDX4,
     GLOBAL_STORE_DWORD, GLOBAL_STORE_DWORDX4, S_WAITCNT_VSCNT, SCRATCH_LOAD_DWORD,
-    SCRATCH_LOAD_DWORDX2, SCRATCH_LOAD_DWORDX3, SCRATCH_LOAD_DWORDX4, SCRATCH_STORE_DWORD,
-    SCRATCH_STORE_DWORDX2, SCRATCH_STORE_DWORDX3, SCRATCH_STORE_DWORDX4, V_INTERP_P1_F32,
-    V_INTERP_P2_F32, V_MOV_B32, VCC_LO,
+    SCRATCH_LOAD_DWORDX2, SCRATCH_LOAD_DWORDX3, SCRATCH_LOAD_DWORDX4, SCRATCH_LOAD_SBYTE,
+    SCRATCH_LOAD_SSHORT, SCRATCH_LOAD_UBYTE, SCRATCH_LOAD_USHORT, SCRATCH_STORE_BYTE,
+    SCRATCH_STORE_DWORD, SCRATCH_STORE_DWORDX2, SCRATCH_STORE_DWORDX3, SCRATCH_STORE_DWORDX4,
+    SCRATCH_STORE_SHORT, V_INTERP_P1_F32, V_INTERP_P2_F32, V_MOV_B32, VCC_LO,
 };
 
 use xenora_isa::meta::{EncodingFamily, SRC_DPP8, SRC_DPP8_FI, SRC_DPP16};
@@ -395,6 +396,49 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 (true, true, _) => Instruction::GlobalLoadDwordx4 { data, addr },
                 (true, false, 1) => Instruction::GlobalStoreDword { data, addr },
                 (true, false, _) => Instruction::GlobalStoreDwordx4 { data, addr },
+            };
+            return Ok((instruction, len));
+        }
+    }
+    for (opcode, kind) in [
+        (SCRATCH_LOAD_UBYTE, 0_u8),
+        (SCRATCH_LOAD_SBYTE, 1),
+        (SCRATCH_LOAD_USHORT, 2),
+        (SCRATCH_LOAD_SSHORT, 3),
+    ] {
+        if opcode.matches(first) {
+            let len = opcode.byte_len();
+            let second = word(bytes, len)?;
+            let mnemonic = match kind {
+                0 => "scratch_load_ubyte",
+                1 => "scratch_load_sbyte",
+                2 => "scratch_load_ushort",
+                _ => "scratch_load_sshort",
+            };
+            let (data, addr) = scratch_operands(first, second, mnemonic, true, 1)?;
+            let instruction = match kind {
+                0 => Instruction::ScratchLoadUbyte { data, addr },
+                1 => Instruction::ScratchLoadSbyte { data, addr },
+                2 => Instruction::ScratchLoadUshort { data, addr },
+                _ => Instruction::ScratchLoadSshort { data, addr },
+            };
+            return Ok((instruction, len));
+        }
+    }
+    for (opcode, short) in [(SCRATCH_STORE_BYTE, false), (SCRATCH_STORE_SHORT, true)] {
+        if opcode.matches(first) {
+            let len = opcode.byte_len();
+            let second = word(bytes, len)?;
+            let mnemonic = if short {
+                "scratch_store_short"
+            } else {
+                "scratch_store_byte"
+            };
+            let (data, addr) = scratch_operands(first, second, mnemonic, false, 1)?;
+            let instruction = if short {
+                Instruction::ScratchStoreShort { data, addr }
+            } else {
+                Instruction::ScratchStoreByte { data, addr }
             };
             return Ok((instruction, len));
         }
@@ -2098,7 +2142,7 @@ fn vop3_ldexp_f16(
     ))
 }
 
-const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 38] = [
+const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 44] = [
     ("BUFFER_LOAD_UBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_SBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_USHORT", EncodingFamily::Mubuf),
@@ -2115,10 +2159,16 @@ const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 38] = [
     ("GLOBAL_LOAD_DWORDX4", EncodingFamily::Global),
     ("GLOBAL_STORE_DWORD", EncodingFamily::Global),
     ("GLOBAL_STORE_DWORDX4", EncodingFamily::Global),
+    ("SCRATCH_LOAD_UBYTE", EncodingFamily::Scratch),
+    ("SCRATCH_LOAD_SBYTE", EncodingFamily::Scratch),
+    ("SCRATCH_LOAD_USHORT", EncodingFamily::Scratch),
+    ("SCRATCH_LOAD_SSHORT", EncodingFamily::Scratch),
     ("SCRATCH_LOAD_DWORD", EncodingFamily::Scratch),
     ("SCRATCH_LOAD_DWORDX2", EncodingFamily::Scratch),
     ("SCRATCH_LOAD_DWORDX3", EncodingFamily::Scratch),
     ("SCRATCH_LOAD_DWORDX4", EncodingFamily::Scratch),
+    ("SCRATCH_STORE_BYTE", EncodingFamily::Scratch),
+    ("SCRATCH_STORE_SHORT", EncodingFamily::Scratch),
     ("SCRATCH_STORE_DWORD", EncodingFamily::Scratch),
     ("SCRATCH_STORE_DWORDX2", EncodingFamily::Scratch),
     ("SCRATCH_STORE_DWORDX3", EncodingFamily::Scratch),

@@ -3024,6 +3024,35 @@ mod review {
     }
 
     #[test]
+    fn scratch_private_subword_sign_and_zero_extensions_match_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-subword.bin");
+        let input: [u32; 8] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 31, 0xaaaa_bbbb, 5];
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(6)).collect();
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_subword_bounds_whole_accesses() {
+        let fixture = include_bytes!("../../fixtures/rdna2/scratch-private-subword.bin");
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+
+        // The byte access starts at offset 64: even one byte is wholly outside
+        // the bounded allocation, so its zero/sign-extended loads are zero while
+        // the in-range short access still contributes four.
+        let mut byte_out = fixture.to_vec();
+        byte_out[20] = 0xc0; // inline integer 64 in the v1 move
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(4)).collect();
+        verify(&byte_out, &input, Some(&expected));
+
+        // The short access starts at offset 63 and crosses the end, so it is
+        // ignored as one whole access while the byte access contributes two.
+        let mut short_out = fixture.to_vec();
+        short_out[40] = 0xbf; // inline integer 63 in the v4 move
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(2)).collect();
+        verify(&short_out, &input, Some(&expected));
+    }
+
+    #[test]
     fn scratch_private_x3_roundtrips_on_both_interpreters() {
         let code = include_bytes!("../../fixtures/rdna2/scratch-private-x3.bin");
         let input: [u32; 6] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 5];
@@ -3101,6 +3130,22 @@ mod review {
             .iter()
             .map(|value| value.wrapping_add(0x40).wrapping_mul(2).wrapping_add(2))
             .collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_subword_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private-subword.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 43 + 7).collect();
+        let expected: Vec<u32> = input.iter().map(|value| value.wrapping_add(6)).collect();
         let actual = xenora_metal::NativeCompute::new()
             .unwrap()
             .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)

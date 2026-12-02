@@ -129,6 +129,88 @@ pub struct PackedSelect {
     pub clamp: bool,
 }
 
+/// Width and signedness of a SCRATCH private-memory load.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScratchLoadKind {
+    U8,
+    S8,
+    U16,
+    S16,
+    Dword,
+    Dwordx2,
+    Dwordx3,
+    Dwordx4,
+}
+
+impl ScratchLoadKind {
+    fn span(self) -> u8 {
+        match self {
+            Self::Dwordx2 => 2,
+            Self::Dwordx3 => 3,
+            Self::Dwordx4 => 4,
+            _ => 1,
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        match self {
+            Self::U8 | Self::S8 => 1,
+            Self::U16 | Self::S16 => 2,
+            Self::Dword => 4,
+            Self::Dwordx2 => 8,
+            Self::Dwordx3 => 12,
+            Self::Dwordx4 => 16,
+        }
+    }
+
+    fn dword_components(self) -> bool {
+        matches!(
+            self,
+            Self::Dword | Self::Dwordx2 | Self::Dwordx3 | Self::Dwordx4
+        )
+    }
+}
+
+/// Width of a SCRATCH private-memory store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScratchStoreKind {
+    Byte,
+    Short,
+    Dword,
+    Dwordx2,
+    Dwordx3,
+    Dwordx4,
+}
+
+impl ScratchStoreKind {
+    fn span(self) -> u8 {
+        match self {
+            Self::Dwordx2 => 2,
+            Self::Dwordx3 => 3,
+            Self::Dwordx4 => 4,
+            _ => 1,
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Byte => 1,
+            Self::Short => 2,
+            Self::Dword => 4,
+            Self::Dwordx2 => 8,
+            Self::Dwordx3 => 12,
+            Self::Dwordx4 => 16,
+        }
+    }
+
+    fn dword_components(self) -> bool {
+        matches!(
+            self,
+            Self::Dword | Self::Dwordx2 | Self::Dwordx3 | Self::Dwordx4
+        )
+    }
+}
+
 /// Operations decoded independently by the reference interpreter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Op {
@@ -170,19 +252,17 @@ pub enum Op {
         addr: u8,
         dwords: u8,
     },
-    /// SCRATCH read of `dwords` consecutive dwords at the per-lane 32-bit
-    /// private-memory byte offset in `addr`.
+    /// SCRATCH read at the per-lane 32-bit private-memory byte offset in `addr`.
     ScratchLoad {
         data: u8,
         addr: u8,
-        dwords: u8,
+        kind: ScratchLoadKind,
     },
-    /// SCRATCH write of `dwords` consecutive dwords at the per-lane 32-bit
-    /// private-memory byte offset in `addr`.
+    /// SCRATCH write at the per-lane 32-bit private-memory byte offset in `addr`.
     ScratchStore {
         data: u8,
         addr: u8,
-        dwords: u8,
+        kind: ScratchStoreKind,
     },
     WaitRead,
     WaitWrite,
@@ -3005,12 +3085,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             }
             // SCRATCH loads and stores (guide 9.5 and 12.18.2): zero
             // immediate offset, null SADDR 0x7d, no cache-control or LDS bits.
-            // The bounded implementable subset covers naturally endian-defined
-            // dword widths; byte/short forms remain unsupported.
             [
                 0,
                 0x40,
-                opcode @ (0x30 | 0x34 | 0x38 | 0x3c | 0x70 | 0x74 | 0x78 | 0x7c),
+                opcode @ (0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 | 0x38 | 0x3c | 0x60 | 0x68
+                | 0x70 | 0x74 | 0x78 | 0x7c),
                 0xdc,
                 addr,
                 data,
@@ -3018,31 +3097,52 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 vdst,
                 ..,
             ] => {
-                let load = matches!(opcode, 0x30 | 0x34 | 0x38 | 0x3c);
-                let dwords = match opcode {
+                let load = matches!(
+                    opcode,
+                    0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 | 0x38 | 0x3c
+                );
+                let span = match opcode {
                     0x34 | 0x74 => 2,
                     0x3c | 0x7c => 3,
                     0x38 | 0x78 => 4,
                     _ => 1,
                 };
+                let load_kind = match opcode {
+                    0x20 => ScratchLoadKind::U8,
+                    0x24 => ScratchLoadKind::S8,
+                    0x28 => ScratchLoadKind::U16,
+                    0x2c => ScratchLoadKind::S16,
+                    0x30 => ScratchLoadKind::Dword,
+                    0x34 => ScratchLoadKind::Dwordx2,
+                    0x3c => ScratchLoadKind::Dwordx3,
+                    _ => ScratchLoadKind::Dwordx4,
+                };
+                let store_kind = match opcode {
+                    0x60 => ScratchStoreKind::Byte,
+                    0x68 => ScratchStoreKind::Short,
+                    0x70 => ScratchStoreKind::Dword,
+                    0x74 => ScratchStoreKind::Dwordx2,
+                    0x7c => ScratchStoreKind::Dwordx3,
+                    _ => ScratchStoreKind::Dwordx4,
+                };
                 if load && *data != 0 || !load && *vdst != 0 {
                     return Err(error(offset, "malformed scratch memory operands"));
                 }
                 let data = if load { *vdst } else { *data };
-                if usize::from(data) + dwords > 256 {
+                if usize::from(data) + usize::from(span as u8) > 256 {
                     return Err(error(offset, "scratch register range exceeds the file"));
                 }
                 let op = if load {
                     Op::ScratchLoad {
                         data,
                         addr: *addr,
-                        dwords: dwords as u8,
+                        kind: load_kind,
                     }
                 } else {
                     Op::ScratchStore {
                         data,
                         addr: *addr,
-                        dwords: dwords as u8,
+                        kind: store_kind,
                     }
                 };
                 (op, 8)
@@ -4654,8 +4754,8 @@ impl OutputProof {
             Op::FlatStore { addr, dwords, .. } => {
                 return self.prove_flat(addr, dwords, true, offset);
             }
-            Op::ScratchLoad { data, dwords, .. } => {
-                self.clear(data, usize::from(dwords));
+            Op::ScratchLoad { data, kind, .. } => {
+                self.clear(data, usize::from(kind.span()));
                 return Ok(());
             }
             Op::ScratchStore { .. } => {
@@ -5285,7 +5385,7 @@ fn execute_wave(
             Op::ScratchLoad {
                 data: dst,
                 addr,
-                dwords,
+                kind,
             } => {
                 if dst == 0 || pending_read.is_some() {
                     return Err(error(
@@ -5296,7 +5396,7 @@ fn execute_wave(
                 if pending_write.iter().any(|pending| *pending) {
                     return Err(error(offset, "scratch load before the store wait"));
                 }
-                for component in 0..dwords {
+                for component in 0..kind.span() {
                     if pending_ds_return.as_ref().is_some_and(|returned| {
                         returned.iter().flatten().any(|(first, _, second)| {
                             *first == dst + component
@@ -5306,24 +5406,36 @@ fn execute_wave(
                         return Err(error(offset, "VGPR writes pending a data-share wait"));
                     }
                 }
-                let width_bytes = u64::from(dwords) * 4;
+                let width_bytes = kind.bytes();
                 let mut writes = Vec::new();
                 for (lane, lane_memory) in scratch.iter().enumerate().take(lanes) {
                     let byte = u64::from(read(lane, addr)?);
                     let in_range = byte + width_bytes <= 64;
-                    for component in 0..u64::from(dwords) {
-                        let value = if in_range {
-                            let base = (byte + component * 4) as usize;
-                            u32::from_le_bytes([
-                                lane_memory[base],
-                                lane_memory[base + 1],
-                                lane_memory[base + 2],
-                                lane_memory[base + 3],
-                            ])
+                    for component in 0..kind.span() {
+                        let component_bytes = if kind.dword_components() {
+                            4
                         } else {
-                            0
+                            kind.bytes()
                         };
-                        writes.push((lane, dst + component as u8, value));
+                        let base = byte
+                            + if kind.dword_components() {
+                                u64::from(component) * 4
+                            } else {
+                                0
+                            };
+                        let mut raw = 0_u32;
+                        if in_range {
+                            for byte_index in 0..component_bytes {
+                                raw |= u32::from(lane_memory[(base + byte_index) as usize])
+                                    << (byte_index * 8);
+                            }
+                        }
+                        let value = match kind {
+                            ScratchLoadKind::S8 if raw & 0x80 != 0 => raw | 0xffff_ff00,
+                            ScratchLoadKind::S16 if raw & 0x8000 != 0 => raw | 0xffff_0000,
+                            _ => raw,
+                        };
+                        writes.push((lane, dst + component, value));
                     }
                 }
                 pending_read = Some(PendingVmem { writes });
@@ -5331,23 +5443,36 @@ fn execute_wave(
             Op::ScratchStore {
                 data: src,
                 addr,
-                dwords,
+                kind,
             } => {
                 if pending_read.is_some() {
                     return Err(error(offset, "scratch store before the load wait"));
                 }
-                let width_bytes = u64::from(dwords) * 4;
+                let width_bytes = kind.bytes();
                 for lane in 0..lanes {
                     let byte = u64::from(read(lane, addr)?);
                     let in_range = byte + width_bytes <= 64;
                     let mut values = Vec::new();
-                    for component in 0..dwords {
+                    for component in 0..kind.span() {
                         values.push(read(lane, src + component)?);
                     }
                     if in_range {
                         for (component, value) in values.into_iter().enumerate() {
-                            let base = (byte + component as u64 * 4) as usize;
-                            scratch[lane][base..base + 4].copy_from_slice(&value.to_le_bytes());
+                            let component_bytes = if kind.dword_components() {
+                                4
+                            } else {
+                                kind.bytes()
+                            };
+                            let base = byte
+                                + if kind.dword_components() {
+                                    component as u64 * 4
+                                } else {
+                                    0
+                                };
+                            for byte_index in 0..component_bytes {
+                                scratch[lane][(base + byte_index) as usize] =
+                                    (value >> (byte_index * 8)) as u8;
+                            }
                         }
                     }
                     pending_write[lane] = true;

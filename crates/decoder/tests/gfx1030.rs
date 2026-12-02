@@ -1161,30 +1161,139 @@ fn reference_op(instruction: Instruction) -> Op {
             data0,
             offset,
         },
+        Instruction::DataShareWriteNarrow {
+            addr,
+            data0,
+            offset,
+            width,
+        } => {
+            let width = match width {
+                xenora_isa::DataShareWriteWidth::Byte => xenora_ref::DataShareWriteWidth::Byte,
+                xenora_isa::DataShareWriteWidth::Halfword => {
+                    xenora_ref::DataShareWriteWidth::Halfword
+                }
+            };
+            Op::DataShareWriteNarrow {
+                addr,
+                data0,
+                offset,
+                width,
+            }
+        }
+        Instruction::DataShareWriteWide {
+            addr,
+            data0,
+            offset,
+            width,
+        } => Op::DataShareWriteWide {
+            addr,
+            data0,
+            offset,
+            dwords: width.dwords(),
+        },
+        Instruction::DataShareReadWide {
+            dst,
+            addr,
+            offset,
+            width,
+        } => Op::DataShareReadWide {
+            dst,
+            addr,
+            offset,
+            dwords: width.dwords(),
+        },
+        Instruction::DataShareWrite2Wide {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+            stride,
+        } => Op::DataShareWrite2Wide {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+            stride_bytes: stride.qword_byte_offset(1) as u16,
+        },
+        Instruction::DataShareRead2Wide {
+            dst,
+            addr,
+            offset0,
+            offset1,
+            stride,
+        } => Op::DataShareRead2Wide {
+            dst,
+            addr,
+            offset0,
+            offset1,
+            stride_bytes: stride.qword_byte_offset(1) as u16,
+        },
         Instruction::DataShareWrite2 {
             addr,
             data0,
             data1,
             offset0,
             offset1,
+            stride,
         } => Op::DataShareWrite2 {
             addr,
             data0,
             data1,
             offset0,
             offset1,
+            stride_bytes: stride.byte_offset(1),
+        },
+        Instruction::DataShareAtomicExchange2 {
+            dst,
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+            stride,
+        } => Op::DataShareAtomicExchange2 {
+            dst,
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+            stride_bytes: stride.byte_offset(1),
         },
         Instruction::DataShareRead { dst, addr, offset } => Op::DataShareRead { dst, addr, offset },
+        Instruction::DataShareReadNarrow {
+            dst,
+            addr,
+            offset,
+            width,
+        } => {
+            let width = match width {
+                xenora_isa::DataShareReadWidth::I8 => xenora_ref::DataShareReadWidth::I8,
+                xenora_isa::DataShareReadWidth::U8 => xenora_ref::DataShareReadWidth::U8,
+                xenora_isa::DataShareReadWidth::I16 => xenora_ref::DataShareReadWidth::I16,
+                xenora_isa::DataShareReadWidth::U16 => xenora_ref::DataShareReadWidth::U16,
+            };
+            Op::DataShareReadNarrow {
+                dst,
+                addr,
+                offset,
+                width,
+            }
+        }
         Instruction::DataShareRead2 {
             dst,
             addr,
             offset0,
             offset1,
+            stride,
         } => Op::DataShareRead2 {
             dst,
             addr,
             offset0,
             offset1,
+            stride_bytes: stride.byte_offset(1),
         },
         Instruction::DataShareAtomicAdd {
             addr,
@@ -1193,6 +1302,84 @@ fn reference_op(instruction: Instruction) -> Op {
         } => Op::DataShareAtomicAdd {
             addr,
             data0,
+            offset,
+        },
+        Instruction::DataShareAtomicBitwise {
+            op,
+            dst,
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicBitwise {
+            op: match op {
+                xenora_isa::DataShareBitwiseOp::And => xenora_ref::DataShareBitwiseOp::And,
+                xenora_isa::DataShareBitwiseOp::Or => xenora_ref::DataShareBitwiseOp::Or,
+                xenora_isa::DataShareBitwiseOp::Xor => xenora_ref::DataShareBitwiseOp::Xor,
+            },
+            dst,
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareAtomicMinMax {
+            op,
+            dst,
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicMinMax {
+            op: match op {
+                xenora_isa::DataShareMinMaxOp::MinI32 => xenora_ref::DataShareMinMaxOp::MinI32,
+                xenora_isa::DataShareMinMaxOp::MaxI32 => xenora_ref::DataShareMinMaxOp::MaxI32,
+                xenora_isa::DataShareMinMaxOp::MinU32 => xenora_ref::DataShareMinMaxOp::MinU32,
+                xenora_isa::DataShareMinMaxOp::MaxU32 => xenora_ref::DataShareMinMaxOp::MaxU32,
+            },
+            dst,
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareAtomicArithmetic {
+            op,
+            dst,
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicArithmetic {
+            op: match op {
+                xenora_isa::DataShareArithmeticOp::Sub => xenora_ref::DataShareArithmeticOp::Sub,
+                xenora_isa::DataShareArithmeticOp::Rsub => xenora_ref::DataShareArithmeticOp::Rsub,
+                xenora_isa::DataShareArithmeticOp::Inc => xenora_ref::DataShareArithmeticOp::Inc,
+                xenora_isa::DataShareArithmeticOp::Dec => xenora_ref::DataShareArithmeticOp::Dec,
+            },
+            dst,
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareAtomicExchange {
+            op,
+            dst,
+            addr,
+            data0,
+            data1,
+            offset,
+        } => Op::DataShareAtomicExchange {
+            op: match op {
+                xenora_isa::DataShareExchangeOp::MaskedOr => {
+                    xenora_ref::DataShareExchangeOp::MaskedOr
+                }
+                xenora_isa::DataShareExchangeOp::CompareStore => {
+                    xenora_ref::DataShareExchangeOp::CompareStore
+                }
+                xenora_isa::DataShareExchangeOp::Exchange => {
+                    xenora_ref::DataShareExchangeOp::Exchange
+                }
+            },
+            dst,
+            addr,
+            data0,
+            data1,
             offset,
         },
         Instruction::DataShareAtomicAddReturn {
@@ -2629,7 +2816,59 @@ fn mubuf_multiword_and_atomic_fixtures_match_llvm() {
 #[test]
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 fn data_share_fixtures_match_llvm() {
-    let fixtures: [(&[u8], usize); 3] = [
+    let fixtures: [(&[u8], usize); 51] = [
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read2-b64-copy.bin"),
+            30,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read2st64-b64-copy.bin"),
+            30,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write2-b64-copy.bin"),
+            31,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write2st64-b64-copy.bin"),
+            31,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-wide-b64-copy.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-wide-b96-copy.bin"),
+            24,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-wide-b128-copy.bin"),
+            29,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read2st64-b32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read2st64-b32-alias.bin"),
+            17,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write2st64-b32-copy.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write2st64-b32-alias.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-wrxchg2-rtn-b32-copy.bin"),
+            33,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-wrxchg2st64-rtn-b32-copy.bin"),
+            33,
+        ),
         (include_bytes!("../../../fixtures/rdna2/data-share.bin"), 15),
         (
             include_bytes!("../../../fixtures/rdna2/data-share-pair.bin"),
@@ -2639,6 +2878,146 @@ fn data_share_fixtures_match_llvm() {
             include_bytes!("../../../fixtures/rdna2/data-share-atomic.bin"),
             12,
         ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-i8-copy.bin"),
+            11,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-u8-copy.bin"),
+            11,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-i16-copy.bin"),
+            11,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-u16-copy.bin"),
+            11,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-i16-odd-base.bin"),
+            13,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-read-u8-base.bin"),
+            11,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write-b8-packed.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-write-b16-packed.bin"),
+            15,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-and-b32-reduction.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-or-b32-reduction.bin"),
+            11,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-xor-b32-reduction.bin"),
+            11,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-and-rtn-b32-copy.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-or-rtn-b32-copy.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-xor-rtn-b32-copy.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-min-i32-reduction.bin"),
+            20,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-max-i32-reduction.bin"),
+            20,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-min-u32-reduction.bin"),
+            20,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-max-u32-reduction.bin"),
+            20,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-min-rtn-i32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-max-rtn-i32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-min-rtn-u32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-max-rtn-u32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-rsub-u32-reduction.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-sub-u32-reduction.bin"),
+            17,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-inc-u32-reduction.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-dec-u32-reduction.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-dec-rtn-u32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-sub-rtn-u32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-inc-rtn-u32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-rsub-rtn-u32-copy.bin"),
+            18,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-mskor-b32-reduction.bin"),
+            20,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-cmpst-b32-reduction.bin"),
+            22,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-cmpst-rtn-b32-copy.bin"),
+            21,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-mskor-rtn-b32-copy.bin"),
+            19,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/ds-wrxchg-rtn-b32-copy.bin"),
+            18,
+        ),
     ];
     let mut forms = std::collections::BTreeSet::new();
     for (fixture, count) in fixtures {
@@ -2646,11 +3025,58 @@ fn data_share_fixtures_match_llvm() {
     }
     for form in [
         "ds_write_b32",
+        "ds_write_b8",
+        "ds_write_b16",
         "ds_write2_b32",
         "ds_read_b32",
+        "ds_read_i8",
+        "ds_read_u8",
+        "ds_read_i16",
+        "ds_read_u16",
         "ds_read2_b32",
         "ds_add_u32",
         "ds_add_rtn_u32",
+        "ds_and_b32",
+        "ds_or_b32",
+        "ds_xor_b32",
+        "ds_and_rtn_b32",
+        "ds_or_rtn_b32",
+        "ds_xor_rtn_b32",
+        "ds_min_i32",
+        "ds_max_i32",
+        "ds_min_u32",
+        "ds_max_u32",
+        "ds_min_rtn_i32",
+        "ds_max_rtn_i32",
+        "ds_min_rtn_u32",
+        "ds_max_rtn_u32",
+        "ds_sub_u32",
+        "ds_rsub_u32",
+        "ds_inc_u32",
+        "ds_dec_u32",
+        "ds_sub_rtn_u32",
+        "ds_rsub_rtn_u32",
+        "ds_inc_rtn_u32",
+        "ds_dec_rtn_u32",
+        "ds_mskor_b32",
+        "ds_cmpst_b32",
+        "ds_mskor_rtn_b32",
+        "ds_cmpst_rtn_b32",
+        "ds_wrxchg_rtn_b32",
+        "ds_read2st64_b32",
+        "ds_write2st64_b32",
+        "ds_wrxchg2_rtn_b32",
+        "ds_wrxchg2st64_rtn_b32",
+        "ds_read_b64",
+        "ds_read_b96",
+        "ds_read_b128",
+        "ds_write_b64",
+        "ds_write_b96",
+        "ds_write_b128",
+        "ds_read2_b64",
+        "ds_read2st64_b64",
+        "ds_write2_b64",
+        "ds_write2st64_b64",
         "s_barrier",
     ] {
         assert!(forms.contains(form), "missing {form}");

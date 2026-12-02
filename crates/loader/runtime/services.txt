@@ -113,6 +113,7 @@ service kernel32.dll CreatePipe(read_end: ptr, write_end: ptr, attributes: ptr, 
     status implemented
     fails ERROR_NOT_SUPPORTED for security attributes, ERROR_INVALID_PARAMETER for a null output, ERROR_NOACCESS for memory it cannot write
     ref namedpipeapi.h CreatePipe
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
     test osfhandle_interop_wraps_a_kernel_pipe
 
 service kernel32.dll GetSystemTimeAsFileTime(time: out<8>) -> void
@@ -4708,6 +4709,7 @@ service kernel32.dll PeekNamedPipe(handle: ptr, buffer: ptr, buffer_size: u64, c
     status partial
     fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented
     ref namedpipeapi.h PeekNamedPipe
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
     test runtime_pipes::peek_reports_without_taking
 
 service kernel32.dll LockFile(handle: ptr, offset_low: u64, offset_high: u64, length_low: u64, length_high: u64) -> u64
@@ -7816,11 +7818,27 @@ service kernel32.dll ReadDirectoryChangesW(directory: ptr, buffer: ptr, length: 
 
 service kernel32.dll CreateNamedPipeA(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64
     handler create_named_pipe_a
-    status stub
-    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process
+    status partial
+    fails with the invalid handle value and ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for unknown access, mode or instance counts, ERROR_ACCESS_DENIED for a duplicate first instance, and ERROR_NOT_SUPPORTED for duplex access or a second instance
     ref namedpipeapi.h CreateNamedPipeA
-    alias api-ms-win-core-processthreads-l1-1-0.dll
-    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
+    test runtime_pipes::named_pipe_server_instance_and_modes
+
+service kernel32.dll WaitNamedPipeW(name: ptr, timeout: u32) -> bool32
+    handler wait_named_pipe_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for a null name and ERROR_FILE_NOT_FOUND when no server instance exists; a synchronous machine cannot wait for a future instance
+    ref namedpipeapi.h WaitNamedPipeW
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
+    test runtime_pipes::named_pipe_server_instance_and_modes
+
+service kernel32.dll SetNamedPipeHandleState(handle: ptr, mode: ptr, max_collection: ptr, collect_timeout: ptr) -> bool32
+    handler set_named_pipe_handle_state
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe, ERROR_INVALID_PARAMETER for unknown mode bits, and ERROR_NOT_SUPPORTED for client-only collection parameters
+    ref namedpipeapi.h SetNamedPipeHandleState
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
+    test runtime_pipes::named_pipe_server_instance_and_modes
 
 service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
     handler unhandled_exception_filter

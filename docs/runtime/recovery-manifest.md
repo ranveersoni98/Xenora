@@ -4,7 +4,7 @@ Comparison: `wave63-boot` against main `3dbe95d28`; this is an inventory of chan
 
 The selected PE reached relocation before an unresolved import stopped startup. The complete live registry comparison at that checkpoint found 140 missing keys and one stub among 587 distinct imports. Synthetic fixture namespaces are not evidence of console execution.
 
-After the class-throw, RTTI, Bink, audio and graphics recovery, the generated live inventory reports 1847 canonical services: 298 implemented, 1469 partial and 80 stub. A partial status means the registered handler implements only its documented subset; it is not a claim of complete library compatibility.
+After the class-throw, RTTI, Bink, audio, graphics and named-pipe recovery, the generated live inventory reports 1849 canonical services: 298 implemented, 1472 partial and 79 stub. A partial status means the registered handler implements only its documented subset; it is not a claim of complete library compatibility.
 
 | File | Status, scope and verification |
 | --- | --- |
@@ -44,7 +44,7 @@ After the class-throw, RTTI, Bink, audio and graphics recovery, the generated li
 | `crates/loader/src/root_signature_codec.rs` | Recovered the bounded D3D12 root-signature model and RTS0 payload codec from public DirectX- and LLVM-documented formats. Not a signed DXBC container. Tests: module units and runtime_file_types wave20/34. |
 | `crates/loader/src/runtime_table.rs` | Regenerated from typed service declarations; MSVC ios destructor and wide state spellings recovered. Tests: runtime_file_types recovered_ cases. |
 | `crates/loader/src/scheduler.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services.rs` | Partially integrated historical service registrations and reuse of newer typed handlers. Tests: runtime_file_types wave and recovered_ cases. Remaining registration differences require review. |
+| `crates/loader/src/services.rs` | Partially integrated historical service registrations and reuse of newer typed handlers. Adds the bounded local named-pipe server instance, `WaitNamedPipeW` and `SetNamedPipeHandleState` handlers over the existing pipe object table. Tests: runtime_file_types wave and recovered_ cases plus runtime_pipes. Remaining registration differences require review. |
 | `crates/loader/src/services/advapi.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/advapi/bcrypt.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/apu_memory.rs` | Recovered APU heap allocation/free, address translation and SHAPE context allocation/release with bounded ownership. Real APU hardware and XDsp execution remain unsupported. Tests: services::apu_memory::tests and runtime_file_types wave39/44. |
@@ -72,7 +72,7 @@ After the class-throw, RTTI, Bink, audio and graphics recovery, the generated li
 | `crates/loader/src/services/events.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/ffx_loader_public.rs` | Recovered bounded loader queries and explicit no-provider failures. Test: runtime_file_types wave24_fidelityfx_public_queries_and_unavailable_provider. |
 | `crates/loader/src/services/file_mapping.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/files.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/files.rs` | Recovered named-pipe read/wait mode fields on `PipeState` for `SetNamedPipeHandleState`; file content behavior is unchanged. Tests: runtime_pipes::named_pipe_server_instance_and_modes. |
 | `crates/loader/src/services/gameinput_v0.rs` | Recovered the GameInput v0 interface with an empty device set, callback registration, dispatcher objects and the documented ordinal-1 `GameInputCreate` alias. Real devices and host input interception remain unsupported. Tests: module units and runtime_file_types wave19/42. |
 | `crates/loader/src/services/gaming_runtime.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/gdk_queue.rs` | Pending source and contract review; no recovery or verification claim. |

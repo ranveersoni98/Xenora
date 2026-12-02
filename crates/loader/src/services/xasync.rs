@@ -76,6 +76,13 @@ pub(super) struct AsyncOperations {
 }
 
 impl AsyncOperations {
+    pub(super) fn active_runtime_resources(&self) -> usize {
+        self.ops
+            .values()
+            .filter(|op| op.result.is_none() || op.provider != 0)
+            .count()
+    }
+
     /// Process exit ends every operation the dead process tracked: the
     /// guest memory the blocks live in dies with it, so nothing here can
     /// ever complete again.
@@ -117,7 +124,7 @@ fn write_provider_data(
 /// else the process queue, else the `E_NO_TASK_QUEUE` the documentation
 /// promises. Validates the handle exists as a queue.
 fn resolve_queue(state: &ServicesState, block_queue: u64) -> Result<u64, u64> {
-    let queues = state.gdk_queues.lock().expect("GDK queue handle table");
+    let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
     if block_queue != 0 {
         return if queues.contains(block_queue) {
             Ok(block_queue)
@@ -125,7 +132,7 @@ fn resolve_queue(state: &ServicesState, block_queue: u64) -> Result<u64, u64> {
             Err(E_INVALIDARG)
         };
     }
-    let process = queues.process_queue();
+    let process = queues.ensure_process_queue();
     if process != 0 && queues.contains(process) {
         Ok(process)
     } else {
@@ -173,6 +180,12 @@ fn xasync_begin_start(
         Ok(queue) => queue,
         Err(error) => return Ok(CallbackStart::Return(error)),
     };
+    {
+        let ops = state.xasync_ops.lock().expect("XAsync operation table");
+        if ops.ops.contains_key(&block) {
+            return Ok(CallbackStart::Return(E_INVALIDARG));
+        }
+    }
     let data = write_provider_data(memory, block, 0, 0, context)?;
     {
         let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
@@ -232,7 +245,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         MODULE,
         "XAsyncSchedule",
         ServiceStatus::Partial,
-        move |args, _cpu, _memory| {
+        move |args, cpu, memory| {
             let block = args.rcx;
             let delay = args.rdx as u32;
             let (provider, queue) = {
@@ -243,8 +256,16 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
             };
             let data = block_field(block, BLOCK_INTERNAL)?;
-            let mut queues = schedule.gdk_queues.lock().expect("GDK queue handle table");
-            match queues.schedule_provider(block, queue, provider, data, OP_DO_WORK, delay) {
+            match super::gdk_queue::schedule_async_callback(
+                &schedule,
+                cpu.gs_base,
+                memory,
+                queue,
+                0,
+                provider,
+                [OP_DO_WORK, data, 0, 0],
+                delay,
+            )? {
                 Ok(()) => {
                     schedule.gdk_queue_changed.notify_all();
                     Ok(HResult::OK.guest_return())
@@ -263,7 +284,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         MODULE,
         "XAsyncComplete",
         ServiceStatus::Partial,
-        move |args, _cpu, memory| {
+        move |args, cpu, memory| {
             let block = args.rcx;
             let result = args.rdx & 0xffff_ffff;
             let size = args.r8;
@@ -287,11 +308,21 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
                 op.queue
             };
-            if callback != 0 && memory.fetch_instruction_byte(callback).is_ok() {
-                let mut queues = complete.gdk_queues.lock().expect("GDK queue handle table");
-                if queues.schedule_completion(block, queue, callback).is_ok() {
-                    complete.gdk_queue_changed.notify_all();
-                }
+            if callback != 0
+                && memory.fetch_instruction_byte(callback).is_ok()
+                && super::gdk_queue::schedule_async_callback(
+                    &complete,
+                    cpu.gs_base,
+                    memory,
+                    queue,
+                    1,
+                    callback,
+                    [block, 0, 0, 0],
+                    0,
+                )?
+                .is_ok()
+            {
+                complete.gdk_queue_changed.notify_all();
             }
             complete.hooks.signal();
             Ok(0)
@@ -498,6 +529,42 @@ fn guest_hresult_err(error: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wave80_duplicate_begin_preserves_original_operation() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+
+        let block = 0x1400;
+        args.rcx = block;
+
+        memory.write_u64(block, queue).unwrap();
+
+        assert!(matches!(
+            xasync_begin_start(&state, &args, &mut memory),
+            Ok(CallbackStart::Call { .. })
+        ));
+
+        assert_eq!(
+            state.xasync_ops.lock().unwrap().active_runtime_resources(),
+            1
+        );
+
+        args.rdx = 0x9999;
+
+        assert!(matches!(
+            xasync_begin_start(&state, &args, &mut memory),
+            Ok(CallbackStart::Return(E_INVALIDARG))
+        ));
+
+        {
+            let ops = state.xasync_ops.lock().unwrap();
+
+            assert_eq!(ops.ops.len(), 1);
+            assert_eq!(ops.ops.get(&block).unwrap().context, 0x55);
+        }
+
+        assert_eq!(memory.read_u64(block + 48).unwrap(), 0x55);
+    }
+
     use super::*;
     use crate::cpu::CpuState;
     use crate::import_table::ImportName;
@@ -677,5 +744,90 @@ mod tests {
         ));
         assert_eq!(memory.read_u64(data).unwrap(), block);
         assert!(state.xasync_ops.lock().unwrap().ops.contains_key(&block));
+    }
+}
+
+pub(super) fn complete_native_offline(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    block: u64,
+    result: u64,
+) -> Result<u64, ExitReason> {
+    if block == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    memory
+        .validate_access(block, 56, "write")
+        .map_err(ExitReason::MemoryFault)?;
+    let queue = match resolve_queue(
+        state,
+        memory.read_u64(block).map_err(ExitReason::MemoryFault)?,
+    ) {
+        Ok(queue) => queue,
+        Err(error) => return Ok(error),
+    };
+    let callback = memory
+        .read_u64(block_field(block, BLOCK_CALLBACK)?)
+        .map_err(ExitReason::MemoryFault)?;
+    if callback != 0 && memory.fetch_instruction_byte(callback).is_err() {
+        return Ok(E_INVALIDARG);
+    }
+    let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
+    if ops.ops.contains_key(&block) || ops.ops.len() >= 256 {
+        return Ok(E_INVALIDARG);
+    }
+    if callback != 0 {
+        let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+        if let Err(error) = queues.schedule_completion(block, queue, callback) {
+            return Ok(guest_hresult_err(error));
+        }
+    }
+    ops.ops.insert(
+        block,
+        AsyncOp {
+            provider: 0,
+            context: 0,
+            identity: 0,
+            result: Some(result),
+            result_size: 0,
+            queue,
+        },
+    );
+    drop(ops);
+    state.gdk_queue_changed.notify_all();
+    state.hooks.signal();
+    Ok(0)
+}
+
+#[cfg(test)]
+mod wave75_tests {
+    use super::*;
+    use crate::services::MockClock;
+
+    #[test]
+    fn wave75_default_fallback_resolves_live_queue() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+
+        let first = resolve_queue(&state, 0).unwrap();
+        assert_ne!(first, 0);
+        assert_eq!(resolve_queue(&state, 0), Ok(first));
+
+        assert!(state.gdk_queues.lock().unwrap().contains(first));
+    }
+
+    #[test]
+    fn wave75_disabled_fallback_stays_disabled() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+
+        state.gdk_queues.lock().unwrap().set_process_queue(0);
+
+        assert_eq!(resolve_queue(&state, 0), Err(E_NO_TASK_QUEUE));
+    }
+
+    #[test]
+    fn wave75_invalid_explicit_queue_is_rejected() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+
+        assert_eq!(resolve_queue(&state, 0xdeadbeef), Err(E_INVALIDARG));
     }
 }

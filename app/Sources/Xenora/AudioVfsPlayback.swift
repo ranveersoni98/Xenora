@@ -5,7 +5,8 @@ import Foundation
 import SwiftUI
 
 @MainActor
-final class AudioVfsPlaybackModel: ObservableObject {
+@Observable
+final class AudioVfsPlaybackModel {
     enum Phase: Equatable {
         case idle
         case capturing
@@ -17,10 +18,10 @@ final class AudioVfsPlaybackModel: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
-    @Published private(set) var frame: AudioVfsFrame?
-    @Published private(set) var fixtureMs: Double?
-    @Published private(set) var playbackResult: PlaybackResult?
+    private(set) var phase: Phase = .idle
+    private(set) var frame: AudioVfsFrame?
+    private(set) var fixtureMs: Double?
+    private(set) var playbackResult: PlaybackResult?
 
     private let capture: @Sendable () async -> AudioVfsFrame
     private let playPreview: @Sendable ([UInt8]) async throws -> Void
@@ -80,9 +81,9 @@ final class AudioVfsPlaybackModel: ObservableObject {
 }
 
 struct AudioVfsFixtureView: View {
-    @ObservedObject var model: AudioVfsPlaybackModel
+    let model: AudioVfsPlaybackModel
     let connected: Bool
-    let hudEnabled: Bool
+    let hud: HudSettings
     @State private var exportingAudio = false
     @State private var exportDocument: AudioVfsCaptureDocument?
     @State private var exportError: String?
@@ -95,7 +96,7 @@ struct AudioVfsFixtureView: View {
                     .interpolation(.none)
                     .aspectRatio(contentMode: .fit)
                     .frame(maxWidth: .infinity, minHeight: 80, maxHeight: 160)
-                    .metalHud(hudEnabled, [
+                    .metalHud(hud.enabled, [
                         "\(frame.width)x\(frame.height) audio/VFS",
                         model.fixtureMs.map { String(format: "host run %.1f ms", $0) } ?? "host run -",
                     ])

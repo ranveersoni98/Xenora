@@ -16,7 +16,7 @@ use crate::dbt::DbtEngine;
 use crate::imports::ImportRegistry;
 use crate::memory::GuestMemory;
 use crate::services::ServicesState;
-use crate::services::threads::{RunState, THREAD_RETURN, prepare_worker_exit};
+use crate::services::threads::{RunState, THREAD_RETURN, ThreadNotification, prepare_worker_exit};
 use std::sync::{Arc, Mutex};
 
 /// Default instructions a thread runs before the next one gets a turn.
@@ -258,7 +258,14 @@ impl Scheduler {
         budget: usize,
         report: &mut ScheduleReport,
     ) -> Turn {
-        if !self.all_ended()
+        // Thread notifications run on their own thread, but retain exclusive
+        // scheduler turns until the module catalog can accept transitions.
+        let notifying = engine
+            .imports()
+            .and_then(|registry| registry.module_catalog.get())
+            .is_some_and(|modules| modules.notifying());
+        if !notifying
+            && !self.all_ended()
             && let Err(reason) = self.state.schedule_audio_pump(memory)
         {
             return Turn::Stop(Outcome::Fault {
@@ -267,7 +274,7 @@ impl Scheduler {
                 rip: report.main.rip,
             });
         }
-        if let Some(outcome) = self.wake(engine, memory, main_id, budget, report) {
+        if !notifying && let Some(outcome) = self.wake(engine, memory, main_id, budget, report) {
             return Turn::Stop(outcome);
         }
         let Some(id) = self.next_ready() else {
@@ -289,6 +296,12 @@ impl Scheduler {
         match stop {
             Stop::Outcome(outcome) => Turn::Stop(outcome),
             Stop::Ended => Turn::Continue,
+            Stop::Notification => {
+                // Even when this quantum is exhausted the callback sequence
+                // retains the next turn. The total run budget still applies.
+                self.requeue(id);
+                Turn::Continue
+            }
             Stop::Blocked => {
                 let mut table = self.state.threads.lock().expect("guest thread table");
                 let sequence = table.ticket();
@@ -357,14 +370,19 @@ impl Scheduler {
                 if report.instructions >= budget {
                     return None;
                 }
-                match self.run_thread(engine, memory, id, main_id, 1, report) {
+                let stop = self.run_thread(engine, memory, id, main_id, 1, report);
+                match stop {
                     Stop::Outcome(outcome) => return Some(outcome),
                     Stop::Blocked => {}
                     Stop::Ended => ended = true,
-                    Stop::Preempted { .. } => {
+                    Stop::Notification | Stop::Preempted { .. } => {
                         let mut table = self.state.threads.lock().expect("guest thread table");
                         if let Some(thread) = table.threads.get_mut(&id) {
                             thread.run = RunState::Ready;
+                            if matches!(stop, Stop::Notification) {
+                                table.queue.push_front(id);
+                                return None;
+                            }
                             table.queue.push_back(id);
                         }
                     }
@@ -434,13 +452,42 @@ impl Scheduler {
         limit: usize,
         report: &mut ScheduleReport,
     ) -> Stop {
-        let cpu = {
+        let (mut cpu, attach_cutoff) = {
             let mut table = self.state.threads.lock().expect("guest thread table");
-            table.threads.get_mut(&id).and_then(|t| t.cpu.take())
+            let Some(thread) = table.threads.get_mut(&id) else {
+                return Stop::Ended;
+            };
+            let Some(cpu) = thread.cpu.take() else {
+                return Stop::Ended;
+            };
+            (cpu, thread.attach_cutoff.take())
         };
-        let Some(mut cpu) = cpu else {
-            return Stop::Ended;
+        let catalog = engine
+            .imports()
+            .map(|registry| registry.module_catalog.clone());
+        let modules = catalog.as_ref().and_then(|catalog| catalog.get());
+        let started = if let (Some(cutoff), Some(modules)) = (attach_cutoff, modules) {
+            match begin_notification(modules, &mut cpu, memory, Some(cutoff), None) {
+                Ok(notification) => notification,
+                Err(reason) => {
+                    return Stop::Outcome(Outcome::Fault {
+                        thread: id,
+                        reason,
+                        rip: cpu.rip,
+                    });
+                }
+            }
+        } else {
+            None
         };
+        if let Some(notification) = started {
+            let mut table = self.state.threads.lock().expect("guest thread table");
+            table
+                .threads
+                .get_mut(&id)
+                .expect("running guest thread")
+                .notification = Some(notification);
+        }
         self.state.hooks.take_switch();
         let result = engine.run_slice(&mut cpu, memory, limit);
         // The engine does not count a call that stops it.
@@ -466,7 +513,101 @@ impl Scheduler {
             let Some(thread) = table.threads.get_mut(&id) else {
                 return Stop::Ended;
             };
+            if let Some(mut notification) = thread.notification.take() {
+                if let Some(code) = thread.exit {
+                    if let Some(modules) = modules {
+                        modules.end_thread_notification();
+                    }
+                    drop(table);
+                    self.state.end_thread(id, code, memory);
+                    return Stop::Ended;
+                }
+                if rip == crate::tls::TLS_CALLBACK_RETURN {
+                    if thread.suspend != 0 || !notification.valid_return(&cpu) {
+                        return Stop::Outcome(Outcome::Fault {
+                            thread: id,
+                            reason: ExitReason::ServiceAbiViolation,
+                            rip,
+                        });
+                    }
+                    match notification.next(&mut cpu, memory) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if let Some(modules) = modules {
+                                modules.end_thread_notification();
+                            }
+                            if id == main_id {
+                                report.main = cpu.clone();
+                            }
+                            if let Some(code) = notification.exit {
+                                drop(table);
+                                self.state.end_thread(id, code, memory);
+                                return Stop::Ended;
+                            }
+                            thread.cpu = Some(cpu);
+                            return Stop::Preempted { front: true };
+                        }
+                        Err(reason) => {
+                            return Stop::Outcome(Outcome::Fault {
+                                thread: id,
+                                reason,
+                                rip,
+                            });
+                        }
+                    }
+                } else if !matches!(
+                    result.exit_reason,
+                    ExitReason::StepLimitExceeded | ExitReason::GuestYield
+                ) || thread.suspend != 0
+                {
+                    let reason = if matches!(
+                        result.exit_reason,
+                        ExitReason::GuestBlocked
+                            | ExitReason::GuestYield
+                            | ExitReason::StepLimitExceeded
+                    ) {
+                        ExitReason::ServiceAbiViolation
+                    } else {
+                        result.exit_reason
+                    };
+                    return Stop::Outcome(Outcome::Fault {
+                        thread: id,
+                        reason,
+                        rip,
+                    });
+                }
+                thread.notification = Some(notification);
+                if id == main_id {
+                    report.main = cpu.clone();
+                }
+                thread.cpu = Some(cpu);
+                return Stop::Notification;
+            }
+
             if let Some(code) = thread.exit.or(returned.filter(|_| !run_fls_cleanup)) {
+                if (thread.clean_exit || returned.is_some())
+                    && let Some(modules) = modules
+                {
+                    match begin_notification(modules, &mut cpu, memory, None, Some(code)) {
+                        Ok(Some(notification)) => {
+                            thread.notification = Some(notification);
+                            thread.exit = None;
+                            if id == main_id {
+                                report.main = cpu.clone();
+                            }
+                            thread.cpu = Some(cpu);
+                            return Stop::Notification;
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            return Stop::Outcome(Outcome::Fault {
+                                thread: id,
+                                reason,
+                                rip,
+                            });
+                        }
+                    }
+                }
                 drop(table);
                 self.state.end_thread(id, code, memory);
                 return Stop::Ended;
@@ -500,7 +641,24 @@ impl Scheduler {
     }
 }
 
+fn begin_notification(
+    modules: &crate::services::modules::Modules,
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    attach_cutoff: Option<u64>,
+    exit: Option<u32>,
+) -> Result<Option<ThreadNotification>, ExitReason> {
+    let calls = modules.begin_thread_notification(attach_cutoff)?;
+    if calls.is_empty() {
+        return Ok(None);
+    }
+    let mut notification = ThreadNotification::new(cpu, calls, exit)?;
+    notification.next(cpu, memory)?;
+    Ok(Some(notification))
+}
+
 enum Stop {
+    Notification,
     Blocked,
     Ended,
     Preempted { front: bool },

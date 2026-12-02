@@ -23,8 +23,11 @@ use crate::memory::{GuestMemory, MemoryError};
 use crate::pe::{MappedImageBacking, ParsedPe};
 
 mod faults;
+mod msvc_class_throw;
+pub(crate) use msvc_class_throw::RuntimeClassException;
 mod msvc_eh3;
 mod msvc_eh3_metadata;
+mod msvc_eh4;
 mod scope;
 
 pub(crate) use faults::dispatch_fault;
@@ -1040,6 +1043,16 @@ fn walk(
                 phase |= EXCEPTION_TARGET_UNWIND;
             }
         }
+        if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+            eprintln!(
+                "[seh-frame] frame={} rip={:#x} rsp={:#x} next_rip={:#x} handler={:?}",
+                dispatch.frames,
+                frame.rip,
+                frame.get(Register::Rsp),
+                next.rip,
+                found.handler
+            );
+        }
         dispatch.establisher = found.establisher;
         dispatch.next = next;
         dispatch.leaf = false;
@@ -1190,6 +1203,12 @@ fn unhandled(
         .exception_frames
         .iter()
         .any(|(&(t, _), pending)| t == teb && pending.filter);
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+        eprintln!(
+            "[seh-filter] address={filter:#x} nested={}",
+            dispatch.filter || filtering
+        );
+    }
     if filter == 0 || dispatch.filter || filtering {
         return default_action(&dispatch, cpu, memory);
     }
@@ -1231,6 +1250,12 @@ fn default_action(
     let code = memory
         .read_u32(dispatch.scratch + RECORD_AT)
         .map_err(fault)?;
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+        eprintln!(
+            "[seh-default] code={code:#010x} origin={:#x} frames={}",
+            dispatch.origin.rip, dispatch.frames
+        );
+    }
     let mut stop = dispatch.origin.clone();
     if dispatch.raised {
         // As at the call into RaiseException: RSP on its return address, so
@@ -1303,6 +1328,10 @@ pub(crate) fn resume(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result<(),
         _ => return Err(ExitReason::InvalidUnwind),
     };
     let disposition = cpu.get(Register::Rax) as u32;
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+        eprintln!("[seh-disposition] value={disposition}");
+    }
+
     match (dispatch.unwind, disposition) {
         (Some(target), DISPOSITION_CONTINUE_SEARCH) => {
             if dispatch.establisher == target.frame {
@@ -1572,6 +1601,8 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
     registry.register_context_service(KERNEL32, "RtlUnwindEx", ServiceStatus::Partial, unwind_ex);
     scope::register(registry);
     msvc_eh3::register(registry);
+    msvc_class_throw::register(registry);
+    msvc_eh4::register(registry);
     registry.register_with_status(
         KERNEL32,
         "RtlCaptureContext",
@@ -1651,6 +1682,13 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
             Ok(handler)
         },
     );
+    for symbol in [
+        "RtlCaptureContext",
+        "RtlLookupFunctionEntry",
+        "RtlVirtualUnwind",
+    ] {
+        registry.alias("api-ms-win-core-rtlsupport-l1-1-0.dll", KERNEL32, symbol);
+    }
 }
 
 #[cfg(test)]

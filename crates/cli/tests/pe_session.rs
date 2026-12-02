@@ -433,6 +433,142 @@ fn live_requests_keep_guest_state_until_clean_eof() {
     assert_eq!(completed.lines, ["done frames=3"]);
 }
 
+fn profile_fields<'a>(line: &'a str, prefix: &str, names: &[&str]) -> Vec<&'a str> {
+    let mut fields = line.split_whitespace();
+    assert_eq!(fields.next(), Some(prefix));
+    let values = names
+        .iter()
+        .map(|name| {
+            let (actual_name, value) = fields.next().unwrap().split_once('=').unwrap();
+            assert_eq!(actual_name, *name, "{line}");
+            value
+        })
+        .collect();
+    assert!(fields.next().is_none(), "{line}");
+    values
+}
+
+fn profile_number(value: &str) -> u128 {
+    value.parse().expect("unsigned profile measurement")
+}
+
+fn check_session_profile(backend: &str, enabled: bool) {
+    let mut command = command(&fixture("authored-session"), None);
+    command.args(["--graphics-backend", backend, "--pixels"]);
+    if enabled {
+        command.arg("--frame-profile");
+    }
+    let mut session = Session::start(&mut command);
+    assert_eq!(session.next_line(), "ready");
+    for (sequence, input) in [(1, 10), (2, 21), (3, 10)] {
+        session.send(input);
+        assert_eq!(session.next_line(), expected_frame(sequence, input, true));
+    }
+    let completed = session.finish();
+    completed.assert_code(0);
+    assert_eq!(completed.lines, ["done frames=3"]);
+
+    let profiles: Vec<_> = completed
+        .diagnostics
+        .lines()
+        .filter(|line| line.starts_with("frame-profile ") || line.starts_with("session-profile "))
+        .collect();
+    if !enabled {
+        assert!(profiles.is_empty(), "{}", completed.diagnostics);
+        return;
+    }
+    assert_eq!(profiles.len(), 4, "{}", completed.diagnostics);
+    for (index, line) in profiles[..3].iter().enumerate() {
+        let values = profile_fields(
+            line,
+            "frame-profile",
+            &[
+                "sequence",
+                "input_to_present_ns",
+                "present_to_present_ns",
+                "metal_render_readback_ns",
+                "metal_draws",
+                "metal_gpu_command_ns",
+                "metal_gpu_timed_draws",
+            ],
+        );
+        assert_eq!(profile_number(values[0]), index as u128 + 1);
+        assert!(profile_number(values[1]) > 0);
+        if index == 0 {
+            assert_eq!(values[2], "none");
+        } else {
+            assert!(profile_number(values[2]) > 0);
+        }
+        if backend == "metal" {
+            assert!(profile_number(values[3]) > 0);
+            assert_eq!(profile_number(values[4]), 1);
+            if values[5] == "none" {
+                assert_eq!(profile_number(values[6]), 0);
+            } else {
+                profile_number(values[5]);
+                assert_eq!(profile_number(values[6]), 1);
+            }
+        } else {
+            assert_eq!(values[3], "none");
+            assert_eq!(profile_number(values[4]), 0);
+            assert_eq!(values[5], "none");
+            assert_eq!(profile_number(values[6]), 0);
+        }
+    }
+
+    let values = profile_fields(
+        profiles[3],
+        "session-profile",
+        &[
+            "elapsed_ns",
+            "entry_guest_steps",
+            "entry_guest_steps_per_s",
+            "dbt_instructions",
+            "dbt_instructions_per_s",
+            "dbt_cache_hits",
+            "dbt_cache_misses",
+            "dbt_cache_hit_rate_ppm",
+            "dbt_dispatches",
+            "service_calls",
+        ],
+    );
+    let elapsed_ns = profile_number(values[0]);
+    let entry_steps = profile_number(values[1]);
+    let dbt_instructions = profile_number(values[3]);
+    assert!(elapsed_ns > 0);
+    assert!(entry_steps > 0);
+    assert!(dbt_instructions > 0);
+    assert_eq!(
+        profile_number(values[2]),
+        entry_steps * 1_000_000_000 / elapsed_ns
+    );
+    assert_eq!(
+        profile_number(values[4]),
+        dbt_instructions * 1_000_000_000 / elapsed_ns
+    );
+    let hits = profile_number(values[5]);
+    let misses = profile_number(values[6]);
+    assert!(misses > 0);
+    assert_eq!(
+        profile_number(values[7]),
+        hits * 1_000_000 / (hits + misses)
+    );
+    assert!(profile_number(values[8]) > 0);
+    assert!(profile_number(values[9]) > 0);
+}
+
+#[test]
+fn frame_profile_is_opt_in_and_preserves_reference_stdout() {
+    check_session_profile("reference", false);
+    check_session_profile("reference", true);
+}
+
+#[test]
+#[ignore = "requires native Metal on Apple Silicon"]
+fn frame_profile_measures_native_metal_draws_with_exact_pixels() {
+    check_session_profile("metal", true);
+}
+
 #[test]
 fn deterministic_clock_advances_for_inputs_and_guest_sleep_but_not_host_idle() {
     let path = fixture("authored-session-deterministic-clock");

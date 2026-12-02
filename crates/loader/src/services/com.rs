@@ -18,7 +18,7 @@ use super::ServicesState;
 use crate::cpu::ExitReason;
 use crate::memory::{GuestMemory, MemoryError};
 use crate::runtime::{OutPtr, ServiceContext};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// `S_OK`.
@@ -93,11 +93,19 @@ fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
 }
 
-/// One guest thread's COM apartment.
+/// Stable identity of an active STA or the process-wide MTA. A newly
+/// created apartment receives a new generation, even when a TEB is reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ApartmentIdentity(u64);
+
+/// One guest thread's membership in a COM apartment.
 #[derive(Clone, Copy)]
 struct Apartment {
     /// True for a single-threaded apartment (`COINIT_APARTMENTTHREADED`).
     single_threaded: bool,
+    identity: ApartmentIdentity,
+    /// Unique to this thread's admission, including a rejoin of a live MTA.
+    membership: u64,
     /// Outstanding successful initializations on the thread.
     references: u32,
 }
@@ -107,6 +115,7 @@ struct Apartment {
 pub(crate) struct Com {
     /// The apartment of each initialized guest thread, keyed by TEB.
     apartments: BTreeMap<u64, Apartment>,
+    next_membership: u64,
     /// The private heap the task allocator hands blocks out of. It is separate
     /// from the process heap so that a block freed with the wrong free cannot
     /// appear to succeed.
@@ -116,6 +125,77 @@ pub(crate) struct Com {
 impl Com {
     pub(super) fn retire_thread(&mut self, teb: u64) {
         self.apartments.remove(&teb);
+    }
+
+    /// Public COM apartment type number: 0 for STA, 1 for MTA.
+    pub(super) fn apartment_type(&self, teb: u64) -> Option<u8> {
+        self.apartments
+            .get(&teb)
+            .map(|apartment| u8::from(!apartment.single_threaded))
+    }
+
+    pub(super) fn identity(&self, teb: u64) -> Option<ApartmentIdentity> {
+        self.apartments
+            .get(&teb)
+            .map(|apartment| apartment.identity)
+    }
+
+    pub(super) fn membership(&self, teb: u64) -> Option<(ApartmentIdentity, u64)> {
+        self.apartments
+            .get(&teb)
+            .map(|apartment| (apartment.identity, apartment.membership))
+    }
+
+    pub(super) fn active_identities(&self) -> BTreeSet<ApartmentIdentity> {
+        self.apartments
+            .values()
+            .map(|apartment| apartment.identity)
+            .collect()
+    }
+
+    fn initialize(&mut self, teb: u64, single_threaded: bool) -> Outcome<i32> {
+        if let Some(apartment) = self.apartments.get_mut(&teb) {
+            if apartment.single_threaded != single_threaded {
+                return Ok(RPC_E_CHANGED_MODE);
+            }
+            apartment.references = apartment.references.checked_add(1).ok_or(NOT_MODELLED)?;
+            return Ok(S_FALSE);
+        }
+        let membership = self.next_membership.checked_add(1).ok_or(NOT_MODELLED)?;
+        let identity = if single_threaded {
+            ApartmentIdentity(membership)
+        } else {
+            self.apartments
+                .values()
+                .find(|apartment| !apartment.single_threaded)
+                .map_or(ApartmentIdentity(membership), |apartment| {
+                    apartment.identity
+                })
+        };
+        self.next_membership = membership;
+        self.apartments.insert(
+            teb,
+            Apartment {
+                single_threaded,
+                identity,
+                membership,
+                references: 1,
+            },
+        );
+        Ok(S_OK)
+    }
+
+    /// Returns true when the thread has left its apartment.
+    fn uninitialize(&mut self, teb: u64) -> bool {
+        let Some(apartment) = self.apartments.get_mut(&teb) else {
+            return false;
+        };
+        apartment.references -= 1;
+        if apartment.references != 0 {
+            return false;
+        }
+        self.apartments.remove(&teb);
+        true
     }
 
     fn task_heap(&self, memory: &GuestMemory) -> Option<u64> {
@@ -134,24 +214,7 @@ pub(crate) fn co_initialize_ex(
         return Ok(E_INVALIDARG);
     }
     let single_threaded = model & COINIT_APARTMENTTHREADED != 0;
-    let mut com = context.state.com();
-    match com.apartments.get_mut(&context.teb) {
-        Some(apartment) if apartment.single_threaded == single_threaded => {
-            apartment.references = apartment.references.checked_add(1).ok_or(NOT_MODELLED)?;
-            Ok(S_FALSE)
-        }
-        Some(_) => Ok(RPC_E_CHANGED_MODE),
-        None => {
-            com.apartments.insert(
-                context.teb,
-                Apartment {
-                    single_threaded,
-                    references: 1,
-                },
-            );
-            Ok(S_OK)
-        }
-    }
+    context.state.com().initialize(context.teb, single_threaded)
 }
 
 pub(crate) fn co_initialize(context: &mut ServiceContext<'_>, reserved: u64) -> Outcome<i32> {
@@ -160,12 +223,12 @@ pub(crate) fn co_initialize(context: &mut ServiceContext<'_>, reserved: u64) -> 
 
 /// `CoUninitialize`: release one initialization of the calling thread.
 pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
-    let mut com = context.state.com();
-    if let Some(apartment) = com.apartments.get_mut(&context.teb) {
-        apartment.references = apartment.references.saturating_sub(1);
-        if apartment.references == 0 {
-            com.apartments.remove(&context.teb);
-        }
+    let retired = context.state.com().uninitialize(context.teb);
+    if retired {
+        // The fixture must release abandoned allocations only when the last
+        // member leaves their owning apartment. Do not hold the COM lock
+        // while visiting the separately locked fixture and guest heap.
+        super::com_fixture::retire_inactive(context.state, context.memory)?;
     }
     Ok(())
 }
@@ -185,7 +248,7 @@ pub(crate) fn co_create_guid(context: &mut ServiceContext<'_>, guid: OutPtr<16>)
 }
 
 /// Fill `bytes` from the host's cryptographic entropy source.
-fn host_entropy(bytes: &mut [u8]) -> bool {
+pub(super) fn host_entropy(bytes: &mut [u8]) -> bool {
     #[cfg(unix)]
     {
         // `getentropy` accepts at most 256 bytes; every caller here asks for
@@ -352,9 +415,9 @@ pub(crate) fn co_create_instance(
     if clsid == 0 || iid == 0 {
         return Ok(E_INVALIDARG);
     }
-    if !context.state.com().apartments.contains_key(&context.teb) {
+    let Some(apartment) = context.state.com().identity(context.teb) else {
         return Ok(CO_E_NOTINITIALIZED);
-    }
+    };
     let mut class = [0u8; 16];
     let mut interface = [0u8; 16];
     context
@@ -380,6 +443,7 @@ pub(crate) fn co_create_instance(
         context.state,
         context.memory,
         super::com_fixture::Activation {
+            apartment,
             clsid: &class,
             iid: &interface,
             outer,
@@ -413,9 +477,9 @@ pub(crate) fn co_get_class_object(
     if clsid == 0 || iid == 0 {
         return Ok(E_INVALIDARG);
     }
-    if !context.state.com().apartments.contains_key(&context.teb) {
+    let Some(apartment) = context.state.com().identity(context.teb) else {
         return Ok(CO_E_NOTINITIALIZED);
-    }
+    };
     let mut class = [0u8; 16];
     let mut interface = [0u8; 16];
     context
@@ -430,6 +494,7 @@ pub(crate) fn co_get_class_object(
         context.state,
         context.memory,
         super::com_fixture::Activation {
+            apartment,
             clsid: &class,
             iid: &interface,
             outer: 0,
@@ -460,9 +525,9 @@ pub(crate) fn co_create_instance_ex(
     if server_info != 0 || count > 64 {
         return Err(NOT_MODELLED);
     }
-    if !context.state.com().apartments.contains_key(&context.teb) {
+    let Some(apartment) = context.state.com().identity(context.teb) else {
         return Ok(CO_E_NOTINITIALIZED);
-    }
+    };
     let mut class = [0u8; 16];
     context
         .memory
@@ -494,6 +559,7 @@ pub(crate) fn co_create_instance_ex(
         context.state,
         context.memory,
         super::com_fixture::MultiActivation {
+            apartment,
             clsid: &class,
             outer,
             class_context,
@@ -660,6 +726,48 @@ fn parse_guid(units: &[u16]) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mta_members_share_an_apartment_until_the_last_member_leaves() {
+        let mut com = Com::default();
+        assert_eq!(com.initialize(1, false), Ok(S_OK));
+        let (mta, first_membership) = com.membership(1).unwrap();
+        assert_eq!(com.initialize(2, false), Ok(S_OK));
+        let (same_mta, second_membership) = com.membership(2).unwrap();
+        assert_eq!(mta, same_mta);
+        assert_ne!(first_membership, second_membership);
+        assert_eq!(com.initialize(3, true), Ok(S_OK));
+        let sta = com.identity(3).unwrap();
+        assert_ne!(sta, mta);
+        assert!(com.uninitialize(1));
+        assert!(com.active_identities().contains(&mta));
+        assert_eq!(com.initialize(1, false), Ok(S_OK));
+        assert_eq!(com.identity(1), Some(mta));
+        assert_ne!(com.membership(1).unwrap().1, first_membership);
+        com.retire_thread(1);
+        com.retire_thread(2);
+        assert!(!com.active_identities().contains(&mta));
+        assert_eq!(com.initialize(1, false), Ok(S_OK));
+        assert_ne!(com.identity(1), Some(mta));
+        assert_eq!(com.identity(3), Some(sta));
+    }
+
+    #[test]
+    fn sta_membership_survives_nested_initialization_and_is_not_reused() {
+        let mut com = Com::default();
+        assert_eq!(com.initialize(1, true), Ok(S_OK));
+        let membership = com.membership(1).unwrap();
+        assert_eq!(com.initialize(1, true), Ok(S_FALSE));
+        assert_eq!(com.initialize(1, false), Ok(RPC_E_CHANGED_MODE));
+        assert_eq!(com.membership(1), Some(membership));
+        assert!(!com.uninitialize(1));
+        assert_eq!(com.membership(1), Some(membership));
+        assert!(com.uninitialize(1));
+        assert_eq!(com.membership(1), None);
+        assert!(!com.uninitialize(1));
+        assert_eq!(com.initialize(1, true), Ok(S_OK));
+        assert_ne!(com.membership(1), Some(membership));
+    }
 
     #[test]
     fn guid_text_round_trips_through_the_memory_layout() {

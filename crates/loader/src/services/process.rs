@@ -7,6 +7,7 @@
 
 const INVALID_HANDLE: u64 = u64::MAX;
 use super::crt_startup::ExceptionAction;
+use super::modules::ModuleCatalog;
 use super::{
     CURRENT_PROCESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
     ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, KERNEL32, ServicesState,
@@ -14,6 +15,7 @@ use super::{
 use crate::cpu::ExitReason;
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
 use crate::memory::GuestMemory;
+use crate::module_runtime::{RuntimeProcessExitTask, release_process_modules};
 use std::sync::Arc;
 
 const PROCESS_THREADS_API: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
@@ -568,18 +570,86 @@ pub(super) fn get_process_times_typed(
     Ok(1)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    // ExitProcess does not return (processthreadsapi.h). It stops the guest
-    // with its status and never ends the host. It is partial: there are no
-    // other threads or loaded DLLs to notify.
-    let s = Arc::clone(state);
-    registry.register(KERNEL32, "ExitProcess", move |args, _, _| {
-        // The status is a UINT, the low half of the first argument.
-        Err(ExitReason::ProcessExit(s.exit_process(args.rcx as u32)))
-    });
+fn finish_abrupt_shutdown(
+    state: &ServicesState,
+    catalog: &ModuleCatalog,
+    status: u32,
+    teb: u64,
+    memory: &mut GuestMemory,
+) -> ExitReason {
+    let status = state.reserve_process_shutdown(status).0;
+    state.stop_other_process_threads(teb, status, memory);
+    release_process_modules(catalog, state, memory);
+    state.signal_process_shutdown_caller(teb, status);
+    ExitReason::ProcessExit(state.exit_process(status))
+}
 
+fn start_normal_shutdown(
+    state: &Arc<ServicesState>,
+    catalog: &ModuleCatalog,
+    status: u32,
+    teb: u64,
+    memory: &mut GuestMemory,
+) -> Result<CallbackStart, ExitReason> {
+    let (status, first) = state.reserve_process_shutdown(status);
+    if !first {
+        // ExitProcess is non-returning, even when a detach callback calls it.
+        // Complete ownership cleanup immediately without recursive detach.
+        return Err(finish_abrupt_shutdown(state, catalog, status, teb, memory));
+    }
+    state.stop_other_process_threads(teb, status, memory);
+    let mut task = RuntimeProcessExitTask::new(catalog.clone(), state.clone(), status);
+    match task.resume(0, teb, memory)? {
+        CallbackStep::Call { entry, args } => Ok(CallbackStart::Call {
+            task: Box::new(task),
+            entry,
+            args,
+        }),
+        CallbackStep::Return(_) => unreachable!("process exit does not return"),
+    }
+}
+
+pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    // ExitProcess ends other threads, then runs initialized runtime DLLs'
+    // termination detaches before closing handles and recording the status.
+    let s = Arc::clone(state);
+    let direct_state = Arc::clone(state);
+    let catalog = registry.module_catalog.clone();
+    let direct_catalog = catalog.clone();
+    registry.register_callback_task_with_handler(
+        KERNEL32,
+        "ExitProcess",
+        ServiceStatus::Partial,
+        move |args, cpu, memory| {
+            // Host calls directly to a registry handler have no guest callback
+            // dispatcher. Preserve the immediate-exit contract when there are
+            // no detach callbacks to execute.
+            let has_callbacks = direct_catalog.get().is_some_and(|modules| {
+                modules.process_detach_order().iter().any(|&base| {
+                    modules
+                        .detach_init(base)
+                        .is_some_and(|init| init.dll_main != 0 || !init.tls_callbacks.is_empty())
+                })
+            });
+            if has_callbacks && !direct_state.process_shutdown_started() {
+                return Err(ExitReason::ServiceAbiViolation);
+            }
+            match start_normal_shutdown(
+                &direct_state,
+                &direct_catalog,
+                args.rcx as u32,
+                cpu.gs_base,
+                memory,
+            ) {
+                Err(reason) => Err(reason),
+                Ok(_) => unreachable!("direct process exit has no guest callbacks"),
+            }
+        },
+        move |args, teb, memory, _| {
+            start_normal_shutdown(&s, &catalog, args.rcx as u32, teb, memory)
+        },
+    );
     registry.alias(PROCESS_THREADS_API, KERNEL32, "ExitProcess");
-    registry.set_status(KERNEL32, "ExitProcess", ServiceStatus::Partial);
 
     // Microsoft asks for the write queues of processors running the process
     // and guarantees visibility between them. The cooperative guest scheduler
@@ -589,18 +659,21 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // counter. It is partial, not an interprocessor-interrupt model or a claim
     // of hardware memory ordering.
 
-    // TerminateProcess on the current-process pseudo-handle ends the guest with
-    // that status, as ExitProcess does, and does not return. There is no other
-    // process object, so any other handle fails with ERROR_INVALID_HANDLE. It is
-    // partial: Windows would not notify DLLs, and neither does this, but there
-    // are also no other processes it could end.
+    // The current-process pseudo-handle ends the guest immediately. DLL
+    // detach callbacks do not run on this abrupt termination path.
     let s = Arc::clone(state);
-    registry.register(KERNEL32, "TerminateProcess", move |args, cpu, _| {
+    let catalog = registry.module_catalog.clone();
+    registry.register(KERNEL32, "TerminateProcess", move |args, cpu, memory| {
         if args.rcx != CURRENT_PROCESS {
             return s.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
         }
-        // The status is a UINT, the low half of the second argument.
-        Err(ExitReason::ProcessExit(s.exit_process(args.rdx as u32)))
+        Err(finish_abrupt_shutdown(
+            &s,
+            &catalog,
+            args.rdx as u32,
+            cpu.gs_base,
+            memory,
+        ))
     });
 
     // A running process has no exit code yet, so the guest, which only runs

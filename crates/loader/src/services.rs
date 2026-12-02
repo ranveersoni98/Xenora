@@ -100,17 +100,17 @@ mod texture_layout_fixture;
 mod threadpool;
 pub(crate) mod threads;
 mod user32;
-mod xapu_queue;
-mod xg_linear_computer;
 pub mod wasapi;
 mod winhttp;
 mod winsock;
+mod xapu_queue;
 mod xasync;
 pub mod xaudio2;
 mod xaudio2_engine;
 mod xaudio2_source;
 mod xaudio2_voice;
 mod xg_linear;
+mod xg_linear_computer;
 mod xinput;
 mod xnetworking;
 
@@ -3399,34 +3399,26 @@ pub(crate) mod handlers {
         let teb = context.teb;
         let _ = (out_buffer, in_buffer, timeout, security);
         if name == 0 {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         let Some(key) = named_pipe_name(context.memory, name, false)? else {
             return context.state.fail(teb, ERROR_INVALID_NAME, u64::MAX);
         };
         let access = open_mode & 3;
         if access == 0 || open_mode & !(3 | 0x0008_0000 | 0x4000_0000 | 0x8000_0000) != 0 {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         if access == 3 {
             return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
         }
         if pipe_mode & !0x0f != 0 {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         if pipe_mode & 0x6 != 0 {
             return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
         }
         if !(1..=255).contains(&instances) {
-            return context
-                .state
-                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
         }
         let mut objects = context.state.objects.lock().expect("guest object state");
         if objects.named_pipes.contains_key(&key) {
@@ -3447,9 +3439,7 @@ pub(crate) mod handlers {
             ..files::PipeState::default()
         }));
         let Some(handle) = objects.next_handle() else {
-            return context
-                .state
-                .fail(teb, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
+            return context.state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
         };
         objects.insert_handle(
             handle,

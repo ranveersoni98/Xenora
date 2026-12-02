@@ -321,7 +321,9 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         ("FPU", 1, EDX, 0, &[0xD9, 0xE8]),          // fld1
         ("CLFSH", 1, EDX, 19, &[0x0F, 0xAE, 0x3E]), // clflush [rsi]
         ("MMX", 1, EDX, 23, &[0x0F, 0x77]),         // emms
-        ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0x06]),  // fxsave [rsi]
+        // The valid FXSAVE/FXRSTOR memory forms execute in cpu_fxstate_execution;
+        // the feature remains unadvertised pending independent acceptance.
+        ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0xC0]), // invalid register FXSAVE
         // The four prefetch hints now run. SSE's MMX-state conversion forms
         // remain absent, so one of them is the honest witness while MMX itself
         // is unsupported (Intel SDM Vol. 1, Table 2-4 and Vol. 2, CVTPI2PS).

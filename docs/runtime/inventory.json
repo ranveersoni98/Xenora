@@ -18201,6 +18201,116 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "HCMockAddMock"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockCallCloseHandle"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockCallCreate"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockCallDuplicateHandle"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockClearMocks"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockRemoveMock"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockResponseSetHeader"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockResponseSetNetworkErrorCode"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockResponseSetResponseBodyBytes"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockResponseSetStatusCode"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HCMockSetMockMatchedCallback"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "libhttpclient.gdk.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "HCSettingsGetTraceLevel"
     },
     {
@@ -28951,6 +29061,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "XenoraCreateRootSignatureRts0"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "XenoraCreateSampler"
     },
     {
@@ -32247,15 +32367,15 @@
   "summary": {
     "aliases": 1209,
     "api_set_aliases": 990,
-    "canonical_services": 1996,
+    "canonical_services": 2008,
     "data_import_services": 23,
     "duplicate_registrations": 0,
-    "implemented": 369,
+    "implemented": 370,
     "implicit_status_services": 19,
     "libraries": 68,
-    "manual_services": 860,
+    "manual_services": 872,
     "ordinal_aliases": 36,
-    "partial": 1548,
+    "partial": 1559,
     "structural_consistency_findings": 6,
     "stub": 79,
     "typed_registry_entries": 1136,

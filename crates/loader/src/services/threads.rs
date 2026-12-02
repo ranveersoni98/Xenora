@@ -135,6 +135,7 @@ pub(crate) enum RunState {
 
 pub(crate) struct GuestThread {
     teb: u64,
+    static_tls_array: Option<u64>,
     /// Taken by the scheduler while the thread runs.
     pub(crate) cpu: Option<CpuState>,
     pub(crate) run: RunState,
@@ -388,7 +389,9 @@ fn map_thread(
 /// of the thread slot right after the TEB, the TEB thread-local-storage
 /// pointer answers it as `gs:0x58` requires, and every initial package image's
 /// template becomes independent initialized storage whose slot the array
-/// carries before the worker enters. The compiler-emitted access sequence —
+/// carries before the worker enters. Even without initial templates the array
+/// is reserved so that a later runtime DLL can allocate static TLS on the
+/// calling worker. The compiler-emitted access sequence —
 /// index variable, `gs:0x58` array pointer, indexed slot — then reads the
 /// worker's own copy exactly as it does on the initial thread.
 fn prepare_worker_static_tls(
@@ -397,9 +400,6 @@ fn prepare_worker_static_tls(
     templates: &[crate::module_tls::StaticTlsTemplate],
     allocations: &mut Vec<u64>,
 ) -> Result<(), MemoryError> {
-    if templates.is_empty() {
-        return Ok(());
-    }
     let teb = base + TEB_OFFSET;
     let array = teb + TEB_SIZE;
     allocations.push(memory.map_thread_region(
@@ -412,8 +412,59 @@ fn prepare_worker_static_tls(
 }
 
 impl ServicesState {
+    /// Snapshot the TLS arrays of all other live guest threads while the
+    /// scheduler is inside a single loader service. Suspended and blocked
+    /// workers still own their arrays and must get the same module index.
+    pub(super) fn other_static_tls_arrays(
+        &self,
+        caller_teb: u64,
+        caller_array: u64,
+        memory: &GuestMemory,
+    ) -> Result<Vec<u64>, MemoryError> {
+        let table = self.threads.lock().expect("guest thread table");
+        let mut arrays = BTreeSet::from([caller_array]);
+        for thread in table.threads.values() {
+            let address = thread
+                .teb
+                .checked_add(crate::startup::TEB_TLS_POINTER)
+                .ok_or(MemoryError::Overflow)?;
+            let array = memory.read_u64(address)?;
+            if thread.static_tls_array != Some(array) || array == 0 {
+                return Err(MemoryError::UnmappedAddress(array));
+            }
+            if thread.teb == caller_teb {
+                continue;
+            }
+            if !arrays.insert(array) {
+                return Err(MemoryError::OverlappingRegion {
+                    base: array,
+                    size: crate::tls::TLS_ARRAY_SIZE as u64,
+                });
+            }
+        }
+        let mut previous_end = None;
+        for &base in &arrays {
+            if previous_end.is_some_and(|end| end > base) {
+                return Err(MemoryError::OverlappingRegion {
+                    base,
+                    size: crate::tls::TLS_ARRAY_SIZE as u64,
+                });
+            }
+            previous_end = Some(
+                base.checked_add(crate::tls::TLS_ARRAY_SIZE as u64)
+                    .ok_or(MemoryError::Overflow)?,
+            );
+        }
+        arrays.remove(&caller_array);
+        Ok(arrays.into_iter().collect())
+    }
+
     /// Adopt the calling context as the main guest thread.
-    pub(crate) fn attach_scheduler(&self, main: &CpuState) -> Result<u32, ExitReason> {
+    pub(crate) fn attach_scheduler(
+        &self,
+        main: &CpuState,
+        memory: &GuestMemory,
+    ) -> Result<u32, ExitReason> {
         let mut table = self.threads.lock().expect("guest thread table");
         if self.hooks.attached.swap(true, Ordering::SeqCst) {
             return Err(ExitReason::ServiceAbiViolation);
@@ -424,6 +475,11 @@ impl ServicesState {
             self.thread_id,
             GuestThread {
                 teb: main.gs_base,
+                static_tls_array: main
+                    .gs_base
+                    .checked_add(crate::startup::TEB_TLS_POINTER)
+                    .and_then(|address| memory.read_u64(address).ok())
+                    .filter(|array| *array != 0),
                 cpu: Some(main.clone()),
                 run: RunState::Ready,
                 suspend: 0,
@@ -562,6 +618,14 @@ impl ServicesState {
         memory
             .callback_frames
             .retain(|&(teb, _), _| teb != thread.teb);
+        // The initial thread's array is a fixed startup mapping, so its
+        // runtime TLS must be released separately when that thread exits.
+        // Merely detaching the scheduler on a budget stop does not end it.
+        if thread.slot.is_none()
+            && let Some(array) = thread.static_tls_array
+        {
+            memory.release_runtime_tls_array(array);
+        }
         for base in thread.allocations {
             memory.release_thread_region(base);
         }
@@ -776,6 +840,7 @@ impl ServicesState {
             id,
             GuestThread {
                 teb: base + TEB_OFFSET,
+                static_tls_array: Some(base + TEB_OFFSET + TEB_SIZE),
                 cpu: Some(cpu),
                 run: RunState::Ready,
                 suspend: u32::from(request.suspended),

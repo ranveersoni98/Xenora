@@ -812,7 +812,7 @@ mod tests {
             .map_region(OUTPUT, 0x1000, MemoryPermissions::READ_WRITE)
             .unwrap();
         state
-            .attach_scheduler(&CpuState::new(0x1000, 0x2000))
+            .attach_scheduler(&CpuState::new(0x1000, 0x2000), &memory)
             .unwrap();
         let create_worker = |memory: &mut GuestMemory| {
             let request = ThreadRequest {

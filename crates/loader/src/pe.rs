@@ -10,6 +10,8 @@ use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
 use std::borrow::Cow;
 use std::fmt;
 
+pub mod resources;
+
 /// Errors that can occur during PE32+ parsing and loading.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PeError {

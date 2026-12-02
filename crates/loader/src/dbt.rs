@@ -1056,6 +1056,9 @@ impl DbtEngine {
                 Err(reason) => {
                     // A fetch or decode fault of a guest instruction may be
                     // caught by the guest's own exception handlers.
+                    if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
+                        eprintln!("[guest-fault] phase=decode reason={reason:?} rip={:#x}", cpu.rip);
+                    }
                     let dispatched = crate::exceptions::dispatch_fault(reason, true, cpu, memory);
                     self.advance_epoch();
                     missed_slot = std::ptr::null_mut();
@@ -1141,6 +1144,9 @@ impl DbtEngine {
             if let Some(exit) = ctx.exit_reason {
                 // A guest instruction's fault may be caught by the guest's
                 // own exception handlers; RIP is at that instruction.
+                if std::env::var_os("XENORA_FAULT_TRACE").is_some() {
+                    eprintln!("[guest-fault] phase=execute reason={exit:?} rip={:#x}", cpu.rip);
+                }
                 let exit = match crate::exceptions::dispatch_fault(exit, false, cpu, memory) {
                     Ok(()) => continue,
                     Err(stop) => stop,

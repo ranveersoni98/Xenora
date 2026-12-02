@@ -11697,7 +11697,7 @@ pub static SERVICES: [ServiceMetadata; 1081] = [
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter without address-list records or external routes",
+        failure: "ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter with its IPv4 unicast address but no prefix/DNS records or external routes",
         reference: "iphlpapi.h GetAdaptersAddresses",
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },

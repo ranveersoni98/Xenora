@@ -121,7 +121,7 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         122
     );
     let need = g.u32_at(OUT + 0x78);
-    assert!(need >= 448);
+    assert_eq!(need, 592);
     g.memory.write_u32(OUT + 0x78, need).unwrap();
     assert_eq!(
         g.call("GetAdaptersAddresses", &[0, 0, 0, OUT + 0x200, OUT + 0x78]),
@@ -130,6 +130,32 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     assert_eq!(g.u32_at(OUT + 0x200), 448);
     assert_eq!(g.u32_at(OUT + 0x204), 1);
     assert_eq!(g.u32_at(OUT + 0x268), 24);
+    let unicast = g.u64_at(OUT + 0x218);
+    assert_ne!(unicast, 0, "loopback exposes its IPv4 unicast address");
+    assert_eq!(g.u32_at(unicast), 64);
+    let unicast_sa = g.u64_at(unicast + 16);
+    assert_eq!(g.u32_at(unicast + 24), 16);
+    assert_eq!(g.u32_at(unicast + 40), 5, "NL_DAD_STATE Preferred");
+    assert_eq!(g.memory.read_u8(unicast + 56).unwrap(), 8);
+    assert_eq!(g.u16_at(unicast_sa), 2);
+    assert_eq!(
+        (0..4)
+            .map(|i| g.memory.read_u8(unicast_sa + 4 + i).unwrap())
+            .collect::<Vec<_>>(),
+        vec![127, 0, 0, 1]
+    );
+    g.memory.write_u32(OUT + 0x78, need).unwrap();
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[0, 1, 0, OUT + 0x200, OUT + 0x78]),
+        0,
+        "GAA_FLAG_SKIP_UNICAST suppresses the unicast chain"
+    );
+    assert_eq!(g.u64_at(OUT + 0x218), 0);
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[1, 0, 0, OUT + 0x200, OUT + 0x78]),
+        87,
+        "only AF_UNSPEC, AF_INET and AF_INET6 are valid families"
+    );
     // Empty owner-PID UDP table is valid when the guest owns no UDP sockets.
     g.memory.write_u64(OUT + 0x300, 0).unwrap();
     assert_eq!(

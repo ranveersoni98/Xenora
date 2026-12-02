@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1007 |
+| Services with a declared ABI | 1014 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 992 |
-| Unique handler implementations | 916 |
+| Generated adapters | 999 |
+| Unique handler implementations | 923 |
 | Implemented | 217 |
-| Partial | 783 |
+| Partial | 790 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1007 |
-| API-set aliases (not services) | 898 |
+| Conformance-tested through guest dispatch | 1014 |
+| API-set aliases (not services) | 903 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -1026,3 +1026,10 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!K32GetModuleInformation` | `(process: handle, module: handle, info: ptr, size: u32) -> bool32` | partial | 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output |
 | `psapi.dll!GetModuleInformation` | `(process: handle, module: handle, info: ptr, size: u32) -> bool32` | partial | 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output |
 | `kernel32.dll!GetProcAddress` | `(module: handle, name: ptr) -> ptr` | partial | 0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name; unreadable guest names can fault |
+| `msvcp140.dll!?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z` | `(name: ptr, flags: i32, protection: i32) -> ptr` | partial | null on open failure; unsupported sharing or modes stop the guest |
+| `msvcp140.dll!?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z` | `(name: ptr, flags: i32, protection: i32) -> ptr` | partial | null on open failure; unsupported sharing or modes stop the guest |
+| `ucrtbase.dll!__stdio_common_vfwprintf` | `(options: u64, stream: ptr, format: ptr, locale: ptr, arguments: ptr) -> i32` | partial | -1 on invalid parameters or stream errors; unsupported formatting stops the guest |
+| `ucrtbase.dll!__stdio_common_vsnwprintf_s` | `(options: u64, buffer: ptr, count: u64, maximum: u64, format: ptr, locale: ptr, arguments: ptr) -> i32` | partial | -1 on truncation or invalid parameters |
+| `ucrtbase.dll!__stdio_common_vswprintf_s` | `(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32` | partial | -1 on invalid parameters or insufficient capacity |
+| `ucrtbase.dll!__stdio_common_vswscanf` | `(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32` | partial | EOF on invalid input; unsupported conversions stop the guest |
+| `ucrtbase.dll!_wstat64` | `(name: ptr, output: ptr) -> i32` | partial | -1 with errno EINVAL or ENOENT |

@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1428 |
-| Typed registry services | 1007 |
+| Canonical services | 1435 |
+| Typed registry services | 1014 |
 | Manual code registrations | 421 |
 | Canonical libraries | 33 |
 | Implemented | 294 |
-| Partial | 1127 |
+| Partial | 1134 |
 | Stub | 7 |
 | Data-import services | 20 |
-| Aliases of every kind | 1139 |
-| API-set aliases | 922 |
+| Aliases of every kind | 1144 |
+| API-set aliases | 927 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
@@ -41,13 +41,13 @@ independent acceptance or compatibility claims.
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 7 | 1 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 261 | 213 | 48 | 9 | 51 | 210 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 263 | 215 | 48 | 9 | 51 | 212 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 12 | 2 | 10 | 0 | 2 | 10 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 326 | 25 | 0 | 116 | 235 | 0 | 2 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 356 | 331 | 25 | 0 | 116 | 240 | 0 | 2 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 5 | 1 | 4 | 0 | 0 | 5 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -72,7 +72,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 922 |
+| API-set | 927 |
 | Ordinal | 35 |
 | Other module | 182 |
 

@@ -5728,6 +5728,32 @@ pub(crate) mod handlers {
         context.state.crt_streams().file(context.memory, index)
     }
 
+    pub fn vfwprintf(
+        context: &mut ServiceContext<'_>,
+        options: u64,
+        stream: u64,
+        format: u64,
+        locale: u64,
+        arguments: u64,
+    ) -> Outcome<i32> {
+        let outcome = {
+            let mut streams = context.state.crt_streams();
+            let mut drive = context.state.objects.lock().expect("guest object state");
+
+            streams.print_wide(
+                context.memory,
+                &mut drive,
+                options,
+                stream,
+                format,
+                locale,
+                arguments,
+            )
+        };
+
+        or_errno(context, outcome)
+    }
+
     pub fn vfprintf(
         context: &mut ServiceContext<'_>,
         options: u64,
@@ -5843,6 +5869,29 @@ pub(crate) mod handlers {
     // and `vfprintf_s`.
 
     #[allow(clippy::too_many_arguments)]
+    pub fn vswscanf(
+        context: &mut ServiceContext<'_>,
+        options: u64,
+        buffer: u64,
+        count: u64,
+        format: u64,
+        locale: u64,
+        arguments: u64,
+    ) -> Outcome<i32> {
+        let outcome = crt_scan::scan_wide_string(
+            context.memory,
+            options,
+            buffer,
+            count,
+            format,
+            locale,
+            arguments,
+        );
+
+        or_errno(context, outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn vsscanf(
         context: &mut ServiceContext<'_>,
         options: u64,
@@ -5926,6 +5975,53 @@ pub(crate) mod handlers {
             arguments,
         );
         or_errno(context, outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vswprintf_s(
+        context: &mut ServiceContext<'_>,
+        options: u64,
+        buffer: u64,
+        count: u64,
+        format: u64,
+        locale: u64,
+        arguments: u64,
+    ) -> Outcome<i32> {
+        let result = crt_streams::print_to_wide_secure(
+            context.memory,
+            options,
+            buffer,
+            count,
+            None,
+            format,
+            locale,
+            arguments,
+        );
+        or_errno(context, result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vsnwprintf_s(
+        context: &mut ServiceContext<'_>,
+        options: u64,
+        buffer: u64,
+        count: u64,
+        maximum: u64,
+        format: u64,
+        locale: u64,
+        arguments: u64,
+    ) -> Outcome<i32> {
+        let result = crt_streams::print_to_wide_secure(
+            context.memory,
+            options,
+            buffer,
+            count,
+            Some(maximum),
+            format,
+            locale,
+            arguments,
+        );
+        or_errno(context, result)
     }
 
     pub fn vfprintf_s(
@@ -6029,6 +6125,54 @@ pub(crate) mod handlers {
     pub fn setbuf(context: &mut ServiceContext<'_>, stream: u64, _buffer: u64) -> Outcome<()> {
         let outcome = context.state.crt_streams().set_buffer_legacy(stream);
         or_errno(context, outcome)
+    }
+
+    fn fiopen_common(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        flags: i32,
+        protection: i32,
+        wide: bool,
+    ) -> Outcome<u64> {
+        let default_binary = context
+            .state
+            .crt_startup()
+            .file_mode_binary(context.memory)?;
+
+        let outcome = {
+            let mut streams = context.state.crt_streams();
+            let mut drive = context.state.objects.lock().expect("guest object state");
+
+            streams.open_msvc_file(
+                context.memory,
+                &mut drive,
+                name,
+                flags as u32,
+                protection as u32,
+                wide,
+                default_binary,
+            )
+        };
+
+        or_errno(context, outcome)
+    }
+
+    pub fn fiopen_narrow(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        flags: i32,
+        protection: i32,
+    ) -> Outcome<u64> {
+        fiopen_common(context, name, flags, protection, false)
+    }
+
+    pub fn fiopen_wide(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        flags: i32,
+        protection: i32,
+    ) -> Outcome<u64> {
+        fiopen_common(context, name, flags, protection, true)
     }
 
     pub fn fopen(context: &mut ServiceContext<'_>, name: u64, mode: u64) -> Outcome<u64> {
@@ -6376,11 +6520,21 @@ pub(crate) mod handlers {
         or_errno(context, outcome)
     }
 
+    pub fn _wstat64(context: &mut ServiceContext<'_>, name: u64, output: u64) -> Outcome<i32> {
+        let outcome = {
+            let streams = context.state.crt_streams();
+            let mut drive = context.state.objects.lock().expect("guest object state");
+            streams.stat_wide(context.memory, &mut drive, name, output, true)
+        };
+        or_errno(context, outcome)
+    }
+
+
     pub fn _wstat64i32(context: &mut ServiceContext<'_>, name: u64, output: u64) -> Outcome<i32> {
         let outcome = {
             let streams = context.state.crt_streams();
             let mut drive = context.state.objects.lock().expect("guest object state");
-            streams.stat_wide(context.memory, &mut drive, name, output)
+            streams.stat_wide(context.memory, &mut drive, name, output, false)
         };
         or_errno(context, outcome)
     }

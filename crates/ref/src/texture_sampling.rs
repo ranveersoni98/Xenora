@@ -362,7 +362,9 @@ pub fn store_unorm8_component(bits: u32) -> Result<u8, SamplingError> {
     Ok((value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8)
 }
 
-/// Store selected components of one integer-addressed RGBA8 texel. Unlike the
+/// Store one whole integer-addressed RGBA8 texel. DMASK-selected source lanes
+/// arrive in `components`; unselected components are zero before this helper is
+/// called, matching the public RDNA 2 whole-element write rule. Unlike the
 /// typed-load zeroing contract, an out-of-range store is a hard error: the
 /// public RDNA 2 text does not define the hardware result, and Xenora refuses
 /// it instead of silently dropping or clamping the write.
@@ -374,7 +376,6 @@ pub fn store_rgba8_2d(
     x_bits: u32,
     y_bits: u32,
     components: [u8; 4],
-    dmask: u8,
 ) -> Result<(), SamplingError> {
     let required = desc.required_size()?;
     if data.len() < required {
@@ -404,11 +405,7 @@ pub fn store_rgba8_2d(
     let texel = data
         .get_mut(texel_offset..texel_offset + RGBA8_TEXEL_BYTES)
         .ok_or(SamplingError::BufferTooSmall)?;
-    for component in 0..4usize {
-        if dmask & (1 << component) != 0 {
-            texel[component] = components[component];
-        }
-    }
+    texel.copy_from_slice(&components);
     Ok(())
 }
 

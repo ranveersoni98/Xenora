@@ -560,6 +560,7 @@ final class ProgramRunModel {
     typealias Worker = @Sendable (
         URL, Bool, [String], URL?, ProgramGuestFileExport?, [URL], AuthoredPESessionBackend, [GuestEnvironmentEntry]
     ) async -> ProgramRunResult
+    typealias FinishHandler = @MainActor (URL, ProgramRunResult) -> Void
 
     private(set) var running = false
     private(set) var result: ProgramRunResult?
@@ -573,6 +574,7 @@ final class ProgramRunModel {
     private(set) var companionDLLs: [URL] = []
     private(set) var companionSelectionError: String?
     private let worker: Worker
+    private let onFinish: FinishHandler
     @ObservationIgnored private(set) var latestRequest: UInt64 = 0
 
     init(worker: @escaping Worker = { url, trace, arguments, standardInput, guestFileExport, companionDLLs, backend, guestEnvironment in
@@ -581,8 +583,9 @@ final class ProgramRunModel {
                               guestFileExport: guestFileExport, companionDLLs: companionDLLs,
                               graphicsBackend: backend, guestEnvironment: guestEnvironment)
         }.value
-    }) {
+    }, onFinish: @escaping FinishHandler = { _, _ in }) {
         self.worker = worker
+        self.onFinish = onFinish
     }
 
     var workerArguments: [String] { arguments.map(\.value) }
@@ -652,6 +655,7 @@ final class ProgramRunModel {
             if request == latestRequest {
                 result = outcome
             }
+            onFinish(url, outcome)
             running = false
         }
     }

@@ -252,6 +252,9 @@ pub struct Insn {
     /// apply it to their effective address; LOOP and JCXZ select their count
     /// register by it (Intel SDM Vol. 2A, 2.2.1.6).
     pub addr32: bool,
+    /// Effective legacy REX.W prefix, including instructions whose W bit
+    /// selects an image format instead of a scalar operand width.
+    pub rex_w: bool,
     /// Set for a VEX-encoded instruction, which shares `op` with a legacy form.
     pub vex: Option<Vex>,
 }
@@ -512,6 +515,7 @@ fn decode_vex<E, F: FnMut(u64) -> Result<u8, E>>(
         rep: false,
         repne: false,
         addr32,
+        rex_w: false,
         vex: Some(Vex {
             length,
             wide,
@@ -864,6 +868,7 @@ pub fn decode<E>(
         rep: (rep || repne) && form.encoding == Encoding::String,
         repne: repne && form.encoding == Encoding::String,
         addr32: address_size,
+        rex_w,
         vex: None,
     })
 }

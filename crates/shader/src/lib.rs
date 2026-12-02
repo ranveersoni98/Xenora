@@ -356,6 +356,7 @@ enum Op {
         component: u8,
         width_bytes: u8,
         kind: ScratchLoadKind,
+        imm: i16,
     },
     /// One component of a scratch private-memory write under the same
     /// whole-access bounds rule as [`Op::ScratchLoad`].
@@ -365,6 +366,7 @@ enum Op {
         component: u8,
         width_bytes: u8,
         kind: ScratchStoreKind,
+        imm: i16,
     },
     /// One word of a scalar buffer load: `input[word]`, or the register's old
     /// value where the dispatch has no such word. Wave-uniform.
@@ -817,13 +819,14 @@ impl Op {
                 component,
                 width_bytes,
                 kind,
+                imm,
             } => {
-                let base = format!("ulong({})", name(offset));
-                let in_range = format!("({base} + {width_bytes}ul <= 64ul)");
+                let base = format!("(long({}) + long({imm}))", name(offset));
+                let in_range = format!("(long(0) <= {base} && {base} + {width_bytes} <= long(64))");
                 let mut bytes = Vec::new();
                 for byte in 0..kind.bytes() {
                     let index = format!(
-                        "uint({base} + {}ul)",
+                        "uint({base} + {})",
                         u32::from(component) * 4 + u32::from(byte)
                     );
                     bytes.push(format!("(uint(xenora_scratch[{index}]) << {}u)", byte * 8));
@@ -2584,19 +2587,22 @@ pub fn compile_with(
                 component,
                 width_bytes,
                 kind,
+                imm,
             } => {
-                let base = format!("ulong({offset})");
+                let base = format!("(long({offset}) + long({imm}))");
                 let mut stores = String::new();
                 for byte in 0..kind.bytes() {
                     let shift = byte * 8;
                     let index = u32::from(component) * 4 + u32::from(byte);
                     stores.push_str(&format!(
-                        " xenora_scratch[uint({base} + {index}ul)] = uchar(({value} >> {shift}u) & 0xffu);"
+                        " xenora_scratch[uint({base} + {index})] = uchar(({value} >> {shift}u) & 0xffu);"
                     ));
                 }
                 (
                     format!("scratch.store.{} private, {value}", kind.mnemonic()),
-                    format!("if ({base} + {width_bytes}ul <= 64ul) {{{stores} }}"),
+                    format!(
+                        "if (long(0) <= {base} && {base} + {width_bytes} <= long(64)) {{{stores} }}"
+                    ),
                 )
             }
             Op::Store { value, width } => {
@@ -4716,14 +4722,14 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 store_pending = true;
                 continue;
             }
-            Instruction::ScratchLoadUbyte { data, addr }
-            | Instruction::ScratchLoadSbyte { data, addr }
-            | Instruction::ScratchLoadUshort { data, addr }
-            | Instruction::ScratchLoadSshort { data, addr }
-            | Instruction::ScratchLoadDword { data, addr }
-            | Instruction::ScratchLoadDwordx2 { data, addr }
-            | Instruction::ScratchLoadDwordx3 { data, addr }
-            | Instruction::ScratchLoadDwordx4 { data, addr } => {
+            Instruction::ScratchLoadUbyte { data, addr, imm }
+            | Instruction::ScratchLoadSbyte { data, addr, imm }
+            | Instruction::ScratchLoadUshort { data, addr, imm }
+            | Instruction::ScratchLoadSshort { data, addr, imm }
+            | Instruction::ScratchLoadDword { data, addr, imm }
+            | Instruction::ScratchLoadDwordx2 { data, addr, imm }
+            | Instruction::ScratchLoadDwordx3 { data, addr, imm }
+            | Instruction::ScratchLoadDwordx4 { data, addr, imm } => {
                 let (components, kind) = match instruction.instruction {
                     Instruction::ScratchLoadUbyte { .. } => (1_u8, ScratchLoadKind::U8),
                     Instruction::ScratchLoadSbyte { .. } => (1, ScratchLoadKind::S8),
@@ -4762,6 +4768,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             component,
                             width_bytes,
                             kind,
+                            imm,
                         },
                     ));
                     facts.push(KnownBits::UNKNOWN);
@@ -4773,12 +4780,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 pending_load = Some(writes);
                 continue;
             }
-            Instruction::ScratchStoreByte { data, addr }
-            | Instruction::ScratchStoreShort { data, addr }
-            | Instruction::ScratchStoreDword { data, addr }
-            | Instruction::ScratchStoreDwordx2 { data, addr }
-            | Instruction::ScratchStoreDwordx3 { data, addr }
-            | Instruction::ScratchStoreDwordx4 { data, addr } => {
+            Instruction::ScratchStoreByte { data, addr, imm }
+            | Instruction::ScratchStoreShort { data, addr, imm }
+            | Instruction::ScratchStoreDword { data, addr, imm }
+            | Instruction::ScratchStoreDwordx2 { data, addr, imm }
+            | Instruction::ScratchStoreDwordx3 { data, addr, imm }
+            | Instruction::ScratchStoreDwordx4 { data, addr, imm } => {
                 let (components, kind) = match instruction.instruction {
                     Instruction::ScratchStoreByte { .. } => (1_u8, ScratchStoreKind::Byte),
                     Instruction::ScratchStoreShort { .. } => (1, ScratchStoreKind::Short),
@@ -4807,6 +4814,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             component: component as u8,
                             width_bytes,
                             kind,
+                            imm,
                         },
                     ));
                     facts.push(KnownBits::UNKNOWN);
@@ -7319,11 +7327,13 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             component,
             width_bytes,
             kind,
+            imm,
         } => Op::ScratchLoad {
             offset: map(offset),
             component,
             width_bytes,
             kind,
+            imm,
         },
         Op::ScratchStore {
             offset,
@@ -7331,12 +7341,14 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             component,
             width_bytes,
             kind,
+            imm,
         } => Op::ScratchStore {
             offset: map(offset),
             value: map(value),
             component,
             width_bytes,
             kind,
+            imm,
         },
         Op::ScalarLoad { word, old } => Op::ScalarLoad {
             word,

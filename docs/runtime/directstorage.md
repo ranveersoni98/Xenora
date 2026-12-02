@@ -1,0 +1,97 @@
+# DirectStorage-style host streaming
+
+This document describes the bounded host middleware in `xenora-streaming`.
+It is an original Rust implementation informed by public Microsoft
+DirectStorage documentation (class B interface evidence,
+CLAIM-DSTORAGE-PUBLIC-SEMANTICS). It is not a COM implementation, has no
+`IDStorageFactory`/`IDStorageQueue` vtable, does not implement the Xbox
+`IDStorage*X` ABI, and cannot yet be called by guest code.
+
+## Implemented host model
+
+`StorageFactory` owns up to 16 queues. A queue has a file or memory source
+type, a low/normal/high/realtime priority and a capacity from 1 through 256
+entries. Up to 128 MiB of encoded source bytes and 128 MiB of requested output
+bytes may be pending across the factory. A full queue returns an explicit
+`QueueFull` refusal rather than blocking its caller.
+
+`StorageFile` is a shared, explicitly opened regular file. File requests use
+positioned reads and validate their complete byte range before enqueueing.
+Memory requests use a shared immutable byte slice and validate offset and
+length before enqueueing. Destinations are memory only: completion returns an
+owned byte vector to the scheduler owner rather than writing through a guest or
+arbitrary host pointer.
+
+Requests are staged and then explicitly submitted. Request enqueueing also
+performs automatic submission at half the queue capacity, following the public
+DirectStorage queue description. The scheduler is caller-driven and
+deterministic: `process_next` completes one already submitted command, chooses
+the highest-priority ready queue, breaks same-priority ties by submission
+sequence, and keeps FIFO order inside each queue. Real DirectStorage does not
+promise cross-request completion ordering; this FIFO order is a Xenora test
+model, not compatibility behavior.
+
+Queue markers cover:
+
+- signal a `StreamFence` with a caller-selected value;
+- set a manual- or auto-reset `StreamEvent` shared with independent waiters;
+- complete one bounded status-array entry.
+
+A status entry cannot be reused while incomplete. A failed request records the
+first failure and failure count in its queue error record and signals the queue
+error event. Retrieval returns and clears that record and event. The status
+entry receives the first failure since the preceding status entry in the same
+queue. Cancellation uses the documented `(cancellation_tag & mask) == value`
+comparison for staged or not-yet-started submitted requests. Cancelled requests
+are removed without failure and do not poison later markers. Closing a queue
+discards all its outstanding work immediately; incomplete status entries are
+not completed retroactively.
+
+## Compression slice
+
+Each request is independently decodable. The host model currently supports:
+
+- uncompressed bytes with exact source/destination size equality;
+- RFC 1950 zlib and RFC 1951 raw DEFLATE through the existing bounded decoder;
+- raw LZ4 blocks through the existing bounded decoder;
+- one complete LZ4 frame through the new safe-Rust frame decoder.
+
+The LZ4 frame decoder validates the public frame magic, descriptor version,
+reserved bits, block-size code, optional content size, header checksum,
+independent or linked block history, uncompressed blocks, block checksums and
+content checksum. It rejects dictionaries, concatenated frames, skippable
+frames, trailing bytes, malformed blocks and truncation. Input is capped at
+128 MiB and output at 64 MiB. Compressed file offsets must be 16-byte aligned,
+matching the public console-facing compressed-input rule. LZ4 frame support is
+a Xenora host middleware addition, not a claim that it is a built-in Xbox
+DirectStorage compression format.
+
+GDeflate, Zstandard, GPU destinations, custom decompression callbacks, batch
+submission, decompression latency hiding and parallel hardware decoding are not
+implemented in this slice.
+
+## Bounds and evidence
+
+The important host bounds are:
+
+- 16 queues per factory;
+- 256 entries per queue;
+- 128 MiB pending encoded input and 128 MiB pending output per factory;
+- 64 MiB maximum requested output and configurable staging-buffer bound;
+- 1,024 entries per status array;
+- 256 bytes of request diagnostic name.
+
+The focused tests cover priority ordering, FIFO order, half-capacity automatic
+submission, explicit submission, cancellation masks, status reuse, error-record
+reset, independent event waiters, atomic validation failures, aligned compressed
+file reads, unaligned plain file reads, zlib, raw DEFLATE primitives already
+covered by archive tests, raw LZ4, LZ4 frames, multi-megabyte memory copies,
+staging limits and output byte budgets. Independent LZ4 frame vectors were
+produced by the reference `lz4` command-line program, while their plaintext is
+recreated arithmetically in the tests. Local execution evidence is recorded in
+CLAIM-DSTORAGE-HOST-M1.
+
+Remaining unsupported contracts are guest COM/API registration, authentic
+Xbox `IDStorage*X` interface layout, GPU buffer or texture destinations,
+background worker scheduling, real title assets, GDeflate/Zstandard, and any
+claim of compatibility with commercial software or console hardware.

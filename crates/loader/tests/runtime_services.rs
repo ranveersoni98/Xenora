@@ -43,14 +43,21 @@ enum Symbol {
     Ordinal(u16),
 }
 
-/// Original PE32+ image importing `imports`, one descriptor each. The code for
-/// import `n`, at RVA 0x1000 + 16n, is `call [its slot]; hlt`.
+/// Original PE32+ image importing `imports`. The code for import `n`, at RVA
+/// 0x1000 + 16n, is `call [its slot]; hlt`.
 struct Image {
     bytes: Vec<u8>,
     slots: Vec<u32>,
 }
 
 fn build(imports: &[(&str, Symbol)]) -> Image {
+    build_image(imports, false)
+}
+
+/// The every-service witness uses one descriptor for each consecutive group
+/// of imports from the same library, keeping the production descriptor limit
+/// intact. Single-import descriptors remain available for malformed-table tests.
+fn build_image(imports: &[(&str, Symbol)], group_by_module: bool) -> Image {
     assert!(
         16 * imports.len() <= CODE_LEN,
         "{} imports overflow the call-stub section",
@@ -80,7 +87,12 @@ fn build(imports: &[(&str, Symbol)]) -> Image {
     put(&mut pe, optional + 60, &0x200u32.to_le_bytes());
     put(&mut pe, optional + 108, &16u32.to_le_bytes());
     put(&mut pe, optional + 120, &IDATA_RVA.to_le_bytes());
-    let descriptor_size = 20 * (imports.len() as u32 + 1);
+    let groups: Vec<_> = if group_by_module {
+        imports.chunk_by(|a, b| a.0 == b.0).collect()
+    } else {
+        imports.chunks(1).collect()
+    };
+    let descriptor_size = 20 * (groups.len() as u32 + 1);
     put(&mut pe, optional + 124, &descriptor_size.to_le_bytes());
     for (index, (name, rva, raw, len, flags)) in [
         (b".text", CODE_RVA, 0x200, CODE_LEN, 0x6000_0020u32),
@@ -106,32 +118,43 @@ fn build(imports: &[(&str, Symbol)]) -> Image {
         rva
     };
     let mut slots = Vec::new();
-    for (index, (module, symbol)) in imports.iter().enumerate() {
+    for (descriptor_index, group) in groups.iter().enumerate() {
+        let module = group[0].0;
         let module_rva = take(module.len() + 1);
         put(&mut pe, file(module_rva), module.as_bytes());
-        let entry = match symbol {
-            Symbol::Ordinal(ordinal) => 1 << 63 | u64::from(*ordinal),
-            Symbol::Name(name) => {
-                let hint = take(name.len() + 3);
-                put(&mut pe, file(hint) + 2, name.as_bytes());
-                u64::from(hint)
-            }
-        };
-        let (lookup, slot) = (take(16), take(16));
-        put(&mut pe, file(lookup), &entry.to_le_bytes());
-        put(&mut pe, file(slot), &entry.to_le_bytes());
-        let descriptor = file(IDATA_RVA) + 20 * index;
+        let entries: Vec<u64> = group
+            .iter()
+            .map(|(_, symbol)| match symbol {
+                Symbol::Ordinal(ordinal) => 1 << 63 | u64::from(*ordinal),
+                Symbol::Name(name) => {
+                    let hint = take(name.len() + 3);
+                    put(&mut pe, file(hint) + 2, name.as_bytes());
+                    u64::from(hint)
+                }
+            })
+            .collect();
+        let table_bytes = (group.len() + 1) * 8;
+        let lookup = take(table_bytes);
+        let iat = take(table_bytes);
+        let descriptor = file(IDATA_RVA) + 20 * descriptor_index;
         put(&mut pe, descriptor, &lookup.to_le_bytes());
         put(&mut pe, descriptor + 12, &module_rva.to_le_bytes());
-        put(&mut pe, descriptor + 16, &slot.to_le_bytes());
-        slots.push(slot);
+        put(&mut pe, descriptor + 16, &iat.to_le_bytes());
+        for (offset, entry) in entries.into_iter().enumerate() {
+            let entry_offset = 8 * offset as u32;
+            let slot = iat + entry_offset;
+            put(&mut pe, file(lookup + entry_offset), &entry.to_le_bytes());
+            put(&mut pe, file(slot), &entry.to_le_bytes());
+            let index = slots.len();
+            slots.push(slot);
 
-        let code_rva = CODE_RVA + 16 * index as u32;
-        let displacement = slot.wrapping_sub(code_rva + 6);
-        let at = 0x200 + 16 * index;
-        put(&mut pe, at, &[0xFF, 0x15]); // call qword ptr [rip + displacement]
-        put(&mut pe, at + 2, &displacement.to_le_bytes());
-        put(&mut pe, at + 6, &[0xF4]); // hlt
+            let code_rva = CODE_RVA + 16 * index as u32;
+            let displacement = slot.wrapping_sub(code_rva + 6);
+            let at = 0x200 + 16 * index;
+            put(&mut pe, at, &[0xFF, 0x15]); // call qword ptr [rip + displacement]
+            put(&mut pe, at + 2, &displacement.to_le_bytes());
+            put(&mut pe, at + 6, &[0xF4]); // hlt
+        }
     }
     Image { bytes: pe, slots }
 }
@@ -177,7 +200,7 @@ impl Guest {
         for symbol in LEGACY_FUNCTION_SYMBOLS {
             imports.push(("msvcrt.dll", Symbol::Name(symbol)));
         }
-        let image = build(&imports);
+        let image = build_image(&imports, true);
         let pe = ParsedPe::parse(&image.bytes).unwrap();
         let mut memory = pe.load_into_memory(&image.bytes).unwrap().memory;
         memory
@@ -4301,12 +4324,22 @@ fn crt_rounding_services_translate_modes_to_the_real_guest_mxcsr() {
     assert_eq!(call("fegetround", &mut fresh, 0), 0);
 }
 
-/// `__C_specific_handler` (a partial service) resolves by the module and
-/// symbol pairs a program built with mingw-w64 14.0.0 (UCRT) imports it by.
+/// `WerRegisterFile` (werapi.h) returns `S_OK` for files the synthetic guest
+/// registers. The registration is forgotten because Xenora has no host WER
+/// integration. The canonical and API-set names share this partial service.
 #[test]
 fn wer_register_file_accepts_and_forgets_the_registration() {
     let mut guest = Guest::new();
-    assert_eq!(guest.call("WerRegisterFile", &[SCRATCH, 1, 0]), 0);
+    let path = place_wide(&mut guest, SCRATCH, r"C:\xenora\report.txt");
+    // WerRegFileTypeUserDocument (1), WerRegFileTypeOther (2), and
+    // WER_FILE_DELETE_WHEN_DONE (1).
+    for (kind, flags) in [(1, 0), (2, 1)] {
+        assert_eq!(
+            guest.call("WerRegisterFile", &[path, kind, flags]),
+            0,
+            "{kind} {flags}"
+        );
+    }
     let (registry, _) = standard(0);
     let canonical = registry
         .resolve("kernel32.dll", &named("WerRegisterFile"))
@@ -4318,8 +4351,11 @@ fn wer_register_file_accepts_and_forgets_the_registration() {
         )
         .unwrap();
     assert!(std::ptr::eq(api_set, canonical));
+    assert_eq!(canonical.status, ServiceStatus::Partial);
 }
 
+/// `__C_specific_handler` (a partial service) resolves by the module and
+/// symbol pairs a program built with mingw-w64 14.0.0 (UCRT) imports it by.
 #[test]
 fn memory_and_exception_services_bind_and_are_declared() {
     let (registry, _) = standard(0);

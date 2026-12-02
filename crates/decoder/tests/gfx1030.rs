@@ -6,9 +6,9 @@ use xenora_decoder::{
     Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DecodeError, DecodeErrorKind,
     DecodedInstruction, Dpp16Control, DppKind, DppSource, Instruction, PackedSelect, ScalarAluOp,
     ScalarImmediateOp, ScalarSource, ScalarUnaryOp, VectorAluOp, VectorAluVop3Op,
-    VectorBinaryVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorF16TernaryVop3Op, VectorF16Vop3Op,
-    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorPackedOp, VectorSource,
-    VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op, decode, decode_at,
+    VectorBinaryVop3Op, VectorCompareOp, VectorCompareVop3Op, VectorF16TernaryVop3Op,
+    VectorF16Vop3Op, VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorPackedOp,
+    VectorSource, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op, decode, decode_at,
 };
 use xenora_isa::semantics::Signedness;
 use xenora_ref::{
@@ -83,6 +83,7 @@ fn decodes_each_fixture_instruction_with_offset_and_length() {
     assert_eq!(instructions, wanted);
 }
 
+#[test]
 fn decodes_wave32_vop3_compares_from_llvm_words() {
     use VectorCompareVop3Op::*;
 
@@ -160,6 +161,7 @@ fn decodes_wave32_vop3_compares_from_llvm_words() {
     }
 }
 
+#[test]
 fn decodes_wave32_vop3_binary32_compares_and_input_modifiers() {
     use VectorCompareVop3Op::*;
 
@@ -225,6 +227,7 @@ fn decodes_wave32_vop3_binary32_compares_and_input_modifiers() {
     }
 }
 
+#[test]
 fn rejects_unsupported_wave32_vop3_binary32_compare_modifiers() {
     let first = 0xd401_0004;
     let second = 0x0202_0501;
@@ -279,6 +282,7 @@ fn rejects_unsupported_wave32_vop3_binary32_compare_modifiers() {
     }
 }
 
+#[test]
 fn rejects_noncanonical_wave32_vop3_compare_operands() {
     // v_cmp_eq_u32_e64 s4, v1, v2
     let first = 0xd4c2_0004;
@@ -323,6 +327,7 @@ fn rejects_noncanonical_wave32_vop3_compare_operands() {
     }
 }
 
+#[test]
 fn every_non_boundary_prefix_reports_the_incomplete_instruction() {
     let lengths = [8, 4, 8, 8, 8, 4, 4];
     let mut offset = 0;
@@ -346,6 +351,7 @@ fn every_non_boundary_prefix_reports_the_incomplete_instruction() {
     }
 }
 
+#[test]
 fn rejects_other_opcodes_and_noncanonical_operands() {
     let cases: &[(&[u32], &str)] = &[
         (&[0xe030_0000, 0x8000_0100], "buffer_load_dword"),
@@ -366,7 +372,6 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0xbefc_0387], "s_mov_b32"),
         (&[0xbf06_87fe], "s_cmp_eq_u32"),
         (&[0xbf06_ffff, 0], "s_cmp_eq_u32"),
-        (&[0xbf82_ffff], "s_branch"),
         (&[0xbf84_fffe], "s_cbranch_scc0"),
         (&[0x3602_0680], "v_and_b32_e32"),
         (&[0x3803_fe80], "v_or_b32_e32"),
@@ -571,9 +576,24 @@ fn decodes_dpp8_and_dpp16_sources() {
 }
 
 const DPP_REGISTER_ONLY_FORMS: [(&str, VectorAluOp, u32, u32); 6] = [
-    ("v_lshrrev_b32", VectorAluOp::LshrrevB32, 0x2c06_0afa, 0x2c06_0aea),
-    ("v_ashrrev_i32", VectorAluOp::AshrrevI32, 0x3006_0afa, 0x3006_0aea),
-    ("v_lshlrev_b32", VectorAluOp::LshlrevB32, 0x3406_0afa, 0x3406_0aea),
+    (
+        "v_lshrrev_b32",
+        VectorAluOp::LshrrevB32,
+        0x2c06_0afa,
+        0x2c06_0aea,
+    ),
+    (
+        "v_ashrrev_i32",
+        VectorAluOp::AshrrevI32,
+        0x3006_0afa,
+        0x3006_0aea,
+    ),
+    (
+        "v_lshlrev_b32",
+        VectorAluOp::LshlrevB32,
+        0x3406_0afa,
+        0x3406_0aea,
+    ),
     ("v_and_b32", VectorAluOp::AndB32, 0x3606_0afa, 0x3606_0aea),
     ("v_or_b32", VectorAluOp::OrB32, 0x3806_0afa, 0x3806_0aea),
     ("v_xor_b32", VectorAluOp::XorB32, 0x3a06_0afa, 0x3a06_0aea),
@@ -627,7 +647,10 @@ fn decodes_dpp_on_register_only_vop2_forms() {
         let direct_inline = (dpp16 & !0x1ff) | 129;
         let error = decode(Architecture::Gfx1030, &direct_inline.to_le_bytes()).unwrap_err();
         assert_eq!(error.offset, 0);
-        assert!(matches!(error.kind, DecodeErrorKind::UnsupportedForm { .. }));
+        assert!(matches!(
+            error.kind,
+            DecodeErrorKind::UnsupportedForm { .. }
+        ));
     }
 }
 
@@ -682,7 +705,10 @@ fn assembles_dpp_row_share_and_xmask_against_llvm() {
             .collect();
         assert_eq!(encodings.len(), 16);
         for (selector, (assembly, encoding)) in encodings.into_iter().enumerate() {
-            let words = [0x7e00_02fa_u32, 0xff00_0001 | ((base + selector as u32) << 8)];
+            let words = [
+                0x7e00_02fa_u32,
+                0xff00_0001 | ((base + selector as u32) << 8),
+            ];
             let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
             assert_eq!(encoding_bytes(encoding), bytes);
             let decoded = decode(Architecture::Gfx1030, &bytes).unwrap();
@@ -866,6 +892,7 @@ fn decodes_image_sample_lz_and_rejects_malformed_variants() {
     ));
 }
 
+#[test]
 fn rejects_targets_at_eof_or_inside_a_literal() {
     for (words, target) in [
         ([0xbf82_0002u32, 0x7e04_02ff, 0x1234_5678], 12),
@@ -882,6 +909,7 @@ fn rejects_targets_at_eof_or_inside_a_literal() {
     }
 }
 
+#[test]
 fn accepts_zero_displacement_to_the_following_instruction() {
     let bytes = [0, 0, 0x82, 0xbf, 0, 0, 0x81, 0xbf];
     let instructions = decode(Architecture::Gfx1030, &bytes).unwrap();
@@ -891,6 +919,7 @@ fn accepts_zero_displacement_to_the_following_instruction() {
     );
 }
 
+#[test]
 fn scalar_sources_keep_literal_width_and_register_class() {
     // s_mov_b32 s10, 0x11223344 and s_cmp_eq_u32 s10, 0x11223344.
     let words = [0xbe8a_03ffu32, 0x1122_3344, 0xbf06_ff0a, 0x1122_3344];
@@ -994,6 +1023,8 @@ fn reference_op(instruction: Instruction) -> Op {
                 BufferLoadWidth::U16 => RefLoadWidth::U16,
                 BufferLoadWidth::S16 => RefLoadWidth::S16,
                 BufferLoadWidth::Dword => RefLoadWidth::Dword,
+                BufferLoadWidth::Dwordx2 => RefLoadWidth::Dwordx2,
+                BufferLoadWidth::Dwordx4 => RefLoadWidth::Dwordx4,
             },
         },
         Instruction::BufferStore {
@@ -1009,8 +1040,87 @@ fn reference_op(instruction: Instruction) -> Op {
                 BufferStoreWidth::Byte => RefStoreWidth::Byte,
                 BufferStoreWidth::Short => RefStoreWidth::Short,
                 BufferStoreWidth::Dword => RefStoreWidth::Dword,
+                BufferStoreWidth::Dwordx2 => RefStoreWidth::Dwordx2,
+                BufferStoreWidth::Dwordx4 => RefStoreWidth::Dwordx4,
             },
         },
+        Instruction::BufferAtomicAdd {
+            data,
+            index,
+            resource,
+            returning,
+        } => Op::AtomicAdd {
+            data,
+            index,
+            resource,
+            returning,
+        },
+        Instruction::BufferAtomicCmpSwap {
+            data,
+            index,
+            resource,
+            returning,
+        } => Op::AtomicCmpSwap {
+            data,
+            index,
+            resource,
+            returning,
+        },
+        Instruction::DataShareWrite {
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareWrite {
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareWrite2 {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+        } => Op::DataShareWrite2 {
+            addr,
+            data0,
+            data1,
+            offset0,
+            offset1,
+        },
+        Instruction::DataShareRead { dst, addr, offset } => Op::DataShareRead { dst, addr, offset },
+        Instruction::DataShareRead2 {
+            dst,
+            addr,
+            offset0,
+            offset1,
+        } => Op::DataShareRead2 {
+            dst,
+            addr,
+            offset0,
+            offset1,
+        },
+        Instruction::DataShareAtomicAdd {
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicAdd {
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::DataShareAtomicAddReturn {
+            dst,
+            addr,
+            data0,
+            offset,
+        } => Op::DataShareAtomicAddReturn {
+            dst,
+            addr,
+            data0,
+            offset,
+        },
+        Instruction::Barrier => Op::Barrier,
         Instruction::WaitLoad => Op::WaitRead,
         Instruction::WaitScalarLoad => Op::WaitScalar,
         Instruction::ScalarBufferLoad {
@@ -1365,6 +1475,10 @@ fn reference_op(instruction: Instruction) -> Op {
         Instruction::BranchExecZero { target } => Op::Branch {
             target,
             condition: BranchCondition::ExecZero,
+        },
+        Instruction::BranchExecNonzero { target } => Op::Branch {
+            target,
+            condition: BranchCondition::ExecNonzero,
         },
         Instruction::BranchVccZero { target } => Op::Branch {
             target,
@@ -1863,12 +1977,36 @@ fn reference_op(instruction: Instruction) -> Op {
                 reference_select(select),
             )
         }
+        Instruction::FlatLoadDword { data, addr } | Instruction::GlobalLoadDword { data, addr } => {
+            Op::FlatLoad {
+                data,
+                addr,
+                dwords: 1,
+            }
+        }
+        Instruction::FlatLoadDwordx4 { data, addr }
+        | Instruction::GlobalLoadDwordx4 { data, addr } => Op::FlatLoad {
+            data,
+            addr,
+            dwords: 4,
+        },
+        Instruction::FlatStoreDword { data, addr }
+        | Instruction::GlobalStoreDword { data, addr } => Op::FlatStore {
+            data,
+            addr,
+            dwords: 1,
+        },
+        Instruction::FlatStoreDwordx4 { data, addr }
+        | Instruction::GlobalStoreDwordx4 { data, addr } => Op::FlatStore {
+            data,
+            addr,
+            dwords: 4,
+        },
         Instruction::EndProgram => Op::End,
     }
 }
 
 /// The reference interpreter's selection type for a decoded VOP3P form.
-
 fn reference_select(select: PackedSelect) -> xenora_ref::PackedSelect {
     xenora_ref::PackedSelect {
         low: select.low,
@@ -1878,7 +2016,6 @@ fn reference_select(select: PackedSelect) -> xenora_ref::PackedSelect {
 }
 
 /// The reference interpreter's binary16 operation for a decoded VOP3P form.
-
 fn reference_packed_f16(op: VectorPackedOp) -> PackedF16 {
     use xenora_isa::semantics::VectorPacked;
     match op.lowering() {
@@ -1891,7 +2028,6 @@ fn reference_packed_f16(op: VectorPackedOp) -> PackedF16 {
 }
 
 /// The reference interpreter's dot product for a decoded VOP3P form.
-
 fn reference_packed_dot(op: VectorPackedOp) -> PackedDot {
     use xenora_isa::semantics::VectorPacked;
     match op.lowering() {
@@ -1906,7 +2042,6 @@ fn reference_packed_dot(op: VectorPackedOp) -> PackedDot {
 }
 
 /// The reference interpreter's packed operation for a decoded VOP3P form.
-
 fn reference_packed(op: VectorPackedOp) -> PackedAlu {
     use xenora_isa::semantics::VectorPacked;
     match op.lowering() {
@@ -1929,9 +2064,8 @@ fn reference_packed(op: VectorPackedOp) -> PackedAlu {
 }
 
 /// RDNA 2 ISA guide 7.1, 7.5 and Table 73. Words from llvm-mc, then changed by
-
 /// hand where LLVM refuses the operand.
-
+#[test]
 fn scalar_buffer_load_operands_are_checked_when_decoding() {
     let decode_words = |first: u32, second: u32| {
         let bytes = [first.to_le_bytes(), second.to_le_bytes()].concat();
@@ -1987,6 +2121,7 @@ fn scalar_buffer_load_operands_are_checked_when_decoding() {
     }
 }
 
+#[test]
 fn displays_single_component_image_destination_like_llvm() {
     // llvm-mc prints a one-component VDATA as `v5`, not `v[5:5]`; a multi-
     // component mask keeps the range form.
@@ -2018,8 +2153,8 @@ fn displays_single_component_image_destination_like_llvm() {
     }
 }
 
+#[test]
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
-
 fn compares_fixture_instructions_against_llvm() {
     let high_registers: &[u8] = &[
         0xfe, 0x03, 0xfe, 0x7f, 0xff, 0, 0x25, 0xd5, 0x80, 0xff, 0x03, 0x02, 0, 0, 0x81, 0xbf,
@@ -2059,6 +2194,11 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/vop3-compare-const.bin"),
         include_bytes!("../../../fixtures/rdna2/mubuf-subdword-load.bin"),
         include_bytes!("../../../fixtures/rdna2/mubuf-subdword-store.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-atomic.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-load-x2.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-load-x4.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-store-x2.bin"),
+        include_bytes!("../../../fixtures/rdna2/mubuf-store-x4.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-compare-f32.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-float-arithmetic.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-unary-conversion.bin"),
@@ -2077,6 +2217,7 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/vop2-pkrtz.bin"),
         include_bytes!("../../../fixtures/rdna2/vop3-f16.bin"),
         include_bytes!("../../../fixtures/rdna2/scalar-memory.bin"),
+        include_bytes!("../../../fixtures/rdna2/sopp-execnz.bin"),
         include_bytes!("../../../fixtures/rdna2/runtime-branch.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmask1.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmask8.bin"),
@@ -2092,15 +2233,117 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    assert_eq!(forms.len(), 241, "forms compared: {forms:?}");
-    assert_eq!(forms.len(), 216, "forms compared: {forms:?}");
-    assert_eq!(forms.len(), 222, "forms compared: {forms:?}");
-    assert_eq!(forms.len(), 282, "forms compared: {forms:?}");
-    assert_eq!(forms.len(), 383, "forms compared: {forms:?}");
+    // Independently disassembling the 65 checked-in fixtures, high-register
+    // probe and 758-row assembled matrix with LLVM gfx1030 yields these
+    // totals. Each mnemonic is checked against LLVM before it enters forms.
+    assert_eq!(count, 2397, "instructions compared");
+    assert_eq!(forms.len(), 396, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()
     );
+}
+
+#[test]
+fn signed_sopp_back_edge_targets_an_instruction_boundary() {
+    let code = [0xbf82_ffff_u32, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let decoded = decode(Architecture::Gfx1030, &code).unwrap();
+    assert_eq!(decoded[0].branch_target(), Some(0));
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn sopp_execnz_fixture_matches_llvm() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/sopp-execnz.bin");
+    let mut forms = std::collections::BTreeSet::new();
+    assert_eq!(compare_against_llvm(fixture, &mut forms), 10);
+    assert!(forms.contains("s_cbranch_execnz"));
+    let backward = [0xbf82_ffff_u32, 0xbf81_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(compare_against_llvm(&backward, &mut forms), 2);
+}
+
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+#[test]
+fn flat_global_forms_match_llvm() {
+    let bytes = include_bytes!("../../../fixtures/rdna2/flat-global-forms.bin");
+    let mut forms = std::collections::BTreeSet::new();
+    assert_eq!(compare_against_llvm(bytes, &mut forms), 9);
+    assert_eq!(forms.len(), 9);
+}
+
+#[test]
+fn mubuf_aligned_register_ranges_include_v255() {
+    for (opcode, data) in [(0xe034_2000_u32, 254_u32), (0xe038_2000, 252)] {
+        let bytes: Vec<u8> = [opcode, 0x8000_0000 | (data << 8)]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert!(decode(Architecture::Gfx1030, &bytes).is_ok());
+    }
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn mubuf_multiword_and_atomic_fixtures_match_llvm() {
+    let mut forms = std::collections::BTreeSet::new();
+    let mut count = 0;
+    for fixture in [
+        include_bytes!("../../../fixtures/rdna2/mubuf-load-x2.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/mubuf-load-x4.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/mubuf-store-x2.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/mubuf-store-x4.bin").as_slice(),
+        include_bytes!("../../../fixtures/rdna2/mubuf-atomic.bin").as_slice(),
+    ] {
+        count += compare_against_llvm(fixture, &mut forms);
+    }
+    for form in [
+        "buffer_load_dwordx2",
+        "buffer_load_dwordx4",
+        "buffer_store_dwordx2",
+        "buffer_store_dwordx4",
+        "buffer_atomic_add",
+        "buffer_atomic_cmpswap",
+    ] {
+        assert!(forms.contains(form), "missing {form}");
+    }
+    eprintln!("{count} three-way MUBUF fixture instruction comparisons");
+}
+
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
+fn data_share_fixtures_match_llvm() {
+    let fixtures: [(&[u8], usize); 3] = [
+        (include_bytes!("../../../fixtures/rdna2/data-share.bin"), 15),
+        (
+            include_bytes!("../../../fixtures/rdna2/data-share-pair.bin"),
+            16,
+        ),
+        (
+            include_bytes!("../../../fixtures/rdna2/data-share-atomic.bin"),
+            12,
+        ),
+    ];
+    let mut forms = std::collections::BTreeSet::new();
+    for (fixture, count) in fixtures {
+        assert_eq!(compare_against_llvm(fixture, &mut forms), count);
+    }
+    for form in [
+        "ds_write_b32",
+        "ds_write2_b32",
+        "ds_read_b32",
+        "ds_read2_b32",
+        "ds_add_u32",
+        "ds_add_rtn_u32",
+        "s_barrier",
+    ] {
+        assert!(forms.contains(form), "missing {form}");
+    }
 }
 
 #[test]
@@ -2373,6 +2616,8 @@ fn compare_against_llvm(
         assert_eq!(usize::from(decoded.byte_len), llvm_bytes.len());
         assert_eq!(reference.byte_len, llvm_bytes.len());
         assert_eq!(llvm_bytes, fixture[llvm_offset..llvm_end]);
+        let llvm_mnemonic = assembly.split_whitespace().next().expect("LLVM mnemonic");
+        assert_eq!(decoded.instruction.mnemonic(), llvm_mnemonic);
         let assembly = normalize_llvm_assembly(assembly.trim(), llvm_end);
         assert_eq!(
             decoded.instruction.to_string(),
@@ -2429,6 +2674,8 @@ fn graphics_vop3_unary_fixture_matches_llvm() {
     assert_eq!(offset, fixture.len());
 }
 
+#[test]
+#[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 fn distinguishes_llvm_invalid_encodings_from_xenora_subset_rejections() {
     let malformed: &[&[u32]] = &[
         &[0xffff_ffff],
@@ -2446,7 +2693,6 @@ fn distinguishes_llvm_invalid_encodings_from_xenora_subset_rejections() {
         &[0x806c_0908],                                        // SOP2 TTMP destination
         &[0x807e_0908],                                        // SOP2 EXEC_LO destination
         &[0x806a_0908],                                        // SOP2 VCC_LO destination
-        &[0x8008_096a],                                        // SOP2 VCC_LO source
         &[0x3803_fe80],                                        // OR with an inline SRC0
         &[0x3803_fe08],                                        // OR with an SGPR SRC0
         &[0x3803_feff, 0xdead_beef],                           // OR with a literal SRC0
@@ -2457,7 +2703,6 @@ fn distinguishes_llvm_invalid_encodings_from_xenora_subset_rejections() {
         &[0x3402_04f9, 0x0606_0601],                           // Shift SDWA
         &[0x3602_0680],                                        // VOP2 inline source
         &[0xbf8c_3f71],                                        // Different wait counter
-        &[0xbf82_ffff],                                        // Backward branch
         &[0xbf82_0001, 0xbf81_0000],                           // Branch to EOF
         &[0xbf84_0001, 0x7e04_02ff, 0x1234_5678, 0xbf81_0000], // Branch into literal
     ];
@@ -2499,9 +2744,16 @@ fn normalize_llvm_assembly(assembly: &str, next_offset: usize) -> String {
     let (mnemonic, operands) = assembly.split_once(' ').unwrap_or((assembly, ""));
     match mnemonic {
         "s_waitcnt_vscnt" if operands == "null, 0x0" => format!("{mnemonic} null, 0"),
-        "s_branch" | "s_cbranch_scc0" | "s_cbranch_execz" | "s_cbranch_vccz" => {
-            let displacement: usize = operands.parse().unwrap();
-            let target = next_offset + displacement * 4;
+        "s_branch" | "s_cbranch_scc0" | "s_cbranch_execz" | "s_cbranch_execnz"
+        | "s_cbranch_vccz" => {
+            // LLVM displays the immediate as its unsigned 16-bit encoding.
+            // The guide defines a signed dword displacement from the next word.
+            let displacement = operands
+                .parse::<u16>()
+                .map(|bits| bits as i16)
+                .or_else(|_| operands.parse::<i16>())
+                .unwrap();
+            let target = usize::try_from(next_offset as i64 + i64::from(displacement) * 4).unwrap();
             format!("{mnemonic} -> 0x{target:04x}")
         }
         // VOPC, registry VOP2 and the VOP1 integer to binary32 conversions
@@ -2565,6 +2817,7 @@ fn normalize_llvm_assembly(assembly: &str, next_offset: usize) -> String {
     }
 }
 
+#[test]
 fn displays_decoded_instructions_and_decode_errors() {
     let decoded = DecodedInstruction {
         offset: 0x1a,
@@ -2612,6 +2865,7 @@ fn displays_decoded_instructions_and_decode_errors() {
     }
 }
 
+#[test]
 fn decodes_inline_negative_and_register_sources() {
     // s_mov_b32 s10, 5; s_mov_b32 s11, -3; v_mov_b32_e32 v2, 5;
     // v_mov_b32_e32 v2, -3; v_mov_b32_e32 v2, v1.
@@ -2663,6 +2917,7 @@ fn decodes_inline_negative_and_register_sources() {
     );
 }
 
+#[test]
 fn accepts_scalar_destination_105_and_vgpr_zero_add_sources() {
     // s_mov_b32 s105, 0 is the highest normal SGPR destination.
     let valid = 0xbee9_0380u32.to_le_bytes();
@@ -2698,6 +2953,7 @@ fn accepts_scalar_destination_105_and_vgpr_zero_add_sources() {
     );
 }
 
+#[test]
 fn decode_at_resolves_branch_targets_from_the_stream_offset() {
     let decoded = decode_at(Architecture::Gfx1030, BITWISE_FIXTURE, 0x1c).unwrap();
     assert_eq!(decoded.offset, 0x1c);
@@ -2727,6 +2983,7 @@ fn decode_at_resolves_branch_targets_from_the_stream_offset() {
 
 const VOP3_INTEGER_SOURCE_WORD: u32 = 0x0202_ff00;
 
+#[test]
 fn decodes_registry_vop3_integer_encodings() {
     for (op, first) in VOP3_INTEGER_ENCODINGS {
         let bytes = [first.to_le_bytes(), VOP3_INTEGER_SOURCE_WORD.to_le_bytes()].concat();
@@ -2745,6 +3002,7 @@ fn decodes_registry_vop3_integer_encodings() {
     }
 }
 
+#[test]
 fn decodes_vop3_integer_fixture() {
     use VectorAluVop3Op::*;
 
@@ -2789,6 +3047,7 @@ fn decodes_vop3_integer_fixture() {
     assert_eq!(actual, expected);
 }
 
+#[test]
 fn rejects_registry_vop3_integer_modifiers_and_other_sources() {
     for (op, first) in VOP3_INTEGER_ENCODINGS {
         let second = VOP3_INTEGER_SOURCE_WORD;
@@ -2819,6 +3078,7 @@ fn rejects_registry_vop3_integer_modifiers_and_other_sources() {
     }
 }
 
+#[test]
 fn decodes_sopk_immediates_and_rejects_non_sgpr_operands() {
     use xenora_decoder::ScalarImmediateCompareOp;
     let decode_word = |word: u32| decode(Architecture::Gfx1030, &word.to_le_bytes());

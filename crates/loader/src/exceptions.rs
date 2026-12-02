@@ -23,8 +23,11 @@ use crate::memory::{GuestMemory, MemoryError};
 use crate::pe::{MappedImageBacking, ParsedPe};
 
 mod faults;
+mod msvc_class_throw;
+pub(crate) use msvc_class_throw::RuntimeClassException;
 mod msvc_eh3;
 mod msvc_eh3_metadata;
+mod msvc_eh4;
 mod scope;
 
 pub(crate) use faults::dispatch_fault;
@@ -866,6 +869,74 @@ fn end_of_stack(rip: u64) -> bool {
     )
 }
 
+/// The nonzero language-handler and FuncInfo RVAs of an EH3 function entry.
+/// Reject chained or absent handler metadata for this EH3 ABI.
+fn eh3_handler_identity(
+    memory: &GuestMemory,
+    base: u64,
+    entry: u64,
+) -> Result<(u32, u32), ExitReason> {
+    span(entry, 12)?;
+    let info = at(
+        base,
+        u64::from(memory.read_u32(at(entry, 8)?).map_err(fault)?),
+    )?;
+    span(info, UNWIND_INFO_SPAN)?;
+    let header = memory.read_u32(info).map_err(fault)?.to_le_bytes();
+    let flags = header[0] >> 3;
+    if header[0] & 7 != 1
+        || flags & UNW_FLAG_CHAININFO != 0
+        || flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) == 0
+    {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let count = u64::from(header[2]);
+    let slot = at(info, 4 + 2 * ((count + 1) & !1))?;
+    let handler = memory.read_u32(slot).map_err(fault)?;
+    let data = memory.read_u32(at(slot, 4)?).map_err(fault)?;
+    if handler == 0 || data == 0 {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    Ok((handler, data))
+}
+
+/// Restore linkage through the frame that selected this catch. Its saved
+/// context still names the real instruction and physical stack frame, and
+/// EH3 parent and catch funclet use the same FuncInfo. The catch funclet's
+/// state machine already searched or unwound the shared scopes; unwind the
+/// parent registers and stack without visiting its language handler again.
+/// This also works when the saved parent is itself an outer catch funclet.
+fn eh3_parent_caller(
+    memory: &GuestMemory,
+    teb: u64,
+    catch_frame: u64,
+    funclet: u64,
+) -> Result<(CpuState, CpuState), ExitReason> {
+    let parent = memory
+        .eh3_catches
+        .get(&(teb, catch_frame))
+        .ok_or(ExitReason::InvalidUnwind)?
+        .parent_context()?;
+    let Some((base, parent_entry)) = lookup(memory, parent.rip)? else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    let Some((funclet_base, funclet_entry)) = lookup(memory, funclet)? else {
+        return Err(ExitReason::InvalidUnwind);
+    };
+    if base != funclet_base
+        || eh3_handler_identity(memory, base, parent_entry)?
+            != eh3_handler_identity(memory, base, funclet_entry)?
+    {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    let mut caller = parent.clone();
+    let found = virtual_unwind(memory, base, parent_entry, &mut caller, 0)?;
+    if found.establisher != catch_frame || caller.get(Register::Rsp) <= parent.get(Register::Rsp) {
+        return Err(ExitReason::InvalidUnwind);
+    }
+    Ok((parent, caller))
+}
+
 /// Walk frames from `dispatch.next` until a handler must run or the dispatch ends.
 fn walk(
     mut dispatch: Dispatch,
@@ -897,13 +968,33 @@ fn walk(
             continue;
         }
         if frame.rip == EH3_RETURN {
-            // An EH3 cleanup or catch funclet: the stack continues at the
-            // language-handler call that entered it.
+            // An EH3 cleanup funclet continues at the language-handler call
+            // that entered it. A catch funclet is different: EH3_CATCH is a
+            // synthetic transfer, so unwinding out of the catch reconstructs
+            // its still-intact logical parent frame instead.
             let walk = memory
                 .eh3_frames
                 .get(&(teb, frame.get(Register::Rsp)))
                 .ok_or(ExitReason::InvalidUnwind)?;
-            dispatch.next = walk.caller(memory)?;
+            if let (Some(catch_frame), Some(funclet)) = (walk.catch_frame(), walk.catch_funclet()) {
+                let (parent, caller) = eh3_parent_caller(memory, teb, catch_frame, funclet)?;
+                dispatch.frames += 1;
+                if dispatch.frames > MAX_FRAMES {
+                    return Err(ExitReason::InvalidUnwind);
+                }
+                if let Some(target) = dispatch.unwind {
+                    if catch_frame > target.frame {
+                        return Err(ExitReason::InvalidUnwind);
+                    }
+                    if catch_frame == target.frame {
+                        return install(parent, target, cpu, memory);
+                    }
+                }
+                dispatch.next = caller;
+                dispatch.leaf = false;
+            } else {
+                dispatch.next = walk.caller(memory)?;
+            }
             continue;
         }
         if end_of_stack(frame.rip) {
@@ -951,6 +1042,16 @@ fn walk(
             if found.establisher == target.frame {
                 phase |= EXCEPTION_TARGET_UNWIND;
             }
+        }
+        if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+            eprintln!(
+                "[seh-frame] frame={} rip={:#x} rsp={:#x} next_rip={:#x} handler={:?}",
+                dispatch.frames,
+                frame.rip,
+                frame.get(Register::Rsp),
+                next.rip,
+                found.handler
+            );
         }
         dispatch.establisher = found.establisher;
         dispatch.next = next;
@@ -1040,12 +1141,18 @@ fn install(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    if target.ip != EH3_CATCH {
+    let teb = cpu.gs_base;
+    if target.ip == EH3_CATCH {
+        memory
+            .eh3_catches
+            .get_mut(&(teb, target.frame))
+            .ok_or(ExitReason::InvalidUnwind)?
+            .remember_parent(&frame)?;
+    } else {
         memory.fetch_instruction_byte(target.ip).map_err(fault)?;
     }
     frame.rip = target.ip;
     frame.set(Register::Rax, target.value);
-    let teb = cpu.gs_base;
     let rsp = frame.get(Register::Rsp);
     memory
         .exception_frames
@@ -1056,9 +1163,22 @@ fn install(
     memory
         .scope_frames
         .retain(|&(t, key), _| t != teb || key >= rsp);
-    memory
-        .eh3_frames
-        .retain(|&(t, key), _| t != teb || key >= rsp);
+    let mut retired_catches = Vec::new();
+    memory.eh3_frames.retain(|&(t, key), pending| {
+        let keep = t != teb || key >= rsp;
+        if !keep
+            && t == teb
+            && let Some(catch_frame) = pending.catch_frame()
+        {
+            retired_catches.push(catch_frame);
+        }
+        keep
+    });
+    for catch_frame in retired_catches {
+        if let Some(catch) = memory.eh3_catches.remove(&(teb, catch_frame)) {
+            catch.release_abandoned(teb, memory)?;
+        }
+    }
     *cpu = frame;
     Ok(())
 }
@@ -1083,6 +1203,12 @@ fn unhandled(
         .exception_frames
         .iter()
         .any(|(&(t, _), pending)| t == teb && pending.filter);
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+        eprintln!(
+            "[seh-filter] address={filter:#x} nested={}",
+            dispatch.filter || filtering
+        );
+    }
     if filter == 0 || dispatch.filter || filtering {
         return default_action(&dispatch, cpu, memory);
     }
@@ -1124,6 +1250,12 @@ fn default_action(
     let code = memory
         .read_u32(dispatch.scratch + RECORD_AT)
         .map_err(fault)?;
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+        eprintln!(
+            "[seh-default] code={code:#010x} origin={:#x} frames={}",
+            dispatch.origin.rip, dispatch.frames
+        );
+    }
     let mut stop = dispatch.origin.clone();
     if dispatch.raised {
         // As at the call into RaiseException: RSP on its return address, so
@@ -1196,6 +1328,10 @@ pub(crate) fn resume(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result<(),
         _ => return Err(ExitReason::InvalidUnwind),
     };
     let disposition = cpu.get(Register::Rax) as u32;
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+        eprintln!("[seh-disposition] value={disposition}");
+    }
+
     match (dispatch.unwind, disposition) {
         (Some(target), DISPOSITION_CONTINUE_SEARCH) => {
             if dispatch.establisher == target.frame {
@@ -1465,6 +1601,8 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
     registry.register_context_service(KERNEL32, "RtlUnwindEx", ServiceStatus::Partial, unwind_ex);
     scope::register(registry);
     msvc_eh3::register(registry);
+    msvc_class_throw::register(registry);
+    msvc_eh4::register(registry);
     registry.register_with_status(
         KERNEL32,
         "RtlCaptureContext",
@@ -1544,6 +1682,13 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
             Ok(handler)
         },
     );
+    for symbol in [
+        "RtlCaptureContext",
+        "RtlLookupFunctionEntry",
+        "RtlVirtualUnwind",
+    ] {
+        registry.alias("api-ms-win-core-rtlsupport-l1-1-0.dll", KERNEL32, symbol);
+    }
 }
 
 #[cfg(test)]

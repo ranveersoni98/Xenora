@@ -684,8 +684,9 @@ fn an_unused_vvvv_must_be_all_ones() {
     assert!(unused > 2000 && used > 8000, "{unused} {used}");
 }
 
-/// Forms defined for one vector length only, from the SDM opcode columns. For AVX,
-/// the packed integer forms are 128-bit.
+/// Forms defined for one vector length only, from the SDM opcode columns. Most
+/// AVX packed integer forms are 128-bit; the AVX2 forms promoted under #1602
+/// also have 256-bit encodings.
 #[test]
 fn a_vector_length_without_a_form_is_invalid() {
     let only_128 = [
@@ -710,7 +711,6 @@ fn a_vector_length_without_a_form_is_invalid() {
         "vstmxcsr",
         "vinsertps",
         "vextractps",
-        "vmpsadbw",
         "vdppd",
     ];
     let only_256 = [
@@ -721,10 +721,32 @@ fn a_vector_length_without_a_form_is_invalid() {
         "vperm2f128",
     ];
     let cases = all_cases();
+    let promoted_256 = [
+        "vpalignr",
+        "vpand",
+        "vpandn",
+        "vpblendw",
+        "vpmovsxbd",
+        "vpmovsxbq",
+        "vpmovsxbw",
+        "vpmovsxdq",
+        "vpmovsxwd",
+        "vpmovsxwq",
+        "vpmovzxbd",
+        "vpmovzxbq",
+        "vpmovzxbw",
+        "vpmovzxdq",
+        "vpmovzxwd",
+        "vpmovzxwq",
+        "vpor",
+        "vpxor",
+        "vmpsadbw",
+    ];
     let wide_integer_forms: BTreeSet<_> = cases
         .iter()
         .filter(|case| case.text.contains("ymm"))
         .map(Case::name)
+        .chain(promoted_256)
         .collect();
     for case in &cases {
         let (position, _) = layout(&case.code);
@@ -776,7 +798,7 @@ fn undeclared_vex_encodings_are_rejected() {
         &[0xC4, 0xE5, 0x78, 0x28, 0xC1],       // map 5, whose low bits are those of map 1
         &[0xC4, 0xF1, 0x78, 0x28, 0xC1],       // map 17
         &[0xC4, 0xFF, 0x78, 0x28, 0xC1],       // map 31
-        &[0xC5, 0xF8, 0x53, 0xC1],             // vrcpps (not implemented)
+        &[0xC5, 0xF0, 0x53, 0xC1],             // vrcpps with reserved VEX.vvvv
         &[0xC5, 0xF1, 0x71, 0x31, 0x01],       // vpsllw of memory
         &[0xC5, 0xF1, 0x71, 0xC9, 0x01],       // 0F 71 /1
         &[0xC5, 0xF9, 0xC5, 0x01, 0x01],       // vpextrw from memory

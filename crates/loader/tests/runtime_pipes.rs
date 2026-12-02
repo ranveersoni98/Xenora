@@ -259,3 +259,138 @@ fn osfhandle_wraps_a_kernel_file() {
     assert_eq!(&verify, b"interXY!");
     assert_eq!(guest.call("CloseHandle", &[check]), 1);
 }
+
+const PIPE_API: &[(&str, &str)] = &[
+    (KERNEL32, "GetLastError"),
+    (KERNEL32, "CreateNamedPipeA"),
+    (KERNEL32, "WaitNamedPipeW"),
+    (KERNEL32, "SetNamedPipeHandleState"),
+    (KERNEL32, "ReadFile"),
+    (KERNEL32, "WriteFile"),
+    (KERNEL32, "CloseHandle"),
+];
+
+const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const ERROR_FILE_NOT_FOUND: u64 = 2;
+const ERROR_INVALID_PARAMETER: u64 = 87;
+const ERROR_BROKEN_PIPE: u64 = 109;
+const ERROR_INVALID_NAME: u64 = 123;
+
+fn wide(guest: &mut Guest, address: u64, text: &str) -> u64 {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    guest.memory.write_bytes(address, &bytes).unwrap();
+    address
+}
+
+fn narrow(guest: &mut Guest, address: u64, text: &str) -> u64 {
+    guest
+        .memory
+        .write_bytes(address, text.as_bytes())
+        .unwrap();
+    guest.memory.write_u8(address + text.len() as u64, 0).unwrap();
+    address
+}
+
+#[test]
+fn named_pipe_server_instance_and_modes() {
+    let mut guest = Guest::new(PIPE_API, &[]);
+    let name_a = SCRATCH + 0x500;
+    let name_w = SCRATCH + 0x700;
+    let unknown_w = SCRATCH + 0x900;
+    let mode = SCRATCH + 0xB00;
+    narrow(&mut guest, name_a, r"\\.\pipe\xenora-subset");
+    wide(&mut guest, name_w, r"\\.\pipe\xenora-subset");
+    wide(&mut guest, unknown_w, r"\\.\pipe\xenora-absent");
+
+    // An inbound server instance is created and becomes visible to
+    // WaitNamedPipeW. Duplex is refused rather than half-modeled.
+    let server = guest.call("CreateNamedPipeA", &[name_a, 1, 0, 1, 0, 0, 0, 0]);
+    assert_ne!(server, INVALID_HANDLE_VALUE);
+    assert_eq!(guest.call("WaitNamedPipeW", &[name_w, 0]), 1);
+
+    // A second instance and a duplicate first instance fail explicitly.
+    assert_eq!(
+        guest.call("CreateNamedPipeA", &[name_a, 1, 0, 1, 0, 0, 0, 0]),
+        INVALID_HANDLE_VALUE
+    );
+    assert_eq!(
+        guest.call("GetLastError", &[]),
+        50 // ERROR_NOT_SUPPORTED: one instance is the subset
+    );
+    assert_eq!(
+        guest.call("CreateNamedPipeA", &[name_a, 1 | 0x8_0000, 0, 1, 0, 0, 0, 0]),
+        INVALID_HANDLE_VALUE
+    );
+    assert_eq!(
+        guest.call("GetLastError", &[]),
+        ERROR_ACCESS_DENIED
+    );
+    // Duplex access needs a connected client; the subset refuses it.
+    assert_eq!(
+        guest.call("CreateNamedPipeA", &[name_a, 3, 0, 1, 0, 0, 0, 0]),
+        INVALID_HANDLE_VALUE
+    );
+    assert_eq!(guest.call("GetLastError", &[]), 50);
+    // A name outside the local pipe namespace is not a pipe at all.
+    let foreign = SCRATCH + 0xE00;
+    narrow(&mut guest, foreign, r"\\server\pipe\xenora");
+    assert_eq!(
+        guest.call("CreateNamedPipeA", &[foreign, 1, 0, 1, 0, 0, 0, 0]),
+        INVALID_HANDLE_VALUE
+    );
+    assert_eq!(guest.call("GetLastError", &[]), ERROR_INVALID_NAME);
+
+    // Unknown names report the documented lookup failure.
+    assert_eq!(guest.call("WaitNamedPipeW", &[unknown_w, 0]), 0);
+    assert_eq!(
+        guest.call("GetLastError", &[]),
+        ERROR_FILE_NOT_FOUND
+    );
+
+    // Byte-type pipes cannot switch to message-read mode.
+    guest.memory.write_u32(mode, 2).unwrap();
+    assert_eq!(guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]), 0);
+    assert_eq!(guest.call("GetLastError", &[]), 50);
+
+    guest.memory.write_u32(mode, 0).unwrap();
+    assert_eq!(guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]), 1);
+    guest.memory.write_u32(mode, 3).unwrap();
+    assert_eq!(guest.call("SetNamedPipeHandleState", &[server, mode, 0, 0]), 0);
+    assert_eq!(
+        guest.call("GetLastError", &[]),
+        ERROR_INVALID_PARAMETER
+    );
+
+    // A non-pipe handle is rejected.
+    assert_eq!(
+        guest.call("SetNamedPipeHandleState", &[0x1234, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        guest.call("GetLastError", &[]),
+        ERROR_INVALID_HANDLE
+    );
+
+    // An outbound server writes into a pipe with no reader and sees the
+    // documented broken-pipe error instead of a silent success.
+    let out_name = SCRATCH + 0xD00;
+    narrow(&mut guest, out_name, r"\\.\pipe\xenora-outbound");
+    let outbound = guest.call("CreateNamedPipeA", &[out_name, 2, 0, 1, 0, 0, 0, 0]);
+    assert_ne!(outbound, INVALID_HANDLE_VALUE);
+    guest.memory.write_bytes(BUFFER, b"payload").unwrap();
+    assert_eq!(guest.call("WriteFile", &[outbound, BUFFER, 7, COUNT, 0]), 0);
+    assert_eq!(
+        guest.call("GetLastError", &[]),
+        ERROR_BROKEN_PIPE
+    );
+    assert_eq!(guest.call("CloseHandle", &[outbound]), 1);
+
+    // Closing the last server handle removes the name.
+    assert_eq!(guest.call("CloseHandle", &[server]), 1);
+    assert_eq!(guest.call("WaitNamedPipeW", &[name_w, 0]), 0);
+    assert_eq!(
+        guest.call("GetLastError", &[]),
+        ERROR_FILE_NOT_FOUND
+    );
+}

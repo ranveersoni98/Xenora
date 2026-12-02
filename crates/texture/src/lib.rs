@@ -37,7 +37,9 @@ pub use footprint::{
     BcCopyAlignment, BcFootprint, BcFormat, BcTextureDesc, BcTextureLayout, PackedBcUpload,
 };
 
-pub use sampler::{AddressMode, FilterMode, SamplerDesc, SamplerError, TextureMetadata};
+pub use sampler::{
+    AddressMode, BorderColor, FilterMode, SamplerDesc, SamplerError, TextureMetadata,
+};
 
 pub use tiled_bc::{
     TiledBcFootprint, TiledBcSubresource, TiledBcTextureDesc, TiledBcTextureLayout, TiledBcUpload,
@@ -207,9 +209,8 @@ fn mip_bytes(width: usize, height: usize, mip: u32) -> Result<usize, TextureErro
 }
 
 /// Expands a BC1 block to 16 row-major RGBA8 texels using integer interpolation.
-
+///
 /// See Microsoft's Direct3D 10 documentation for the BC1 palette and indices.
-
 pub fn decode_bc1(block: [u8; BLOCK_BYTES]) -> [[u8; 4]; 16] {
     let [a, b, c, d, i, j, k, l] = block;
     let first = u16::from_le_bytes([a, b]);
@@ -247,7 +248,6 @@ fn rgb565(color: u16) -> [u8; 4] {
 }
 
 #[cfg(test)]
-
 mod tests {
     use super::*;
 

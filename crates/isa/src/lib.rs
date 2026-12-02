@@ -11,25 +11,27 @@ mod rdna2;
 pub mod semantics;
 
 #[rustfmt::skip]
-
 mod rdna2_meta;
 
 #[rustfmt::skip]
 mod semantics_gen;
 
 pub use rdna2::{
-    BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, EXP, IMAGE_SAMPLE_LZ, S_BRANCH, S_CBRANCH_EXECZ,
-    S_CBRANCH_SCC0, S_CBRANCH_VCCZ, S_ENDPGM, S_MOV_B32, S_WAITCNT, S_WAITCNT_VSCNT, V_ADD_F32,
-    V_ADD_NC_U32, V_AND_B32, V_ASHRREV_I32, V_CMP_EQ_I32, V_CMP_EQ_U32, V_CMP_GE_I32, V_CMP_GE_U32,
-    V_CMP_GT_I32, V_CMP_GT_U32, V_CMP_LE_I32, V_CMP_LE_U32, V_CMP_LT_I32, V_CMP_LT_U32,
-    V_CMP_NE_I32, V_CMP_NE_U32, V_INTERP_P1_F32, V_INTERP_P2_F32, V_LSHLREV_B32, V_LSHRREV_B32,
-    V_MOV_B32, V_MUL_F32, V_OR_B32, V_XOR_B32,
+    BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORD, BUFFER_LOAD_DWORDX2,
+    BUFFER_LOAD_DWORDX4, BUFFER_STORE_DWORD, BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP,
+    FLAT_LOAD_DWORD, FLAT_LOAD_DWORDX4, FLAT_STORE_DWORD, FLAT_STORE_DWORDX4, GLOBAL_LOAD_DWORD,
+    GLOBAL_LOAD_DWORDX4, GLOBAL_STORE_DWORD, GLOBAL_STORE_DWORDX4, IMAGE_SAMPLE_LZ, S_BRANCH,
+    S_CBRANCH_EXECZ, S_CBRANCH_SCC0, S_CBRANCH_VCCZ, S_ENDPGM, S_MOV_B32, S_WAITCNT,
+    S_WAITCNT_VSCNT, V_ADD_F32, V_ADD_NC_U32, V_AND_B32, V_ASHRREV_I32, V_CMP_EQ_I32, V_CMP_EQ_U32,
+    V_CMP_GE_I32, V_CMP_GE_U32, V_CMP_GT_I32, V_CMP_GT_U32, V_CMP_LE_I32, V_CMP_LE_U32,
+    V_CMP_LT_I32, V_CMP_LT_U32, V_CMP_NE_I32, V_CMP_NE_U32, V_INTERP_P1_F32, V_INTERP_P2_F32,
+    V_LSHLREV_B32, V_LSHRREV_B32, V_MOV_B32, V_MUL_F32, V_OR_B32, V_XOR_B32,
 };
 
 pub use semantics_gen::{
-    ImageSampleOp, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp,
-    ScalarImmediateOp, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op,
-    VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
+    DataShareOp, ImageSampleOp, ScalarAluOp, ScalarBitTestOp, ScalarCompareOp,
+    ScalarImmediateCompareOp, ScalarImmediateOp, ScalarUnaryOp, SoppControlOp, VectorAluOp,
+    VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
     VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op,
     VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op,
     VectorPackedOp, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
@@ -48,11 +50,9 @@ impl VectorAluOp {
 }
 
 /// SGPR index of `vcc_lo`, the Wave32 vector condition code.
-
 pub const VCC_LO: u8 = 106;
 
 /// Selects the instruction encoding independently of the container and execution ABI.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Architecture {
     /// LLVM's gfx1030 target for AMD RDNA 2.
@@ -60,7 +60,6 @@ pub enum Architecture {
 }
 
 /// A generated first-word opcode pattern and its base length, before literal extensions.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Opcode {
     mask: u32,
@@ -252,7 +251,6 @@ impl fmt::Display for DppSource {
 }
 
 /// A 32-bit source for an unmodified vector move.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorSource {
     /// VGPR index.
@@ -278,7 +276,6 @@ impl fmt::Display for VectorSource {
 }
 
 /// A scalar 32-bit source.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScalarSource {
     /// A normal SGPR index.
@@ -300,9 +297,7 @@ impl fmt::Display for ScalarSource {
 }
 
 /// Relation tested by a SOPC or VOPC compare; S0 (SSRC0 or SRC0) is on
-
 /// the left.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompareRelation {
     /// S0 < S1 (opcode offset 1).
@@ -343,7 +338,6 @@ pub enum CompareRelation {
 }
 
 /// Output targeted by a supported uncompressed four-component export.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportTarget {
     /// Vertex clip position.
@@ -355,7 +349,6 @@ pub enum ExportTarget {
 }
 
 /// Phase of a pixel parameter interpolation.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InterpolationPhase {
     /// Initialize the destination with the base and I-coordinate terms.
@@ -365,17 +358,11 @@ pub enum InterpolationPhase {
 }
 
 /// VOP3P per-half source selection and clamp fields (guide 13.3.6 Table 86).
-
 ///
-
 /// The low-result-half selectors live in bits 11-13 and select the low or high
-
 /// 16-bit operand bits of SRC0, SRC1 and SRC2 respectively. The high-result-half
-
 /// selectors live in bit 14 (SRC0), bit 60 (SRC1) and bit 59 (SRC2). A set bit
-
 /// selects the high 16 bits. `clamp` is bit 15.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PackedSelect {
     /// Low-half source selectors: bit 0 = SRC0, bit 1 = SRC1, bit 2 = SRC2.
@@ -408,11 +395,8 @@ impl PackedSelect {
 }
 
 /// Instruction forms accepted by the gfx1030 decoder.
-
 /// Vector operations use VGPR indices and scalar operations use SGPR indices.
-
 /// The buffer `resource` is the first SGPR of its four-word descriptor.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(missing_docs)]
 pub enum Instruction {
@@ -430,6 +414,38 @@ pub enum Instruction {
         resource: u8,
         width: BufferStoreWidth,
     },
+    /// Indexed wrapping unsigned buffer add. `data` is the addend and, when
+    /// `returning`, also receives the previous memory value.
+    BufferAtomicAdd {
+        data: u8,
+        index: u8,
+        resource: u8,
+        returning: bool,
+    },
+    /// Indexed buffer compare-and-swap. `data` is the replacement and
+    /// `data + 1` the comparand; when `returning`, `data` receives the old value.
+    BufferAtomicCmpSwap {
+        data: u8,
+        index: u8,
+        resource: u8,
+        returning: bool,
+    },
+    /// Flat 32-bit read through the per-lane 64-bit address pair `addr`.
+    FlatLoadDword { data: u8, addr: u8 },
+    /// Flat 128-bit read of four consecutive dwords into consecutive VGPRs.
+    FlatLoadDwordx4 { data: u8, addr: u8 },
+    /// Flat 32-bit write through the per-lane 64-bit address pair `addr`.
+    FlatStoreDword { data: u8, addr: u8 },
+    /// Flat 128-bit write of four consecutive dwords from consecutive VGPRs.
+    FlatStoreDwordx4 { data: u8, addr: u8 },
+    /// Global 32-bit read through the per-lane 64-bit address pair `addr`.
+    GlobalLoadDword { data: u8, addr: u8 },
+    /// Global 128-bit read of four consecutive dwords into consecutive VGPRs.
+    GlobalLoadDwordx4 { data: u8, addr: u8 },
+    /// Global 32-bit write through the per-lane 64-bit address pair `addr`.
+    GlobalStoreDword { data: u8, addr: u8 },
+    /// Global 128-bit write of four consecutive dwords from consecutive VGPRs.
+    GlobalStoreDwordx4 { data: u8, addr: u8 },
     /// `s_waitcnt vmcnt(0)`.
     WaitLoad,
     /// SMEM `s_buffer_load_dword`, `_x2` and `_x4`: `dwords` consecutive words
@@ -695,10 +711,42 @@ pub enum Instruction {
         src0: VectorSource,
         src1: u8,
     },
+    /// DS indexed dword write. `offset` is the combined 16-bit byte offset.
+    DataShareWrite { addr: u8, data0: u8, offset: u16 },
+    /// DS indexed pair of dword writes at two byte offsets scaled by four.
+    DataShareWrite2 {
+        addr: u8,
+        data0: u8,
+        data1: u8,
+        offset0: u8,
+        offset1: u8,
+    },
+    /// DS indexed dword read. `offset` is the combined 16-bit byte offset.
+    DataShareRead { dst: u8, addr: u8, offset: u16 },
+    /// DS indexed pair of dword reads into `dst` and `dst + 1`.
+    DataShareRead2 {
+        dst: u8,
+        addr: u8,
+        offset0: u8,
+        offset1: u8,
+    },
+    /// DS indexed wrapping unsigned dword add without a return value.
+    DataShareAtomicAdd { addr: u8, data0: u8, offset: u16 },
+    /// DS indexed wrapping unsigned dword add returning the previous memory value.
+    DataShareAtomicAddReturn {
+        dst: u8,
+        addr: u8,
+        data0: u8,
+        offset: u16,
+    },
+    /// Synchronize the waves of the synthetic threadgroup.
+    Barrier,
     /// SOPP jump to a stream byte offset when SCC is clear.
     BranchSccZero { target: usize },
     /// SOPP jump when the Wave32 execution mask is empty.
     BranchExecZero { target: usize },
+    /// SOPP jump when the Wave32 execution mask is nonempty.
+    BranchExecNonzero { target: usize },
     /// SOPP jump when the Wave32 vector condition mask is empty.
     BranchVccZero { target: usize },
     /// SOPP unconditional jump to a stream byte offset.
@@ -751,7 +799,6 @@ pub enum Instruction {
 }
 
 /// Formats an SGPR destination with LLVM's names for the EXEC and VCC halves.
-
 struct ScalarDestination(u8);
 
 impl fmt::Display for ScalarDestination {
@@ -767,9 +814,7 @@ impl fmt::Display for ScalarDestination {
 }
 
 /// Appends the LLVM-style VOP3P modifiers in their canonical order:
-
 /// `op_sel:[...] op_sel_hi:[...] neg_lo:[...] neg_hi:[...] clamp`.
-
 fn write_packed_modifiers(
     formatter: &mut fmt::Formatter<'_>,
     select: PackedSelect,
@@ -816,12 +861,26 @@ impl Instruction {
                 BufferLoadWidth::U16 => "buffer_load_ushort",
                 BufferLoadWidth::S16 => "buffer_load_sshort",
                 BufferLoadWidth::Dword => "buffer_load_dword",
+                BufferLoadWidth::Dwordx2 => "buffer_load_dwordx2",
+                BufferLoadWidth::Dwordx4 => "buffer_load_dwordx4",
             },
             Self::BufferStore { width, .. } => match width {
                 BufferStoreWidth::Byte => "buffer_store_byte",
                 BufferStoreWidth::Short => "buffer_store_short",
                 BufferStoreWidth::Dword => "buffer_store_dword",
+                BufferStoreWidth::Dwordx2 => "buffer_store_dwordx2",
+                BufferStoreWidth::Dwordx4 => "buffer_store_dwordx4",
             },
+            Self::BufferAtomicAdd { .. } => "buffer_atomic_add",
+            Self::BufferAtomicCmpSwap { .. } => "buffer_atomic_cmpswap",
+            Self::FlatLoadDword { .. } => "flat_load_dword",
+            Self::FlatLoadDwordx4 { .. } => "flat_load_dwordx4",
+            Self::FlatStoreDword { .. } => "flat_store_dword",
+            Self::FlatStoreDwordx4 { .. } => "flat_store_dwordx4",
+            Self::GlobalLoadDword { .. } => "global_load_dword",
+            Self::GlobalLoadDwordx4 { .. } => "global_load_dwordx4",
+            Self::GlobalStoreDword { .. } => "global_store_dword",
+            Self::GlobalStoreDwordx4 { .. } => "global_store_dwordx4",
             Self::WaitLoad | Self::WaitScalarLoad => "s_waitcnt",
             Self::ScalarBufferLoad { dwords: 1, .. } => "s_buffer_load_dword",
             Self::ScalarBufferLoad { dwords: 2, .. } => "s_buffer_load_dwordx2",
@@ -857,8 +916,16 @@ impl Instruction {
             Self::VectorCompareVop3 { op, .. } => op.assembly_name(),
             Self::VectorCompareVop3Pair { op, .. } => op.assembly_name(),
             Self::VectorAlu { op, .. } => op.assembly_name(),
+            Self::DataShareWrite { .. } => "ds_write_b32",
+            Self::DataShareWrite2 { .. } => "ds_write2_b32",
+            Self::DataShareRead { .. } => "ds_read_b32",
+            Self::DataShareRead2 { .. } => "ds_read2_b32",
+            Self::DataShareAtomicAdd { .. } => "ds_add_u32",
+            Self::DataShareAtomicAddReturn { .. } => "ds_add_rtn_u32",
+            Self::Barrier => "s_barrier",
             Self::BranchSccZero { .. } => "s_cbranch_scc0",
             Self::BranchExecZero { .. } => "s_cbranch_execz",
+            Self::BranchExecNonzero { .. } => "s_cbranch_execnz",
             Self::BranchVccZero { .. } => "s_cbranch_vccz",
             Self::Branch { .. } => "s_branch",
             Self::Export { .. } => "exp",
@@ -882,12 +949,23 @@ impl fmt::Display for Instruction {
         let mnemonic = self.mnemonic();
         let dpp = matches!(
             self,
-            Self::MoveB32 { src: VectorSource::Dpp(_), .. }
-                | Self::VectorUnary { src: VectorSource::Dpp(_), .. }
-                | Self::VectorAlu { src0: VectorSource::Dpp(_), .. }
+            Self::MoveB32 {
+                src: VectorSource::Dpp(_),
+                ..
+            } | Self::VectorUnary {
+                src: VectorSource::Dpp(_),
+                ..
+            } | Self::VectorAlu {
+                src0: VectorSource::Dpp(_),
+                ..
+            }
         );
         if dpp {
-            write!(formatter, "{}_dpp", mnemonic.strip_suffix("_e32").unwrap_or(mnemonic))?;
+            write!(
+                formatter,
+                "{}_dpp",
+                mnemonic.strip_suffix("_e32").unwrap_or(mnemonic)
+            )?;
         } else {
             formatter.write_str(mnemonic)?;
         }
@@ -896,18 +974,200 @@ impl fmt::Display for Instruction {
                 data,
                 index,
                 resource,
-                ..
+                width,
+            } => {
+                let last = u16::from(resource) + 3;
+                let span = match width {
+                    BufferLoadWidth::Dwordx2 => 1,
+                    BufferLoadWidth::Dwordx4 => 3,
+                    _ => 0,
+                };
+                if span == 0 {
+                    write!(
+                        formatter,
+                        " v{data}, v{index}, s[{resource}:{last}], 0 idxen"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        " v[{data}:{}], v{index}, s[{resource}:{last}], 0 idxen",
+                        u16::from(data) + span
+                    )
+                }
             }
-            | Self::BufferStore {
+            Self::BufferStore {
                 data,
                 index,
                 resource,
-                ..
+                width,
+            } => {
+                let last = u16::from(resource) + 3;
+                let span = match width {
+                    BufferStoreWidth::Dwordx2 => 1,
+                    BufferStoreWidth::Dwordx4 => 3,
+                    _ => 0,
+                };
+                if span == 0 {
+                    write!(
+                        formatter,
+                        " v{data}, v{index}, s[{resource}:{last}], 0 idxen"
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        " v[{data}:{}], v{index}, s[{resource}:{last}], 0 idxen",
+                        u16::from(data) + span
+                    )
+                }
+            }
+            Self::BufferAtomicAdd {
+                data,
+                index,
+                resource,
+                returning,
             } => {
                 let last = u16::from(resource) + 3;
                 write!(
                     formatter,
-                    " v{data}, v{index}, s[{resource}:{last}], 0 idxen"
+                    " v{data}, v{index}, s[{resource}:{last}], 0 idxen{}",
+                    if returning { " glc" } else { "" }
+                )
+            }
+            Self::BufferAtomicCmpSwap {
+                data,
+                index,
+                resource,
+                returning,
+            } => {
+                let last = u16::from(resource) + 3;
+                write!(
+                    formatter,
+                    " v[{data}:{}], v{index}, s[{resource}:{last}], 0 idxen{}",
+                    u16::from(data) + 1,
+                    if returning { " glc" } else { "" }
+                )
+            }
+            Self::DataShareWrite {
+                addr,
+                data0,
+                offset,
+            } => {
+                write!(formatter, " v{addr}, v{data0}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareWrite2 {
+                addr,
+                data0,
+                data1,
+                offset0,
+                offset1,
+            } => {
+                write!(formatter, " v{addr}, v{data0}, v{data1}")?;
+                if offset0 != 0 {
+                    write!(formatter, " offset0:{offset0}")?;
+                }
+                if offset1 != 0 {
+                    write!(formatter, " offset1:{offset1}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareRead { dst, addr, offset } => {
+                write!(formatter, " v{dst}, v{addr}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareRead2 {
+                dst,
+                addr,
+                offset0,
+                offset1,
+            } => {
+                write!(formatter, " v[{dst}:{}], v{addr}", u16::from(dst) + 1)?;
+                if offset0 != 0 {
+                    write!(formatter, " offset0:{offset0}")?;
+                }
+                if offset1 != 0 {
+                    write!(formatter, " offset1:{offset1}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareAtomicAdd {
+                addr,
+                data0,
+                offset,
+            } => {
+                write!(formatter, " v{addr}, v{data0}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::DataShareAtomicAddReturn {
+                dst,
+                addr,
+                data0,
+                offset,
+            } => {
+                write!(formatter, " v{dst}, v{addr}, v{data0}")?;
+                if offset != 0 {
+                    write!(formatter, " offset:{offset}")?;
+                }
+                Ok(())
+            }
+            Self::Barrier => Ok(()),
+            Self::FlatLoadDword { data, addr } | Self::GlobalLoadDword { data, addr } => {
+                let suffix = if matches!(self, Self::GlobalLoadDword { .. }) {
+                    ", off"
+                } else {
+                    ""
+                };
+                write!(
+                    formatter,
+                    " v{data}, v[{addr}:{}]{suffix}",
+                    u16::from(addr) + 1
+                )
+            }
+            Self::FlatLoadDwordx4 { data, addr } | Self::GlobalLoadDwordx4 { data, addr } => {
+                let suffix = if matches!(self, Self::GlobalLoadDwordx4 { .. }) {
+                    ", off"
+                } else {
+                    ""
+                };
+                write!(
+                    formatter,
+                    " v[{data}:{}], v[{addr}:{}]{suffix}",
+                    u16::from(data) + 3,
+                    u16::from(addr) + 1
+                )
+            }
+            Self::FlatStoreDword { data, addr } | Self::GlobalStoreDword { data, addr } => {
+                let suffix = if matches!(self, Self::GlobalStoreDword { .. }) {
+                    ", off"
+                } else {
+                    ""
+                };
+                write!(
+                    formatter,
+                    " v[{addr}:{}], v{data}{suffix}",
+                    u16::from(addr) + 1
+                )
+            }
+            Self::FlatStoreDwordx4 { data, addr } | Self::GlobalStoreDwordx4 { data, addr } => {
+                let suffix = if matches!(self, Self::GlobalStoreDwordx4 { .. }) {
+                    ", off"
+                } else {
+                    ""
+                };
+                write!(
+                    formatter,
+                    " v[{addr}:{}], v[{data}:{}]{suffix}",
+                    u16::from(addr) + 1,
+                    u16::from(data) + 3
                 )
             }
             Self::WaitLoad => formatter.write_str(" vmcnt(0)"),
@@ -1208,7 +1468,9 @@ impl fmt::Display for Instruction {
                     write!(formatter, "vcc_lo, ")?;
                 }
                 match src0 {
-                    VectorSource::Dpp(source) => write!(formatter, "v{}, v{src1}", source.register)?,
+                    VectorSource::Dpp(source) => {
+                        write!(formatter, "v{}, v{src1}", source.register)?
+                    }
                     _ => write!(formatter, "{src0}, v{src1}")?,
                 }
                 if op.reads_vcc() {
@@ -1222,6 +1484,7 @@ impl fmt::Display for Instruction {
             Self::Branch { target }
             | Self::BranchSccZero { target }
             | Self::BranchExecZero { target }
+            | Self::BranchExecNonzero { target }
             | Self::BranchVccZero { target } => {
                 write!(formatter, " -> 0x{target:04x}")
             }
@@ -1290,7 +1553,6 @@ impl fmt::Display for Instruction {
 }
 
 /// Width and extension behavior of a MUBUF load in the narrowed synthetic ABI.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BufferLoadWidth {
     /// Low byte, zero-extended into the destination dword.
@@ -1303,10 +1565,13 @@ pub enum BufferLoadWidth {
     S16,
     /// Whole dword.
     Dword,
+    /// Two consecutive dwords into consecutive VGPRs.
+    Dwordx2,
+    /// Four consecutive dwords into consecutive VGPRs.
+    Dwordx4,
 }
 
 /// Width of a MUBUF store in the narrowed synthetic ABI.
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BufferStoreWidth {
     /// Replace only the low byte of the lane output word.
@@ -1315,4 +1580,8 @@ pub enum BufferStoreWidth {
     Short,
     /// Replace the whole lane output word.
     Dword,
+    /// Replace two consecutive lane output words.
+    Dwordx2,
+    /// Replace four consecutive lane output words.
+    Dwordx4,
 }

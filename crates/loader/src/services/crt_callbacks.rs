@@ -457,6 +457,19 @@ struct Exit {
 
 impl Exit {
     fn next(&mut self) -> Result<CallbackStep, ExitReason> {
+        let tls = self
+            .state
+            .exe_tls_exit
+            .lock()
+            .expect("EXE TLS exit callback")
+            .1
+            .take();
+        if let Some(entry) = tls {
+            return Ok(CallbackStep::Call {
+                entry,
+                args: [0; 4],
+            });
+        }
         let function = self
             .state
             .atexit
@@ -630,7 +643,52 @@ fn register_invalid_parameter(registry: &mut ImportRegistry, state: &Arc<Service
     }
 }
 
+struct Wave12Cexit {
+    state: Arc<ServicesState>,
+    pending: Option<ExitFunctions>,
+}
+impl Wave12Cexit {
+    fn next(&mut self) -> Result<CallbackStep, ExitReason> {
+        let functions = self.pending.get_or_insert_with(|| ExitFunctions {
+            pending: std::mem::take(
+                &mut *self.state.atexit.lock().expect("guest atexit functions"),
+            ),
+        });
+        Ok(functions.next())
+    }
+}
+impl CallbackTask for Wave12Cexit {
+    fn resume(&mut self, _: u64, _: u64, _: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        self.next()
+    }
+}
+
 fn register_exit_tables(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
+    // UCRT allows one EXE TLS destructor callback per process. It is called
+    // before normal atexit handlers with (nullptr, DLL_PROCESS_DETACH, nullptr).
+    let wave12_state = Arc::clone(state);
+    registry.register_with_status(
+        UCRT,
+        "_register_thread_local_exe_atexit_callback",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let mut slot = wave12_state
+                .exe_tls_exit
+                .lock()
+                .expect("EXE TLS exit callback");
+            if args.rcx == 0 || slot.0 {
+                return unsupported();
+            }
+            *slot = (true, Some(args.rcx));
+            Ok(0)
+        },
+    );
+    registry.alias(
+        CRT_RUNTIME_API,
+        UCRT,
+        "_register_thread_local_exe_atexit_callback",
+    );
+
     registry.register(UCRT, "_initialize_onexit_table", |args, _, mem| {
         let table = args.rcx;
         if table == 0 {
@@ -752,12 +810,28 @@ fn reject_search_sort_parameter(
 /// `_cexit`: run the registered exit functions in reverse order through the
 /// task machinery, leaving the process alive.
 pub(super) fn cexit_typed(state: &Arc<ServicesState>) -> Result<CallbackStart, ExitReason> {
+    let tls = state
+        .exe_tls_exit
+        .lock()
+        .expect("EXE TLS exit callback")
+        .1
+        .take();
+    if let Some(entry) = tls {
+        return Ok(CallbackStart::Call {
+            task: Box::new(Wave12Cexit {
+                state: Arc::clone(state),
+                pending: None,
+            }),
+            entry,
+            args: [0; 4],
+        });
+    }
     let pending = std::mem::take(&mut *state.atexit.lock().expect("guest atexit functions"));
     Ok(ExitFunctions { pending }.start())
 }
 
 /// `exit`: run the exit functions and end the process. Partial: no stream is
-/// flushed, because there are none, and thread-local destructors do not run.
+/// flushed, and only the registered EXE TLS cleanup callback is run.
 pub(super) fn exit_typed(
     state: &Arc<ServicesState>,
     status: u32,
@@ -800,6 +874,7 @@ pub(super) fn qsort_typed(
 
 /// `qsort_s`: the context-carrying form, rejecting the documented null
 /// shapes through the invalid-parameter machinery.
+#[allow(clippy::too_many_arguments)] // Mirrors the guest callback ABI.
 pub(super) fn qsort_s_typed(
     state: &Arc<ServicesState>,
     memory: &mut GuestMemory,
@@ -839,6 +914,7 @@ pub(super) fn bsearch_typed(
 
 /// `bsearch_s`: the context-carrying form, rejecting the documented null
 /// shapes through the invalid-parameter machinery.
+#[allow(clippy::too_many_arguments)] // Mirrors the guest callback ABI.
 pub(super) fn bsearch_s_typed(
     state: &Arc<ServicesState>,
     memory: &mut GuestMemory,

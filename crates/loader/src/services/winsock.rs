@@ -5013,8 +5013,8 @@ fn event_select_posts_and_enumeration_drains() {
 
     let mut registry = ImportRegistry::new();
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    crate::runtime_table::register(&mut registry, &state);
     register(&mut registry, &state);
-    super::events::register(&mut registry, &state);
     let mut memory = GuestMemory::new();
     memory
         .map_region(0x1000, 8192, MemoryPermissions::READ_WRITE)

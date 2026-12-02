@@ -1682,3 +1682,188 @@ fn wave5b_locale_data() {
     assert_eq!(guest.call("??Bid@locale@std@@QEAA_KXZ", &[next_id]), 3);
     assert_eq!(guest.memory.read_u32(c).unwrap(), 3);
 }
+
+#[test]
+fn recovered_ios_base_dtor_binding() {
+    const CTOR: &str = "??0ios_base@std@@IEAA@XZ";
+    const DTOR: &str = "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z";
+    let mut guest = Guest::new(&[("msvcp140.dll", CTOR), ("msvcp140.dll", DTOR)], &[]);
+    let object = SCRATCH + 0x100;
+    assert_eq!(guest.call(CTOR, &[object]), object);
+    guest.call(DTOR, &[object]);
+}
+
+
+#[test]
+fn wave8_exception_message_lifetime_and_type_order() {
+    const DLL: &str = "vcruntime140.dll";
+    const COPY: &str = "__std_exception_copy";
+    const DEST: &str = "__std_exception_destroy";
+    const CMP: &str = "__std_type_info_compare";
+    const IMPORTS: &[(&str, &str)] = &[(DLL, COPY), (DLL, DEST), (DLL, CMP)];
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let src = SCRATCH + 0x100;
+    let dst = SCRATCH + 0x200;
+    let message = SCRATCH + 0x300;
+    guest.memory.write_bytes(message, b"example\0").unwrap();
+    guest.memory.write_u64(src, message).unwrap();
+    guest.memory.write_u8(src + 8, 0).unwrap();
+    guest.call(COPY, &[src, dst]);
+    assert_eq!(guest.memory.read_u64(dst).unwrap(), message);
+    assert_eq!(guest.memory.read_u8(dst + 8).unwrap(), 0);
+    guest.call(DEST, &[dst]);
+    assert_eq!(guest.memory.read_u64(dst).unwrap(), 0);
+    assert_eq!(guest.memory.read_u8(message).unwrap(), b'e');
+    guest.memory.write_u8(src + 8, 1).unwrap();
+    guest.call(COPY, &[src, dst]);
+    let cloned = guest.memory.read_u64(dst).unwrap();
+    assert_ne!(cloned, message);
+    assert_ne!(cloned, 0);
+    assert_eq!(guest.memory.read_u8(dst + 8).unwrap(), 1);
+    for (i, byte) in b"example\0".iter().enumerate() {
+        assert_eq!(guest.memory.read_u8(cloned + i as u64).unwrap(), *byte);
+    }
+    guest.call(DEST, &[dst]);
+    assert_eq!(guest.memory.read_u64(dst).unwrap(), 0);
+    assert_eq!(guest.memory.read_u8(dst + 8).unwrap(), 0);
+    assert!(guest.memory.read_u8(cloned).is_err());
+    guest.call(DEST, &[dst]);
+    let a = SCRATCH + 0x400;
+    let b = SCRATCH + 0x500;
+    guest.memory.write_bytes(a + 8, b".?AVA@@\0").unwrap();
+    guest.memory.write_bytes(b + 8, b".?AVB@@\0").unwrap();
+    assert!((guest.call(CMP, &[a, b]) as i32) < 0);
+    assert!((guest.call(CMP, &[b, a]) as i32) > 0);
+    guest.memory.write_bytes(b + 8, b".?AVA@@\0").unwrap();
+    assert_eq!(guest.call(CMP, &[a, b]) as i32, 0);
+}
+
+
+#[test]
+fn wave8_purecall_handler_and_terminal_path() {
+    const DLL: &str = "vcruntime140.dll";
+    const SET: &str = "_set_purecall_handler";
+    const GET: &str = "_get_purecall_handler";
+    const CALL: &str = "_purecall";
+    const IMPORTS: &[(&str, &str)] = &[(DLL, SET), (DLL, GET), (DLL, CALL)];
+    let marker = SCRATCH + 0x100;
+    // Original guest callback: mov rax, marker; mov byte ptr [rax], 1; ret.
+    let mut code = vec![0x48, 0xb8];
+    code.extend(marker.to_le_bytes());
+    code.extend([0xc6, 0x00, 0x01, 0xc3]);
+    let mut guest = Guest::new(IMPORTS, &[code]);
+    let entry = support::routine(0);
+    assert_eq!(guest.call(GET, &[]), 0);
+    assert_eq!(guest.call(SET, &[entry]), 0);
+    assert_eq!(guest.call(GET, &[]), entry);
+    assert_eq!(guest.call(SET, &[0]), entry);
+    assert_eq!(guest.call(SET, &[entry]), 0);
+    assert_eq!(
+        guest.fails(CALL, &[]),
+        xenora_loader::cpu::ExitReason::ProcessExit(3)
+    );
+    assert_eq!(guest.memory.read_u8(marker).unwrap(), 1);
+    let mut guest = Guest::new(IMPORTS, &[]);
+    assert_eq!(
+        guest.fails(CALL, &[]),
+        xenora_loader::cpu::ExitReason::ProcessExit(3)
+    );
+}
+
+
+#[test]
+fn wave13_idle_exception_state_is_thread_local() {
+    const EX: &str = "__current_exception";
+    const CTX: &str = "__current_exception_context";
+    const UNC: &str = "?uncaught_exception@std@@YA_NXZ";
+    const IMPORTS: &[(&str, &str)] = &[
+        ("vcruntime140.dll", EX),
+        ("vcruntime140.dll", CTX),
+        ("msvcp140.dll", UNC),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let a = g.call(EX, &[]);
+    let b = g.call(CTX, &[]);
+    assert_ne!(a, 0);
+    assert_ne!(a, b);
+    assert_eq!(g.u64_at(a), 0);
+    assert_eq!(g.u64_at(b), 0);
+    assert_eq!(g.call(UNC, &[]), 0);
+    assert_eq!(g.call(EX, &[]), a);
+    g.memory.write_u64(a, SCRATCH).unwrap();
+    assert_eq!(g.fails(UNC, &[]), support::RUNTIME_LIMIT);
+    g.memory.write_u64(a, 0).unwrap();
+    g.on(support::THREAD_B);
+    let other = g.call(EX, &[]);
+    assert_ne!(a, other);
+    assert_eq!(g.u64_at(other), 0);
+    assert_eq!(g.call(UNC, &[]), 0);
+    g.on(support::THREAD_A);
+    assert_eq!(g.call(EX, &[]), a);
+}
+
+
+#[test]
+fn wave14_public_primary_rtti_chain() {
+    const CAST: &str = "__RTDynamicCast";
+    const IMPORTS: &[(&str, &str)] = &[("vcruntime140.dll", CAST)];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let base = SCRATCH;
+    let object = base + 0x10;
+    let table = base + 0x80;
+    let loc = base + 0x100;
+    let derived = base + 0x180;
+    let parent = base + 0x1c0;
+    let unrelated = base + 0x200;
+    let hierarchy = base + 0x240;
+    let array = base + 0x280;
+    let d1 = base + 0x300;
+    let d2 = base + 0x340;
+    g.memory.write_u64(object, table).unwrap();
+    g.memory.write_u64(table - 8, loc).unwrap();
+    for (i, v) in [1u32, 0, 0, 0x180, 0x240, 0x100].into_iter().enumerate() {
+        g.memory.write_u32(loc + 4 * i as u64, v).unwrap();
+    }
+    for (addr, name) in [
+        (derived, b".?AVDerived@@\0".as_slice()),
+        (parent, b".?AVParent@@\0".as_slice()),
+        (unrelated, b".?AVOther@@\0".as_slice()),
+    ] {
+        g.memory.write_bytes(addr + 16, name).unwrap();
+    }
+    for (i, v) in [0u32, 0, 2, 0x280].into_iter().enumerate() {
+        g.memory.write_u32(hierarchy + 4 * i as u64, v).unwrap();
+    }
+    g.memory.write_u32(array, 0x300).unwrap();
+    g.memory.write_u32(array + 4, 0x340).unwrap();
+    for (addr, rva, count) in [(d1, 0x180u32, 1u32), (d2, 0x1c0, 0)] {
+        for (i, v) in [rva, count, 0, u32::MAX, 0, 0x40].into_iter().enumerate() {
+            g.memory.write_u32(addr + 4 * i as u64, v).unwrap();
+        }
+    }
+    assert_eq!(g.call(CAST, &[object, 0, parent, derived, 0]), object);
+    assert_eq!(g.call(CAST, &[object, 0, derived, parent, 0]), object);
+    assert_eq!(g.call(CAST, &[object, 0, parent, unrelated, 0]), 0);
+    assert_eq!(g.call(CAST, &[0, 0, parent, derived, 0]), 0);
+    assert_eq!(
+        g.fails(CAST, &[object, 0, parent, unrelated, 1]),
+        support::RUNTIME_LIMIT
+    );
+    g.memory.write_u32(hierarchy + 4, 1).unwrap();
+    assert_eq!(
+        g.fails(CAST, &[object, 0, parent, derived, 0]),
+        support::RUNTIME_LIMIT
+    );
+}
+
+#[test]
+fn recovered_wide_ios_setstate_preserves_existing_bits() {
+    const SET: &str = "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z";
+    let mut guest = Guest::new(&[("msvcp140.dll", SET)], &[]);
+    let ios = SCRATCH + 0x100;
+    guest.memory.write_u32(ios + 16, 1).unwrap();
+    guest.memory.write_u32(ios + 20, 0).unwrap();
+    guest.memory.write_u64(ios + 72, 0).unwrap();
+    guest.call(SET, &[ios, 2, 0]);
+    assert_eq!(guest.memory.read_u32(ios + 16).unwrap(), 7);
+}

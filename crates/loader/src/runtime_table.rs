@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1014] = [
+pub static SERVICES: [ServiceMetadata; 1016] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11173,6 +11173,28 @@ pub static SERVICES: [ServiceMetadata; 1014] = [
         reference: "Microsoft CRT stat functions; mingw-w64 struct _stat64",
         tests: &["runtime_file_types::wave4_stat64_layout"],
     },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z",
+        parameters: &[Parameter { name: "object", kind: "ptr" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "when unsupported callbacks or invalid storage prevent destruction",
+        reference: "Microsoft STL ios_base lifecycle",
+        tests: &["runtime_file_types::recovered_ios_base_dtor_binding"],
+    },
+    ServiceMetadata {
+        library: "msvcp140.dll",
+        symbol: "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z",
+        parameters: &[Parameter { name: "ios", kind: "ptr" }, Parameter { name: "bits", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "with the memory fault unmapped or overflowing object storage answers",
+        reference: "ios ctor-dtor state",
+        tests: &["runtime_file_types::recovered_wide_ios_setstate_preserves_existing_bits"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -20237,6 +20259,23 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::_wstat64(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::ios_base_dtor(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("msvcp140.dll", "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::basic_ios_setstate(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     for service in &SERVICES {

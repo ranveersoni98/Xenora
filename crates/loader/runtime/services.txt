@@ -8495,3 +8495,17 @@ service ucrtbase.dll _wstat64(name: ptr, output: ptr) -> i32
     fails -1 with errno EINVAL or ENOENT
     ref Microsoft CRT stat functions; mingw-w64 struct _stat64
     test runtime_file_types::wave4_stat64_layout
+
+service msvcp140.dll ?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z(object: ptr) -> u64
+    handler ios_base_dtor
+    status partial
+    fails when unsupported callbacks or invalid storage prevent destruction
+    ref Microsoft STL ios_base lifecycle
+    test runtime_file_types::recovered_ios_base_dtor_binding
+
+service msvcp140.dll ?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
+    handler basic_ios_setstate
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test runtime_file_types::recovered_wide_ios_setstate_preserves_existing_bits

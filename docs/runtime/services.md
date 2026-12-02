@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1014 |
+| Services with a declared ABI | 1016 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 999 |
+| Generated adapters | 1001 |
 | Unique handler implementations | 923 |
 | Implemented | 217 |
-| Partial | 790 |
+| Partial | 792 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1014 |
+| Conformance-tested through guest dispatch | 1016 |
 | API-set aliases (not services) | 903 |
 | Independently accepted | 0 |
 
@@ -1033,3 +1033,5 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!__stdio_common_vswprintf_s` | `(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32` | partial | -1 on invalid parameters or insufficient capacity |
 | `ucrtbase.dll!__stdio_common_vswscanf` | `(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32` | partial | EOF on invalid input; unsupported conversions stop the guest |
 | `ucrtbase.dll!_wstat64` | `(name: ptr, output: ptr) -> i32` | partial | -1 with errno EINVAL or ENOENT |
+| `msvcp140.dll!?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z` | `(object: ptr) -> u64` | partial | when unsupported callbacks or invalid storage prevent destruction |
+| `msvcp140.dll!?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z` | `(ios: ptr, bits: u32) -> u64` | partial | with the memory fault unmapped or overflowing object storage answers |

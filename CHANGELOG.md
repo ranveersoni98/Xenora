@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Restore bounded MSVC exception data, idle exception queries, and single-inheritance runtime type checks.
+
 - Restore bounded MSVC locale category and ownership operations, locale ID data, and codecvt virtual dispatch; facet construction remains unsupported.
 
 - Add a historical runtime inventory audit that requires explicit explanations for missing resolution keys.
@@ -140,6 +142,8 @@ exact revision and known limitations.
 - An original freestanding streaming-archive guest now exercises multi-megabyte chunked I/O end to end: explicit-offset overlapped writes and reads, FIFO completion packets, a paging-backed shared memory view, four cooperative guest threads decompressing disjoint chunks, and independently derived RFC 9923 64-bit FNV-1a checksum validation at scheduler quanta 1 and 64. The reader validates the archive header before using its chunk lengths and checks for extra completion packets after each transfer batch. Both quanta passed locally on Apple Silicon, along with the file, completion-port, mapping and thread regressions. The current overlapped service completes transfers immediately before queueing packets, so this is API/completion integration evidence rather than deferred device-I/O or host-parallel proof (#2331).
 
 ### Fixed
+
+- Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.
 
 - Restore runtime-support API-set aliases for context capture, function lookup, and virtual unwind.
 

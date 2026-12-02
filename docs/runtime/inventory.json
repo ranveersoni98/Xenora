@@ -17348,6 +17348,16 @@
       "family": "other",
       "kind": "name",
       "library": "msvcp140.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
@@ -18221,6 +18231,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?setstate@ios_base@std@@QEAAXH@Z"
     },
     {
@@ -18322,6 +18342,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?uncaught_exception@std@@YA_NXZ"
     },
     {
       "data_import": false,
@@ -23241,7 +23271,97 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "__RTDynamicCast"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__current_exception"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__current_exception_context"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "__intrinsic_setjmp"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_exception_copy"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_exception_destroy"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__std_type_info_compare"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_get_purecall_handler"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_purecall"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "vcruntime140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_set_purecall_handler"
     },
     {
       "data_import": false,
@@ -26217,19 +26337,19 @@
   "summary": {
     "aliases": 1147,
     "api_set_aliases": 930,
-    "canonical_services": 1455,
+    "canonical_services": 1467,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 298,
     "implicit_status_services": 19,
     "libraries": 34,
-    "manual_services": 441,
+    "manual_services": 451,
     "ordinal_aliases": 35,
-    "partial": 1150,
+    "partial": 1162,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1014,
-    "typed_services": 1014,
+    "typed_registry_entries": 1016,
+    "typed_services": 1016,
     "wanted_imports": null,
     "wanted_missing": null
   },

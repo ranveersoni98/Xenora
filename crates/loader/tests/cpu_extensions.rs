@@ -346,17 +346,69 @@ fn current_x87_and_mmx_instruction_gaps() {
 }
 
 #[test]
-fn current_avx_reciprocal_instruction_gaps() {
-    for (name, code) in [
-        ("vrcpps xmm", &[0xc5, 0xf8, 0x53, 0xc1][..]),
-        ("vrcpps ymm", &[0xc5, 0xfc, 0x53, 0xc1]),
-        ("vrsqrtps xmm", &[0xc5, 0xf8, 0x52, 0x01]),
-        ("vrsqrtps ymm", &[0xc5, 0xfc, 0x52, 0x01]),
-        ("vrcpss", &[0xc5, 0xf2, 0x53, 0xc2]),
-        ("vrsqrtss", &[0xc5, 0xf2, 0x52, 0x01]),
-    ] {
-        refused(name, code, DATA);
+fn avx_reciprocal_estimates_execute_in_both_engines() {
+    fn pack(values: [f32; 4]) -> u128 {
+        values.into_iter().enumerate().fold(0, |bits, (i, value)| {
+            bits | (u128::from(value.to_bits()) << (32 * i))
+        })
     }
+
+    for opcode in [0x52u8, 0x53] {
+        let expected = if opcode == 0x52 { 0.25f32 } else { 0.0625f32 };
+
+        for (prefix, scalar, wide) in [
+            (0xf8u8, false, false),
+            (0xfc, false, true),
+            (0xf2, true, false),
+        ] {
+            let mut cpu = CpuState::new(CODE, 0);
+            cpu.xmm[1] = pack([16.0, 16.0, 16.0, 16.0]);
+            cpu.xmm[2] = cpu.xmm[1];
+            cpu.ymm_high[1] = cpu.xmm[1];
+            cpu.ymm_high[0] = u128::MAX;
+
+            let modrm = if scalar { 0xc2 } else { 0xc1 };
+            let code = [0xc5, prefix, opcode, modrm];
+            let results = both_instruction(&cpu, &code);
+
+            for (result, _) in &results {
+                assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+
+                let state = &result.final_state;
+                let count = if scalar { 1 } else { 4 };
+
+                for lane in 0..count {
+                    let actual = f32::from_bits((state.xmm[0] >> (lane * 32)) as u32);
+                    assert!((actual - expected).abs() <= expected * (1.5 / 4096.0));
+                }
+
+                if wide {
+                    for lane in 0..4 {
+                        let actual = f32::from_bits((state.ymm_high[0] >> (lane * 32)) as u32);
+                        assert!((actual - expected).abs() <= expected * (1.5 / 4096.0));
+                    }
+                } else {
+                    assert_eq!(state.ymm_high[0], 0);
+                }
+
+                if scalar {
+                    assert_eq!(state.xmm[0] >> 32, cpu.xmm[1] >> 32);
+                }
+
+                assert_eq!(state.flags, cpu.flags);
+                assert_eq!(state.mxcsr.0, cpu.mxcsr.0);
+                assert_eq!(state.xmm[1], cpu.xmm[1]);
+                assert_eq!(state.xmm[2], cpu.xmm[2]);
+            }
+
+            assert_eq!(results[0].0.final_state, results[1].0.final_state);
+            assert_eq!(results[0].1, results[1].1);
+        }
+    }
+
+    // Packed reciprocal forms reserve VEX.vvvv.
+    refused("vrcpps reserved vvvv", &[0xc5, 0xf0, 0x53, 0xc1], DATA);
+    refused("vrsqrtps reserved vvvv", &[0xc5, 0xf0, 0x52, 0xc1], DATA);
 }
 
 fn guest_cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {

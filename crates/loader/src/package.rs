@@ -722,7 +722,7 @@ pub fn run_package_startup_with_entry_observer(
         .map_err(PackageStartupError::InitializationPlan)?;
     let order = initialization_order(&init_plan)?;
 
-    let mut engine = DbtEngine::new(1024 * 1024).map_err(PackageStartupError::Jit)?;
+    let mut engine = DbtEngine::new_hosted().map_err(PackageStartupError::Jit)?;
     engine.set_import_registry(imports);
     let mut cpu = CpuState::new(0, layout.stack_top);
     cpu.gs_base = teb_base;
@@ -1230,32 +1230,24 @@ pub(crate) fn module_diagnostics(
 fn initialization_order(
     plan: &ModuleInitializationPlan,
 ) -> Result<Vec<&ModuleInitializationMetadata>, PackageStartupError> {
-    if !plan.ordering_proof_is_complete() {
-        let mut circular = Vec::new();
-        for component in &plan.components {
-            if let ModuleInitializationComponent::Circular(members) = component {
-                circular.extend(members.iter().map(|member| member.file_name.clone()));
-            }
-        }
-        let detail = if !circular.is_empty() {
-            format!(
-                "circular dependency component among {}",
-                circular.join(", ")
-            )
-        } else {
-            format!(
-                "{} modules have incomplete import or export inspection",
-                plan.inspection_incomplete.len()
-            )
-        };
-        return Err(PackageStartupError::InvalidDependencyGraph(detail));
+    // Incomplete import or export inspection still blocks execution: hidden
+    // dependencies could change the correct initialization order. Circular
+    // components initialize in deterministic package-index member order,
+    // with import binding complete batch-wide before any initializer runs.
+    if !plan.inspection_incomplete.is_empty() {
+        return Err(PackageStartupError::InvalidDependencyGraph(format!(
+            "{} modules have incomplete import or export inspection",
+            plan.inspection_incomplete.len()
+        )));
     }
     Ok(plan
         .components
         .iter()
-        .filter_map(|component| match component {
-            ModuleInitializationComponent::Acyclic(metadata) => Some(metadata),
-            ModuleInitializationComponent::Circular(_) => None,
+        .flat_map(|component| match component {
+            ModuleInitializationComponent::Acyclic(metadata) => {
+                vec![metadata]
+            }
+            ModuleInitializationComponent::Circular(members) => members.iter().collect(),
         })
         .collect())
 }

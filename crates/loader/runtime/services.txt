@@ -113,6 +113,7 @@ service kernel32.dll CreatePipe(read_end: ptr, write_end: ptr, attributes: ptr, 
     status implemented
     fails ERROR_NOT_SUPPORTED for security attributes, ERROR_INVALID_PARAMETER for a null output, ERROR_NOACCESS for memory it cannot write
     ref namedpipeapi.h CreatePipe
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
     test osfhandle_interop_wraps_a_kernel_pipe
 
 service kernel32.dll GetSystemTimeAsFileTime(time: out<8>) -> void
@@ -2546,9 +2547,8 @@ service ucrtbase.dll _getpid() -> i32
 
 
 # The COM base surface: the per-thread apartment, the GUID constructors and
-# parsers, the task allocator and the PROPVARIANT clear. The runtime has no
-# class registry, so CoCreateInstance answers the documented "class not
-# registered" failure. crates/loader/src/services/com.rs
+# parsers, the task allocator and the PROPVARIANT clear. CoCreateInstance
+# accepts the limited WASAPI endpoint enumerator class. crates/loader/src/services/com.rs
 
 service combase.dll CoInitialize(reserved: ptr) -> i32
     handler co_initialize
@@ -2653,9 +2653,11 @@ service combase.dll CoCreateInstance(clsid: ptr, outer: ptr, class_context: u32,
     status partial
     alias api-ms-win-core-com-l1-1-0.dll
     alias ole32.dll
-    fails E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; a synthetic class exists only with explicit fixture registration
+    fails E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; MMDeviceEnumerator supports local activation; a synthetic class exists only with explicit fixture registration
     ref combaseapi.h CoCreateInstance
     test co_create_instance_reports_an_unregistered_class
+    test guest_wasapi::guest_wasapi_shared_mode_renders_via_com
+    test guest_audio_stream::guest_sustains_xaudio2_and_wasapi_for_twenty_four_quanta
 
 service combase.dll CoGetClassObject(clsid: ptr, class_context: u32, server_info: ptr, iid: ptr, object: ptr) -> i32
     handler co_get_class_object
@@ -4102,6 +4104,141 @@ service advapi32.dll GetSecurityInfo(handle: ptr, object_type: u64, requested: u
     ref securitybaseapi.h GetSecurityInfo
     test advapi_security_info::the_query_answers_the_one_identity_and_refuses_acls
 
+# The full-path resolution of kernel32. A relative input resolves against
+# the working directory of the synthetic drive and answers the c:\ form in
+# either width; the drive canonicalizes the way it does everywhere —
+# lowercase, dot segments folded, forward slashes converted. The
+# buffer-too-small answer counts the terminator as the pages document.
+
+service kernel32.dll GetFullPathNameW(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64
+    handler get_full_path_name_w
+    status partial
+    fails 0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service
+    ref fileapi.h GetFullPathNameW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths
+
+service kernel32.dll GetFullPathNameA(input: ptr, size: u64, buffer: ptr, file_part: ptr) -> u64
+    handler get_full_path_name_a
+    status partial
+    fails 0 with INVALID_NAME for an invalid path and ERROR_NOACCESS for an unwritable output; unreadable guest memory can fault; a too-small buffer returns the required length including the terminator without writing; file_part is unused in this bounded service
+    ref fileapi.h GetFullPathNameA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_fullpath::relative_names_resolve_against_the_root_in_both_widths
+
+# The file information queries of kernel32. The attributes, size, link
+# count and times of an open file answer in the fixed layout the pages
+# document, and nothing on the drive is compressed, so the compressed size
+# is the size.
+
+service kernel32.dll GetFileInformationByHandle(handle: ptr, out: ptr) -> u64
+    handler get_file_information_by_handle
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not an open file, FILE_NOT_FOUND for a file no longer on the synthetic drive, and ERROR_NOACCESS for an unwritable output; file identity indexes remain zero in the bounded model
+    ref fileapi.h GetFileInformationByHandle
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::handle_information_and_the_size_form
+
+service kernel32.dll GetCompressedFileSizeA(name: ptr, high_out: ptr) -> u64
+    handler get_compressed_file_size_a
+    status partial
+    fails 0 with INVALID_NAME for an invalid name and 0xFFFFFFFF with FILE_NOT_FOUND or ERROR_NOACCESS for a missing file or unwritable high word; unreadable guest memory can fault; the compressed size equals the size in this model
+    ref fileapi.h GetCompressedFileSizeA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::the_compressed_size_is_the_size
+
+# The link creation services of kernel32. A hard link names the file the
+# target names — directories refused, the same-volume rule vacuous on the
+# one drive — and a symbolic link stores the target text in the
+# drive-relative canonical form, needing it to exist no more than Windows
+# does. The link name comes first in the native order, exactly as
+# busybox-w32's own shims pass them.
+
+service kernel32.dll CreateHardLinkW(link: ptr, target: ptr, security: ptr) -> u64
+    handler create_hard_link_w
+    status partial
+    fails 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented
+    ref winbase.h CreateHardLinkW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_links::a_hard_link_names_the_same_file_and_refuses_the_documented_cases
+
+service kernel32.dll CreateHardLinkA(link: ptr, target: ptr, security: ptr) -> u64
+    handler create_hard_link_a
+    status partial
+    fails 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for security attributes the one machine does not implement, ERROR_ACCESS_DENIED for a directory target since hard links are file-only, the path-gone error for a missing parent directory, the file-gone error for a missing target, and the already-exists error for a taken link name, exactly as documented
+    ref winbase.h CreateHardLinkA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_links::a_hard_link_names_the_same_file_and_refuses_the_documented_cases
+
+service kernel32.dll CreateSymbolicLinkW(link: ptr, target: ptr, flags: u64) -> u64
+    handler create_symbolic_link_w
+    status partial
+    fails 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags outside the directory and unprivileged-create mask 0x3, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires
+    ref winbase.h CreateSymbolicLinkW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_links::a_symbolic_link_stores_the_target_text_as_written
+
+service kernel32.dll CreateSymbolicLinkA(link: ptr, target: ptr, flags: u64) -> u64
+    handler create_symbolic_link_a
+    status partial
+    fails 0 with the invalid-name error for invalid names; unreadable guest memory can fault, ERROR_NOT_SUPPORTED for flags outside the directory and unprivileged-create mask 0x3, the path-gone error for a missing parent directory, and the already-exists error for a taken link name, exactly as documented; the target needs to exist no more than Windows requires
+    ref winbase.h CreateSymbolicLinkA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_links::a_symbolic_link_stores_the_target_text_as_written
+
+# The find-files machinery of kernel32. The search root resolves exactly
+# as opening a file does, only the trailing component is the wildcard
+# pattern, and the snapshot a search carries enumerates the directories,
+# files, links and dot entries of the one drive in the synthetic drive's stable order, with modeled dot entries.
+
+service kernel32.dll FindFirstFileW(input: ptr, output: ptr) -> u64
+    handler find_first_file_w
+    status partial
+    fails with the invalid handle value and the invalid-name error for an invalid pattern; unreadable guest memory can fault, the path-gone error for a missing directory, the file-gone error for no match, the memory errors of the snapshot budget and ERROR_NOACCESS for unwritable output in this model
+    ref fileapi.h FindFirstFileW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries
+
+service kernel32.dll FindFirstFileA(input: ptr, output: ptr) -> u64
+    handler find_first_file_a
+    status partial
+    fails with the invalid handle value and the invalid-name error for an invalid pattern; unreadable guest memory can fault, the path-gone error for a missing directory, the file-gone error for no match, the memory errors of the snapshot budget and ERROR_NOACCESS for unwritable output in this model
+    ref fileapi.h FindFirstFileA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+service kernel32.dll FindFirstFileExW(input: ptr, level: u64, output: ptr, search_op: u64, filter: ptr, flags: u64) -> u64
+    handler find_first_file_ex_w
+    status partial
+    fails with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileW, in this bounded model; filter and flags are unused
+    ref fileapi.h FindFirstFileExW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::find_first_ex_admits_bounded_levels_and_refuses_unknown_selectors
+
+service kernel32.dll FindFirstFileExA(input: ptr, level: u64, output: ptr, search_op: u64, filter: ptr, flags: u64) -> u64
+    handler find_first_file_ex_a
+    status partial
+    fails with the invalid handle value and ERROR_INVALID_PARAMETER for an unknown information level or search operation, then exactly the failures of FindFirstFileA, in this bounded model; filter and flags are unused
+    ref fileapi.h FindFirstFileExA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::find_first_ex_admits_bounded_levels_and_refuses_unknown_selectors
+
+service kernel32.dll FindNextFileW(handle: ptr, output: ptr) -> u64
+    handler find_next_file_w
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search, ERROR_NOACCESS for unwritable output and ERROR_NO_MORE_FILES when the snapshot is exhausted
+    ref fileapi.h FindNextFileW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::find_first_enumerates_the_root_with_the_dot_entries
+
+service kernel32.dll FindNextFileA(handle: ptr, output: ptr) -> u64
+    handler find_next_file_a
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search, ERROR_NOACCESS for unwritable output and ERROR_NO_MORE_FILES when the snapshot is exhausted
+    ref fileapi.h FindNextFileA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
 service ucrtbase.dll nexttowardf(from: f32, toward: f64) -> f32
     handler nexttowardf
     status partial
@@ -4572,6 +4709,7 @@ service kernel32.dll PeekNamedPipe(handle: ptr, buffer: ptr, buffer_size: u64, c
     status partial
     fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe read end, ERROR_ACCESS_DENIED for the write end, ERROR_BROKEN_PIPE for an empty pipe the synchronous process world can never fill, and ERROR_NOACCESS for an unwritable copy buffer, exactly as documented
     ref namedpipeapi.h PeekNamedPipe
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
     test runtime_pipes::peek_reports_without_taking
 
 service kernel32.dll LockFile(handle: ptr, offset_low: u64, offset_high: u64, length_low: u64, length_high: u64) -> u64
@@ -6174,7 +6312,7 @@ service msvcp140.dll _Thrd_hardware_concurrency() -> u64
 
 service kernel32.dll WerRegisterFile(file: ptr, kind: u32, flags: u32) -> i32
     handler wer_register_file
-    status stub
+    status partial
     alias api-ms-win-core-windowserrorreporting-l1-1-0.dll
     fails never: registration is accepted and forgotten, since no host WER integration exists
     ref werapi.h WerRegisterFile
@@ -6387,17 +6525,17 @@ service xgameruntime.dll XTaskQueueCreateComposite(work_port: ptr, completion_po
     ref Microsoft GameCore XTaskQueueCreateComposite — one queue forwarding onto two existing ports
     test runtime_x15::guest_gdk_manual_queue_handles_have_independent_lifetimes
 
-service xgameruntime.dll XTaskQueueGetCurrentProcessTaskQueue() -> ptr
+service xgameruntime.dll XTaskQueueGetCurrentProcessTaskQueue(output: ptr) -> bool32
     handler xtask_queue_get_current_process
     status implemented
-    fails never; zero when nothing was set, as a null pointer answers there
-    ref Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — the machine-wide slot blockless XAsync operations fall back to
+    fails false if no process queue is available or the output is invalid
+    ref Microsoft GameCore XTaskQueueGetCurrentProcessTaskQueue — duplicates the current process queue into the output
     test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
 
 service xgameruntime.dll XTaskQueueSetCurrentProcessTaskQueue(handle: ptr) -> void
     handler xtask_queue_set_current_process
     status implemented
-    fails never; the handle is stored as given and a dead one simply fails the operations that later resolve through it
+    fails void; invalid handles and exhausted handle capacity leave the previous queue unchanged
     ref Microsoft GameCore XTaskQueueSetCurrentProcessTaskQueue — void on Windows and validated by nothing
     test runtime_x15::guest_gdk_process_queue_slot_stores_and_answers_as_documented
 
@@ -7680,11 +7818,27 @@ service kernel32.dll ReadDirectoryChangesW(directory: ptr, buffer: ptr, length: 
 
 service kernel32.dll CreateNamedPipeA(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64
     handler create_named_pipe_a
-    status stub
-    fails with the invalid handle value and ERROR_NOT_SUPPORTED always: a named pipe's cross-process meaning is empty on a machine with one process
+    status partial
+    fails with the invalid handle value and ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for unknown access, mode or instance counts, ERROR_ACCESS_DENIED for a duplicate first instance, and ERROR_NOT_SUPPORTED for duplex access or a second instance
     ref namedpipeapi.h CreateNamedPipeA
-    alias api-ms-win-core-processthreads-l1-1-0.dll
-    test runtime_snapshot::cross_process_machinery_is_honestly_unsupported
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
+    test runtime_pipes::named_pipe_server_instance_and_modes
+
+service kernel32.dll WaitNamedPipeW(name: ptr, timeout: u32) -> bool32
+    handler wait_named_pipe_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for a null name and ERROR_FILE_NOT_FOUND when no server instance exists; a synchronous machine cannot wait for a future instance
+    ref namedpipeapi.h WaitNamedPipeW
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
+    test runtime_pipes::named_pipe_server_instance_and_modes
+
+service kernel32.dll SetNamedPipeHandleState(handle: ptr, mode: ptr, max_collection: ptr, collect_timeout: ptr) -> bool32
+    handler set_named_pipe_handle_state
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe, ERROR_INVALID_PARAMETER for unknown mode bits, and ERROR_NOT_SUPPORTED for client-only collection parameters
+    ref namedpipeapi.h SetNamedPipeHandleState
+    alias api-ms-win-core-namedpipe-l1-1-0.dll
+    test runtime_pipes::named_pipe_server_instance_and_modes
 
 service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
     handler unhandled_exception_filter
@@ -7783,3 +7937,593 @@ service kernel32.dll GetTempFileNameA(directory: ptr, prefix: ptr, unique: u64, 
     fails 0 with ERROR_INVALID_NAME for an unreadable directory, ERROR_INVALID_PARAMETER for an empty prefix, ERROR_PATH_NOT_FOUND for a missing directory, ERROR_FILE_EXISTS when the name collides, ERROR_DISK_FULL at the drive budget and ERROR_NOACCESS for an unwritable output, exactly as documented
     ref fileapi.h GetTempFileNameA
     test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+
+# The CRT search services of ucrtbase. The CRT search is the same snapshot
+# the kernel32 search hands out; only the record layout and the error
+# channel differ — errno and -1 instead of GetLastError and
+# INVALID_HANDLE_VALUE, the mingw _finddata64i32_t layout with times as
+# seconds. A search that finds nothing sets ENOENT.
+
+service ucrtbase.dll _findfirst64i32(input: ptr, output: ptr) -> u64
+    handler crt_findfirst
+    status partial
+    fails with -1 and EINVAL for an invalid pattern; unreadable guest memory can fault, ENOENT for a missing directory or no match, EACCES for an output the guest cannot write, and ENOMEM beyond the snapshot budget, exactly as the CRT error channel documents them
+    ref corecrt_io.h _findfirst64i32
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    test runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends
+
+service ucrtbase.dll _findnext64i32(handle: ptr, output: ptr) -> u64
+    handler crt_findnext
+    status partial
+    fails with -1 and EINVAL for a handle that is not a search, ENOENT when the snapshot is exhausted, and EACCES for an output the guest cannot write, exactly as the CRT error channel documents them
+    ref corecrt_io.h _findnext64i32
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    test runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends
+
+service ucrtbase.dll _findclose(handle: ptr) -> u64
+    handler crt_findclose
+    status partial
+    fails with -1 and EBADF for a handle that is not a search, exactly as the CRT error channel documents it
+    ref corecrt_io.h _findclose
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    test runtime_crtfind::the_crt_search_enumerates_the_sorted_entries_then_ends
+
+# The CRT fullpath service of ucrtbase: GetFullPathName of the narrow form
+# with the CRT contract — errno and a null return instead of GetLastError
+# and zero. A null buffer means the caller wants a heap copy it frees, and
+# the display form is lowercase because the drive's names are case-folded.
+
+service ucrtbase.dll _fullpath(buffer: ptr, input: ptr, size: u64) -> u64
+    handler crt_fullpath
+    status partial
+    fails null with EINVAL for an empty or invalid path, ERANGE for a buffer that is too small or a result longer than the 260 characters a null buffer gets, and ENOMEM when the heap copy cannot be allocated or the output cannot be written in this model; unreadable guest input can fault
+    ref stdlib.h _fullpath
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    test runtime_crtfullpath::the_crt_fullpath_resolves_with_the_errno_contract
+
+service kernel32.dll FindFirstVolumeW(buffer: ptr, capacity: u64) -> u64
+    handler find_first_volume_w
+    status partial
+    fails with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model
+    ref fileapi.h FindFirstVolumeW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+service kernel32.dll FindFirstVolumeA(buffer: ptr, capacity: u64) -> u64
+    handler find_first_volume_a
+    status partial
+    fails with the invalid handle value: ERROR_NOT_ENOUGH_MEMORY when no handle remains and ERROR_MORE_DATA when the GUID string does not fit in the synthetic drive model
+    ref fileapi.h FindFirstVolumeA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+service kernel32.dll FindNextVolumeW(handle: ptr) -> u64
+    handler find_next_volume
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model
+    ref fileapi.h FindNextVolumeW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+service kernel32.dll FindNextVolumeA(handle: ptr) -> u64
+    handler find_next_volume
+    status partial
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a search and ERROR_NO_MORE_FILES past the one volume in the synthetic drive model
+    ref fileapi.h FindNextVolumeA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_one_volume_enumerates_once_then_ends
+
+service kernel32.dll GetVolumeInformationW(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64
+    handler get_volume_information_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model
+    ref fileapi.h GetVolumeInformationW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumeInformationA(root: ptr, label: ptr, label_capacity: u64, serial_out: ptr, component_out: ptr, flags_out: ptr, fs: ptr, fs_capacity: u64) -> u64
+    handler get_volume_information_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed root, ERROR_FILE_NOT_FOUND for a root that is not the volume and ERROR_NOACCESS for invalid string output; guest memory faults can stop the guest in the synthetic drive model
+    ref fileapi.h GetVolumeInformationA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumeNameForVolumeMountPointW(point: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_name_for_mount_point_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model
+    ref fileapi.h GetVolumeNameForVolumeMountPointW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumeNameForVolumeMountPointA(point: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_name_for_mount_point_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed mount point, ERROR_FILE_NOT_FOUND for a point that is not the volume root and ERROR_MORE_DATA when the GUID does not fit in the synthetic drive model
+    ref fileapi.h GetVolumeNameForVolumeMountPointA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumePathNamesForVolumeNameW(name: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_path_names_w
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model
+    note The legacy three-argument subset omits the returned length pointer and retains its existing buffer-capacity conventions.
+    ref fileapi.h GetVolumePathNamesForVolumeNameW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetVolumePathNamesForVolumeNameA(name: ptr, out: ptr, capacity: u64) -> u64
+    handler get_volume_path_names_a
+    status partial
+    fails 0 with ERROR_INVALID_NAME for a malformed volume name, ERROR_FILE_NOT_FOUND for a name that is not the one volume and ERROR_MORE_DATA when the multi-string does not fit in the synthetic drive model
+    note The legacy three-argument subset omits the returned length pointer and retains its existing buffer-capacity conventions.
+    ref fileapi.h GetVolumePathNamesForVolumeNameA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_volumes::the_volume_information_is_fixed_and_coherent
+
+service kernel32.dll GetDiskFreeSpaceA(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64
+    handler get_disk_free_space_a
+    status partial
+    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter
+    ref fileapi.h GetDiskFreeSpaceA
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs
+
+service kernel32.dll GetDiskFreeSpaceW(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64
+    handler get_disk_free_space_w
+    status partial
+    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter
+    ref fileapi.h GetDiskFreeSpaceW
+    alias api-ms-win-core-file-l1-1-0.dll
+    test runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs
+
+service kernel32.dll ReadFile(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64
+    handler read_file
+    status partial
+    fails zero for unsupported transfer sizes, unsupported overlapped/pipe shapes or a blocking pipe read, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unwritable output or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled
+    alias api-ms-win-core-file-l1-1-0.dll
+    ref fileapi.h ReadFile
+    test runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file
+    test crt_files::a_file_written_through_a_c_stream_is_read_through_win32
+    test runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp
+    test runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors
+
+service kernel32.dll WriteFile(file: handle, buffer: ptr, count: u32, transferred: ptr, overlapped: u64) -> u64
+    handler write_file
+    status partial
+    fails zero for unsupported transfer sizes or overlapped/pipe shapes, invalid handles, insufficient access, missing OVERLAPPED on an overlapped file, unreadable input or unwritable count, disk or pipe budget exhaustion, a closed pipe reader or full completion queues; synchronous transfers and bounded immediate IOCP transfers at explicit offsets are modeled
+    alias api-ms-win-core-file-l1-1-0.dll
+    ref fileapi.h WriteFile
+    test runtime_file_types::the_nul_device_discards_writes_and_reads_end_of_file
+    test crt_files::a_file_written_through_win32_is_read_through_a_c_stream
+    test runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp
+    test runtime_overlapped_io::overlapped_file_boundaries_are_explicit_errors
+
+service kernel32.dll WriteConsoleOutputW(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler write_console_output_w
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest
+    ref wincon.h WriteConsoleOutputW
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+service kernel32.dll WriteConsoleOutputA(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler write_console_output_a
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest
+    ref wincon.h WriteConsoleOutputA
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::write_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+service kernel32.dll ReadConsoleOutputW(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler read_console_output_w
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest
+    ref wincon.h ReadConsoleOutputW
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+service kernel32.dll ReadConsoleOutputA(console: handle, buffer: ptr, dimensions: u64, origin: u64, region: ptr) -> u64
+    handler read_console_output_a
+    status partial
+    fails zero with ERROR_INVALID_HANDLE for a handle that is not a console buffer, ERROR_NOACCESS for a null cell buffer or region, and ERROR_INVALID_PARAMETER for a non-positive buffer dimension; unreadable or unwritable guest memory can stop the guest
+    ref wincon.h ReadConsoleOutputA
+    note The synthetic model copies the existing 16-bit cell character unchanged on either read width.
+    alias api-ms-win-core-console-l2-1-0.dll
+    test runtime_console_buffer::read_output_reports_only_cells_inside_the_grid_and_the_caller_buffer
+
+service kernel32.dll CreateFileW(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64
+    handler create_file_w
+    status partial
+    alias api-ms-win-core-file-l1-1-0.dll
+    fails the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model
+    ref fileapi.h CreateFileW
+    test runtime_file_types::create_file_of_the_narrow_width_shares_the_drive
+    test runtime_file_types::create_file_opens_directories_only_with_backup_semantics
+    test crt_files::a_file_written_through_win32_is_read_through_a_c_stream
+    test runtime_overlapped_io::overlapped_file_transfers_use_offsets_and_complete_through_iocp
+
+service kernel32.dll CreateFileA(path: ptr, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64
+    handler create_file_a
+    status partial
+    fails the invalid handle with ERROR_NOT_SUPPORTED for security attributes, a template file, unmodeled flags (backup semantics, reparse access and FILE_FLAG_OVERLAPPED are supported) or access or share bits or a reparse open that is not a plain open, ERROR_INVALID_PARAMETER for a disposition outside one through five, ERROR_ACCESS_DENIED for creation without write access or a directory open without backup semantics, the invalid-name error for an invalid path; unreadable guest memory can fault, the not-found errors for a missing parent or a dangling symlink target or a missing file the disposition requires, the exists error when CREATE_NEW meets an existing file, the sharing violation when the access and share modes conflict, the disk-full error at the machine's file budget, and the not-enough-memory error when no handle remains, in the bounded synthetic drive model
+    ref fileapi.h CreateFileA
+    test runtime_file_types::create_file_of_the_narrow_width_shares_the_drive
+    test crt_files::the_narrow_file_services_share_the_drive_with_the_wide_ones
+    test runtime_overlapped_io::narrow_open_preserves_overlapped_completion
+
+# The current-user registry of the guest machine: keys and values live
+# only in the guest's registry, the dword is the one supported value form,
+# and only the current-user hive carries data — the other predefined roots
+# answer their handles but no key behind them. The errors return as the
+# status value exactly as winreg.h documents, beside the last-error
+# channel.
+
+service advapi32.dll RegOpenKeyW(key: u64, subkey: ptr, output: ptr) -> u64
+    handler reg_open_key_w
+    status partial
+    fails ERROR_INVALID_PARAMETER for a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegOpenKeyW
+    test runtime_registry::reg_open_key_w_returns_the_predefined_handle_through_its_third_argument
+    test runtime_registry::reg_open_key_w_reports_synthetic_failures_without_writing_a_handle
+
+service advapi32.dll RegOpenKeyExW(key: u64, subkey: ptr, reserved: u64, sam: u64, output: u64) -> u64
+    handler reg_open_key_ex_w
+    status partial
+    fails ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegOpenKeyExW
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_registry::opening_a_predefined_key_returns_the_same_handle
+
+service advapi32.dll RegOpenKeyExA(key: u64, subkey: ptr, reserved: u64, sam: u64, output: u64) -> u64
+    handler reg_open_key_ex_a
+    status partial
+    fails ERROR_INVALID_PARAMETER for a nonzero reserved argument, conflicting wow64 views or a null output, ERROR_FILE_NOT_FOUND for a key outside the current-user hive or one that does not exist, and ERROR_NOT_ENOUGH_MEMORY when no handle remains in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegOpenKeyExA
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_registry::opening_a_predefined_key_returns_the_same_handle
+
+service advapi32.dll RegCreateKeyExW(key: u64, subkey: ptr, reserved: u64, class: u64, options: u64, access: u64, security: u64, output: u64, disposition: u64) -> u64
+    handler reg_create_key_ex_w
+    status partial
+    fails ERROR_INVALID_PARAMETER for a null subkey, a nonzero reserved argument or a null output, ERROR_ACCESS_DENIED outside the current-user hive, ERROR_NOT_SUPPORTED for security attributes or options beyond the volatile flag, and ERROR_NOT_ENOUGH_MEMORY at the machine's key or handle budget in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegCreateKeyExW
+    test runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions
+
+service advapi32.dll RegSetValueExW(key: u64, name: ptr, reserved: u64, value_type: u64, data: u64, size: u64) -> u64
+    handler reg_set_value_ex_w
+    status partial
+    fails ERROR_ACCESS_DENIED outside the current-user hive or without set access, ERROR_NOT_SUPPORTED for a type other than the dword, ERROR_INVALID_PARAMETER for a nonzero reserved argument, a null data pointer or a size other than four, and ERROR_NOT_ENOUGH_MEMORY at the machine's value budget in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegSetValueExW
+    test runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions
+
+service advapi32.dll RegQueryValueExW(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64
+    handler reg_query_value_ex_w
+    status partial
+    fails ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegQueryValueExW
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions
+
+service advapi32.dll RegQueryValueExA(key: u64, name: ptr, reserved: u64, type_out: u64, data: u64, size: u64) -> u64
+    handler reg_query_value_ex_a
+    status partial
+    fails ERROR_ACCESS_DENIED without query access, ERROR_FILE_NOT_FOUND outside the current-user hive or for a value that does not exist, ERROR_INVALID_PARAMETER for a nonzero reserved argument or data without size, and ERROR_MORE_DATA when the caller's buffer is short in the synthetic registry; invalid guest memory may fault
+    ref winreg.h RegQueryValueExA
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_guest_registry_settings::guest_registry_settings_round_trip_and_fresh_sessions
+
+service advapi32.dll RegCloseKey(key: u64) -> u64
+    handler reg_close_key
+    status partial
+    fails ERROR_INVALID_HANDLE for a handle that is neither a predefined root nor an open key, answered directly without modifying last error
+    ref winreg.h RegCloseKey
+    alias api-ms-win-core-registry-l1-1-0.dll
+    test runtime_registry::registry_failures_return_the_selected_windows_status
+
+service libwinpthread-1.dll pthread_key_create(output: ptr, destructor: ptr) -> u32
+    handler pthread_key_create
+    status partial
+    fails 0 when the key is minted, 11 (EAGAIN) when the bounded table of 1024 keys is full; destructors are accepted and never called; unwritable output can fault
+    ref winpthreads pthread_key_create; statically linked mingw guests use keys for CRT and C++ thread-local state
+    test pthread_services::keys_mint_in_order_and_thread_values_are_independent
+    test pthread_services::key_budget_returns_mingw_eagain_and_fresh_process_starts_empty
+
+service libwinpthread-1.dll pthread_getspecific(key: u32) -> u64
+    handler pthread_getspecific
+    status implemented
+    fails never; a key never set answers zero
+    ref winpthreads pthread_getspecific; the value belongs to the calling thread
+    test pthread_services::keys_mint_in_order_and_thread_values_are_independent
+
+service libwinpthread-1.dll pthread_setspecific(key: u32, value: u64) -> u32
+    handler pthread_setspecific
+    status implemented
+    fails 22 (EINVAL) for a key the table does not know
+    ref winpthreads pthread_setspecific
+    test pthread_services::keys_mint_in_order_and_thread_values_are_independent
+
+service libwinpthread-1.dll pthread_mutex_init(mutex: ptr, attributes: ptr) -> u32
+    handler pthread_mutex_init
+    status partial
+    fails stops the guest for a non-null attribute pointer: recursive and error-checking types are not modelled
+    ref winpthreads pthread_mutex_init
+    test pthread_services::mutex_attributes_stop_the_guest
+    test pthread_services::default_mutex_follows_the_ownership_contract
+
+service libwinpthread-1.dll pthread_mutex_lock(mutex: ptr) -> u32
+    handler pthread_mutex_lock
+    status partial
+    fails 36 (EDEADLK) when the calling thread already owns the mutex rather than deadlocking; a mutex another thread owns blocks the guest
+    ref winpthreads pthread_mutex_lock
+    test pthread_services::default_mutex_follows_the_ownership_contract
+
+service libwinpthread-1.dll pthread_mutex_unlock(mutex: ptr) -> u32
+    handler pthread_mutex_unlock
+    status implemented
+    fails 1 (EPERM) when the calling thread does not own the mutex
+    ref winpthreads pthread_mutex_unlock
+    test pthread_services::default_mutex_follows_the_ownership_contract
+
+service libwinpthread-1.dll pthread_mutex_destroy(mutex: ptr) -> u32
+    handler pthread_mutex_destroy
+    status implemented
+    fails 16 (EBUSY) while the mutex is locked
+    ref winpthreads pthread_mutex_destroy
+    test pthread_services::default_mutex_follows_the_ownership_contract
+
+service xenora_fixture.dll SubmitFixtureTask(input: u64, deadline_ms: u64) -> u64
+    handler submit_fixture_task
+    status implemented
+    fails zero with ERROR_NOT_ENOUGH_MEMORY when the queue is full
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll CancelFixtureTask(id: u64) -> u64
+    handler cancel_fixture_task
+    status implemented
+    fails never: cancelling an unknown task answers false
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureWork() -> u64
+    handler dispatch_fixture_work
+    status implemented
+    fails never: dispatching answers how many ran, zero when none are due
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureBackground() -> u64
+    handler dispatch_fixture_background
+    status implemented
+    fails zero with ERROR_NOT_ENOUGH_MEMORY when the workers cannot start
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureCompletion(output: ptr) -> u64
+    handler dispatch_fixture_completion
+    status implemented
+    fails zero with ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+# Module services carry the registry-local catalog and trampoline handles.
+module_service kernel32.dll GetModuleHandleA(name: ptr) -> handle
+    handler get_module_handle_a
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault
+    ref libloaderapi.h GetModuleHandleA
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetModuleHandleW(name: ptr) -> handle
+    handler get_module_handle_w
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault
+    ref libloaderapi.h GetModuleHandleW
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetModuleFileNameA(module: handle, buffer: ptr, capacity: u32) -> u32
+    handler get_module_file_name_a
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated; guest writes can fault
+    ref libloaderapi.h GetModuleFileNameA
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetModuleFileNameW(module: handle, buffer: ptr, capacity: u32) -> u32
+    handler get_module_file_name_w
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated; guest writes can fault
+    ref libloaderapi.h GetModuleFileNameW
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetModuleHandleExA(flags: u32, name: ptr, output: ptr) -> bool32
+    handler get_module_handle_ex_a
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault
+    ref libloaderapi.h GetModuleHandleExA
+    test modules::get_module_handle_ex_clears_the_handle_on_failure_and_needs_a_place_for_it
+
+
+module_service kernel32.dll GetModuleHandleExW(flags: u32, name: ptr, output: ptr) -> bool32
+    handler get_module_handle_ex_w
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault
+    ref libloaderapi.h GetModuleHandleExW
+    test modules::get_module_handle_ex_clears_the_handle_on_failure_and_needs_a_place_for_it
+
+
+module_service kernel32.dll RtlPcToFileHeader(pc: ptr, base: ptr) -> ptr
+    handler rtl_pc_to_file_header
+    status partial
+    alias api-ms-win-core-rtlsupport-l1-1-0.dll
+    alias api-ms-win-core-rtlsupport-l1-2-0.dll
+    alias api-ms-win-core-rtlsupport-l1-2-1.dll
+    alias api-ms-win-core-rtlsupport-l1-2-2.dll
+    fails guest writes can fault when a nonnull output is supplied; an address outside every image answers zero
+    ref rtl.h RtlPcToFileHeader
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll K32GetModuleInformation(process: handle, module: handle, info: ptr, size: u32) -> bool32
+    handler k32_get_module_information
+    status partial
+    alias api-ms-win-core-psapi-l1-1-0.dll
+    alias api-ms-win-core-psapi-obsolete-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output
+    ref psapi.h K32GetModuleInformation
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service psapi.dll GetModuleInformation(process: handle, module: handle, info: ptr, size: u32) -> bool32
+    handler k32_get_module_information
+    status partial
+    alias api-ms-win-core-psapi-l1-1-0.dll
+    alias api-ms-win-core-psapi-obsolete-l1-1-0.dll
+    fails 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output
+    ref psapi.h GetModuleInformation
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetProcAddress(module: handle, name: ptr) -> ptr
+    handler get_proc_address
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name; unreadable guest names can fault
+    ref libloaderapi.h GetProcAddress
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+service msvcp140.dll ?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z(name: ptr, flags: i32, protection: i32) -> ptr
+    handler fiopen_narrow
+    status partial
+    fails null on open failure; unsupported sharing or modes stop the guest
+    ref Microsoft STL file streams and CRT file opening
+    test runtime_file_types::wave5_msvc_file_open
+
+
+service msvcp140.dll ?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z(name: ptr, flags: i32, protection: i32) -> ptr
+    handler fiopen_wide
+    status partial
+    fails null on open failure; unsupported sharing or modes stop the guest
+    ref Microsoft STL file streams and CRT file opening
+    test runtime_file_types::wave5_msvc_file_open
+
+
+service ucrtbase.dll __stdio_common_vfwprintf(options: u64, stream: ptr, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vfwprintf
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails -1 on invalid parameters or stream errors; unsupported formatting stops the guest
+    ref Microsoft CRT vfwprintf and wide formatted output
+    test runtime_file_types::wave4_wide_stream_formatting
+
+
+service ucrtbase.dll __stdio_common_vsnwprintf_s(options: u64, buffer: ptr, count: u64, maximum: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vsnwprintf_s
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails -1 on truncation or invalid parameters
+    ref Microsoft Learn, _vsnwprintf_s
+    test runtime_file_types::wave3_secure_wide_formatting
+
+
+service ucrtbase.dll __stdio_common_vswprintf_s(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vswprintf_s
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails -1 on invalid parameters or insufficient capacity
+    ref Microsoft Learn, vswprintf_s
+    test runtime_file_types::wave3_secure_wide_formatting
+
+
+service ucrtbase.dll __stdio_common_vswscanf(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vswscanf
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails EOF on invalid input; unsupported conversions stop the guest
+    ref Microsoft CRT vswscanf and scanf format specification
+    test runtime_file_types::wave4_wide_numeric_scan
+
+
+service ucrtbase.dll _wstat64(name: ptr, output: ptr) -> i32
+    handler _wstat64
+    status partial
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    fails -1 with errno EINVAL or ENOENT
+    ref Microsoft CRT stat functions; mingw-w64 struct _stat64
+    test runtime_file_types::wave4_stat64_layout
+
+service msvcp140.dll ?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z(object: ptr) -> u64
+    handler ios_base_dtor
+    status partial
+    fails when unsupported callbacks or invalid storage prevent destruction
+    ref Microsoft STL ios_base lifecycle
+    test runtime_file_types::recovered_ios_base_dtor_binding
+
+service msvcp140.dll ?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z(ios: ptr, bits: u32) -> u64
+    handler basic_ios_setstate
+    status partial
+    fails with the memory fault unmapped or overflowing object storage answers
+    ref ios ctor-dtor state
+    test runtime_file_types::recovered_wide_ios_setstate_preserves_existing_bits

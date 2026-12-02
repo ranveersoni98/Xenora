@@ -12,50 +12,81 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1377 |
-| Typed registry services | 939 |
-| Manual code registrations | 438 |
-| Canonical libraries | 31 |
-| Implemented | 300 |
-| Partial | 1069 |
-| Stub | 8 |
-| Data-import services | 20 |
-| Aliases of every kind | 1125 |
-| API-set aliases | 908 |
-| Ordinal aliases | 35 |
-| Statuses never explicitly set | 32 |
+| Canonical services | 1854 |
+| Typed registry services | 1018 |
+| Manual code registrations | 836 |
+| Canonical libraries | 62 |
+| Implemented | 298 |
+| Partial | 1477 |
+| Stub | 79 |
+| Data-import services | 23 |
+| Aliases of every kind | 1154 |
+| API-set aliases | 935 |
+| Ordinal aliases | 36 |
+| Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
-| Structural consistency findings | 4 |
+| Structural consistency findings | 6 |
 
 ## Canonical services by library
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 16 | 8 | 0 | 1 | 23 | 0 | 0 |
+| <code>acphal.dll</code> | <code>other</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
+| <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 24 | 0 | 0 | 1 | 23 | 0 | 0 |
+| <code>amd_fidelityfx_loader_xbox.dll</code> | <code>other</code> | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>api-ms-win-crt-private-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 3 | 0 | 0 | 0 | 3 | 0 | 0 |
+| <code>bink2scarlett.dll</code> | <code>other</code> | 27 | 0 | 27 | 0 | 0 | 27 | 0 | 0 |
+| <code>chad.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
-| <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 276 | 96 | 0 | 28 | 336 | 8 | 12 |
+| <code>d3d12.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>gameinput.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>kernel32.dll</code> | <code>windows-system</code> | 374 | 321 | 53 | 0 | 20 | 348 | 6 | 4 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| <code>libhttpclient.gdk.dll</code> | <code>other</code> | 47 | 0 | 47 | 0 | 0 | 47 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
-| <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 0 | 8 | 0 | 4 | 4 | 0 | 0 |
-| <code>msvcp140.dll</code> | <code>other</code> | 248 | 213 | 35 | 9 | 51 | 197 | 0 | 0 |
+| <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 7 | 1 | 0 | 4 | 4 | 0 | 0 |
+| <code>mfplat.dll</code> | <code>other</code> | 6 | 0 | 6 | 0 | 0 | 6 | 0 | 0 |
+| <code>mfreadwrite.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>msvcp140.dll</code> | <code>other</code> | 302 | 217 | 85 | 12 | 51 | 251 | 0 | 0 |
 | <code>msvcp140_2.dll</code> | <code>other</code> | 12 | 2 | 10 | 0 | 2 | 10 | 0 | 0 |
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
-| <code>psapi.dll</code> | <code>windows-system</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 351 | 322 | 29 | 0 | 116 | 235 | 0 | 2 |
+| <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 357 | 331 | 26 | 0 | 116 | 241 | 0 | 2 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
-| <code>vcruntime140.dll</code> | <code>other</code> | 5 | 1 | 4 | 0 | 0 | 5 | 0 | 0 |
+| <code>vcruntime140.dll</code> | <code>other</code> | 17 | 1 | 16 | 0 | 0 | 17 | 0 | 0 |
+| <code>vcruntime140_1.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 65 | 0 | 65 | 0 | 6 | 59 | 0 | 6 |
+| <code>xapu.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
-| <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 15 | 7 | 0 | 22 | 0 | 0 | 5 |
+| <code>xboxbvhbuilder.dll</code> | <code>other</code> | 7 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
+| <code>xcrdapi.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>xenora_audio_fixture.dll</code> | <code>xenora-fixture</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
+| <code>xenora_bink_fixture.dll</code> | <code>xenora-fixture</code> | 28 | 0 | 28 | 0 | 0 | 28 | 0 | 0 |
+| <code>xenora_bvh_fixture.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
+| <code>xenora_d3d12_xs_fixture.dll</code> | <code>xenora-fixture</code> | 10 | 0 | 10 | 0 | 0 | 10 | 0 | 0 |
+| <code>xenora_d3d_blob.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
+| <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 20 | 2 | 0 | 22 | 0 | 0 | 0 |
+| <code>xenora_gameinput_v0.dll</code> | <code>xenora-fixture</code> | 22 | 0 | 22 | 0 | 0 | 22 | 0 | 0 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 34 | 0 | 34 | 0 | 34 | 0 | 0 | 0 |
+| <code>xenora_mf_attributes.dll</code> | <code>xenora-fixture</code> | 38 | 0 | 38 | 0 | 0 | 16 | 22 | 0 |
+| <code>xenora_mf_pcm.dll</code> | <code>xenora-fixture</code> | 91 | 0 | 91 | 0 | 0 | 40 | 51 | 0 |
+| <code>xenora_msvc_class_exception.dll</code> | <code>xenora-fixture</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>xenora_msvc_error_category.dll</code> | <code>xenora-fixture</code> | 6 | 0 | 6 | 0 | 0 | 6 | 0 | 0 |
 | <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
-| <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 43 | 0 | 43 | 0 | 0 | 43 | 0 | 0 |
+| <code>xenora_shape_fixture.dll</code> | <code>xenora-fixture</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>xenora_texture_layout_fixture.dll</code> | <code>xenora-fixture</code> | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 0 |
+| <code>xenora_wasapi.dll</code> | <code>xenora-fixture</code> | 35 | 0 | 35 | 0 | 0 | 35 | 0 | 0 |
+| <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 44 | 0 | 44 | 0 | 0 | 44 | 0 | 0 |
+| <code>xenora_xg_linear_computer.dll</code> | <code>xenora-fixture</code> | 12 | 0 | 12 | 0 | 0 | 12 | 0 | 0 |
+| <code>xg_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 22 | 11 | 11 | 0 | 7 | 15 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput1_4.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
@@ -70,9 +101,9 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 908 |
-| Ordinal | 35 |
-| Other module | 182 |
+| API-set | 935 |
+| Ordinal | 36 |
+| Other module | 183 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 
@@ -86,14 +117,6 @@ before analysis; structurally valid discrepancies remain visible here.
 
 | Service | Status | Source |
 | --- | --- | --- |
-| <code>kernel32.dll!CreateFileA (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateHardLinkA (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateHardLinkW (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateSymbolicLinkA (name)</code> | implemented | manual |
-| <code>kernel32.dll!CreateSymbolicLinkW (name)</code> | implemented | manual |
-| <code>kernel32.dll!FindFirstFileExA (name)</code> | implemented | manual |
-| <code>kernel32.dll!FindFirstFileExW (name)</code> | implemented | manual |
-| <code>kernel32.dll!GetCompressedFileSizeA (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount (name)</code> | implemented | manual |
 | <code>kernel32.dll!GetTickCount64 (name)</code> | implemented | manual |
 | <code>kernel32.dll!QueryPerformanceCounter (name)</code> | implemented | manual |
@@ -113,11 +136,6 @@ before analysis; structurally valid discrepancies remain visible here.
 | <code>ws2_32.dll!htons (name)</code> | implemented | manual |
 | <code>ws2_32.dll!ntohl (name)</code> | implemented | manual |
 | <code>ws2_32.dll!ntohs (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!CancelFixtureTask (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!DispatchFixtureBackground (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!DispatchFixtureCompletion (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!DispatchFixtureWork (name)</code> | implemented | manual |
-| <code>xenora_fixture.dll!SubmitFixtureTask (name)</code> | implemented | manual |
 
 ### Duplicate canonical registrations
 
@@ -163,6 +181,8 @@ None.
 | 2 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppStateChangeNotification"}</code> |
 | 3 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppConstrainedChangeNotification"}</code> |
 | 4 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppConstrainedChangeNotification"}</code> |
+| 5 | <code>{"kind": "name", "library": "api-ms-win-crt-private-l1-1-0.dll", "source": "manual", "status": "implemented", "symbol": "wcschr"}</code> |
+| 6 | <code>{"kind": "name", "library": "api-ms-win-crt-private-l1-1-0.dll", "source": "manual", "status": "implemented", "symbol": "wcsstr"}</code> |
 
 ## Wanted imports
 

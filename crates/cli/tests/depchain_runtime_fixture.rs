@@ -12,7 +12,10 @@
 //! records the dependency's evidence variable through a cross-module data
 //! import during its `DllMain`, so the ordering proof is guest-observed, not
 //! host-asserted. The cross-module function import proves the batch's IAT
-//! binding is live. The exit codes are distinct per step — see
+//! binding is live. The unload side is guest-proven the same way: the root
+//! unload cascades through the batch in reverse initialization order, and a
+//! dependency the guest separately counted survives the cascade. The exit
+//! codes are distinct per step — see
 //! `fixtures/pe/depchain/consumer.c`. The runtime loading semantics are
 //! documented in `docs/interfaces.md` for [issue #923].
 //!
@@ -25,7 +28,7 @@ fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pe/depchain")
 }
 
-fn run(modules: &[(&str, &str)]) -> Output {
+fn run(consumer: &str, modules: &[(&str, &str)]) -> Output {
     let fixtures = fixtures();
     let mut command = Command::new(env!("CARGO_BIN_EXE_xenora"));
     command
@@ -36,7 +39,7 @@ fn run(modules: &[(&str, &str)]) -> Output {
         .arg("--wall-seconds")
         .arg("10")
         .arg("--pe")
-        .arg(fixtures.join("depchain-consumer.exe"));
+        .arg(fixtures.join(consumer));
     for (logical, file) in modules {
         command
             .arg("--module")
@@ -52,21 +55,47 @@ fn stderr(result: &Output) -> String {
 }
 
 #[test]
-fn dependent_module_load_binds_and_initializes_in_dependency_order() {
-    let result = run(&[
-        ("xenora_root.dll", "xenora_root.dll"),
-        ("xenora_dep.dll", "xenora_dep.dll"),
-    ]);
-    // 125 = 105 + 7 + 13: the cross-module call returned the dependency's
-    // live bound value, the dependent's TLS ran before its DllMain, and the
-    // dependency's initialization had already completed — observed through
-    // the cross-module data import — when the dependent attached.
-    assert_eq!(result.status.code(), Some(125), "{}", stderr(&result));
+fn dependent_module_load_binds_initializes_and_cascades_in_order() {
+    let result = run(
+        "depchain-consumer.exe",
+        &[
+            ("xenora_root.dll", "xenora_root.dll"),
+            ("xenora_dep.dll", "xenora_dep.dll"),
+        ],
+    );
+    // 99: the 125 = 105 + 7 + 13 checksum matched (cross-module call live,
+    // TLS before DllMain, dependency-first initialization — a mismatch exits
+    // 35 instead), then the consumer armed both modules' detach probes
+    // against one shared counter in its own memory and freed the root: the
+    // root's detach completed before the dependency's — reverse
+    // initialization order, each exactly once — while the cascade dropped
+    // the dependency's batch reference. Arming went through
+    // GetModuleHandle, which counts no reference.
+    assert_eq!(result.status.code(), Some(99), "{}", stderr(&result));
+}
+
+#[test]
+fn separately_counted_dependency_survives_the_cascade() {
+    let result = run(
+        "depchain-survive.exe",
+        &[
+            ("xenora_root.dll", "xenora_root.dll"),
+            ("xenora_dep.dll", "xenora_dep.dll"),
+        ],
+    );
+    // 98: the consumer counted the dependency itself above the batch
+    // reference, so freeing the root cascaded only the batch reference — the
+    // dependency stayed resident with its exports callable, then fully
+    // released when the consumer's own count reached zero.
+    assert_eq!(result.status.code(), Some(98), "{}", stderr(&result));
 }
 
 #[test]
 fn missing_in_store_dependency_fails_the_load() {
-    let result = run(&[("xenora_root.dll", "xenora_root.dll")]);
+    let result = run(
+        "depchain-consumer.exe",
+        &[("xenora_root.dll", "xenora_root.dll")],
+    );
     // 31 is the consumer's distinct step code for LoadLibrary returning null:
     // the dependent's in-store dependency closure cannot be satisfied.
     assert_eq!(result.status.code(), Some(31), "{}", stderr(&result));
@@ -74,6 +103,6 @@ fn missing_in_store_dependency_fails_the_load() {
 
 #[test]
 fn unprovisioned_load_fails_at_the_loadlibrary_step() {
-    let result = run(&[]);
+    let result = run("depchain-consumer.exe", &[]);
     assert_eq!(result.status.code(), Some(31), "{}", stderr(&result));
 }

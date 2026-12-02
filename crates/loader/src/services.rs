@@ -10,6 +10,14 @@
 //! - Xbox physical memory: `XMemAlloc`, `XMemFree`
 
 mod advapi;
+mod apu_memory;
+mod audio_hal_fixture;
+mod bink_allocator;
+mod bink_container;
+mod bink_playback_fixture;
+mod bink_workers;
+mod bvh_fixture_bridge;
+mod chad_dsp;
 mod codepages;
 mod com;
 pub mod com_fixture;
@@ -35,22 +43,32 @@ mod crt_wformat;
 mod crt_wide;
 mod cxx;
 mod cxx_abi;
+mod d3d12_xs_fixture;
+mod d3d_root_blob;
 mod datetime;
+mod dstorage_identity;
 mod environment;
 mod errors;
 mod events;
+mod ffx_loader_public;
 mod file_mapping;
 mod files;
+mod gameinput_v0;
 pub mod gaming_runtime;
 mod gdk_queue;
 mod graphics;
 mod heap;
+mod http_request;
 mod iocp;
 mod locale;
+mod media_foundation;
+mod mf_attributes;
 pub(crate) mod modules;
 mod msvc_basic_ios;
 mod msvc_condition;
 mod msvc_ctype;
+mod msvc_exception_data;
+mod msvc_exception_query;
 mod msvc_ios_lifecycle;
 mod msvc_ios_storage;
 mod msvc_istream_extract;
@@ -61,6 +79,7 @@ mod msvc_math;
 mod msvc_mutex;
 mod msvc_ostream_insert;
 mod msvc_ostream_lifecycle;
+mod msvc_rtti;
 mod msvc_stl;
 mod msvc_streambuf;
 mod msvc_thread;
@@ -77,9 +96,13 @@ mod static_cxx;
 mod synch;
 pub mod sysinfo;
 mod task_fixture;
+mod texture_layout_fixture;
 mod threadpool;
 pub(crate) mod threads;
 mod user32;
+mod xapu_queue;
+mod xg_linear_computer;
+pub mod wasapi;
 mod winhttp;
 mod winsock;
 mod xasync;
@@ -87,6 +110,7 @@ pub mod xaudio2;
 mod xaudio2_engine;
 mod xaudio2_source;
 mod xaudio2_voice;
+mod xg_linear;
 mod xinput;
 mod xnetworking;
 
@@ -108,6 +132,7 @@ use std::time::Instant;
 
 const CURRENT_PROCESS: u64 = u64::MAX;
 const CURRENT_THREAD: u64 = u64::MAX - 1;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
@@ -116,6 +141,7 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 pub(crate) const ERROR_LOCK_VIOLATION: u32 = 33;
 pub(crate) const ERROR_NOT_LOCKED: u32 = 158;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INVALID_NAME: u32 = 123;
 /// ERROR_ENVVAR_NOT_FOUND (winerror.h).
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -317,6 +343,9 @@ struct ObjectState {
     /// Machine-wide pipe end references by handle value, standing in for
     /// the per-process handle tables the machine-wide object table is not.
     pipe_refs: BTreeMap<u64, u32>,
+    /// Named-pipe server instances by normalized `\\.\pipe\<name>` key.
+    /// Only one instance per name is modeled; the value is its server handle.
+    named_pipes: BTreeMap<String, u64>,
     /// The clock file times stamp from: the process clock inside the
     /// machine, none in a bare drive as the tests build one - file times
     /// then stamp at the fixed Unix epoch, exactly the answer they report
@@ -354,6 +383,7 @@ impl ObjectState {
             return None;
         }
         let removed = self.handles.remove(&handle)?;
+        self.named_pipes.retain(|_, server| *server != handle);
         let GuestObject::Pipe { state, write } = &removed else {
             unreachable!("close_pipe_handle requires a pipe handle");
         };
@@ -459,6 +489,9 @@ pub struct ServicesState {
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
+    /// Process-local winpthreads key values and default mutex ownership.
+    pub(crate) pthreads: Mutex<static_cxx::Pthreads>,
+    guest_registry: Mutex<registry::GuestRegistry>,
     /// Lazy guest cells for the four codecvt locale identifiers.
     codecvt_ids: Mutex<[Option<u64>; 4]>,
     /// Lazy guest lock slots shared by the MSVC lock services.
@@ -527,6 +560,7 @@ pub struct ServicesState {
     pub(crate) hooks: Arc<threads::SchedulerHooks>,
     /// Functions registered with `atexit`, run in reverse order by `_cexit`.
     atexit: Mutex<Vec<u64>>,
+    exe_tls_exit: Mutex<(bool, Option<u64>)>,
     /// The process environment the kernel32 services maintain, insertion
     /// ordered with the original name casing preserved. Lookups are
     /// case-insensitive, as the Windows environment is. Starts empty: no
@@ -563,6 +597,7 @@ pub struct ServicesState {
     pub(crate) cxx_guards: Mutex<cxx_abi::GuardTable>,
     /// The status the guest process exited with. Set once.
     exit_status: Mutex<Option<u32>>,
+    shutdown_status: Mutex<Option<u32>>,
     /// How many process write-barrier points the guest has requested. It is
     /// Xenora's observable record of `FlushProcessWriteBuffers`, not a model
     /// of an interprocessor interrupt or other hardware write queues.
@@ -580,12 +615,13 @@ pub struct ServicesState {
     platform_fixture: Mutex<platform_fixture::PlatformFixture>,
     gdk_queues: Mutex<gdk_queue::QueueHandles>,
     xasync_ops: Mutex<xasync::AsyncOperations>,
-    xasync_changed: Condvar,
     gdk_queue_changed: Condvar,
     winsock_changed: Condvar,
     threadpool: Mutex<threadpool::ThreadpoolState>,
     pub next_alloc_addr: AtomicU64,
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
+    /// The WASAPI endpoint objects of the guest process.
+    wasapi: Mutex<wasapi::Wasapi>,
     /// The XAudio2 objects of the guest process.
     xaudio2: Mutex<xaudio2::XAudio2>,
     /// Static TLS templates of the initial package images, captured once the
@@ -726,6 +762,8 @@ impl ServicesState {
             startup: Mutex::default(),
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
+            pthreads: Mutex::default(),
+            guest_registry: Mutex::default(),
             codecvt_ids: Mutex::new([None; 4]),
             msvc_lockit_slots: Mutex::new(None),
             msvc_locale_shared: msvc_locale::shared_state(),
@@ -741,6 +779,7 @@ impl ServicesState {
             threads: Mutex::default(),
             hooks: Arc::default(),
             atexit: Mutex::default(),
+            exe_tls_exit: Mutex::default(),
             environment: Mutex::default(),
             crt_environment: Mutex::default(),
             spawn_image: Mutex::new(None),
@@ -749,6 +788,7 @@ impl ServicesState {
             emutls: Mutex::default(),
             cxx_guards: Mutex::default(),
             exit_status: Mutex::default(),
+            shutdown_status: Mutex::default(),
             process_barrier_epoch: AtomicU64::new(0),
             shares_object_table: false,
             crt_startup: Mutex::default(),
@@ -760,15 +800,32 @@ impl ServicesState {
             platform_fixture: Mutex::default(),
             gdk_queues: Mutex::default(),
             xasync_ops: Mutex::default(),
-            xasync_changed: Condvar::new(),
             gdk_queue_changed: Condvar::new(),
             winsock_changed: Condvar::new(),
             threadpool: Mutex::default(),
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
+            wasapi: Mutex::default(),
             xaudio2: Mutex::default(),
             static_tls_templates: std::sync::Arc::new(Mutex::default()),
         }
+    }
+
+    /// Consume the next 48 kHz stereo frames from started WASAPI render streams.
+    pub fn drain_wasapi_pcm(&self, frames: usize) -> Vec<f32> {
+        self.drain_wasapi_pcm_wide(frames)
+            .into_iter()
+            .map(|sample| sample.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32)
+            .collect()
+    }
+
+    pub(crate) fn drain_wasapi_pcm_wide(&self, frames: usize) -> Vec<f64> {
+        self.wasapi.lock().expect("WASAPI state").drain(frames)
+    }
+
+    /// Whether a WASAPI render stream is currently started.
+    pub fn has_started_wasapi(&self) -> bool {
+        self.wasapi.lock().expect("WASAPI state").has_started()
     }
 
     /// The XAudio2 objects of the guest process.
@@ -947,6 +1004,7 @@ impl ServicesState {
             // does on Windows: the pipes the parent created are the child's
             // own descriptors, which the shell redirection needs.
             crt_streams: Mutex::new(self.crt_streams().inherit_for_spawn()),
+            guest_registry: Mutex::default(),
             // The image travels too: a spawn child is itself able to spawn,
             // as any Windows process is. Without it a shell re-executed as a
             // child could not run another command of its own multi-call
@@ -1049,13 +1107,35 @@ impl ServicesState {
             .cloned()
     }
 
+    /// Reserve the first status before entering guest shutdown callbacks.
+    /// The boolean identifies the caller that first began shutdown.
+    pub(crate) fn reserve_process_shutdown(&self, status: u32) -> (u32, bool) {
+        let mut requested = self.shutdown_status.lock().expect("guest shutdown status");
+        if let Some(first) = *requested {
+            (first, false)
+        } else {
+            *requested = Some(status);
+            (status, true)
+        }
+    }
+
+    pub(crate) fn process_shutdown_started(&self) -> bool {
+        self.shutdown_status
+            .lock()
+            .expect("guest shutdown status")
+            .is_some()
+    }
+
     /// End the guest process. The first exit decides the status; a later one
     /// reports it again and changes nothing.
     ///
     /// Every guest handle is closed: kernel objects, sockets and task queues.
-    /// Files stay on the synthetic drive, guest memory stays mapped for the
-    /// host to inspect, and `atexit` functions are not run.
+    /// Files stay on the synthetic drive and the main image remains available
+    /// to the host. Explicit Win32 process shutdown releases runtime images
+    /// before reaching this point; direct CRT callers still bypass image
+    /// release. This method does not run `atexit` functions.
     pub(crate) fn exit_process(&self, status: u32) -> u32 {
+        let status = self.reserve_process_shutdown(status).0;
         let mut exited = self.exit_status.lock().expect("guest exit status");
         if let Some(first) = *exited {
             return first;
@@ -1089,7 +1169,6 @@ impl ServicesState {
             .lock()
             .expect("XAsync operation table")
             .clear();
-        self.xasync_changed.notify_all();
         status
     }
 
@@ -1108,6 +1187,11 @@ impl ServicesState {
 
     fn crt_streams(&self) -> std::sync::MutexGuard<'_, crt_streams::StandardStreams> {
         self.crt_streams.lock().expect("standard streams")
+    }
+
+    /// The process-local synthetic registry. Fresh sessions and spawned children start empty.
+    pub(crate) fn guest_registry(&self) -> &Mutex<registry::GuestRegistry> {
+        &self.guest_registry
     }
 
     fn console(&self) -> std::sync::MutexGuard<'_, ConsoleState> {
@@ -1247,8 +1331,46 @@ fn cell_memory(result: Result<u64, ExitReason>) -> Result<u64, MemoryError> {
 /// Register the services generated from `runtime/services.txt` and the
 /// hand-written fixture services.
 pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
+    // Model the default terminate/abort path only, never return to the caller.
+    let wave12_terminate = Arc::clone(&state);
+    registry.register_with_status(
+        "vcruntime140.dll",
+        "__std_terminate",
+        crate::imports::ServiceStatus::Partial,
+        move |_, _, _| {
+            Err(crate::cpu::ExitReason::ProcessExit(
+                wave12_terminate.exit_process(3),
+            ))
+        },
+    );
+
+    msvc_exception_query::register(registry);
+    msvc_exception_data::register(registry);
+    msvc_rtti::register(registry);
     crate::runtime_table::register(registry, &state);
     xaudio2::register(registry, &state);
+    wasapi::register(registry, &state);
+    bink_workers::register(registry);
+    bink_playback_fixture::register(registry, &state);
+    apu_memory::register(registry);
+    chad_dsp::register(registry);
+    xapu_queue::register(registry);
+    audio_hal_fixture::register(registry);
+    gameinput_v0::register(registry, &state);
+    d3d12_xs_fixture::register(registry, &state);
+    d3d_root_blob::register(registry);
+    xg_linear_computer::register(registry);
+    bvh_fixture_bridge::register(registry);
+    if registry
+        .service_index("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature")
+        .is_none()
+    {
+        registry.alias(
+            "d3d12_xs.dll",
+            "d3d12.dll",
+            "D3D12SerializeVersionedRootSignature",
+        );
+    }
     registry.hooks = Some(Arc::clone(&state.hooks));
     threads::register(registry, &state);
     static_cxx::register(registry);
@@ -1263,6 +1385,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     msvc_ios_lifecycle::register_vftables(registry, &ios_storage);
     msvc_locale::register(registry, Arc::clone(&locale_state));
     msvc_ostream_lifecycle::register(registry, Arc::clone(&locale_state), &ios_storage);
+    msvc_ostream_insert::register_wide(registry);
     msvc_streambuf::register(registry, locale_state);
     crate::exceptions::register(registry);
     crt_jump::register(registry);
@@ -1393,8 +1516,11 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.set_status(KERNEL32, "DuplicateHandle", ServiceStatus::Partial);
 
     synch::register(registry, &state);
-    console::register(registry, &state);
     graphics::register(registry, &state);
+    ffx_loader_public::register(registry);
+    dstorage_identity::register(registry);
+    xg_linear::register(registry);
+    texture_layout_fixture::register(registry);
     msvc_stl::register_vcruntime_memory(registry);
     crt::register_heap(registry, &state);
     crt_float::register(registry);
@@ -1405,12 +1531,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crt::register_directories(registry, &state);
     crt_callbacks::register(registry, &state);
     errors::register(registry, &state);
-    registry::register(registry, &state);
     user32::register(registry, &state);
     xinput::register(registry, &state);
     iocp::register(registry, &state);
-    advapi::register_tokens(registry, &state);
-    advapi::register_safer(registry, &state);
     // The legacy CRT's printf family, which the variadic calling convention
     // keeps out of the typed table (#459).
     crt_streams::register_legacy(registry, &state);
@@ -1609,149 +1732,161 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         );
     }
 
-    // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)
-    // Prototype graphics device creation for original integration fixtures.
-    // In guest ABI: ppDevice is Arg 3 (R9). Writes generation-checked device handle.
-    let s_gfx = state.graphics.clone();
-    let handler = move |args: &crate::imports::Win64Args,
-                        _cpu: &mut crate::cpu::CpuState,
-                        mem: &mut GuestMemory|
-          -> Result<u64, ExitReason> {
-        let pp_device = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
-        if pp_device == 0 {
-            return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
-        }
-        let mut gfx = s_gfx
-            .lock()
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        match gfx.create_device() {
-            Ok(handle) => {
-                mem.write_u64(pp_device, handle.to_u64())
-                    .map_err(ExitReason::MemoryFault)?;
-                Ok(HResult::OK.guest_return())
+    if !registry.is_image_provider("xenora_fixture.dll") {
+        // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)
+        // Prototype graphics device creation for original integration fixtures.
+        // In guest ABI: ppDevice is Arg 3 (R9). Writes generation-checked device handle.
+        let s_gfx = state.graphics.clone();
+        let handler = move |args: &crate::imports::Win64Args,
+                            _cpu: &mut crate::cpu::CpuState,
+                            mem: &mut GuestMemory|
+              -> Result<u64, ExitReason> {
+            let pp_device = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
+            if pp_device == 0 {
+                return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
             }
-            Err(_) => Ok(HResult::FAIL.guest_return()),
-        }
-    };
-    registry.register("xenora_fixture.dll", "CreateGraphicsDevice", handler);
-    registry.set_status(
-        "xenora_fixture.dll",
-        "CreateGraphicsDevice",
-        ServiceStatus::Implemented,
-    );
-
-    // 11. Synthetic Test Command Submission & Presentation (xenora_fixture.dll)
-    // Prototype graphics submission service:
-    // Arg 0 (RCX): Guest address of vertex buffer (12 x f32 coordinates)
-    // Arg 1 (RDX): Clear color packed as RGBA u32 or pointer to 4 floats
-    // Arg 2 (R8): Viewport dimensions (width in lower 32 bits, height in upper 32 bits)
-    // Arg 3 (R9): Optional guest output pointer for readback status or frame index
-    let s_gfx = state.graphics.clone();
-    let handler = move |args: &crate::imports::Win64Args,
-                        _cpu: &mut crate::cpu::CpuState,
-                        mem: &mut GuestMemory|
-          -> Result<u64, ExitReason> {
-        let vtx_addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
-        if vtx_addr == 0 {
-            return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
-        }
-        let clear_raw = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32;
-        let clear_color = [
-            (clear_raw & 0xFF) as u8,
-            ((clear_raw >> 8) & 0xFF) as u8,
-            ((clear_raw >> 16) & 0xFF) as u8,
-            ((clear_raw >> 24) & 0xFF) as u8,
-        ];
-        let dims_raw = args.get(2, mem).map_err(ExitReason::MemoryFault)?;
-        let width = (dims_raw as u32) as usize;
-        let height = ((dims_raw >> 32) as u32) as usize;
-        let (vp_w, vp_h) = if width > 0 && height > 0 {
-            (width, height)
-        } else {
-            (4, 3)
+            let mut gfx = s_gfx
+                .lock()
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            match gfx.create_device() {
+                Ok(handle) => {
+                    mem.write_u64(pp_device, handle.to_u64())
+                        .map_err(ExitReason::MemoryFault)?;
+                    Ok(HResult::OK.guest_return())
+                }
+                Err(_) => Ok(HResult::FAIL.guest_return()),
+            }
         };
+        registry.register("xenora_fixture.dll", "CreateGraphicsDevice", handler);
+        registry.set_status(
+            "xenora_fixture.dll",
+            "CreateGraphicsDevice",
+            ServiceStatus::Implemented,
+        );
 
-        let mut gfx = s_gfx
-            .lock()
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+        // 11. Synthetic Test Command Submission & Presentation (xenora_fixture.dll)
+        // Prototype graphics submission service:
+        // Arg 0 (RCX): Guest address of vertex buffer (12 x f32 coordinates)
+        // Arg 1 (RDX): Clear color packed as RGBA u32 or pointer to 4 floats
+        // Arg 2 (R8): Viewport dimensions (width in lower 32 bits, height in upper 32 bits)
+        // Arg 3 (R9): Optional guest output pointer for readback status or frame index
+        let s_gfx = state.graphics.clone();
+        let handler = move |args: &crate::imports::Win64Args,
+                            _cpu: &mut crate::cpu::CpuState,
+                            mem: &mut GuestMemory|
+              -> Result<u64, ExitReason> {
+            let vtx_addr = args.get(0, mem).map_err(ExitReason::MemoryFault)?;
+            if vtx_addr == 0 {
+                return Ok(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
+            }
+            let clear_raw = args.get(1, mem).map_err(ExitReason::MemoryFault)? as u32;
+            let clear_color = [
+                (clear_raw & 0xFF) as u8,
+                ((clear_raw >> 8) & 0xFF) as u8,
+                ((clear_raw >> 16) & 0xFF) as u8,
+                ((clear_raw >> 24) & 0xFF) as u8,
+            ];
+            let dims_raw = args.get(2, mem).map_err(ExitReason::MemoryFault)?;
+            let width = (dims_raw as u32) as usize;
+            let height = ((dims_raw >> 32) as u32) as usize;
+            let (vp_w, vp_h) = if width > 0 && height > 0 {
+                (width, height)
+            } else {
+                (4, 3)
+            };
 
-        // Build and execute guest command list through GraphicsContext
-        let dev = gfx
-            .create_device()
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        let queue = gfx
-            .create_command_queue(dev, crate::graphics::CommandListType::Direct)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        let alloc = gfx
-            .create_command_allocator(dev, crate::graphics::CommandListType::Direct)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        let list = gfx
-            .create_command_list(dev, alloc, crate::graphics::CommandListType::Direct)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let mut gfx = s_gfx
+                .lock()
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
 
-        let vb_desc = crate::graphics::ResourceDesc {
-            dimension: crate::graphics::ResourceDimension::Buffer,
-            width: 48,
-            height: 1,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format_rgba8: false,
+            // Build and execute guest command list through GraphicsContext
+            let dev = gfx
+                .create_device()
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let queue = gfx
+                .create_command_queue(dev, crate::graphics::CommandListType::Direct)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let alloc = gfx
+                .create_command_allocator(dev, crate::graphics::CommandListType::Direct)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            let list = gfx
+                .create_command_list(dev, alloc, crate::graphics::CommandListType::Direct)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+
+            let vb_desc = crate::graphics::ResourceDesc {
+                dimension: crate::graphics::ResourceDimension::Buffer,
+                width: 48,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            };
+            let vb = gfx
+                .create_committed_resource(
+                    dev,
+                    vb_desc,
+                    crate::graphics::ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                    Some(vtx_addr),
+                )
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+
+            gfx.cmd_set_viewport(list, vp_w, vp_h)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.cmd_set_render_targets(list, None, clear_color)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.cmd_set_vertex_buffer(list, vb, 0, 16)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.cmd_draw_instanced(list, 3, 1, 0, 0)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+            gfx.close_command_list(list)
+                .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+
+            let outcome = gfx.execute_command_list(queue, list, mem).map_err(|e| {
+                ExitReason::IllegalInstruction(match e {
+                    crate::graphics::GraphicsError::NativeMetalRequired => 0xFE,
+                    _ => 0xFF,
+                })
+            })?;
+
+            let pp_out = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
+            if pp_out != 0 {
+                mem.write_u64(pp_out, outcome.pixels.len() as u64)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+
+            Ok(HResult::OK.guest_return())
         };
-        let vb = gfx
-            .create_committed_resource(
-                dev,
-                vb_desc,
-                crate::graphics::ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
-                Some(vtx_addr),
-            )
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-
-        gfx.cmd_set_viewport(list, vp_w, vp_h)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_set_render_targets(list, None, clear_color)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_set_vertex_buffer(list, vb, 0, 48)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.cmd_draw_instanced(list, 3, 1, 0, 0)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-        gfx.close_command_list(list)
-            .map_err(|_| ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
-
-        let outcome = gfx.execute_command_list(queue, list, mem).map_err(|e| {
-            ExitReason::IllegalInstruction(match e {
-                crate::graphics::GraphicsError::NativeMetalRequired => 0xFE,
-                _ => 0xFF,
-            })
-        })?;
-
-        let pp_out = args.get(3, mem).map_err(ExitReason::MemoryFault)?;
-        if pp_out != 0 {
-            mem.write_u64(pp_out, outcome.pixels.len() as u64)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-
-        Ok(HResult::OK.guest_return())
-    };
-    registry.register("xenora_fixture.dll", "SubmitGuestDraw", handler);
-    registry.set_status(
-        "xenora_fixture.dll",
-        "SubmitGuestDraw",
-        ServiceStatus::Implemented,
-    );
+        registry.register("xenora_fixture.dll", "SubmitGuestDraw", handler);
+        registry.set_status(
+            "xenora_fixture.dll",
+            "SubmitGuestDraw",
+            ServiceStatus::Implemented,
+        );
+    }
     winsock::register(registry, &state);
     winhttp::register(registry, &state);
-    task_fixture::register(registry, &state);
+    http_request::register(registry, &state);
+    media_foundation::register(registry, &state);
+    mf_attributes::register(registry, &state);
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
     process::register(registry, &state);
     threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
+    wave87_register_api_sets(registry);
+    wave87b_crt::register(registry);
     modules::register(registry, &state);
 }
 
 /// Implementations behind the generated adapters. A failure the guest can
 /// observe sets its last error; `Err` stops the guest.
 pub(crate) mod handlers {
+
+    pub(crate) use super::modules::{
+        get_module_file_name_a, get_module_file_name_w, get_module_handle_a,
+        get_module_handle_ex_a, get_module_handle_ex_w, get_module_handle_w, get_proc_address,
+        k32_get_module_information, rtl_pc_to_file_header,
+    };
 
     /// GetProcessHeap answers the process heap handle.
     pub fn get_process_heap(_context: &mut ServiceContext<'_>) -> Outcome<u64> {
@@ -2105,7 +2240,9 @@ pub(crate) mod handlers {
     }
 
     pub(crate) use super::static_cxx::{
-        getenv_impl, getenv_s_impl, memchr_impl, putenv_impl, rand_s_impl, strchr_impl,
+        getenv_impl, getenv_s_impl, memchr_impl, pthread_getspecific, pthread_key_create,
+        pthread_mutex_destroy, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock,
+        pthread_setspecific, putenv_impl, rand_s_impl, strchr_impl,
     };
 
     /// strrchr finds the last occurrence.
@@ -3128,6 +3265,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn format_message_w(
         context: &mut ServiceContext<'_>,
         flags: u64,
@@ -3154,6 +3292,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn format_message_a(
         context: &mut ServiceContext<'_>,
         flags: u64,
@@ -3180,6 +3319,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn create_remote_thread(
         context: &mut ServiceContext<'_>,
         process: u64,
@@ -3195,6 +3335,7 @@ pub(crate) mod handlers {
         super::process::cross_process_unsupported_typed(context.state, teb)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn read_directory_changes_w(
         context: &mut ServiceContext<'_>,
         directory: u64,
@@ -3213,6 +3354,37 @@ pub(crate) mod handlers {
         super::process::cross_process_unsupported_typed(context.state, teb)
     }
 
+    /// Normalize a local named-pipe path to the key the machine indexes.
+    /// Only the local `\\.\pipe\<name>` form is modeled; remote pipes have
+    /// no second machine to reach.
+    fn named_pipe_key(name: &str) -> Option<String> {
+        let lower = name.to_ascii_lowercase();
+        let suffix = lower.strip_prefix("\\\\.\\pipe\\")?;
+        if suffix.is_empty() || suffix.len() > 256 {
+            return None;
+        }
+        Some(lower)
+    }
+
+    fn named_pipe_name(
+        memory: &crate::memory::GuestMemory,
+        address: u64,
+        wide: bool,
+    ) -> Result<Option<String>, crate::cpu::ExitReason> {
+        let text = if wide {
+            let units = read_wide_units(memory, address, -1)?;
+            String::from_utf16(&units).ok()
+        } else {
+            let bytes = read_narrow_string(memory, address)?;
+            String::from_utf8(bytes).ok()
+        };
+        Ok(text.and_then(|text| named_pipe_key(&text)))
+    }
+
+    /// `CreateNamedPipeA` creates one inbound or outbound server instance.
+    /// Duplex access, multiple instances and a connected client are not
+    /// modeled: those forms report honest errors instead of a false handle.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn create_named_pipe_a(
         context: &mut ServiceContext<'_>,
         name: u64,
@@ -3225,10 +3397,136 @@ pub(crate) mod handlers {
         security: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        let _ = (
-            name, open_mode, pipe_mode, instances, out_buffer, in_buffer, timeout, security,
+        let _ = (out_buffer, in_buffer, timeout, security);
+        if name == 0 {
+            return context
+                .state
+                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        let Some(key) = named_pipe_name(context.memory, name, false)? else {
+            return context.state.fail(teb, ERROR_INVALID_NAME, u64::MAX);
+        };
+        let access = open_mode & 3;
+        if access == 0 || open_mode & !(3 | 0x0008_0000 | 0x4000_0000 | 0x8000_0000) != 0 {
+            return context
+                .state
+                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        if access == 3 {
+            return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
+        }
+        if pipe_mode & !0x0f != 0 {
+            return context
+                .state
+                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        if pipe_mode & 0x6 != 0 {
+            return context.state.fail(teb, ERROR_NOT_SUPPORTED, u64::MAX);
+        }
+        if !(1..=255).contains(&instances) {
+            return context
+                .state
+                .fail(teb, ERROR_INVALID_PARAMETER, u64::MAX);
+        }
+        let mut objects = context.state.objects.lock().expect("guest object state");
+        if objects.named_pipes.contains_key(&key) {
+            let error = if open_mode & 0x0008_0000 != 0 {
+                ERROR_ACCESS_DENIED
+            } else {
+                // Additional instances need ConnectNamedPipe and a client
+                // pool; one server instance is the documented subset.
+                ERROR_NOT_SUPPORTED
+            };
+            return context.state.fail(teb, error, u64::MAX);
+        }
+        let state = std::sync::Arc::new(std::sync::Mutex::new(files::PipeState {
+            write_open: access == 2,
+            read_open: access == 1,
+            read_mode: (pipe_mode & 0x2) as u32,
+            wait_mode: (pipe_mode & 0x1) as u32,
+            ..files::PipeState::default()
+        }));
+        let Some(handle) = objects.next_handle() else {
+            return context
+                .state
+                .fail(teb, ERROR_NOT_ENOUGH_MEMORY, u64::MAX);
+        };
+        objects.insert_handle(
+            handle,
+            GuestObject::Pipe {
+                state,
+                write: access == 2,
+            },
         );
-        super::process::cross_process_unsupported_typed(context.state, teb)
+        objects.pipe_ref_add(handle);
+        objects.named_pipes.insert(key, handle);
+        Ok(handle)
+    }
+
+    /// `WaitNamedPipeW` answers whether a server instance with that name
+    /// exists. A synchronous machine cannot wait for a future instance, so an
+    /// absent name fails at once instead of sleeping.
+    pub fn wait_named_pipe_w(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        timeout: u32,
+    ) -> Outcome<bool> {
+        let teb = context.teb;
+        let _ = timeout;
+        if name == 0 {
+            return context.state.fail(teb, ERROR_INVALID_PARAMETER, false);
+        }
+        let Some(key) = named_pipe_name(context.memory, name, true)? else {
+            return context.state.fail(teb, ERROR_INVALID_NAME, false);
+        };
+        let objects = context.state.objects.lock().expect("guest object state");
+        if objects.named_pipes.contains_key(&key) {
+            Ok(true)
+        } else {
+            context.state.fail(teb, ERROR_FILE_NOT_FOUND, false)
+        }
+    }
+
+    /// `SetNamedPipeHandleState` records the byte/message read mode and the
+    /// blocking/nonblocking wait mode on a live pipe end. Client-only
+    /// collection parameters are refused.
+    pub fn set_named_pipe_handle_state(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        mode: u64,
+        max_collection: u64,
+        collect_timeout: u64,
+    ) -> Outcome<bool> {
+        let teb = context.teb;
+        if max_collection != 0 || collect_timeout != 0 {
+            return context.state.fail(teb, ERROR_NOT_SUPPORTED, false);
+        }
+        let state = {
+            let objects = context.state.objects.lock().expect("guest object state");
+            match objects.handles.get(&handle) {
+                Some(GuestObject::Pipe { state, .. }) => Some(std::sync::Arc::clone(state)),
+                _ => None,
+            }
+        };
+        let Some(state) = state else {
+            return context.state.fail(teb, ERROR_INVALID_HANDLE, false);
+        };
+        if mode != 0 {
+            let value = context
+                .memory
+                .read_u32(mode)
+                .map_err(ExitReason::MemoryFault)?;
+            if value & !0x3 != 0 || value == 0x3 {
+                return context.state.fail(teb, ERROR_INVALID_PARAMETER, false);
+            }
+            if value & 0x2 != 0 {
+                return context.state.fail(teb, ERROR_NOT_SUPPORTED, false);
+            }
+            let mut pipe = state.lock().expect("pipe state");
+            pipe.read_mode = value & 0x2;
+            pipe.wait_mode = value & 0x1;
+        }
+        Ok(true)
     }
 
     /// UnhandledExceptionFilter answers the fail-safe zero.
@@ -3744,7 +4042,6 @@ pub(crate) mod handlers {
         _flags: u32,
     ) -> Outcome<i32> {
         Ok(0)
-
     }
 
     /// InitializeConditionVariable: zero the caller's cell.
@@ -4234,6 +4531,836 @@ pub(crate) mod handlers {
         memory: &mut GuestMemory,
     ) -> Result<u64, MemoryError> {
         codecvt_id_data(state, memory, 3)
+    }
+
+    /// CreateFileW opens or creates the wide path through the shared core.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
+    pub fn create_file_w(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            path,
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+            false,
+        )
+    }
+
+    /// CreateFileA opens or creates the narrow path through the shared core.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
+    pub fn create_file_a(
+        context: &mut ServiceContext<'_>,
+        path: u64,
+        access: u32,
+        share: u32,
+        security: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            path,
+            access,
+            share,
+            security,
+            disposition,
+            flags,
+            template,
+            true,
+        )
+    }
+
+    /// RegOpenKeyW answers the legacy wide open of the current-user hive.
+    pub fn reg_open_key_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_open_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            0,
+            0,
+            output,
+            true,
+            true,
+        )
+    }
+
+    /// RegOpenKeyExW answers the wide open of the current-user hive.
+    pub fn reg_open_key_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        reserved: u64,
+        sam: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_open_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            reserved,
+            sam,
+            output,
+            false,
+            true,
+        )
+    }
+
+    /// RegOpenKeyExA answers the narrow open of the current-user hive.
+    pub fn reg_open_key_ex_a(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        reserved: u64,
+        sam: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_open_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            reserved,
+            sam,
+            output,
+            false,
+            false,
+        )
+    }
+
+    /// RegCreateKeyExW creates the missing keys of the path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reg_create_key_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        subkey: u64,
+        reserved: u64,
+        class: u64,
+        options: u64,
+        access: u64,
+        security: u64,
+        output: u64,
+        disposition: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = class;
+        super::registry::reg_create_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            subkey,
+            reserved,
+            options,
+            access,
+            security,
+            output,
+            disposition,
+        )
+    }
+
+    /// RegSetValueExW stores the dword value under the canonicalized name.
+    pub fn reg_set_value_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        name: u64,
+        reserved: u64,
+        value_type: u64,
+        data: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_set_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            name,
+            reserved,
+            value_type,
+            data,
+            size,
+        )
+    }
+
+    /// RegQueryValueExW answers the type, size and data of the wide value.
+    pub fn reg_query_value_ex_w(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        name: u64,
+        reserved: u64,
+        type_out: u64,
+        data: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_query_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            name,
+            reserved,
+            type_out,
+            data,
+            size,
+            true,
+        )
+    }
+
+    /// RegQueryValueExA answers the type, size and data of the narrow value.
+    pub fn reg_query_value_ex_a(
+        context: &mut ServiceContext<'_>,
+        key: u64,
+        name: u64,
+        reserved: u64,
+        type_out: u64,
+        data: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::registry::reg_query_typed(
+            context.state,
+            teb,
+            context.memory,
+            key,
+            name,
+            reserved,
+            type_out,
+            data,
+            size,
+            false,
+        )
+    }
+
+    /// RegCloseKey releases the handle and answers the error directly.
+    pub fn reg_close_key(context: &mut ServiceContext<'_>, key: u64) -> Outcome<u64> {
+        Ok(super::registry::reg_close_typed(context.state, key))
+    }
+
+    /// SubmitFixtureTask: queue the squaring fixture task.
+    pub fn submit_fixture_task(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        deadline_ms: u64,
+    ) -> Outcome<u64> {
+        super::task_fixture::submit_fixture_task(context.state, context.teb, input, deadline_ms)
+    }
+
+    /// CancelFixtureTask: cancel the fixture task.
+    pub fn cancel_fixture_task(context: &mut ServiceContext<'_>, id: u64) -> Outcome<u64> {
+        super::task_fixture::cancel_fixture_task(context.state, id)
+    }
+
+    /// DispatchFixtureWork: run the due fixture work items.
+    pub fn dispatch_fixture_work(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_work(context.state)
+    }
+
+    /// DispatchFixtureBackground: start the due fixture background items.
+    pub fn dispatch_fixture_background(context: &mut ServiceContext<'_>) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_background(context.state, context.teb)
+    }
+
+    /// DispatchFixtureCompletion: deliver one fixture completion record.
+    pub fn dispatch_fixture_completion(
+        context: &mut ServiceContext<'_>,
+        output: u64,
+    ) -> Outcome<u64> {
+        super::task_fixture::dispatch_fixture_completion(
+            context.state,
+            context.memory,
+            context.teb,
+            output,
+        )
+    }
+
+    /// ReadFile transfers bytes from the file or pipe at its position.
+    pub fn read_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            false,
+        )
+    }
+
+    /// WriteFile transfers bytes into the file or pipe at its position.
+    pub fn write_file(
+        context: &mut ServiceContext<'_>,
+        file: u64,
+        buffer: u64,
+        count: u32,
+        transferred: u64,
+        overlapped: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::read_write_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            file,
+            buffer,
+            count,
+            transferred,
+            overlapped,
+            true,
+        )
+    }
+
+    /// _fullpath resolves the narrow CRT form with the errno contract.
+    pub fn crt_fullpath(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        input: u64,
+        size: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_fullpath_typed(context.state, teb, context.memory, buffer, input, size)
+    }
+
+    /// _findfirst64i32 opens the CRT search snapshot in the mingw layout.
+    pub fn crt_findfirst(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findfirst_typed(context.state, teb, context.memory, input, output)
+    }
+
+    /// _findnext64i32 answers the next entry of the CRT search snapshot.
+    pub fn crt_findnext(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findnext_typed(context.state, teb, context.memory, handle, output)
+    }
+
+    /// _findclose releases the CRT search snapshot.
+    pub fn crt_findclose(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::crt_findclose_typed(context.state, teb, context.memory, handle)
+    }
+
+    /// FindFirstVolumeW opens the volume enumeration in the wide width.
+    pub fn find_first_volume_w(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_volume_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            capacity,
+            true,
+        )
+    }
+
+    /// FindFirstVolumeA opens the volume enumeration in the narrow width.
+    pub fn find_first_volume_a(
+        context: &mut ServiceContext<'_>,
+        buffer: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_volume_typed(
+            context.state,
+            context.memory,
+            teb,
+            buffer,
+            capacity,
+            false,
+        )
+    }
+
+    /// FindNextVolume ends the one-volume enumeration.
+    pub fn find_next_volume(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_volume_typed(context.state, teb, handle)
+    }
+
+    /// GetVolumeInformationW returns fixed volume facts in the wide width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_volume_information_w(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        label: u64,
+        label_capacity: u64,
+        serial_out: u64,
+        component_out: u64,
+        flags_out: u64,
+        fs: u64,
+        fs_capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            label,
+            label_capacity,
+            serial_out,
+            component_out,
+            flags_out,
+            fs,
+            fs_capacity,
+            true,
+        )
+    }
+
+    /// GetVolumeInformationA returns fixed volume facts in the narrow width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_volume_information_a(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        label: u64,
+        label_capacity: u64,
+        serial_out: u64,
+        component_out: u64,
+        flags_out: u64,
+        fs: u64,
+        fs_capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_information_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            label,
+            label_capacity,
+            serial_out,
+            component_out,
+            flags_out,
+            fs,
+            fs_capacity,
+            false,
+        )
+    }
+
+    /// GetVolumeNameForVolumeMountPointW translates the mount point in the wide width.
+    pub fn get_volume_name_for_mount_point_w(
+        context: &mut ServiceContext<'_>,
+        point: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_name_for_mount_point_typed(
+            context.state,
+            context.memory,
+            teb,
+            point,
+            out,
+            capacity,
+            true,
+        )
+    }
+
+    /// GetVolumeNameForVolumeMountPointA translates the mount point in the narrow width.
+    pub fn get_volume_name_for_mount_point_a(
+        context: &mut ServiceContext<'_>,
+        point: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_name_for_mount_point_typed(
+            context.state,
+            context.memory,
+            teb,
+            point,
+            out,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetVolumePathNamesForVolumeNameW answers the one mounting in the wide width.
+    pub fn get_volume_path_names_w(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_path_names_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            out,
+            capacity,
+            true,
+        )
+    }
+
+    /// GetVolumePathNamesForVolumeNameA answers the one mounting in the narrow width.
+    pub fn get_volume_path_names_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        out: u64,
+        capacity: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_volume_path_names_typed(
+            context.state,
+            context.memory,
+            teb,
+            name,
+            out,
+            capacity,
+            false,
+        )
+    }
+
+    /// GetDiskFreeSpaceA answers the volume budget in the narrow width.
+    pub fn get_disk_free_space_a(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        sectors_out: u64,
+        bytes_out: u64,
+        free_out: u64,
+        total_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            sectors_out,
+            bytes_out,
+            free_out,
+            total_out,
+            true,
+        )
+    }
+
+    /// GetDiskFreeSpaceW answers the volume budget in the wide width.
+    pub fn get_disk_free_space_w(
+        context: &mut ServiceContext<'_>,
+        root: u64,
+        sectors_out: u64,
+        bytes_out: u64,
+        free_out: u64,
+        total_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_disk_free_space_typed(
+            context.state,
+            context.memory,
+            teb,
+            root,
+            sectors_out,
+            bytes_out,
+            free_out,
+            total_out,
+            false,
+        )
+    }
+
+    /// FindFirstFileW opens a search snapshot of the directory, wide form.
+    pub fn find_first_file_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            output,
+            false,
+        )
+    }
+
+    /// FindFirstFileA opens a search snapshot of the directory, narrow form.
+    pub fn find_first_file_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_first_file_typed(context.state, teb, context.memory, input, output, true)
+    }
+
+    /// FindFirstFileExW opens a filtered search snapshot, wide form.
+    pub fn find_first_file_ex_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        level: u64,
+        output: u64,
+        search_op: u64,
+        filter: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (filter, flags);
+        super::files::find_first_file_ex_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            level,
+            output,
+            search_op,
+            false,
+        )
+    }
+
+    /// FindFirstFileExA opens a filtered search snapshot, narrow form.
+    pub fn find_first_file_ex_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        level: u64,
+        output: u64,
+        search_op: u64,
+        filter: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = (filter, flags);
+        super::files::find_first_file_ex_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            level,
+            output,
+            search_op,
+            true,
+        )
+    }
+
+    /// FindNextFileW answers the next entry of the snapshot, wide form.
+    pub fn find_next_file_w(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_file_typed(
+            context.state,
+            teb,
+            context.memory,
+            handle,
+            output,
+            false,
+        )
+    }
+
+    /// FindNextFileA answers the next entry of the snapshot, narrow form.
+    pub fn find_next_file_a(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        output: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::find_next_file_typed(context.state, teb, context.memory, handle, output, true)
+    }
+
+    /// CreateHardLinkW links the name to the file the target names, wide form.
+    pub fn create_hard_link_w(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_hard_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            security,
+            false,
+        )
+    }
+
+    /// CreateHardLinkA links the name to the file the target names, narrow form.
+    pub fn create_hard_link_a(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        security: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_hard_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            security,
+            true,
+        )
+    }
+
+    /// CreateSymbolicLinkW stores the target text as the link's reparse point, wide form.
+    pub fn create_symbolic_link_w(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_symbolic_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            flags,
+            false,
+        )
+    }
+
+    /// CreateSymbolicLinkA stores the target text as the link's reparse point, narrow form.
+    pub fn create_symbolic_link_a(
+        context: &mut ServiceContext<'_>,
+        link: u64,
+        target: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::create_symbolic_link_typed(
+            context.state,
+            teb,
+            context.memory,
+            link,
+            target,
+            flags,
+            true,
+        )
+    }
+
+    /// GetFileInformationByHandle fills the fixed information layout of an open file.
+    pub fn get_file_information_by_handle(
+        context: &mut ServiceContext<'_>,
+        handle: u64,
+        out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_file_information_by_handle_typed(
+            context.state,
+            teb,
+            context.memory,
+            handle,
+            out,
+        )
+    }
+
+    /// GetCompressedFileSizeA answers the size since nothing is compressed.
+    pub fn get_compressed_file_size_a(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        high_out: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::files::get_compressed_file_size_a_typed(
+            context.state,
+            teb,
+            context.memory,
+            name,
+            high_out,
+        )
+    }
+
+    /// GetFullPathNameW resolves the name against the synthetic drive in the wide width.
+    pub fn get_full_path_name_w(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        size: u64,
+        buffer: u64,
+        file_part: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = file_part;
+        super::files::get_full_path_name_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            size,
+            buffer,
+            false,
+        )
+    }
+
+    /// GetFullPathNameA resolves the name against the synthetic drive in the narrow width.
+    pub fn get_full_path_name_a(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        size: u64,
+        buffer: u64,
+        file_part: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        let _ = file_part;
+        super::files::get_full_path_name_typed(
+            context.state,
+            teb,
+            context.memory,
+            input,
+            size,
+            buffer,
+            true,
+        )
     }
 
     /// _Thrd_start: launch the guest thread with the documented handoff.
@@ -4834,6 +5961,32 @@ pub(crate) mod handlers {
         context.state.crt_streams().file(context.memory, index)
     }
 
+    pub fn vfwprintf(
+        context: &mut ServiceContext<'_>,
+        options: u64,
+        stream: u64,
+        format: u64,
+        locale: u64,
+        arguments: u64,
+    ) -> Outcome<i32> {
+        let outcome = {
+            let mut streams = context.state.crt_streams();
+            let mut drive = context.state.objects.lock().expect("guest object state");
+
+            streams.print_wide(
+                context.memory,
+                &mut drive,
+                options,
+                stream,
+                format,
+                locale,
+                arguments,
+            )
+        };
+
+        or_errno(context, outcome)
+    }
+
     pub fn vfprintf(
         context: &mut ServiceContext<'_>,
         options: u64,
@@ -4949,6 +6102,29 @@ pub(crate) mod handlers {
     // and `vfprintf_s`.
 
     #[allow(clippy::too_many_arguments)]
+    pub fn vswscanf(
+        context: &mut ServiceContext<'_>,
+        options: u64,
+        buffer: u64,
+        count: u64,
+        format: u64,
+        locale: u64,
+        arguments: u64,
+    ) -> Outcome<i32> {
+        let outcome = crt_scan::scan_wide_string(
+            context.memory,
+            options,
+            buffer,
+            count,
+            format,
+            locale,
+            arguments,
+        );
+
+        or_errno(context, outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn vsscanf(
         context: &mut ServiceContext<'_>,
         options: u64,
@@ -5032,6 +6208,53 @@ pub(crate) mod handlers {
             arguments,
         );
         or_errno(context, outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vswprintf_s(
+        context: &mut ServiceContext<'_>,
+        options: u64,
+        buffer: u64,
+        count: u64,
+        format: u64,
+        locale: u64,
+        arguments: u64,
+    ) -> Outcome<i32> {
+        let result = crt_streams::print_to_wide_secure(
+            context.memory,
+            options,
+            buffer,
+            count,
+            None,
+            format,
+            locale,
+            arguments,
+        );
+        or_errno(context, result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vsnwprintf_s(
+        context: &mut ServiceContext<'_>,
+        options: u64,
+        buffer: u64,
+        count: u64,
+        maximum: u64,
+        format: u64,
+        locale: u64,
+        arguments: u64,
+    ) -> Outcome<i32> {
+        let result = crt_streams::print_to_wide_secure(
+            context.memory,
+            options,
+            buffer,
+            count,
+            Some(maximum),
+            format,
+            locale,
+            arguments,
+        );
+        or_errno(context, result)
     }
 
     pub fn vfprintf_s(
@@ -5135,6 +6358,54 @@ pub(crate) mod handlers {
     pub fn setbuf(context: &mut ServiceContext<'_>, stream: u64, _buffer: u64) -> Outcome<()> {
         let outcome = context.state.crt_streams().set_buffer_legacy(stream);
         or_errno(context, outcome)
+    }
+
+    fn fiopen_common(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        flags: i32,
+        protection: i32,
+        wide: bool,
+    ) -> Outcome<u64> {
+        let default_binary = context
+            .state
+            .crt_startup()
+            .file_mode_binary(context.memory)?;
+
+        let outcome = {
+            let mut streams = context.state.crt_streams();
+            let mut drive = context.state.objects.lock().expect("guest object state");
+
+            streams.open_msvc_file(
+                context.memory,
+                &mut drive,
+                name,
+                flags as u32,
+                protection as u32,
+                wide,
+                default_binary,
+            )
+        };
+
+        or_errno(context, outcome)
+    }
+
+    pub fn fiopen_narrow(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        flags: i32,
+        protection: i32,
+    ) -> Outcome<u64> {
+        fiopen_common(context, name, flags, protection, false)
+    }
+
+    pub fn fiopen_wide(
+        context: &mut ServiceContext<'_>,
+        name: u64,
+        flags: i32,
+        protection: i32,
+    ) -> Outcome<u64> {
+        fiopen_common(context, name, flags, protection, true)
     }
 
     pub fn fopen(context: &mut ServiceContext<'_>, name: u64, mode: u64) -> Outcome<u64> {
@@ -5482,11 +6753,20 @@ pub(crate) mod handlers {
         or_errno(context, outcome)
     }
 
+    pub fn _wstat64(context: &mut ServiceContext<'_>, name: u64, output: u64) -> Outcome<i32> {
+        let outcome = {
+            let streams = context.state.crt_streams();
+            let mut drive = context.state.objects.lock().expect("guest object state");
+            streams.stat_wide(context.memory, &mut drive, name, output, true)
+        };
+        or_errno(context, outcome)
+    }
+
     pub fn _wstat64i32(context: &mut ServiceContext<'_>, name: u64, output: u64) -> Outcome<i32> {
         let outcome = {
             let streams = context.state.crt_streams();
             let mut drive = context.state.objects.lock().expect("guest object state");
-            streams.stat_wide(context.memory, &mut drive, name, output)
+            streams.stat_wide(context.memory, &mut drive, name, output, false)
         };
         or_errno(context, outcome)
     }
@@ -8154,6 +9434,7 @@ pub(crate) mod handlers {
         super::msvc_streambuf::sb_wide_uflow_typed(context.state, context.memory, object)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn sb_init_fields(
         context: &mut ServiceContext<'_>,
         object: u64,
@@ -8717,6 +9998,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn get_security_info(
         context: &mut ServiceContext<'_>,
         handle: u64,
@@ -9264,6 +10546,102 @@ pub(crate) mod handlers {
         super::files::set_end_of_file_typed(context.state, teb, handle)
     }
 
+    /// WriteConsoleOutputW transfers wide caller cells into the clipped screen rectangle.
+    pub fn write_console_output_w(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            true,
+            false,
+        )
+    }
+
+    /// WriteConsoleOutputA transfers narrow caller cells into the clipped screen rectangle.
+    pub fn write_console_output_a(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            true,
+            true,
+        )
+    }
+
+    /// ReadConsoleOutputW transfers the clipped screen rectangle into wide caller cells.
+    pub fn read_console_output_w(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            false,
+            false,
+        )
+    }
+
+    /// ReadConsoleOutputA transfers the clipped screen rectangle into narrow caller cells.
+    pub fn read_console_output_a(
+        context: &mut ServiceContext<'_>,
+        console: u64,
+        buffer: u64,
+        dimensions: u64,
+        origin: u64,
+        region: u64,
+    ) -> Outcome<u64> {
+        let teb = context.teb;
+        super::console::console_output_transfer_typed(
+            context.state,
+            teb,
+            context.memory,
+            console,
+            buffer,
+            dimensions,
+            origin,
+            region,
+            false,
+            false,
+        )
+    }
+
     pub fn set_console_cursor_position(
         context: &mut ServiceContext<'_>,
         handle: u64,
@@ -9614,6 +10992,7 @@ pub(crate) mod handlers {
         super::advapi::set_token_information_typed(context.state, teb, token)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn access_check(
         context: &mut ServiceContext<'_>,
         descriptor: u64,
@@ -9666,6 +11045,7 @@ pub(crate) mod handlers {
         super::advapi::equal_sid_typed(context.memory, left, right)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn device_io_control(
         context: &mut ServiceContext<'_>,
         handle: u64,
@@ -9701,6 +11081,7 @@ pub(crate) mod handlers {
         super::synch::fls_free(state, teb, index)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn qsort(
         _state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -9714,6 +11095,7 @@ pub(crate) mod handlers {
         super::crt_callbacks::qsort_typed(memory, base, count, width, compare)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn qsort_s(
         state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -9730,6 +11112,7 @@ pub(crate) mod handlers {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn bsearch(
         _state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -9744,6 +11127,7 @@ pub(crate) mod handlers {
         super::crt_callbacks::bsearch_typed(memory, key, base, count, width, compare)
     }
 
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn bsearch_s(
         state: &Arc<ServicesState>,
         memory: &mut GuestMemory,
@@ -9845,6 +11229,7 @@ pub(crate) mod handlers {
 
     /// InitOnceExecuteOnce: the callback form - run the initializer through
     /// the task machinery when the cell is fresh.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
     pub fn init_once_execute_once(
         state: &Arc<ServicesState>,
         memory: &mut crate::memory::GuestMemory,
@@ -9960,5 +11345,237 @@ pub(crate) mod handlers {
             unique,
             output,
         )
+    }
+}
+
+const WAVE87_API_SETS: &[(&str, &str, &str)] = &[
+    (
+        "api-ms-win-core-synch-ansi-l1-1-0.dll",
+        "kernel32.dll",
+        "CreateSemaphoreA",
+    ),
+    (
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "kernel32.dll",
+        "OpenSemaphoreW",
+    ),
+    (
+        "api-ms-win-core-com-l1-1-0.dll",
+        "combase.dll",
+        "CoCreateInstanceEx",
+    ),
+    (
+        "api-ms-win-core-errorhandling-l1-1-0.dll",
+        "kernel32.dll",
+        "RaiseException",
+    ),
+    (
+        "api-ms-win-core-debug-l1-1-0.dll",
+        "kernel32.dll",
+        "DebugBreak",
+    ),
+    (
+        "api-ms-win-core-kernel32-legacy-l1-1-0.dll",
+        "kernel32.dll",
+        "GetComputerNameW",
+    ),
+    (
+        "api-ms-win-core-localization-l1-2-0.dll",
+        "kernel32.dll",
+        "FormatMessageW",
+    ),
+];
+
+fn wave87_register_api_sets(registry: &mut ImportRegistry) {
+    use crate::import_table::ImportName;
+    use crate::imports::ServiceStatus;
+
+    for &(module, target, symbol) in WAVE87_API_SETS {
+        if registry.is_image_provider(module) {
+            continue;
+        }
+
+        let name = ImportName::Name(symbol.to_owned());
+
+        if registry.resolve(module, &name).is_some() {
+            continue;
+        }
+
+        let Some(handler) = registry.resolve(target, &name) else {
+            continue;
+        };
+
+        if handler.status == ServiceStatus::Stub {
+            continue;
+        }
+
+        registry
+            .try_alias(module, target, symbol)
+            .expect("verified Win32 API-set alias");
+    }
+}
+
+#[cfg(test)]
+mod wave87_api_set_tests {
+    use super::*;
+    use crate::import_table::ImportName;
+
+    #[test]
+    fn wave87_aliases_preserve_handler_identity() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+
+        for &(module, target, symbol) in WAVE87_API_SETS {
+            let name = ImportName::Name(symbol.to_owned());
+
+            let canonical = registry
+                .resolve(target, &name)
+                .unwrap_or_else(|| panic!("Missing target: {target}!{symbol}"));
+
+            let alias = registry
+                .resolve(module, &name)
+                .unwrap_or_else(|| panic!("Missing alias: {module}!{symbol}"));
+
+            assert!(std::ptr::eq(canonical, alias));
+            assert_eq!(canonical.status, alias.status);
+        }
+    }
+}
+
+mod wave87b_crt {
+    use crate::cpu::ExitReason;
+    use crate::imports::{ImportRegistry, ServiceStatus};
+    use crate::memory::{GuestMemory, MemoryError};
+
+    const MODULE: &str = "api-ms-win-crt-private-l1-1-0.dll";
+
+    fn advance(ptr: u64) -> Result<u64, ExitReason> {
+        ptr.checked_add(2)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))
+    }
+
+    fn wcschr(memory: &GuestMemory, mut ptr: u64, target: u16) -> Result<u64, ExitReason> {
+        loop {
+            let ch = memory.read_u16(ptr).map_err(ExitReason::MemoryFault)?;
+
+            if ch == target {
+                return Ok(ptr);
+            }
+            if ch == 0 {
+                return Ok(0);
+            }
+            ptr = advance(ptr)?;
+        }
+    }
+
+    fn wcsstr(memory: &GuestMemory, mut haystack: u64, needle: u64) -> Result<u64, ExitReason> {
+        let first = memory.read_u16(needle).map_err(ExitReason::MemoryFault)?;
+
+        if first == 0 {
+            return Ok(haystack);
+        }
+
+        loop {
+            let ch = memory.read_u16(haystack).map_err(ExitReason::MemoryFault)?;
+
+            if ch == 0 {
+                return Ok(0);
+            }
+
+            if ch == first {
+                let mut h = haystack;
+                let mut n = needle;
+
+                loop {
+                    let expected = memory.read_u16(n).map_err(ExitReason::MemoryFault)?;
+
+                    if expected == 0 {
+                        return Ok(haystack);
+                    }
+
+                    let actual = memory.read_u16(h).map_err(ExitReason::MemoryFault)?;
+
+                    if actual != expected {
+                        break;
+                    }
+
+                    h = advance(h)?;
+                    n = advance(n)?;
+                }
+            }
+
+            haystack = advance(haystack)?;
+        }
+    }
+
+    pub(super) fn register(registry: &mut ImportRegistry) {
+        if registry.is_image_provider(MODULE) {
+            return;
+        }
+
+        if !registry.has_binding(MODULE, "wcschr") {
+            registry.register_with_status(
+                MODULE,
+                "wcschr",
+                ServiceStatus::Implemented,
+                |args, _, memory| wcschr(memory, args.rcx, args.rdx as u16),
+            );
+        }
+
+        if !registry.has_binding(MODULE, "wcsstr") {
+            registry.register_with_status(
+                MODULE,
+                "wcsstr",
+                ServiceStatus::Implemented,
+                |args, _, memory| wcsstr(memory, args.rcx, args.rdx),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::memory::MemoryPermissions;
+
+        fn put(memory: &mut GuestMemory, base: u64, s: &str) {
+            for (i, ch) in s.encode_utf16().chain(std::iter::once(0)).enumerate() {
+                memory.write_u16(base + i as u64 * 2, ch).unwrap();
+            }
+        }
+
+        #[test]
+        fn wave87b_utf16_character_search() {
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+
+            put(&mut memory, 0x1000, "hello");
+
+            assert_eq!(wcschr(&memory, 0x1000, 108), Ok(0x1004));
+            assert_eq!(wcschr(&memory, 0x1000, 0), Ok(0x100a));
+            assert_eq!(wcschr(&memory, 0x1000, 122), Ok(0));
+        }
+
+        #[test]
+        fn wave87b_utf16_substring_search() {
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+
+            put(&mut memory, 0x1000, "ababc");
+            put(&mut memory, 0x1100, "abc");
+
+            assert_eq!(wcsstr(&memory, 0x1000, 0x1100), Ok(0x1004));
+
+            put(&mut memory, 0x1100, "xyz");
+            assert_eq!(wcsstr(&memory, 0x1000, 0x1100), Ok(0));
+
+            put(&mut memory, 0x1100, "");
+            assert_eq!(wcsstr(&memory, 0x1000, 0x1100), Ok(0x1000));
+        }
     }
 }

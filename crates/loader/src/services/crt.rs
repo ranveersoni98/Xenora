@@ -3,7 +3,9 @@
 //! C runtime services that operate on checked guest memory.
 
 use crate::cpu::ExitReason;
-use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
+#[cfg(test)]
+use crate::imports::Win64Args;
+use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, PROCESS_HEAP};
 use crate::runtime::ServiceContext;
 
@@ -171,10 +173,15 @@ pub(super) fn crt_memset(
     count: u64,
 ) -> Result<u64, ExitReason> {
     if count != 0 {
-        let buffer = transfer_buffer(count, value as u8)?;
-        memory
-            .write_bytes(dest, &buffer)
-            .map_err(ExitReason::MemoryFault)?;
+        if memory.is_sparse_fill_span(dest, count) {
+            memory.wave51_fill_bytes(dest, count, value as u8)
+                .map_err(ExitReason::MemoryFault)?;
+        } else {
+            let buffer = transfer_buffer(count, value as u8)?;
+            memory
+                .write_bytes(dest, &buffer)
+                .map_err(ExitReason::MemoryFault)?;
+        }
     }
     Ok(dest)
 }
@@ -455,21 +462,6 @@ integer_conversion!(crt_strtoui64, false, true, StringUnit::Byte);
 integer_conversion!(crt_wcstoi64, true, true, StringUnit::Wide);
 integer_conversion!(crt_wcstoui64, false, true, StringUnit::Wide);
 
-/// The console key input of the legacy CRT. `_getch` reads one key
-/// without echo and `_getche` with it, directly from the console rather
-/// than stdin. The machine's console input buffer is empty - no keyboard
-/// exists - so a read would block the one executor forever. Blocking is
-/// not modelled: the honest answer for a program that actually asks for a
-/// key is to stop, while a program that merely imports the forms - the
-/// common case, since the legacy CRT binds them transitively - runs
-/// undisturbed.
-/// The spawn family. A spawn creates another process, and the machine is
-/// one process: there is no loader for a child and no kernel to schedule it.
-/// The honest answer is the error the CRT documents for a failure, ENOSYS,
-/// not a pretend success nothing ever runs behind. busybox imports
-/// `_spawnve` for its applet spawning; programs that never spawn bind the
-/// import undisturbed.
-
 /// `_P_WAIT`: the parent suspends until the child exits, and the spawn
 /// returns the child's exit status. The other modes - nowait, overlay,
 /// detach - are process topologies the machine does not have, so they keep
@@ -561,6 +553,7 @@ fn flatten_command_line(argv: &[String]) -> String {
     argv.join(" ")
 }
 
+#[allow(clippy::too_many_arguments)] // the four spawn arguments plus the typed dispatch context
 pub(super) fn spawnve(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -739,7 +732,6 @@ pub(super) fn spawnve(
         // died abnormally, which the CRT reports as a spawn failure rather
         // than an exit status.
         _ => {
-            let cpu = &startup.execution.final_state;
             set_errno(memory, teb, EINVAL)?;
             Ok(u64::MAX)
         }

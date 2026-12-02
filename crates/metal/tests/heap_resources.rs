@@ -2,6 +2,9 @@
 
 //! GPU tests for heap-backed resident Metal buffers and textures (#2035).
 
+use objc2_metal::{
+    MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureUsage,
+};
 use xenora_metal::{
     GuestGpuAddress, HeapArena, HeapConfig, HeapKind, HeapStorageKind, MAX_HEAP_BYTES,
     MemoryContract, MetalError, MetalRgba8TextureDesc, NativeCompute, Rgba8MipLevel,
@@ -205,10 +208,29 @@ fn heap_exhaustion_is_explicit_and_placement_textures_roundtrip_under_residency(
     );
     assert_eq!(arena.stats().used_bytes, 0);
 
+    let prefix = native(arena.allocate_buffer(GuestGpuAddress(0x2_0000_0000), 4));
+    // Query the device independently for the descriptor used in this test.
+    // SAFETY: the texture has nonzero dimensions and one level.
+    let descriptor = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA8Unorm,
+            4,
+            4,
+            false,
+        )
+    };
+    descriptor.setStorageMode(MTLStorageMode::Shared);
+    descriptor.setUsage(MTLTextureUsage::ShaderRead);
+    let required = compute
+        .device()
+        .heapTextureSizeAndAlignWithDescriptor(&descriptor);
     let desc = MetalRgba8TextureDesc::new(4, 4, 1).expect("4x4 RGBA8 descriptor");
     let mut texture = native(arena.allocate_rgba8_texture(GuestGpuAddress(0x3_0000_0000), desc));
-    assert_eq!(texture.heap_offset() % 1, 0);
-    assert!(texture.aligned_size() >= 64);
+    assert!(texture.heap_offset() >= prefix.heap_offset() + prefix.aligned_size());
+    assert!(required.align.is_power_of_two());
+    assert!(texture.heap_offset().is_multiple_of(required.align));
+    assert_eq!(texture.aligned_size(), required.size);
+    drop(prefix);
 
     let mut pixels = Vec::with_capacity(16 * 4);
     for idx in 0_u8..16 {
@@ -245,4 +267,176 @@ fn private_placement_heap_refuses_direct_cpu_reads_and_writes() {
     assert!(priv_buf.read_words(4).is_err());
     priv_buf.release();
     assert_eq!(arena.stats().used_bytes, 0);
+}
+
+#[test]
+fn guest_range_covers_each_mip_but_not_metal_placement_padding() {
+    let compute = context();
+    let arena = native(HeapArena::new(
+        &compute,
+        HeapConfig::native_shared(64 * 1024),
+    ));
+    let desc = MetalRgba8TextureDesc::new(5, 3, 3).unwrap();
+    // Tightly packed guest levels: 5x3, 2x1, 1x1 = 60 + 8 + 4 bytes.
+    let base = 0x5000;
+    let texture = native(arena.allocate_rgba8_texture(GuestGpuAddress(base), desc));
+    let after_texture = arena.stats();
+    for offset in [60, 64, 68] {
+        let error = arena
+            .allocate_buffer(GuestGpuAddress(base + offset), 4)
+            .err()
+            .expect("live mip texel must not be available");
+        assert_eq!(error.operation, "guest virtual address");
+        assert_eq!(arena.stats(), after_texture);
+    }
+    let adjacent = native(arena.allocate_buffer(GuestGpuAddress(base + 72), 4));
+    drop(texture);
+    let tail = native(arena.allocate_buffer(GuestGpuAddress(base + 68), 4));
+    let before = arena.stats();
+    let error = arena
+        .allocate_rgba8_texture(GuestGpuAddress(base), desc)
+        .err()
+        .expect("texture must not overrun live buffer");
+    assert_eq!(error.operation, "guest virtual address");
+    assert_eq!(arena.stats(), before);
+    drop(tail);
+    let _reused = native(arena.allocate_rgba8_texture(GuestGpuAddress(base), desc));
+    drop(adjacent);
+    let before = arena.stats();
+    let error = arena
+        .allocate_rgba8_texture(GuestGpuAddress(u64::MAX - 63), desc)
+        .err()
+        .expect("only the mip tail wraps");
+    assert_eq!(error.operation, "guest virtual address");
+    assert_eq!(arena.stats(), before);
+}
+
+#[test]
+fn resident_readback_selects_mips_and_keeps_staging_in_the_owning_arena() {
+    let compute = context();
+    let arena = native(HeapArena::new(
+        &compute,
+        HeapConfig::native_shared(64 * 1024),
+    ));
+    let desc = MetalRgba8TextureDesc::new(5, 3, 3).unwrap();
+    let mut texture = native(arena.allocate_rgba8_texture(GuestGpuAddress(0x8000), desc));
+    // Specify the source extents independently; guard bytes at each row end
+    // must never appear in the tightly packed result.
+    let mut expected = Vec::new();
+    for (level, (w, h)) in [(5, 3), (2, 1), (1, 1)].into_iter().enumerate() {
+        let pitch = (w + 1) * 4;
+        let mut padded = vec![0xee; pitch * h];
+        let mut packed = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let pixel = [level as u8 + 1, x as u8 + 11, y as u8 + 21, 255];
+                let start = y * pitch + x * 4;
+                padded[start..start + 4].copy_from_slice(&pixel);
+                packed.extend_from_slice(&pixel);
+            }
+        }
+        native(texture.upload_mip(&Rgba8MipLevel {
+            level: level as u32,
+            width: w,
+            height: h,
+            row_pitch: pitch,
+            bytes: &padded,
+        }));
+        expected.push(packed);
+    }
+    let before = arena.stats();
+    for level in [2, 0, 1, 2] {
+        assert_eq!(
+            native(texture.read_mip_rgba8(&compute, &arena, level)),
+            expected[level as usize]
+        );
+        assert_eq!(arena.stats(), before);
+    }
+    assert_eq!(
+        texture
+            .read_mip_rgba8(&compute, &arena, 3)
+            .unwrap_err()
+            .operation,
+        "mip level bounds"
+    );
+    let foreign = native(HeapArena::new(
+        &compute,
+        HeapConfig::native_shared(64 * 1024),
+    ));
+    let foreign_before = foreign.stats();
+    assert_eq!(
+        texture
+            .read_mip_rgba8(&compute, &foreign, 0)
+            .unwrap_err()
+            .operation,
+        "heap ownership"
+    );
+    assert_eq!(foreign.stats(), foreign_before);
+    assert_eq!(arena.stats(), before);
+}
+
+#[test]
+fn readback_scratch_does_not_borrow_a_guest_address() {
+    let compute = context();
+    let arena = native(HeapArena::new(
+        &compute,
+        HeapConfig::native_shared(64 * 1024),
+    ));
+    let mut texture = native(arena.allocate_rgba8_texture(
+        GuestGpuAddress(0x8000),
+        MetalRgba8TextureDesc::new(1, 1, 1).unwrap(),
+    ));
+    let pixel = [3, 9, 17, 241];
+    native(texture.upload_mip(&Rgba8MipLevel::new_packed(0, 1, 1, &pixel)));
+    // With the first texture handle, the old implementation used this address
+    // for staging. It is a valid address for a caller-owned resource.
+    let mut guest = native(arena.allocate_buffer(GuestGpuAddress(0x7000_0000_1000_0000), 4));
+    native(guest.write_words(&[0xfeed_face]));
+    let before = arena.stats();
+    assert_eq!(
+        native(texture.read_level_zero_rgba8(&compute, &arena)),
+        pixel
+    );
+    assert_eq!(native(guest.read_words(1)), [0xfeed_face]);
+    assert_eq!(arena.stats(), before);
+}
+
+#[test]
+fn readback_staging_obeys_the_same_placement_budget_as_guest_buffers() {
+    let compute = context();
+    let arena = native(HeapArena::new(
+        &compute,
+        HeapConfig::native_shared(64 * 1024),
+    ));
+    let mut texture = native(arena.allocate_rgba8_texture(
+        GuestGpuAddress(0x2000),
+        MetalRgba8TextureDesc::new(4, 4, 1).unwrap(),
+    ));
+    let pixels = [17; 64];
+    native(texture.upload_mip(&Rgba8MipLevel::new_packed(0, 4, 4, &pixels)));
+    let mut held = Vec::new();
+    let exhausted = loop {
+        let addr = GuestGpuAddress(0x10000 + held.len() as u64 * 64);
+        match arena.allocate_buffer(addr, 64) {
+            Ok(buffer) => held.push(buffer),
+            Err(error) => break error.operation,
+        }
+    };
+    assert!(matches!(exhausted, "heap exhausted" | "allocation limit"));
+    let before = arena.stats();
+    assert_eq!(
+        texture
+            .read_level_zero_rgba8(&compute, &arena)
+            .unwrap_err()
+            .operation,
+        exhausted
+    );
+    assert_eq!(arena.stats(), before);
+    drop(held.pop().expect("one staging-sized placement"));
+    let before = arena.stats();
+    assert_eq!(
+        native(texture.read_level_zero_rgba8(&compute, &arena)),
+        pixels
+    );
+    assert_eq!(arena.stats(), before);
 }

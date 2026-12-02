@@ -1371,6 +1371,23 @@ fn loopback_if_row() -> Vec<u8> {
     row
 }
 
+/// InitializeUnicastIpAddressEntry writes the documented default MIB row.
+pub(crate) fn initialize_unicast_ip_address_entry(
+    context: &mut ServiceContext<'_>,
+    row: u64,
+) -> Outcome<()> {
+    // x64 MIB_UNICASTIPADDRESS_ROW is 80 bytes: SOCKADDR_INET occupies 28,
+    // padding precedes the eight-byte interface LUID, and the creation timestamp
+    // finishes at offset 79.
+    let mut bytes = [0u8; 80];
+    bytes[44..48].copy_from_slice(&16u32.to_le_bytes()); // IpPrefixOriginUnchanged
+    bytes[48..52].copy_from_slice(&16u32.to_le_bytes()); // IpSuffixOriginUnchanged
+    bytes[52..56].copy_from_slice(&u32::MAX.to_le_bytes()); // infinite valid lifetime
+    bytes[56..60].copy_from_slice(&u32::MAX.to_le_bytes()); // infinite preferred lifetime
+    bytes[60] = 0xff; // illegal prefix-length sentinel
+    context.memory.write_bytes(row, &bytes).map_err(fault)
+}
+
 fn valid_guid_text(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {

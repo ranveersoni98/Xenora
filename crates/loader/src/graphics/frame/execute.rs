@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use xenora_frame::{
     BufferSlice, Draw, Elements, FrameBackend, MAX_DRAW_ELEMENTS, MAX_PASS_DRAWS,
-    MAX_VERTEX_STRIDE, MIN_VERTEX_STRIDE, Op, Readback, TextureDesc, VertexStream, validate_op,
+    MAX_VERTEX_STRIDE, MIN_VERTEX_STRIDE, Op, Program, Readback, Region, SamplerDesc,
+    TextureBinding, TextureDesc, VertexStream, validate_op,
 };
 
 use super::{
@@ -33,7 +34,9 @@ const BUFFER_READ_STATES: u32 = ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0
     | ResourceStates::INDEX_BUFFER.0
     | ResourceStates::NON_PIXEL_SHADER_RESOURCE.0
     | ResourceStates::COPY_SOURCE.0;
-const TEXTURE_READ_STATES: u32 = ResourceStates::COPY_SOURCE.0;
+const TEXTURE_READ_STATES: u32 = ResourceStates::COPY_SOURCE.0
+    | ResourceStates::PIXEL_SHADER_RESOURCE.0
+    | ResourceStates::NON_PIXEL_SHADER_RESOURCE.0;
 
 /// Whether `state` is COMMON, one write state or a set of read states that a
 /// resource with the given usage accepts.
@@ -68,21 +71,58 @@ fn span(offset: u64, len: u64, limit: u64) -> bool {
     offset.checked_add(len).is_some_and(|end| end <= limit)
 }
 
-fn check_footprint(state: &FrameState, footprint: Footprint) -> Result<(), FrameError> {
+/// Bytes a footprint of `region` spans in its buffer: full rows at the pitch
+/// and a last row of texels only.
+fn footprint_span(desc: TextureDesc, footprint: Footprint, region: Region) -> u64 {
+    let row = u64::from(region.width) * desc.format.bytes_per_texel() as u64;
+    u64::from(footprint.row_pitch) * u64::from(region.height - 1) + row
+}
+
+/// The whole level a footprint names.
+fn footprint_level(state: &FrameState, footprint: Footprint) -> Result<Region, FrameError> {
+    let (_, desc) = state.texture(footprint.texture)?;
+    if footprint.level >= desc.mip_levels {
+        return Err(FrameError::Invalid("mip level"));
+    }
+    Ok(Region::whole(&desc, footprint.level))
+}
+
+fn check_footprint(
+    state: &FrameState,
+    footprint: Footprint,
+    region: Region,
+) -> Result<(), FrameError> {
     let (_, desc) = state.texture(footprint.texture)?;
     let buffer = state.buffer(footprint.buffer)?;
-    let row = desc.row_bytes() as u64;
+    if !region.fits(&desc) {
+        return Err(FrameError::Invalid("texture region"));
+    }
+    let row = u64::from(region.width) * desc.format.bytes_per_texel() as u64;
     if !footprint.offset.is_multiple_of(TEXTURE_PLACEMENT_ALIGNMENT)
         || !footprint.row_pitch.is_multiple_of(TEXTURE_PITCH_ALIGNMENT)
         || u64::from(footprint.row_pitch) < row
     {
         return Err(FrameError::Invalid("texture footprint alignment"));
     }
-    let bytes = u64::from(footprint.row_pitch) * u64::from(desc.height - 1) + row;
-    if !span(footprint.offset, bytes, buffer.len) {
+    if !span(
+        footprint.offset,
+        footprint_span(desc, footprint, region),
+        buffer.len,
+    ) {
         return Err(FrameError::Invalid("texture footprint range"));
     }
     Ok(())
+}
+
+/// The region a partial copy names.
+fn copy_region(footprint: Footprint, x: u32, y: u32, width: u32, height: u32) -> Region {
+    Region {
+        level: footprint.level,
+        x,
+        y,
+        width,
+        height,
+    }
 }
 
 /// Check a command as it is recorded into a list of `device`.
@@ -134,13 +174,29 @@ pub(super) fn check_recorded(
             }
         }
         Command::CopyBufferToTexture(footprint) => {
-            check_footprint(state, footprint)?;
+            check_footprint(state, footprint, footprint_level(state, footprint)?)?;
+            if state.buffer(footprint.buffer)?.heap == HeapType::Readback {
+                return Err(FrameError::Invalid("texture upload from a readback buffer"));
+            }
+        }
+        Command::CopyBufferToTextureRegion {
+            footprint,
+            x,
+            y,
+            width,
+            height,
+        } => {
+            check_footprint(
+                state,
+                footprint,
+                copy_region(footprint, x, y, width, height),
+            )?;
             if state.buffer(footprint.buffer)?.heap == HeapType::Readback {
                 return Err(FrameError::Invalid("texture upload from a readback buffer"));
             }
         }
         Command::CopyTextureToBuffer(footprint) => {
-            check_footprint(state, footprint)?;
+            check_footprint(state, footprint, footprint_level(state, footprint)?)?;
             if state.buffer(footprint.buffer)?.heap != HeapType::Readback {
                 return Err(FrameError::Invalid("texture copies read back only"));
             }
@@ -171,10 +227,21 @@ pub(super) fn check_recorded(
                 return Err(FrameError::Invalid("pipeline of another device"));
             }
         }
-        Command::SetDescriptorHeaps { views } => {
-            let heap = state.heap(views)?;
-            if heap.device != device || heap.kind != super::ViewHeapType::CbvSrvUav {
-                return Err(FrameError::Invalid("shader-visible heap"));
+        Command::SetDescriptorHeaps { views, samplers } => {
+            let bound = [
+                Some((views, super::ViewHeapType::CbvSrvUav)),
+                samplers.map(|heap| (heap, super::ViewHeapType::Sampler)),
+            ];
+            for (handle, kind) in bound.into_iter().flatten() {
+                let heap = state.heap(handle)?;
+                if heap.device != device || heap.kind != kind {
+                    return Err(FrameError::Invalid("shader-visible heap"));
+                }
+            }
+        }
+        Command::SetShaderResource { register, .. } | Command::SetSampler { register, .. } => {
+            if register != 0 {
+                return Err(FrameError::Invalid("shader register"));
             }
         }
         Command::SetConstantBuffer { parameter, .. } => {
@@ -266,7 +333,10 @@ struct Bindings {
     scissor: Option<xenora_frame::Scissor>,
     pipeline: Option<GraphicsHandle>,
     heap: Option<GraphicsHandle>,
+    sampler_heap: Option<GraphicsHandle>,
     constants: [Option<u32>; 2],
+    texture: Option<u32>,
+    sampler: Option<u32>,
     vertices: Option<(GraphicsHandle, u64, u64, u32)>,
     indices: Option<(GraphicsHandle, u64, u64, IndexFormat)>,
 }
@@ -444,33 +514,39 @@ impl Planner<'_> {
         Ok(())
     }
 
-    fn upload_texture(&mut self, footprint: Footprint) -> Result<(), FrameError> {
+    fn upload_texture(&mut self, footprint: Footprint, region: Region) -> Result<(), FrameError> {
         self.require_write(footprint.texture, ResourceStates::COPY_DEST)?;
         self.require_read(footprint.buffer, ResourceStates::COPY_SOURCE)?;
         let (_, desc) = self.state.texture(footprint.texture)?;
-        let row = desc.row_bytes();
+        if !region.fits(&desc) {
+            return Err(FrameError::Invalid("texture region"));
+        }
+        let row = region.width as usize * desc.format.bytes_per_texel();
         let pitch = footprint.row_pitch as usize;
-        let total = pitch * (desc.height as usize - 1) + row;
-        let source = self.buffer_range(footprint.buffer, footprint.offset, total as u64)?;
-        let mut tight = Vec::with_capacity(desc.byte_len());
-        for y in 0..desc.height as usize {
+        let total = footprint_span(desc, footprint, region);
+        let source = self.buffer_range(footprint.buffer, footprint.offset, total)?;
+        let mut tight = Vec::with_capacity(row * region.height as usize);
+        for y in 0..region.height as usize {
             tight.extend_from_slice(&source.as_slice()[y * pitch..y * pitch + row]);
         }
         self.push(Op::UploadTexture {
             id: footprint.texture.to_u64(),
+            region,
             bytes: Arc::new(tight),
         })
     }
 
     fn read_texture(&mut self, footprint: Footprint) -> Result<(), FrameError> {
         self.require_read(footprint.texture, ResourceStates::COPY_SOURCE)?;
+        let region = footprint_level(self.state, footprint)?;
         let (_, desc) = self.state.texture(footprint.texture)?;
-        let row = desc.row_bytes();
+        let row = desc.row_bytes(footprint.level);
         let pitch = u64::from(footprint.row_pitch);
-        let total = footprint.row_pitch as usize * (desc.height as usize - 1) + row;
+        let total = footprint_span(desc, footprint, region) as usize;
         let address = self.readback_address(footprint.buffer, footprint.offset, total)?;
         self.push(Op::ReadTexture {
             id: footprint.texture.to_u64(),
+            level: footprint.level,
         })?;
         self.plan.writes.push(GuestWrite::Texture {
             result: self.results,
@@ -480,6 +556,45 @@ impl Planner<'_> {
         });
         self.results += 1;
         Ok(())
+    }
+
+    /// The texture and sampler of a sampling program, from the bound heaps.
+    fn sampled(
+        &mut self,
+        bindings: &Bindings,
+    ) -> Result<(TextureBinding, SamplerDesc), FrameError> {
+        let views = bindings
+            .heap
+            .ok_or(FrameError::Invalid("no descriptor heap is bound"))?;
+        let samplers = bindings
+            .sampler_heap
+            .ok_or(FrameError::Invalid("no sampler heap is bound"))?;
+        let texture = bindings
+            .texture
+            .ok_or(FrameError::Invalid("no shader resource is bound"))?;
+        let sampler = bindings
+            .sampler
+            .ok_or(FrameError::Invalid("no sampler is bound"))?;
+        let View::ShaderResource {
+            resource,
+            first_level,
+            levels,
+        } = self.state.view(views, texture)?
+        else {
+            return Err(FrameError::Invalid("not a shader resource view"));
+        };
+        let View::Sampler(sampler) = self.state.view(samplers, sampler)? else {
+            return Err(FrameError::Invalid("not a sampler"));
+        };
+        self.require_read(resource, ResourceStates::PIXEL_SHADER_RESOURCE)?;
+        Ok((
+            TextureBinding {
+                id: resource.to_u64(),
+                first_level,
+                levels,
+            },
+            sampler,
+        ))
     }
 
     fn constants(
@@ -501,7 +616,7 @@ impl Planner<'_> {
                 self.require_read(resource, ResourceStates::VERTEX_AND_CONSTANT_BUFFER)?;
                 self.buffer_range(resource, offset, u64::from(len))
             }
-            View::RenderTarget { .. } => Err(FrameError::Invalid("not a constant buffer view")),
+            _ => Err(FrameError::Invalid("not a constant buffer view")),
         }
     }
 
@@ -595,6 +710,13 @@ impl Planner<'_> {
             data: self.buffer_range(resource, offset, len)?,
             stride,
         };
+        let (texture, sampler) = match pipeline.program {
+            Program::Color => (None, None),
+            Program::Textured => {
+                let (texture, sampler) = self.sampled(bindings)?;
+                (Some(texture), Some(sampler))
+            }
+        };
         let draw = Draw {
             pipeline,
             viewport,
@@ -603,6 +725,8 @@ impl Planner<'_> {
             elements,
             vertex_constants: self.constants(bindings, 0)?,
             pixel_constants: self.constants(bindings, 1)?,
+            texture,
+            sampler,
         };
         self.push_draw(target.to_u64(), draw)
     }
@@ -630,7 +754,17 @@ impl Planner<'_> {
                 src_offset,
                 len,
             } => self.copy_buffer(dst, dst_offset, src, src_offset, len)?,
-            Command::CopyBufferToTexture(footprint) => self.upload_texture(footprint)?,
+            Command::CopyBufferToTexture(footprint) => {
+                let region = footprint_level(self.state, footprint)?;
+                self.upload_texture(footprint, region)?;
+            }
+            Command::CopyBufferToTextureRegion {
+                footprint,
+                x,
+                y,
+                width,
+                height,
+            } => self.upload_texture(footprint, copy_region(footprint, x, y, width, height))?,
             Command::CopyTextureToBuffer(footprint) => self.read_texture(footprint)?,
             Command::SetRenderTarget { target } => bindings.target = Some(target),
             Command::ClearRenderTarget { target, color } => {
@@ -643,10 +777,16 @@ impl Planner<'_> {
             Command::SetViewport(viewport) => bindings.viewport = Some(viewport),
             Command::SetScissor(rect) => bindings.scissor = Some(rect),
             Command::SetPipeline(pipeline) => bindings.pipeline = Some(pipeline),
-            Command::SetDescriptorHeaps { views } => {
+            Command::SetDescriptorHeaps { views, samplers } => {
                 self.state.heap(views)?;
+                if let Some(samplers) = samplers {
+                    self.state.heap(samplers)?;
+                }
                 bindings.heap = Some(views);
+                bindings.sampler_heap = samplers;
             }
+            Command::SetShaderResource { slot, .. } => bindings.texture = Some(slot),
+            Command::SetSampler { slot, .. } => bindings.sampler = Some(slot),
             Command::SetConstantBuffer { parameter, slot } => {
                 bindings.constants[parameter as usize] = Some(slot);
             }

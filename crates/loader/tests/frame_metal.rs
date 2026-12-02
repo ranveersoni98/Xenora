@@ -81,6 +81,7 @@ fn upload_default_and_readback_heaps_drive_metal_draws() {
             TextureDesc {
                 width: WIDTH,
                 height: HEIGHT,
+                mip_levels: 1,
                 format: Format::Rgba8Unorm,
                 render_target: true,
             },
@@ -180,7 +181,10 @@ fn upload_default_and_readback_heaps_drive_metal_draws() {
                 max_depth: 1.0,
             }),
             Command::SetPipeline(pipeline),
-            Command::SetDescriptorHeaps { views },
+            Command::SetDescriptorHeaps {
+                views,
+                samplers: None,
+            },
             Command::SetVertexBuffer {
                 resource: vertices,
                 offset: 0,
@@ -212,6 +216,7 @@ fn upload_default_and_readback_heaps_drive_metal_draws() {
                 offset: 0,
                 row_pitch: PITCH,
                 texture: target,
+                level: 0,
             }),
         ]);
         if frame > 0 {

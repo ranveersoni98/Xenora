@@ -100,6 +100,7 @@ impl Rig {
                 TextureDesc {
                     width: WIDTH,
                     height: HEIGHT,
+                    mip_levels: 1,
                     format: Format::Rgba8Unorm,
                     render_target: true,
                 },
@@ -215,7 +216,10 @@ impl Rig {
                 max_depth: 1.0,
             }),
             Command::SetPipeline(self.pipeline),
-            Command::SetDescriptorHeaps { views: self.views },
+            Command::SetDescriptorHeaps {
+                views: self.views,
+                samplers: None,
+            },
             Command::SetVertexBuffer {
                 resource: self.vertices,
                 offset: 0,
@@ -246,6 +250,7 @@ impl Rig {
                 offset: 0,
                 row_pitch: PITCH,
                 texture: self.target,
+                level: 0,
             }),
         ]
     }
@@ -407,12 +412,21 @@ fn heaps_fix_what_a_buffer_may_do() {
             offset: 0,
             row_pitch: PITCH + 4,
             texture: rig.target,
+            level: 0,
         }),
         Command::CopyTextureToBuffer(Footprint {
             buffer: rig.readback,
             offset: 256,
             row_pitch: PITCH,
             texture: rig.target,
+            level: 0,
+        }),
+        Command::CopyTextureToBuffer(Footprint {
+            buffer: rig.readback,
+            offset: 0,
+            row_pitch: PITCH,
+            texture: rig.target,
+            level: 1,
         }),
         Command::SetVertexBuffer {
             resource: rig.vertices,
@@ -465,7 +479,13 @@ fn objects_hold_their_device_and_recording_lists_hold_their_objects() {
         .frame_record(list, Command::SetPipeline(rig.pipeline))
         .expect("record");
     rig.graphics
-        .frame_record(list, Command::SetDescriptorHeaps { views: rig.views })
+        .frame_record(
+            list,
+            Command::SetDescriptorHeaps {
+                views: rig.views,
+                samplers: None,
+            },
+        )
         .expect("record");
     rig.graphics
         .frame_record(list, barrier(rig.vertices, COMMON, COPY_DEST))
@@ -597,11 +617,319 @@ fn a_native_context_without_a_native_frame_backend_refuses_frame_work() {
     let desc = TextureDesc {
         width: 4,
         height: 4,
+        mip_levels: 1,
         format: Format::Rgba8Unorm,
         render_target: true,
     };
     assert_eq!(
         graphics.frame_create_texture(device, desc, COMMON),
         Err(FrameError::NativeRequired)
+    );
+}
+
+/// A 4 by 4 texture with three levels, filled from an upload buffer, and the
+/// views a textured draw needs.
+struct Texturing {
+    texture: GraphicsHandle,
+    staging: GraphicsHandle,
+    staging_address: u64,
+    vertices: GraphicsHandle,
+    samplers: GraphicsHandle,
+    pipeline: GraphicsHandle,
+}
+
+/// Placed offsets of the three levels in the staging buffer.
+const LEVEL_OFFSETS: [u64; 3] = [0, 1024, 1536];
+
+fn level_footprint(texturing: &Texturing, level: u32) -> Footprint {
+    Footprint {
+        buffer: texturing.staging,
+        offset: LEVEL_OFFSETS[level as usize],
+        row_pitch: 256,
+        texture: texturing.texture,
+        level,
+    }
+}
+
+impl Rig {
+    /// Levels: red, green, blue. Slots 0 and 1 of the view heap are the
+    /// identity matrix and white constants; slot 2 views every level.
+    fn texturing(&mut self) -> Texturing {
+        let graphics = &mut self.graphics;
+        let texture = graphics
+            .frame_create_texture(
+                self.device,
+                TextureDesc {
+                    width: 4,
+                    height: 4,
+                    mip_levels: 3,
+                    format: Format::Rgba8Unorm,
+                    render_target: false,
+                },
+                COMMON,
+            )
+            .expect("texture");
+        let staging = graphics
+            .frame_create_buffer(self.device, HeapType::Upload, 2048, &mut self.memory)
+            .expect("staging");
+        let staging_address = graphics.frame_map(staging).expect("map");
+        for (level, colour) in [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]
+            .into_iter()
+            .enumerate()
+        {
+            for row in 0..4 >> level {
+                self.memory
+                    .write_bytes(
+                        staging_address + LEVEL_OFFSETS[level] + row * 256,
+                        &colour.repeat(4 >> level),
+                    )
+                    .expect("texels");
+            }
+        }
+        let vertices = graphics
+            .frame_create_buffer(
+                self.device,
+                HeapType::Upload,
+                VERTEX_BYTES,
+                &mut self.memory,
+            )
+            .expect("vertices");
+        let data = graphics.frame_map(vertices).expect("map");
+        let quad: Vec<u8> = [
+            [-1.0f32, 1.0],
+            [1.0, 1.0],
+            [1.0, -1.0],
+            [-1.0, 1.0],
+            [1.0, -1.0],
+            [-1.0, -1.0],
+        ]
+        .iter()
+        .flat_map(|[x, y]| floats(&[*x, *y, 0.5, 1.0, (x + 1.0) * 0.5, (1.0 - y) * 0.5, 0.0, 0.0]))
+        .collect();
+        self.memory.write_bytes(data, &quad).expect("quad");
+        // The identity matrix and a white tint sampling level zero.
+        let mut identity = [0.0f32; 16];
+        for row in 0..4 {
+            identity[row * 5] = 1.0;
+        }
+        self.memory
+            .write_bytes(self.upload_address + LEFT_MATRIX, &floats(&identity))
+            .expect("identity");
+        self.memory
+            .write_bytes(
+                self.upload_address + FIRST_TINT,
+                &floats(&[1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+            )
+            .expect("constants");
+        graphics
+            .frame_create_shader_resource_view(
+                self.views,
+                1,
+                texture,
+                Format::Rgba8Unorm,
+                0,
+                u32::MAX,
+            )
+            .expect("view");
+        let samplers = graphics
+            .frame_create_view_heap(self.device, ViewHeapType::Sampler, 1)
+            .expect("sampler heap");
+        graphics
+            .frame_create_sampler(samplers, 0, SamplerDesc::nearest_clamp())
+            .expect("sampler");
+        let pipeline = graphics
+            .frame_create_pipeline(
+                self.device,
+                PipelineDesc {
+                    program: Program::Textured,
+                    color_format: Format::Rgba8Unorm,
+                },
+            )
+            .expect("pipeline");
+        Texturing {
+            texture,
+            staging,
+            staging_address,
+            vertices,
+            samplers,
+            pipeline,
+        }
+    }
+
+    fn textured_frame(&self, texturing: &Texturing, from: ResourceStates) -> Vec<Command> {
+        let rtv = self
+            .graphics
+            .frame_render_target(self.targets, 0)
+            .expect("view");
+        vec![
+            barrier(self.target, from, RENDER_TARGET),
+            Command::SetRenderTarget { target: rtv },
+            Command::SetViewport(Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: WIDTH as f32,
+                height: HEIGHT as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }),
+            Command::SetPipeline(texturing.pipeline),
+            Command::SetDescriptorHeaps {
+                views: self.views,
+                samplers: Some(texturing.samplers),
+            },
+            Command::SetConstantBuffer {
+                parameter: 0,
+                slot: 0,
+            },
+            Command::SetConstantBuffer {
+                parameter: 1,
+                slot: 2,
+            },
+            Command::SetShaderResource {
+                register: 0,
+                slot: 1,
+            },
+            Command::SetSampler {
+                register: 0,
+                slot: 0,
+            },
+            Command::SetVertexBuffer {
+                resource: texturing.vertices,
+                offset: 0,
+                len: VERTEX_BYTES,
+                stride: 32,
+            },
+            Command::Draw {
+                vertex_count: 6,
+                instance_count: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            },
+            barrier(self.target, RENDER_TARGET, COPY_SOURCE),
+            Command::CopyTextureToBuffer(Footprint {
+                buffer: self.readback,
+                offset: 0,
+                row_pitch: PITCH,
+                texture: self.target,
+                level: 0,
+            }),
+        ]
+    }
+
+    fn set_lod(&mut self, lod: f32) {
+        self.memory
+            .write_bytes(self.upload_address + FIRST_TINT + 16, &floats(&[lod]))
+            .expect("lod");
+    }
+
+    fn assert_all(&self, expected: [u8; 4]) {
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                assert_eq!(self.pixel(x, y), expected, "pixel ({x}, {y})");
+            }
+        }
+    }
+}
+
+const PSR: ResourceStates = ResourceStates::PIXEL_SHADER_RESOURCE;
+
+#[test]
+fn mip_levels_upload_from_a_buffer_and_update_incrementally() {
+    let mut rig = Rig::new();
+    let texturing = rig.texturing();
+    let texture = texturing.texture;
+    let mut commands = vec![barrier(texture, COMMON, COPY_DEST)];
+    commands.extend(
+        (0..3).map(|level| Command::CopyBufferToTexture(level_footprint(&texturing, level))),
+    );
+    commands.push(barrier(texture, COPY_DEST, PSR));
+    commands.extend(rig.textured_frame(&texturing, COMMON));
+    let list = rig.list(&commands);
+    rig.execute(list).expect("first frame");
+    rig.assert_all([255, 0, 0, 255]);
+
+    // Explicit level 2 reads the blue level.
+    rig.set_lod(2.0);
+    let commands = rig.textured_frame(&texturing, COPY_SOURCE);
+    let list = rig.list(&commands);
+    rig.execute(list).expect("level two");
+    rig.assert_all([0, 0, 255, 255]);
+
+    // The guest rewrites the 2 by 2 level and copies only its right column.
+    for row in 0..2 {
+        rig.memory
+            .write_bytes(
+                texturing.staging_address + LEVEL_OFFSETS[1] + row * 256,
+                &[255u8, 255, 255, 255, 9, 9, 9, 255],
+            )
+            .expect("texels");
+    }
+    rig.set_lod(1.0);
+    let mut commands = vec![
+        barrier(texture, PSR, COPY_DEST),
+        Command::CopyBufferToTextureRegion {
+            footprint: Footprint {
+                offset: 1024,
+                ..level_footprint(&texturing, 1)
+            },
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 2,
+        },
+        barrier(texture, COPY_DEST, PSR),
+    ];
+    commands.extend(rig.textured_frame(&texturing, COPY_SOURCE));
+    let list = rig.list(&commands);
+    rig.execute(list).expect("partial update");
+    // The left column keeps its texels; the right column received the first
+    // texel of each staged row.
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let expected = if x < WIDTH / 2 {
+                [0, 255, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            };
+            assert_eq!(rig.pixel(x, y), expected, "pixel ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn sampled_draws_need_readable_views_and_bound_samplers() {
+    let mut rig = Rig::new();
+    let texturing = rig.texturing();
+    // Not yet a shader resource.
+    let commands = rig.textured_frame(&texturing, COMMON);
+    let list = rig.list(&commands);
+    assert_eq!(
+        rig.execute(list),
+        Err(FrameError::Invalid("resource is not in the read state"))
+    );
+    let mut commands = vec![barrier(texturing.texture, COMMON, PSR)];
+    commands.extend(rig.textured_frame(&texturing, COMMON));
+    commands.retain(|command| !matches!(command, Command::SetSampler { .. }));
+    let list = rig.list(&commands);
+    assert_eq!(
+        rig.execute(list),
+        Err(FrameError::Invalid("no sampler is bound"))
+    );
+    for (first, levels, ok) in [(0, 3, true), (2, 1, true), (3, 1, false), (1, 3, false)] {
+        let made = rig.graphics.frame_create_shader_resource_view(
+            rig.views,
+            3,
+            texturing.texture,
+            Format::Rgba8Unorm,
+            first,
+            levels,
+        );
+        assert_eq!(made.is_ok(), ok, "levels {levels} from {first}");
+    }
+    assert!(
+        rig.graphics
+            .frame_create_sampler(rig.views, 3, SamplerDesc::nearest_clamp())
+            .is_err(),
+        "a sampler in a view heap"
     );
 }

@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::cpu::{CpuState, Register};
+use crate::graphics::frame::{AddressMode, BorderColor, FilterMode};
 use crate::import_table::ImportName;
 use crate::memory::MemoryPermissions;
 use crate::services::MockClock;
@@ -262,4 +263,62 @@ fn bad_arguments_fail_without_creating_anything() {
         E_INVALIDARG
     );
     guest.ok("XenoraDestroyDevice", &[device]);
+}
+
+/// A `D3D12_SAMPLER_DESC` with the given filter, U and V modes, border colour
+/// and LOD range.
+fn sampler_words(filter: u32, modes: [u32; 2], border: [f32; 4], lod: [f32; 2]) -> [u32; 13] {
+    let mut words = [0u32; 13];
+    words[0] = filter;
+    words[1] = modes[0];
+    words[2] = modes[1];
+    words[3] = 3;
+    words[5] = 1;
+    words[6] = 1;
+    for (word, channel) in words[7..11].iter_mut().zip(border) {
+        *word = channel.to_bits();
+    }
+    words[11] = lod[0].to_bits();
+    words[12] = lod[1].to_bits();
+    words
+}
+
+fn parse(words: [u32; 13]) -> Result<SamplerDesc, FrameError> {
+    let mut bytes = [0u8; 52];
+    for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *chunk = word.to_le_bytes();
+    }
+    sampler_desc(&bytes)
+}
+
+#[test]
+fn d3d12_sampler_descriptions_map_to_filters_and_address_modes() {
+    // MIN_MAG_MIP_LINEAR with wrap and mirror.
+    let linear = parse(sampler_words(0x15, [1, 2], [0.5; 4], [-4.0, f32::MAX])).expect("linear");
+    assert_eq!(
+        (linear.min_filter, linear.mag_filter, linear.mip_filter),
+        (FilterMode::Linear, FilterMode::Linear, FilterMode::Linear)
+    );
+    assert_eq!(
+        (linear.address_u, linear.address_v, linear.min_lod),
+        (AddressMode::Wrap, AddressMode::Mirror, 0.0)
+    );
+    // MIN_POINT_MAG_LINEAR_MIP_POINT with border and mirror once.
+    let mixed = parse(sampler_words(0x04, [4, 5], [1.0; 4], [0.0, 3.0])).expect("mixed");
+    assert_eq!(
+        (mixed.min_filter, mixed.mag_filter, mixed.mip_filter),
+        (FilterMode::Nearest, FilterMode::Linear, FilterMode::Nearest)
+    );
+    assert_eq!(mixed.border_color, BorderColor::OpaqueWhite);
+    assert_eq!(mixed.address_v, AddressMode::MirrorOnce);
+    for words in [
+        // Anisotropic filter, unknown address mode, unrepresentable border.
+        sampler_words(0x55, [1, 1], [0.0; 4], [0.0, 1.0]),
+        sampler_words(0, [6, 1], [0.0; 4], [0.0, 1.0]),
+        sampler_words(0, [4, 1], [0.5; 4], [0.0, 1.0]),
+        sampler_words(0, [1, 1], [0.0; 4], [2.0, 1.0]),
+        sampler_words(0, [1, 1], [0.0; 4], [0.0, f32::NAN]),
+    ] {
+        assert!(parse(words).is_err(), "{words:?}");
+    }
 }

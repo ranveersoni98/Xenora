@@ -21,6 +21,8 @@ const BCRYPT_RNG_ALG_HANDLE: u64 = 0x81;
 const BCRYPT_RNG_USE_ENTROPY_IN_BUFFER: u32 = 0x1;
 const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x2;
 const BCRYPT_HASH_REUSABLE_FLAG: u32 = 0x20;
+const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x8;
+const MAX_SECRET_BYTES: usize = 65_536;
 
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001;
@@ -84,40 +86,78 @@ enum DigestState {
     Sha256(sha2::Sha256),
     Sha384(sha2::Sha384),
     Sha512(sha2::Sha512),
+    HmacMd5(hmac::Hmac<md5::Md5>),
+    HmacSha1(hmac::Hmac<sha1::Sha1>),
+    HmacSha256(hmac::Hmac<sha2::Sha256>),
+    HmacSha384(hmac::Hmac<sha2::Sha384>),
+    HmacSha512(hmac::Hmac<sha2::Sha512>),
 }
 
 impl DigestState {
-    fn new(algorithm: CngAlgorithm) -> Self {
+    fn new(algorithm: CngAlgorithm, hmac_enabled: bool, key: &[u8]) -> Option<Self> {
         use digest::Digest;
-        match algorithm {
+        use hmac::Mac;
+        if hmac_enabled {
+            return Some(match algorithm {
+                CngAlgorithm::Md5 => {
+                    Self::HmacMd5(<hmac::Hmac<md5::Md5> as Mac>::new_from_slice(key).ok()?)
+                }
+                CngAlgorithm::Sha1 => {
+                    Self::HmacSha1(<hmac::Hmac<sha1::Sha1> as Mac>::new_from_slice(key).ok()?)
+                }
+                CngAlgorithm::Sha256 => {
+                    Self::HmacSha256(<hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key).ok()?)
+                }
+                CngAlgorithm::Sha384 => {
+                    Self::HmacSha384(<hmac::Hmac<sha2::Sha384> as Mac>::new_from_slice(key).ok()?)
+                }
+                CngAlgorithm::Sha512 => {
+                    Self::HmacSha512(<hmac::Hmac<sha2::Sha512> as Mac>::new_from_slice(key).ok()?)
+                }
+                CngAlgorithm::Rng => unreachable!("RNG has no hash digest"),
+            });
+        }
+        Some(match algorithm {
             CngAlgorithm::Md5 => Self::Md5(md5::Md5::new()),
             CngAlgorithm::Sha1 => Self::Sha1(sha1::Sha1::new()),
             CngAlgorithm::Sha256 => Self::Sha256(sha2::Sha256::new()),
             CngAlgorithm::Sha384 => Self::Sha384(sha2::Sha384::new()),
             CngAlgorithm::Sha512 => Self::Sha512(sha2::Sha512::new()),
             CngAlgorithm::Rng => unreachable!("RNG has no hash digest"),
-        }
+        })
     }
 
     fn update(&mut self, bytes: &[u8]) {
         use digest::Digest;
+        use hmac::Mac;
         match self {
             Self::Md5(digest) => digest.update(bytes),
             Self::Sha1(digest) => digest.update(bytes),
             Self::Sha256(digest) => digest.update(bytes),
             Self::Sha384(digest) => digest.update(bytes),
             Self::Sha512(digest) => digest.update(bytes),
+            Self::HmacMd5(mac) => Mac::update(mac, bytes),
+            Self::HmacSha1(mac) => Mac::update(mac, bytes),
+            Self::HmacSha256(mac) => Mac::update(mac, bytes),
+            Self::HmacSha384(mac) => Mac::update(mac, bytes),
+            Self::HmacSha512(mac) => Mac::update(mac, bytes),
         }
     }
 
     fn finish(&self) -> Vec<u8> {
         use digest::Digest;
+        use hmac::Mac;
         match self {
             Self::Md5(digest) => digest.clone().finalize().to_vec(),
             Self::Sha1(digest) => digest.clone().finalize().to_vec(),
             Self::Sha256(digest) => digest.clone().finalize().to_vec(),
             Self::Sha384(digest) => digest.clone().finalize().to_vec(),
             Self::Sha512(digest) => digest.clone().finalize().to_vec(),
+            Self::HmacMd5(mac) => Mac::finalize(mac.clone()).into_bytes().to_vec(),
+            Self::HmacSha1(mac) => Mac::finalize(mac.clone()).into_bytes().to_vec(),
+            Self::HmacSha256(mac) => Mac::finalize(mac.clone()).into_bytes().to_vec(),
+            Self::HmacSha384(mac) => Mac::finalize(mac.clone()).into_bytes().to_vec(),
+            Self::HmacSha512(mac) => Mac::finalize(mac.clone()).into_bytes().to_vec(),
         }
     }
 }
@@ -125,10 +165,13 @@ impl DigestState {
 struct Provider {
     algorithm: CngAlgorithm,
     reusable: bool,
+    hmac: bool,
 }
 
 struct HashObject {
     algorithm: CngAlgorithm,
+    hmac: bool,
+    key: Vec<u8>,
     digest: DigestState,
     reusable: bool,
     finished: bool,
@@ -233,7 +276,7 @@ pub(crate) fn bcrypt_open_algorithm_provider_typed(
             return Err(STATUS_INVALID_PARAMETER);
         }
         let flags = flags as u32;
-        if flags & !BCRYPT_HASH_REUSABLE_FLAG != 0 {
+        if flags & !(BCRYPT_HASH_REUSABLE_FLAG | BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0 {
             return Err(STATUS_NOT_SUPPORTED);
         }
         let algorithm_text = provider_name(memory, algorithm_address)?;
@@ -266,6 +309,7 @@ pub(crate) fn bcrypt_open_algorithm_provider_typed(
             Provider {
                 algorithm,
                 reusable: flags & BCRYPT_HASH_REUSABLE_FLAG != 0,
+                hmac: flags & BCRYPT_ALG_HANDLE_HMAC_FLAG != 0,
             },
         );
         Ok(())
@@ -344,12 +388,27 @@ pub(crate) fn bcrypt_create_hash_typed(
         memory
             .write_u64(output, 0)
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        if flags as u32 & !BCRYPT_HASH_REUSABLE_FLAG != 0 || secret != 0 || secret_length != 0 {
+        if flags as u32 & !BCRYPT_HASH_REUSABLE_FLAG != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let (algorithm, provider_reusable) = {
+        let (algorithm, provider_reusable, hmac_enabled) = {
             let opened = provider(&cng, algorithm_handle)?;
-            (opened.algorithm, opened.reusable)
+            (opened.algorithm, opened.reusable, opened.hmac)
+        };
+        if secret == 0 && secret_length != 0
+            || secret_length as usize > MAX_SECRET_BYTES
+            || !hmac_enabled && (secret != 0 || secret_length != 0)
+        {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mut key = vec![0u8; secret_length as usize];
+        if secret_length != 0 {
+            memory
+                .read_bytes(secret, &mut key)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        }
+        let Some(digest) = DigestState::new(algorithm, hmac_enabled, &key) else {
+            return Err(STATUS_INVALID_PARAMETER);
         };
         if algorithm.digest_length() == 0 {
             return Err(STATUS_INVALID_HANDLE);
@@ -384,7 +443,9 @@ pub(crate) fn bcrypt_create_hash_typed(
             handle,
             HashObject {
                 algorithm,
-                digest: DigestState::new(algorithm),
+                hmac: hmac_enabled,
+                key,
+                digest,
                 reusable: provider_reusable || flags as u32 & BCRYPT_HASH_REUSABLE_FLAG != 0,
                 finished: false,
                 object_memory,
@@ -436,6 +497,8 @@ pub(crate) fn bcrypt_duplicate_hash_typed(
         let handle = next_token(&NEXT_HASH)?;
         let duplicate = HashObject {
             algorithm: source.algorithm,
+            hmac: source.hmac,
+            key: source.key.clone(),
             digest: source.digest.clone(),
             reusable: source.reusable,
             finished: source.finished,
@@ -527,7 +590,8 @@ pub(crate) fn bcrypt_finish_hash_typed(
             .write_bytes(output, &digest)
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
         if object.reusable {
-            object.digest = DigestState::new(object.algorithm);
+            object.digest = DigestState::new(object.algorithm, object.hmac, &object.key)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
         } else {
             object.finished = true;
         }

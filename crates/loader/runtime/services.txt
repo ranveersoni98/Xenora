@@ -7655,7 +7655,7 @@ service kernel32.dll FlushProcessWriteBuffers() -> u64
 service bcrypt.dll BCryptOpenAlgorithmProvider(output: ptr, algorithm: ptr, implementation: ptr, flags: u64) -> u64
     handler bcrypt_open_algorithm_provider
     status partial
-    fails with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for nonzero flags, STATUS_NOT_FOUND for anything but the documented RNG spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented
+    fails with STATUS_INVALID_PARAMETER for a null or unwritable output or an invalid provider name, STATUS_NOT_SUPPORTED for unknown or RNG-incompatible flags, STATUS_NOT_FOUND for anything but the documented RNG/hash spellings and STATUS_NO_MEMORY beyond the process table, exactly as documented
     ref bcrypt.h BCryptOpenAlgorithmProvider
     test runtime_bcrypt::default_and_named_rng_providers_have_independent_lifetimes
     test runtime_bcrypt::invalid_provider_arguments_leave_guest_memory_untouched
@@ -8579,10 +8579,11 @@ service combase.dll WindowsStringHasEmbeddedNull(string: handle, has_embedded_nu
 service bcrypt.dll BCryptCreateHash(algorithm: handle, hash: ptr, object: ptr, object_length: u32, secret: ptr, secret_length: u32, flags: u64) -> u64
     handler bcrypt_create_hash
     status partial
-    fails STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets (MAC algorithms are not yet registered) or unknown flags; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table
+    fails STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets supplied to unkeyed hashes or unknown flags; HMAC secrets are keyed material for promoted providers; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table
     ref bcrypt.h BCryptCreateHash
     test runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules
     test runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory
+    test runtime_bcrypt_hash::bcrypt_hmac_sha256_sha1_and_reuse_match_rfc4231
 
 service bcrypt.dll BCryptDuplicateHash(hash: handle, output: ptr, object: ptr, object_length: u32, flags: u64) -> u64
     handler bcrypt_duplicate_hash

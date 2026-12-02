@@ -1,0 +1,186 @@
+# Xenora.app architecture
+
+`Xenora.app` is the native macOS front end in `app/`. It is a Swift package
+with one executable target, `Xenora`, built in the Swift 6 language mode with
+complete concurrency checking. It links the Rust runtime as a static library
+(`libxenora_ffi.a`) and launches two bundled helper executables.
+`scripts/build-app.sh` builds the library, the helpers and the bundle.
+
+This page records how the app is put together: who owns each piece of state,
+where Swift meets Rust, and what an audit of the app found. Read it before
+changing the app's structure. It describes the app only and says nothing about
+game compatibility.
+
+## Entry point
+
+`main.swift` ends with top-level code. Before starting the user interface, it
+checks for command-line modes that run without a window and exit:
+
+- `--inspect <path>` prints the read-only inspection report for a file;
+- the `--smoke-*` modes and `--list-audio-outputs` run self-checks that
+  `scripts/build-app.sh --test` uses.
+
+Otherwise it calls `XenoraApp.main()`.
+
+## Windows
+
+| Window | Scene | Contents |
+| --- | --- | --- |
+| Xenora (main window) | `WindowGroup` | `ContentView`: inspection, program runs, authored PE sessions, fixtures, the persistent frame loop and the runtime check. |
+| Guest Presentation (Shift-Command-G) | `Window` | `LiveGuestDisplayView`: frames from an authored PE guest in a Metal view. See [Live guest presentation](../runtime/live-guest-presentation.md). |
+
+The File menu adds Open Executable… (Command-O) and Open Guest Presentation.
+The View menu adds Show Metal HUD (Shift-Command-H).
+
+## State ownership
+
+`AppDelegate` creates one `AppModel` (`app/Sources/Xenora/AppModel.swift`).
+SwiftUI creates the delegate once, before any scene, so a file opened from
+Finder at launch reaches the same model the windows show. Every scene gets
+its models from there; the app has no singletons for these models.
+
+| Model | Owner | Purpose | Stored between launches |
+| --- | --- | --- | --- |
+| `RuntimeProbe` | `AppModel` | Checks the runtime library's interface version and inspects the trusted fixture, once per launch. | No |
+| `GraphicsCapabilities` | `AppModel` | What the Metal device and macOS release support. See [MetalFX upscaling](metalfx-presentation.md#capability-detection). | No |
+| `GraphicsSettingsStore` | `AppModel` | Upscaling choice. | `GraphicsSettings` (versioned JSON) |
+| `HudSettings` | `AppModel` | Whether the Metal HUD is shown. | `MetalHUDEnabled` |
+| `InspectionModel` | `AppModel` | Read-only inspection of the selected file. | No |
+| `ProgramRunModel` | `AppModel` | Runs the inspected executable. Cleared when a new file is selected. | No |
+| `FrameModel` | `AppModel` | Trusted and textured fixture runs. | No |
+| `FrameLoopModel` | `AppModel` | The persistent frame loop and its controller input. | No |
+| `AudioVfsPlaybackModel` | `AppModel` | The audio and virtual file system fixture. | No |
+| `AuthoredPESessionModel` | each main window | The authored PE session panel. Closing the window cancels its session. | No |
+| `LiveGuestSessionModel` | the Guest Presentation window | The live session. Closing the window cancels it. | No |
+| `GuestSurfaceRenderer` | the Metal view in the Guest Presentation window | Metal device objects, upload textures and the MetalFX stage. | No |
+
+Rules for app state:
+
+- Models are `@MainActor` classes that use Observation (`@Observable`). Every
+  property that used to be `@Published` is observed. Every other stored
+  property is `@ObservationIgnored`, so the same properties notify views as
+  before the move to Observation.
+- A view reads only the model it presents. `ContentView` passes each model to
+  its own section view (`TrustedFixtureSection`, `FrameLoopSection`,
+  `AudioVfsFixtureView` and others). An update to one section therefore
+  redraws that section, not the whole window. `AppModelTests` evaluates each
+  body under Observation tracking to check this.
+- The two per-window session models are held in `@State`. SwiftUI evaluates
+  a `@State` initial value each time it initializes the view and keeps only
+  the first instance. Their initializers therefore do only cheap lookups: the
+  helper executable and, for the live session, the Metal device's memory
+  budget. They start no process.
+- Work that blocks runs off the main actor: file inspection, fixture runs and
+  program runs use detached tasks. Helper output is read on dispatch queues,
+  and the results are delivered to the main actor.
+- Two settings stores read and write the `UserDefaults` instance given to
+  `AppModel`, which is `.standard` in the app and a throwaway suite in tests.
+
+## Where Swift meets Rust
+
+The app reaches the runtime in two ways.
+
+**In process, through C.** `app/Sources/CXenora/module.modulemap` imports
+`crates/ffi/include/xenora.h` and links `libxenora_ffi`. The header declares
+`XENORA_ABI_VERSION` (currently 1). `RuntimeProbe` compares it with
+`xenora_abi_version()` before the main window enables fixture actions.
+Sessions are integer handles (`xenora_session`) that Swift releases with
+`xenora_session_destroy`. Every other function returns an `xenora_status` and
+writes into buffers that Swift allocates. Text reports use a two-call pattern:
+one call reports the size, the next fills a caller-sized buffer. No function
+returns a pointer to memory that Rust owns. Swift decodes text buffers with
+`String(nulTerminated:)`, which stops at the first NUL or at the end of the
+buffer.
+
+**Out of process, through bundled helpers.**
+
+- `xenora-pe-session` runs authored PE sessions. The session panel reads its
+  line protocol (`ready`, `frame`, `done`). The Guest Presentation window adds
+  `--present` and reads the binary `XPF1` stream instead. See
+  [Authored PE sessions](../runtime/authored-pe-session.md).
+- `xenora-cli` runs executables for the Run section and reads headers of files
+  too large to inspect in memory. It is not named `xenora` because the default
+  macOS file system ignores case, so that name would clash with the app's own
+  executable.
+
+Executables the user selects run only in these helper processes, so a crash
+there ends the helper and not the app. The built-in fixtures run inside the app
+through the C interface. The app validates what it reads: the `XPF1` decoder
+checks magic, sequence, dimensions and SHA-256, and the presentation surface
+checks each frame's size and byte count again before copying it.
+
+Not covered yet (phase A1.3):
+
+- The line protocol has no version field. `XPF1` carries its version only in
+  its magic bytes. The app and its helpers ship in one bundle, so packaging
+  keeps their versions matched. A mismatch is not detected at run time.
+- Runtime capabilities, graphics settings and performance metrics do not cross
+  the process boundary. The app measures its own presentation and reports it
+  as such.
+
+## Concurrency
+
+All models are main-actor isolated. Process and decoder state that callbacks
+touch from other threads lives in types marked `@unchecked Sendable`:
+
+- `SessionProcessState` (`AuthoredPESession.swift`), `LiveGuestProcessState`
+  (`LiveGuestSession.swift`) and `VideoDecodeCompletion`
+  (`VideoHardwareDecoder.swift`) guard their mutable fields with an `NSLock`;
+- `LiveGuestProcess` holds only constants, including its `LiveGuestProcessState`;
+- `HardwareVideoFrame` is an immutable structure holding a decoded `CVPixelBuffer`, which clients must only read.
+
+This audit lists these types. Their locking was not re-reviewed for this
+change and is unchanged.
+
+The app target builds without warnings with Xcode 27.2 (Swift 6.4.2). Before
+this change it reported four. Two were deprecated `String(cString:)` calls on
+arrays. The other two were `FrameLoopSmoke.swift` checks that changed a local
+variable after capturing it in a main-actor closure, a closure that Swift
+treats as sendable. Those checks now share a main-actor reference box.
+
+## Main-thread work
+
+Found in the audit:
+
+| Finding | Status |
+| --- | --- |
+| `ContentView` created a runtime session to run `RuntimeProbe` whenever SwiftUI initialized it. | Fixed: `AppModel` runs the probe once. |
+| Every frame-loop, fixture or HUD update invalidated the whole main window, because `ContentView` observed every model. | Fixed: each section observes its own model. |
+| The frame loop polls on the main actor every 16 ms while running (250 ms while paused). Each poll copies the 4×3 fixture frame, and a new frame also creates a `CGImage`. | Unchanged. The work is small, and polling stops when the loop ends. |
+| The Guest Presentation window copies each frame into its upload texture during its draw on the main thread, at most 256 KiB under the session protocol. | Unchanged. See [Frame transport and display timing](../runtime/live-guest-presentation.md#frame-transport-and-display-timing). |
+
+## Duplicate code
+
+`AuthoredPESessionModel.workerURL()` and `LiveGuestSessionModel.launcherURL()`
+find `xenora-pe-session` the same way, including the `XENORA_PE_SESSION`
+override. They are left as they are and could be merged.
+
+## Building
+
+`scripts/build-app.sh` needs Xcode, not only the Command Line Tools. With the
+macOS 27.2 SDK, SwiftUI's `@State` is a macro implemented in `SwiftUIMacros`,
+which the installed Command Line Tools (Swift 6.4.2) do not include. They do
+include the Observation macro plugin (`libObservationMacros.dylib`), so
+`@Observable` is not the obstacle. Class A local evidence: on an Apple M1 Max
+with macOS 27.2.1, a build with
+`DEVELOPER_DIR=/Library/Developer/CommandLineTools` failed only on `@State`
+declarations.
+
+## Tests
+
+`app/Tests/XenoraTests/AppModelTests.swift` covers model ownership:
+
+- settings come from and go to the `UserDefaults` given to `AppModel`;
+- selecting a file clears the previous file's program run;
+- a file opened from Finder reaches the inspection model;
+- the main window's body observes the selection and nothing a section shows,
+  and each section observes its own model;
+- `String(nulTerminated:)` stops at NUL and replaces invalid UTF-8.
+
+Run the app tests from the repository root after building the static library
+(see `scripts/build-app.sh`):
+
+```sh
+swift test --package-path app --arch arm64 \
+    -Xlinker -L -Xlinker "$PWD/target/aarch64-apple-darwin/release"
+```

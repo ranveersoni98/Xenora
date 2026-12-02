@@ -1218,13 +1218,9 @@ impl ImportRegistry {
             let descriptor = &self.handlers[service_idx];
             eprintln!(
                 "[service-enter] module={} symbol={:?} status={:?}",
-                descriptor.module,
-                descriptor.symbol,
-                descriptor.status,
+                descriptor.module, descriptor.symbol, descriptor.status,
             );
-            let result = self.dispatch_service(
-                service_idx, cpu, memory
-            );
+            let result = self.dispatch_service(service_idx, cpu, memory);
             eprintln!(
                 "[service-leave] result={result:?} rax={:#x}",
                 cpu.get(Register::Rax),

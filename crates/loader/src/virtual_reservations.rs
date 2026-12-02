@@ -53,12 +53,16 @@ pub enum Error {
     NotCommitted,
     CommitmentLimit,
     MetadataLimit,
+    NotWriteWatch,
+    NotWritable,
+    InsufficientCapacity { required: usize },
 }
 
 /// Host-selected bounds. Charge committed bytes separately from metadata so
 /// huge address reservations do not consume the commitment budget. At most
 /// one run exists per committed page, so the commitment limit also bounds
-/// the retained run metadata without blocking a decommit or guard split. The
+/// the retained run metadata without blocking a decommit or guard split.
+/// Write-watch metadata retains at most one dirty address per committed page. The
 /// host must configure the limits using its storage and pressure policy.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -87,6 +91,9 @@ struct Reservation {
     end: u64,
     allocation_protection: Protection,
     runs: Box<[Run]>,
+    // Present only for reservations created with write-watch enabled.
+    // Sorted, unique page starts; storage grows with recorded writes.
+    dirty_pages: Option<Vec<u64>>,
 }
 
 #[derive(Debug)]
@@ -160,6 +167,7 @@ impl Reservations {
                 end,
                 allocation_protection: protection,
                 runs: Box::default(),
+                dirty_pages: None,
             },
         );
         Ok(base)
@@ -237,6 +245,8 @@ impl Reservations {
 
     /// Decommit all touched pages, possibly including already reserved pages.
     /// Size zero specifies the whole reservation at its original base.
+    /// The candidate clears dirty addresses for decommitted pages; native
+    /// Windows comparison of this policy is pending.
     pub fn decommit(&mut self, address: u64, size: u64) -> Result<(), Error> {
         let (base, start, end) = if size == 0 {
             let entry = self.entries.get(&address).ok_or(Error::NotReserved)?;
@@ -250,9 +260,21 @@ impl Reservations {
             self.committed -= run_bytes(&entry.runs);
             self.run_count -= entry.runs.len();
             entry.runs = Box::default();
+            if let Some(pages) = &mut entry.dirty_pages {
+                *pages = Vec::new();
+            }
             return Ok(());
         }
-        self.update(base, start, end, |_| None)
+        self.update(base, start, end, |_| None)?;
+        if let Some(pages) = &mut self
+            .entries
+            .get_mut(&base)
+            .expect("validated reservation")
+            .dirty_pages
+        {
+            clear_dirty_range(pages, start, end);
+        }
+        Ok(())
     }
 
     /// Change protection only if every page is committed within one original
@@ -492,6 +514,141 @@ impl Reservations {
     }
 }
 
+// This candidate is imported separately by the reservation-only and write-watch
+// integration targets; only the latter exercises these entry points.
+#[allow(
+    dead_code,
+    reason = "standalone candidate is compiled by separate integration targets"
+)]
+impl Reservations {
+    /// Reserve a write-watched region, optionally committing it in one
+    /// transaction. Tracking remains enabled until release, and initially no
+    /// pages are dirty. The reservation uses the ordinary placement rules.
+    pub fn reserve_write_watch(
+        &mut self,
+        address: u64,
+        size: u64,
+        protection: Protection,
+        commit: bool,
+    ) -> Result<u64, Error> {
+        let base = if commit {
+            self.reserve_and_commit(address, size, protection)?
+        } else {
+            self.reserve(address, size, protection)?
+        };
+        self.entries
+            .get_mut(&base)
+            .expect("validated reservation")
+            .dirty_pages = Some(Vec::new());
+        Ok(base)
+    }
+
+    /// Record all pages touched by a successful write to a watched region.
+    /// The caller coordinates this metadata with the actual guest byte write.
+    /// Guard consumption and fault delivery remain separate operations.
+    pub fn mark_written(&mut self, address: u64, size: u64) -> Result<(), Error> {
+        let (start, end) = page_range(address, size)?;
+        let base = self.containing(start, end)?;
+        let entry = self.entries.get_mut(&base).expect("validated reservation");
+        let pages = entry.dirty_pages.as_mut().ok_or(Error::NotWriteWatch)?;
+        let mut cursor = start;
+        for run in &entry.runs {
+            if run.end <= cursor {
+                continue;
+            }
+            if run.start > cursor {
+                break;
+            }
+            if run.protection != Protection::ReadWrite {
+                return Err(Error::NotWritable);
+            }
+            cursor = run.end.min(end);
+            if cursor == end {
+                break;
+            }
+        }
+        if cursor != end {
+            return Err(Error::NotCommitted);
+        }
+
+        let range = dirty_range(pages, start, end);
+        let count = usize::try_from((end - start) / PAGE).map_err(|_| Error::MetadataLimit)?;
+        let additional = count - range.len();
+        let new_len = pages
+            .len()
+            .checked_add(additional)
+            .ok_or(Error::MetadataLimit)?;
+        pages
+            .try_reserve_exact(additional)
+            .map_err(|_| Error::MetadataLimit)?;
+        let old_len = pages.len();
+        pages.resize(new_len, 0);
+        pages.copy_within(range.end..old_len, range.end + additional);
+        for (page, address) in pages[range.start..range.start + count]
+            .iter_mut()
+            .zip((start..end).step_by(PAGE as usize))
+        {
+            *page = address;
+        }
+        Ok(())
+    }
+
+    /// Return dirty page starts in ascending order for the touched pages of
+    /// a byte range within one watched reservation, including reserved gaps.
+    /// The candidate reports insufficient capacity with the required count
+    /// and leaves tracking intact; native Windows comparison is pending.
+    /// With reset enabled only the returned range is cleared on success.
+    pub fn get_write_watch(
+        &mut self,
+        address: u64,
+        size: u64,
+        capacity: usize,
+        reset: bool,
+    ) -> Result<Vec<u64>, Error> {
+        let (start, end) = page_range(address, size)?;
+        let base = self.containing(start, end)?;
+        let pages = self
+            .entries
+            .get_mut(&base)
+            .expect("validated reservation")
+            .dirty_pages
+            .as_mut()
+            .ok_or(Error::NotWriteWatch)?;
+        let range = dirty_range(pages, start, end);
+        if range.len() > capacity {
+            return Err(Error::InsufficientCapacity {
+                required: range.len(),
+            });
+        }
+        let mut written = Vec::new();
+        written
+            .try_reserve_exact(range.len())
+            .map_err(|_| Error::MetadataLimit)?;
+        written.extend_from_slice(&pages[range.clone()]);
+        if reset {
+            pages.drain(range);
+            pages.shrink_to_fit();
+        }
+        Ok(written)
+    }
+
+    /// Clear the tracked writes in the exact page-rounded range within one
+    /// watched reservation. Tracking remains enabled.
+    pub fn reset_write_watch(&mut self, address: u64, size: u64) -> Result<(), Error> {
+        let (start, end) = page_range(address, size)?;
+        let base = self.containing(start, end)?;
+        let pages = self
+            .entries
+            .get_mut(&base)
+            .expect("validated reservation")
+            .dirty_pages
+            .as_mut()
+            .ok_or(Error::NotWriteWatch)?;
+        clear_dirty_range(pages, start, end);
+        Ok(())
+    }
+}
+
 fn checked_end(address: u64, size: u64) -> Result<u64, Error> {
     if size == 0 {
         return Err(Error::InvalidRange);
@@ -504,6 +661,15 @@ fn checked_end(address: u64, size: u64) -> Result<u64, Error> {
 
 fn page_range(address: u64, size: u64) -> Result<(u64, u64), Error> {
     Ok((address & !(PAGE - 1), checked_end(address, size)?))
+}
+
+fn dirty_range(pages: &[u64], start: u64, end: u64) -> std::ops::Range<usize> {
+    pages.partition_point(|&page| page < start)..pages.partition_point(|&page| page < end)
+}
+
+fn clear_dirty_range(pages: &mut Vec<u64>, start: u64, end: u64) {
+    pages.drain(dirty_range(pages, start, end));
+    pages.shrink_to_fit();
 }
 
 fn run_bytes(runs: &[Run]) -> u64 {

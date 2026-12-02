@@ -21,6 +21,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("oleaut32.dll", "VariantInit"),
     ("oleaut32.dll", "VariantClear"),
     ("oleaut32.dll", "VariantCopy"),
+    ("oleaut32.dll", "VariantCopyInd"),
 ];
 const OUT: u64 = SCRATCH;
 fn wide(g: &mut Guest, address: u64, text: &str) {
@@ -142,6 +143,48 @@ fn oleautomation_bstr_variant_copy_clear_lifecycle() {
     );
     assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0);
     assert!(g.memory.read_u64(replacement - 4).is_err());
+    // VariantCopyInd removes scalar and nested VT_BYREF indirection.
+    g.memory.write_u32(OUT + 0x100, 1234).unwrap();
+    g.memory.write_u16(OUT + 0x80, 0x4000 | 3).unwrap();
+    g.memory.write_u64(OUT + 0x88, OUT + 0x100).unwrap();
+    g.call("VariantInit", &[OUT + 0xa0]);
+    assert_eq!(g.call("VariantCopyInd", &[OUT + 0xa0, OUT + 0x80]), 0);
+    assert_eq!(g.u16_at(OUT + 0xa0), 3);
+    assert_eq!(g.u32_at(OUT + 0xa8), 1234);
+
+    g.memory.write_u16(OUT + 0x120, 3).unwrap();
+    g.memory.write_u32(OUT + 0x128, 456).unwrap();
+    g.memory.write_u16(OUT + 0x140, 0x4000 | 12).unwrap();
+    g.memory.write_u64(OUT + 0x148, OUT + 0x120).unwrap();
+    g.memory.write_u16(OUT + 0x160, 0x4000 | 12).unwrap();
+    g.memory.write_u64(OUT + 0x168, OUT + 0x140).unwrap();
+    assert_eq!(g.call("VariantCopyInd", &[OUT + 0xa0, OUT + 0x160]), 0);
+    assert_eq!(g.u16_at(OUT + 0xa0), 3);
+    assert_eq!(g.u32_at(OUT + 0xa8), 456);
+
+    wide(&mut g, OUT, "indirect");
+    let indirect_bstr = g.call("SysAllocString", &[OUT]);
+    g.memory.write_u64(OUT + 0x100, indirect_bstr).unwrap();
+    g.memory.write_u16(OUT + 0x80, 0x4000 | 8).unwrap();
+    g.memory.write_u64(OUT + 0x88, OUT + 0x100).unwrap();
+    assert_eq!(g.call("VariantCopyInd", &[OUT + 0xa0, OUT + 0x80]), 0);
+    assert_eq!(g.u16_at(OUT + 0xa0), 8);
+    let copied_indirect = g.u64_at(OUT + 0xa8);
+    assert_ne!(copied_indirect, indirect_bstr);
+    assert_eq!(g.call("SysStringLen", &[copied_indirect]), 8);
+    assert_eq!(g.call("VariantClear", &[OUT + 0xa0]), 0);
+
+    // In-place indirection copies duplicate the owned string before clearing it.
+    g.memory.write_bytes(OUT + 0xa0, &[0; 24]).unwrap();
+    g.memory.write_u16(OUT + 0xa0, 0x4000 | 8).unwrap();
+    g.memory.write_u64(OUT + 0xa8, OUT + 0x100).unwrap();
+    assert_eq!(g.call("VariantCopyInd", &[OUT + 0xa0, OUT + 0xa0]), 0);
+    assert_eq!(g.u16_at(OUT + 0xa0), 8);
+    assert_ne!(g.u64_at(OUT + 0xa8), indirect_bstr);
+    assert_eq!(g.call("SysStringLen", &[g.u64_at(OUT + 0xa8)]), 8);
+    assert_eq!(g.call("VariantClear", &[OUT + 0xa0]), 0);
+    g.call("SysFreeString", &[indirect_bstr]);
+
     // Unsupported array/byref forms fail explicitly rather than fabricating ownership.
     g.memory.write_u16(OUT + 0x80, 0x2000 | 3).unwrap();
     assert_eq!(g.call("VariantClear", &[OUT + 0x80]), 0x8002_0008);

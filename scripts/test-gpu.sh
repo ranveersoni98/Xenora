@@ -62,6 +62,7 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures -- 
     --ignored --nocapture --test-threads=1
 # Checked-in VOP3 integer and multiply fixtures against the hand-derived fold (#2518).
 cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures --no-run
+cargo test --locked -p xenora-acceptance --test v9_vop3_arithmetic_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures -- \
     --ignored --nocapture --test-threads=1
 # Checked-in data-share fixtures against collision-free lane inputs (#2521).

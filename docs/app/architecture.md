@@ -115,10 +115,14 @@ The details page records the evidence ladder explicitly. Static parsing can
 raise an entry only to “Parsing verified”. Higher levels come solely from a
 validated runtime-observed session report: image mapping plus relocation for
 loading, then import binding, guest CPU execution, graphics submission and
-frame presentation. “Interactive execution verified” is never inferred by the
-app. Missing later stages, unsupported capabilities and absent reports do not
-lower previously recorded evidence, because evidence records what was once
-observed; they remain visible in the last-launch record.
+frame presentation. Each stage requires the ordered earlier runtime evidence;
+a later completed stage cannot skip admission, loading, binding or execution.
+“Interactive execution verified” is never inferred by the app. Evidence entries
+carry the scanned SHA-256 when known. Replacing the executable with different
+content therefore makes older evidence historical rather than the current
+classification; the entries remain visible with their content hash, and the
+current level is recomputed from evidence for the current hash. Missing later
+stages, unsupported capabilities and absent reports do not erase that history.
 
 Per-application settings currently consist of program arguments and the
 graphics backend. They are copied into `ProgramRunModel` after selecting the

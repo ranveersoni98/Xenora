@@ -302,6 +302,11 @@ private struct LibraryDetailFields: View {
 
         if let launch = item.lastLaunch {
             LabeledContent("Last launch", value: launch.date.formatted(date: .abbreviated, time: .shortened))
+            if launch.sha256 != item.sha256 {
+                Text("This launch was recorded for different content, or content whose current identity cannot be verified.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             Text(launch.summary).foregroundStyle(.secondary)
             if !launch.stageStates.isEmpty {
                 DisclosureGroup("Observed session stages") {
@@ -336,6 +341,11 @@ private struct LibraryDetailFields: View {
                         Text(evidence.date.formatted(date: .abbreviated, time: .shortened))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if let sha256 = evidence.sha256 {
+                            Text("Content SHA-256: \(sha256.prefix(16))…")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                         Text(evidence.detail).font(.caption)
                     }
                     .padding(.vertical, 3)

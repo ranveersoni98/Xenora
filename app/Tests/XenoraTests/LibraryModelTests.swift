@@ -135,7 +135,8 @@ struct LibraryModelTests {
         #expect(item.displayName == "Custom title")
         #expect(item.notes == "local note")
         #expect(item.isFavorite)
-        #expect(item.compatibilityLevel == .parsingVerified, "recorded evidence is not erased by a later missing file")
+        #expect(item.compatibilityLevel == .notTested, "evidence for previous content is not presented as current evidence")
+        #expect(item.compatibilityEvidence.contains { $0.level == .parsingVerified && $0.sha256 != nil })
     }
 
     @Test func persistenceRoundTripsItemsFoldersViewStateAndPerApplicationSettings() async throws {
@@ -237,6 +238,30 @@ struct LibraryModelTests {
     }
 
 
+
+
+    @Test func compatibilityEvidenceIsScopedToTheScannedContentHash() async throws {
+        let library = model()
+        let file = try copyFixture(as: "Mutable.exe", in: root.appendingPathComponent("mutable", isDirectory: true))
+        let id = try #require(library.addExecutable(file))
+        try await waitForScan(library)
+        #expect(library.items.first { $0.id == id }?.compatibilityLevel == .parsingVerified)
+
+        try "replacement".write(to: file, atomically: true, encoding: .utf8)
+        library.scanNow()
+        try await waitForScan(library)
+        var item = try #require(library.items.first { $0.id == id })
+        #expect(item.compatibilityLevel == .notTested)
+        #expect(item.compatibilityEvidence.contains { $0.level == .parsingVerified })
+
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.copyItem(at: fixture(), to: file)
+        library.scanNow()
+        try await waitForScan(library)
+        item = try #require(library.items.first { $0.id == id })
+        #expect(item.compatibilityLevel == .parsingVerified)
+        #expect(item.sha256 == item.compatibilityEvidence.first { $0.level == .parsingVerified }?.sha256)
+    }
 
     @Test func runtimeEvidenceCannotSkipEarlierLadderStages() throws {
         let library = model()

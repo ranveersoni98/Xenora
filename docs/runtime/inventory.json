@@ -22161,6 +22161,26 @@
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "RtlIpv4AddressToStringA"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RtlIpv4AddressToStringExA"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "RtlIpv4AddressToStringExW"
     },
     {
@@ -22172,6 +22192,26 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "RtlIpv4AddressToStringW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RtlIpv4StringToAddressA"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RtlIpv4StringToAddressExA"
     },
     {
       "data_import": false,
@@ -22201,6 +22241,26 @@
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "RtlIpv6AddressToStringA"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RtlIpv6AddressToStringExA"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "RtlIpv6AddressToStringExW"
     },
     {
@@ -22212,6 +22272,26 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "RtlIpv6AddressToStringW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlIpv6StringToAddressA"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlIpv6StringToAddressExA"
     },
     {
       "data_import": false,
@@ -32167,19 +32247,19 @@
   "summary": {
     "aliases": 1209,
     "api_set_aliases": 990,
-    "canonical_services": 1988,
+    "canonical_services": 1996,
     "data_import_services": 23,
     "duplicate_registrations": 0,
-    "implemented": 363,
+    "implemented": 369,
     "implicit_status_services": 19,
     "libraries": 68,
     "manual_services": 860,
     "ordinal_aliases": 36,
-    "partial": 1546,
+    "partial": 1548,
     "structural_consistency_findings": 6,
     "stub": 79,
-    "typed_registry_entries": 1128,
-    "typed_services": 1128,
+    "typed_registry_entries": 1136,
+    "typed_services": 1136,
     "wanted_imports": null,
     "wanted_missing": null
   },

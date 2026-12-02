@@ -1048,6 +1048,17 @@ Future persistent caches default to
 checkouts, including ignored development output directories. This policy
 does not enable a persistent cache.
 
+The macOS application's library is user data rather than a disposable cache.
+Its schema-versioned snapshot and bounded artwork live under
+`~/Library/Application Support/local.xenora.Xenora/Library/`. The snapshot
+contains local file references, including bookmark data and fallback local
+paths, user metadata, per-application settings, scan results and evidence
+records. It is not a report-export format and is not transferred to the guest
+or runtime. Security-scoped bookmark resolution uses no UI and no mounting;
+external and network volumes can therefore be absent without blocking the
+main window. Schema version 1 is current. Unknown future versions fail closed
+instead of being silently truncated.
+
 The probe stages reports on the destination filesystem and publishes each
 complete file by rename. An I/O failure during publication can leave a mix of
 old and new reports. Use an output directory controlled by the caller.

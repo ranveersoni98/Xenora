@@ -105,6 +105,58 @@ impl State {
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>) {
+    registry.register_with_status(
+        FIX,
+        "ConfigureSparseFixture",
+        ServiceStatus::Partial,
+        |a, _, m| {
+            if a.rcx != u64::from(VM_TAG) {
+                return Ok(INVALID);
+            }
+            let Ok(count) = u32::try_from(a.rdx) else {
+                return Ok(INVALID);
+            };
+            Ok(match m.wave48_configure_gpu_va(count) {
+                Ok(_) => 0,
+                Err(hr) => u64::from(hr),
+            })
+        },
+    );
+    registry.register_with_status(
+        FIX,
+        "ReserveSparseFixture",
+        ServiceStatus::Partial,
+        |a, _, m| Ok(m.wave48_reserve_gpu_va(a.rcx, a.rdx).unwrap_or(0)),
+    );
+    registry.register_with_status(
+        FIX,
+        "CommitSparseFixture",
+        ServiceStatus::Partial,
+        |a, _, m| Ok(m.wave49_commit_gpu_va(a.rcx).unwrap_or(0)),
+    );
+    registry.register_with_status(
+        FIX,
+        "ReleaseSparseReservation",
+        ServiceStatus::Partial,
+        |a, _, m| {
+            Ok(u64::from(
+                m.wave48_release_gpu_va(a.rcx) || m.wave49_release_gpu_va(a.rcx),
+            ))
+        },
+    );
+    registry.register_with_status(
+        FIX,
+        "FillGuestMemoryFixture",
+        ServiceStatus::Partial,
+        |a, _, m| {
+            let Ok(byte) = u8::try_from(a.r8) else {
+                return Ok(INVALID);
+            };
+            m.wave51_fill_bytes(a.rcx, a.rdx, byte).map_err(fault)?;
+            Ok(0)
+        },
+    );
+
     let shared = Arc::new(Mutex::new(State::default()));
     let s = Arc::clone(&shared);
     registry.register_with_status(

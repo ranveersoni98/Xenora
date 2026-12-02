@@ -8720,6 +8720,13 @@ service combase.dll CoMarshalInterface(stream: ptr, iid: ptr, object: ptr, desti
     ref combaseapi.h CoMarshalInterface
     test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
 
+service combase.dll CoUnmarshalInterface(stream: ptr, iid: ptr, object: ptr) -> i32
+    handler co_unmarshal_interface
+    status partial
+    fails E_INVALIDARG for malformed, consumed or foreign in-process marshal records and E_NOINTERFACE when the target lacks the requested interface; cross-apartment/wire unmarshaling is unsupported
+    ref combaseapi.h CoUnmarshalInterface
+    test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
+
 service combase.dll CoGetInterfaceAndReleaseStream(stream: ptr, iid: ptr, object: ptr) -> i32
     handler co_get_interface_and_release_stream
     status partial

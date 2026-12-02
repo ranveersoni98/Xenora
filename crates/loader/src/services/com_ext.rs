@@ -605,6 +605,26 @@ fn stream_read_bytes(
     Some(bytes)
 }
 
+fn stream_zero_bytes(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    stream: u64,
+    offset: u64,
+    len: usize,
+) -> bool {
+    let ext = ext(state);
+    let Some(object) = ext.objects.get(&stream) else {
+        return false;
+    };
+    let Data::Stream { base, size, .. } = &object.data else {
+        return false;
+    };
+    if offset.checked_add(len as u64).is_none_or(|end| end > *size) {
+        return false;
+    }
+    memory.write_bytes(base + offset, &vec![0; len]).is_ok()
+}
+
 pub(super) fn addref_object(state: &ServicesState, address: u64) -> Outcome<bool> {
     let mut ext = ext(state);
     if !ext.objects.contains_key(&address) {
@@ -865,6 +885,56 @@ pub(crate) fn co_marshal_interface(
         let _ = release_object(context.state, context.memory, canonical);
     }
     Ok(result)
+}
+
+/// CoUnmarshalInterface consumes one normal in-proc marshal reference without
+/// releasing the stream object itself.
+pub(crate) fn co_unmarshal_interface(
+    context: &mut ServiceContext<'_>,
+    stream: u64,
+    iid_address: u64,
+    output: u64,
+) -> Outcome<i32> {
+    if stream == 0 || iid_address == 0 || output == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    context.memory.write_u64(output, 0).map_err(fault)?;
+    let Some(bytes) = stream_read_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN)
+    else {
+        return Ok(E_INVALIDARG);
+    };
+    let Some((object, marshaled_iid)) = unmarshal_record(&bytes) else {
+        return Ok(E_INVALIDARG);
+    };
+    let requested = read_guid(context.memory, iid_address)?;
+    // IID_NULL requests the interface carried by the marshal record.
+    if requested != [0; 16] && requested != marshaled_iid {
+        return Ok(E_INVALIDARG);
+    }
+    let requested = marshaled_iid;
+    let exists = {
+        let ext = ext(context.state);
+        ext.objects
+            .get(&object)
+            .is_some_and(|target| supported(target.kind, &requested))
+    };
+    if !exists {
+        return Ok(E_INVALIDARG);
+    }
+    match interface_pointer(context.state, context.memory, object, &requested)? {
+        Some(0) => Ok(E_OUTOFMEMORY),
+        Some(pointer) => {
+            context.memory.write_u64(output, pointer).map_err(fault)?;
+            // MSHLFLAGS_NORMAL marshal data is one-shot: a successful
+            // unmarshal consumes the implicit CoReleaseMarshalData operation.
+            // Xenora transfers that same reference to the output and then
+            // invalidates the process-local record so rewinding the stream
+            // cannot manufacture additional references.
+            let _ = stream_zero_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN);
+            Ok(S_OK)
+        }
+        None => Ok(E_NOINTERFACE),
+    }
 }
 
 /// CoGetInterfaceAndReleaseStream unmarshals an in-proc reference and always releases the stream.

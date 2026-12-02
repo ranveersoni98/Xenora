@@ -143,7 +143,7 @@ impl MetalRgba8Texture {
             }
             descriptor.setStorageMode(storage);
             descriptor.setResourceOptions(options);
-            descriptor.setUsage(MTLTextureUsage::ShaderRead);
+            descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
 
             let texture = device
                 .newTextureWithDescriptor(&descriptor)

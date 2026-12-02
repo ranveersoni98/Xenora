@@ -213,10 +213,7 @@ fn buffer_factory_views_and_byte_access_share_object_lifetime() {
     );
     assert_eq!(guest.u64_at(OUT + 0x60), factory);
     let returned_factory = guest.u64_at(OUT + 0x60);
-    assert_eq!(
-        invoke(&mut guest, RELEASE, returned_factory, 0, 0, 0, 0),
-        2
-    );
+    assert_eq!(invoke(&mut guest, RELEASE, returned_factory, 0, 0, 0, 0), 2);
     guest.memory.write_bytes(TEXT, &activation_iid).unwrap();
     assert_eq!(
         invoke(
@@ -232,10 +229,7 @@ fn buffer_factory_views_and_byte_access_share_object_lifetime() {
     );
     assert_eq!(guest.u64_at(OUT + 0x60), factory);
     let returned_factory = guest.u64_at(OUT + 0x60);
-    assert_eq!(
-        invoke(&mut guest, RELEASE, returned_factory, 0, 0, 0, 0),
-        2
-    );
+    assert_eq!(invoke(&mut guest, RELEASE, returned_factory, 0, 0, 0, 0), 2);
 
     assert_eq!(
         invoke(&mut guest, CAPACITY, factory_view, 16, OUT + 0x50, 0, 0),
@@ -284,10 +278,7 @@ fn buffer_factory_views_and_byte_access_share_object_lifetime() {
     );
     let agile = guest.u64_at(OUT + 0x30);
     assert_ne!(agile, 0);
-    assert_eq!(
-        invoke(&mut guest, SLOT3, agile, TEXT, OUT + 0x38, 0, 0),
-        0
-    );
+    assert_eq!(invoke(&mut guest, SLOT3, agile, TEXT, OUT + 0x38, 0, 0), 0);
     assert_eq!(guest.u64_at(OUT + 0x38), access);
     let resolved = guest.u64_at(OUT + 0x38);
     assert_eq!(invoke(&mut guest, RELEASE, resolved, 0, 0, 0, 0), 3);
@@ -317,18 +308,12 @@ fn buffer_factory_views_and_byte_access_share_object_lifetime() {
     );
     assert_eq!(guest.u64_at(OUT + 0x70), buffer);
     let returned_buffer = guest.u64_at(OUT + 0x70);
-    assert_eq!(
-        invoke(&mut guest, RELEASE, returned_buffer, 0, 0, 0, 0),
-        2
-    );
+    assert_eq!(invoke(&mut guest, RELEASE, returned_buffer, 0, 0, 0, 0), 2);
     assert_eq!(invoke(&mut guest, ADDREF, access, 0, 0, 0, 0), 3);
     assert_eq!(invoke(&mut guest, RELEASE, access, 0, 0, 0, 0), 2);
 
     // IBufferByteAccess::Buffer is slot 3 and exposes the backing allocation.
-    assert_eq!(
-        invoke(&mut guest, SLOT3, access, OUT + 0x78, 0, 0, 0),
-        0
-    );
+    assert_eq!(invoke(&mut guest, SLOT3, access, OUT + 0x78, 0, 0, 0), 0);
     let backing = guest.u64_at(OUT + 0x78);
     assert_ne!(backing, 0);
     assert_eq!(invoke(&mut guest, PUTLENGTH, buffer, 0, 0, 0, 0), 0);
@@ -341,10 +326,7 @@ fn buffer_factory_views_and_byte_access_share_object_lifetime() {
     // Releasing the IBuffer view does not invalidate the byte-access view;
     // both views share the same object lifetime.
     assert_eq!(invoke(&mut guest, RELEASE, buffer, 0, 0, 0, 0), 1);
-    assert_eq!(
-        invoke(&mut guest, SLOT3, access, OUT + 0x78, 0, 0, 0),
-        0
-    );
+    assert_eq!(invoke(&mut guest, SLOT3, access, OUT + 0x78, 0, 0, 0), 0);
     assert_eq!(guest.u64_at(OUT + 0x78), backing);
     assert_eq!(invoke(&mut guest, RELEASE, access, 0, 0, 0, 0), 0);
 

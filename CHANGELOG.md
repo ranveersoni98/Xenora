@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Extend the correctness-gated guest DBT benchmark with explicit native branch-publication and alternating indirect/native modes, additive JSON mode and publication counters, and comparison of equivalent original guest workloads. The experimental mode remains opt-in.
+
 - Recover the local named-pipe subset: `CreateNamedPipeA` now creates one inbound or outbound server instance instead of reporting every call unsupported, and `WaitNamedPipeW` and `SetNamedPipeHandleState` move from stub to bounded implementations. Names are indexed only in the local `\\.\pipe\<name>` namespace; one server instance per name is modeled, while duplex access, additional instances and client collection parameters return documented errors rather than a false handle. The three services and the existing `CreatePipe`/`PeekNamedPipe` entries now also resolve through `api-ms-win-core-namedpipe-l1-1-0.dll`. Tests: runtime_pipes::named_pipe_server_instance_and_modes.
 
 - Recover the graphics and input boundary: `D3D12ConfigureVirtualMemoryX`, `D3D12XboxCreateDevice`, versioned root-signature serialization, seven `XboxBvhBuilder` methods including batched build/rehydrate, `XGCreateTextureComputer` and the GameInput v0 ordinal-1 factory. Device objects, the common root-signature blob subset, the CPU BVH reference builder, linear texture-computer layout and an empty GameInput device set are bounded; GPU execution, console BVH hardware, tiled resource layouts and real input devices remain unsupported. Tests: module units and runtime_file_types wave19/20/32/34/40/42/45.

@@ -98,6 +98,8 @@ exact revision and known limitations.
 
 - Add integer-only x87 register arithmetic (FADD, FSUB, FMUL and FDIV) and narrowing floating-point and signed-integer store models, with exact extended-format rounding, range responses and independent known-answer tests. Guest instruction dispatch and deferred exception delivery remain pending (#2412, #2421).
 
+- Add isolated exact binary80 FSQRT and FRNDINT semantics to the x87 arithmetic model. Square root honors register precision and rounding control; integral rounding uses rounding control only. Guest opcode dispatch and feature admission remain separate (#2590).
+
 - Centralize the guest CPUID baseline in a capability model that also derives hypothetical XCR0, XGETBV and processor-feature results. Guest CPUID values remain unchanged; the production system-information service and XGETBV instruction still require coordinated integration (#2425).
 
 - Extend the correctness-gated guest DBT benchmark with explicit native branch-publication and alternating indirect/native modes, additive JSON mode and publication counters, and comparison of equivalent original guest workloads. The experimental mode remains opt-in.

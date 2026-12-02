@@ -680,6 +680,9 @@ mod review {
 
     const IMAGE_LOAD: &[u8] = include_bytes!("../../fixtures/rdna2/image-load.bin");
     const IMAGE_LOAD_MIP: &[u8] = include_bytes!("../../fixtures/rdna2/image-load-mip.bin");
+    const IMAGE_STORE: &[u8] = include_bytes!("../../fixtures/rdna2/image-store.bin");
+    const IMAGE_STORE_MIP: &[u8] = include_bytes!("../../fixtures/rdna2/image-store-mip.bin");
+    const IMAGE_STORE_DMASK5: &[u8] = include_bytes!("../../fixtures/rdna2/image-store-dmask5.bin");
 
     fn packed_i16x2(x: i32, y: i32) -> u32 {
         u32::from(x as u16) | (u32::from(y as u16) << 16)
@@ -781,6 +784,204 @@ mod review {
         assert_eq!(expected[1], 0, "(3,3) is outside the 2x2 mip");
         assert_eq!(expected[2], 0x3ea8_a8a9); // byte 84 / 255 at mip 1 (1,1)
         assert_ne!(expected[0], expected[2]);
+    }
+
+    /// Input for the 8x8 one-level typed-store fixture. Active lanes are the
+    /// first two lanes of every wave; their coordinates are a fixed unique
+    /// matrix. The texture bytes are zero except where coordinate data happens
+    /// to overlap the synthetic input image backing, which is irrelevant
+    /// because every active store writes all four channels before readback.
+    fn image_store_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001, // T# base-address field 1 -> byte offset 0x100
+            0xC380_0000, // min lod 0, format 56, width-1 7 high bits
+            0x8001_C001, // width-1 7 low bits, height-1 7, resource level set
+            0x9000_0fac, // dst_sel RGBA, base 0, last 0, type 9 (2D)
+            0,
+            0,
+            0,
+            0,
+        ];
+        input.resize(128, 0);
+        let active: Vec<usize> = (0..input.len()).filter(|lane| lane % 32 < 2).collect();
+        let coords = [
+            (0, 0),
+            (3, 5),
+            (6, 2),
+            (1, 7),
+            (4, 4),
+            (7, 1),
+            (2, 6),
+            (5, 3),
+        ];
+        for (index, &lane) in active.iter().enumerate() {
+            let (x, y) = coords[index];
+            input[8 + lane] = packed_i16x2(x, y);
+        }
+        input
+    }
+
+    /// Input for the two-level explicit-mip fixture. The active lanes write
+    /// ten distinct texels of the 4x4 mip one.
+    fn image_store_mip_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001,
+            0xC380_0000,
+            0x8001_C001,
+            0x9001_0fac, // base 0, last 1
+            0,
+            0,
+            0,
+            0,
+        ];
+        input.resize(144, 0);
+        let active: Vec<usize> = (0..input.len()).filter(|lane| lane % 32 < 2).collect();
+        for (index, &lane) in active.iter().enumerate() {
+            input[8 + lane] = packed_i16x2((index % 4) as i32, (index / 4) as i32);
+        }
+        input
+    }
+
+    /// Expected readback of one channel. The fixture converts lane+1 to red,
+    /// 0.5 to green, 0.25 to blue and 1.0 to alpha. Conversion is clamped,
+    /// scaled by 255 and rounded to nearest-even; inactive lanes preserve the
+    /// zero written before the EXEC mask was narrowed.
+    fn image_store_expected(input: &[u32], component: usize) -> Vec<u32> {
+        (0..input.len())
+            .map(|lane| {
+                if lane % 32 >= 2 {
+                    return 0;
+                }
+                let byte = match component {
+                    0 => lane as u8 + 1,
+                    1 => 128,
+                    2 => 64,
+                    3 => 255,
+                    _ => unreachable!(),
+                };
+                (f32::from(byte) / 255.0).to_bits()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_store_readback_matches_on_compiler_and_both_interpreters() {
+        let input = image_store_input();
+        for (destination, component) in image_sample_destinations(0xf) {
+            let vgpr = 12 + (destination - 5);
+            let code = store_destination(IMAGE_STORE, vgpr);
+            let expected = image_store_expected(&input, component);
+            verify(&code, &input, Some(&expected));
+        }
+        let red = image_store_expected(&input, 0);
+        assert_eq!(red[0], (f32::from(1u8) / 255.0).to_bits());
+        assert_eq!(red[1], (f32::from(2u8) / 255.0).to_bits());
+        assert_eq!(red[2], 0, "lane 2 is inactive under the fixture mask");
+        assert_eq!(red[32], (f32::from(33u8) / 255.0).to_bits());
+    }
+
+    #[test]
+    fn image_store_mip_readback_matches_on_compiler_and_both_interpreters() {
+        let input = image_store_mip_input();
+        for (destination, component) in image_sample_destinations(0xf) {
+            let vgpr = 12 + (destination - 5);
+            let code = store_destination(IMAGE_STORE_MIP, vgpr);
+            let expected = image_store_expected(&input, component);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    /// Partial-DMASK input with a nonzero initial texture pattern. The store
+    /// replaces red and blue; green and alpha are the original texel bytes.
+    fn image_store_dmask5_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001,
+            0xC380_0000,
+            0x8001_C001,
+            0x9000_0fac,
+            0,
+            0,
+            0,
+            0,
+        ];
+        input.resize(128, 0);
+        for (index, word) in input[64..128].iter_mut().enumerate() {
+            let base = index as u8;
+            *word = u32::from_le_bytes([
+                0x30u8.wrapping_add(base),
+                0x40u8.wrapping_add(base),
+                0x50u8.wrapping_add(base),
+                0x60u8.wrapping_add(base),
+            ]);
+        }
+        let active: Vec<usize> = (0..input.len()).filter(|lane| lane % 32 < 2).collect();
+        let coords = [
+            (0, 0),
+            (3, 5),
+            (6, 2),
+            (1, 7),
+            (4, 4),
+            (7, 1),
+            (2, 6),
+            (5, 3),
+        ];
+        for (index, &lane) in active.iter().enumerate() {
+            let (x, y) = coords[index];
+            input[8 + lane] = packed_i16x2(x, y);
+        }
+        input
+    }
+
+    fn initial_texel_byte(input: &[u32], x: usize, y: usize, component: usize) -> u8 {
+        input[64 + y * 8 + x].to_le_bytes()[component]
+    }
+
+    fn image_store_dmask5_expected(input: &[u32], component: usize) -> Vec<u32> {
+        (0..input.len())
+            .map(|lane| {
+                if lane % 32 >= 2 {
+                    return 0;
+                }
+                let coord = input[8 + lane];
+                let x = (coord & 0xffff) as usize;
+                let y = (coord >> 16) as usize;
+                let byte = match component {
+                    0 => lane as u8 + 1,
+                    1 => initial_texel_byte(input, x, y, 1),
+                    2 => 64,
+                    3 => initial_texel_byte(input, x, y, 3),
+                    _ => unreachable!(),
+                };
+                (f32::from(byte) / 255.0).to_bits()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_store_partial_dmask_preserves_unselected_channels() {
+        let input = image_store_dmask5_input();
+        for (vgpr, component) in [(12, 0), (13, 1), (14, 2), (15, 3)] {
+            let code = store_destination(IMAGE_STORE_DMASK5, vgpr);
+            let expected = image_store_dmask5_expected(&input, component);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_store_out_of_range_coordinate_is_refused_at_run_time() {
+        let mut input = image_store_input();
+        input[8] = packed_i16x2(8, 0);
+        let reference = xenora_ref::execute(IMAGE_STORE, &input).unwrap_err();
+        assert!(
+            reference.detail.contains("typed image store") && reference.detail.contains("outside"),
+            "{reference:?}"
+        );
+        let independent = independent_ref::execute(IMAGE_STORE, &input).unwrap_err();
+        assert!(
+            independent.contains("coordinate outside the resource"),
+            "{independent}"
+        );
+        assert!(compile(Architecture::Gfx1030, IMAGE_STORE).is_ok());
     }
 
     #[test]

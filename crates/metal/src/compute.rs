@@ -198,6 +198,13 @@ enum ComputeInput<'a> {
         words: &'a [u32],
         texture: &'a ProtocolObject<dyn MTLTexture>,
     },
+    /// A translated gfx1030 kernel that typed-writes a bound texture and uses
+    /// the one-word typed-store fault flag at `[[buffer(2)]]`.
+    WordsImageStore {
+        words: &'a [u32],
+        texture: &'a ProtocolObject<dyn MTLTexture>,
+        fault: &'a ProtocolObject<dyn MTLBuffer>,
+    },
     /// A translated gfx1030 kernel that samples a bound texture: the input
     /// words go to `[[buffer(0)]]`, output to `[[buffer(1)]]`, and the texture
     /// and sampler to `[[texture(0)]]` and `[[sampler(0)]]`, and the one-word
@@ -216,7 +223,9 @@ impl ComputeInput<'_> {
             Self::Words(words) | Self::WordsZeroed(words) | Self::FlatWords(words) => words.len(),
             Self::Texture(_, pixels) => *pixels,
             Self::SampledTexture { coords, .. } => coords.len() / 2,
-            Self::WordsImage { words, .. } | Self::WordsSampled { words, .. } => words.len(),
+            Self::WordsImage { words, .. }
+            | Self::WordsImageStore { words, .. }
+            | Self::WordsSampled { words, .. } => words.len(),
         }
     }
 }
@@ -1294,6 +1303,48 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         })
     }
 
+    /// Run a compiled gfx1030 kernel that performs integer-coordinate typed
+    /// writes to a bound RGBA8 texture. The input's T# is validated against the
+    /// texture. The kernel takes a zeroed fault word at `[[buffer(2)]]`; a
+    /// nonzero word after completion means an active lane stored outside the
+    /// bounded resource or used non-finite data, and the output is discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input, a descriptor/binding mismatch,
+    /// compilation, resource setup, dispatch or completion failure, or a
+    /// typed-store domain fault.
+    pub fn run_words_typed_image_store(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+        texture: &crate::texture_pipeline::MetalRgba8Texture,
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        validate_image_resource_binding(input, texture)?;
+        autoreleasepool(|_| {
+            let fault = self.new_buffer(&[0])?;
+            let output = self
+                .run_sized(
+                    source,
+                    entry,
+                    ComputeInput::WordsImageStore {
+                        words: input,
+                        texture: texture.raw(),
+                        fault: &fault,
+                    },
+                    None,
+                )?
+                .output;
+            // SAFETY: run_sized returned after the command buffer completed, so
+            // the GPU no longer writes the live, one-word shared buffer.
+            let flags = unsafe { fault.contents().cast::<u32>().as_ptr().read() };
+            image_store_domain_result(flags)?;
+            Ok(output)
+        })
+    }
+
     /// Run trusted MSL that also samples a bound RGBA8 texture and sampler.
     ///
     /// The input words reach `[[buffer(0)]]`, the output `[[buffer(1)]]`, and
@@ -2014,9 +2065,9 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             ComputeInput::SampledTexture { coords, .. } => {
                 Some(pool.acquire(&self.device, coords)?)
             }
-            ComputeInput::WordsImage { words, .. } | ComputeInput::WordsSampled { words, .. } => {
-                Some(pool.acquire(&self.device, words)?)
-            }
+            ComputeInput::WordsImage { words, .. }
+            | ComputeInput::WordsImageStore { words, .. }
+            | ComputeInput::WordsSampled { words, .. } => Some(pool.acquire(&self.device, words)?),
             ComputeInput::Texture(..) => None,
         };
         let words = if flat || matches!(input, ComputeInput::WordsZeroed(_)) {
@@ -2106,6 +2157,10 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                 ComputeInput::WordsImage { texture, .. } => {
                     encoder.setTexture_atIndex(Some(texture), 0);
                 }
+                ComputeInput::WordsImageStore { texture, fault, .. } => {
+                    encoder.setTexture_atIndex(Some(texture), 0);
+                    encoder.setBuffer_offset_atIndex(Some(fault), 0, 2);
+                }
                 ComputeInput::WordsSampled {
                     texture,
                     sampler,
@@ -2135,6 +2190,9 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                 texture, sampler, ..
             } => (Some(texture.retain()), Some(sampler.retain()), None),
             ComputeInput::WordsImage { texture, .. } => (Some(texture.retain()), None, None),
+            ComputeInput::WordsImageStore { texture, fault, .. } => {
+                (Some(texture.retain()), None, Some(fault.retain()))
+            }
             ComputeInput::WordsSampled {
                 texture,
                 sampler,
@@ -2394,6 +2452,25 @@ fn sample_domain_result(flags: u32) -> Result<(), MetalError> {
         reasons.push("the kernel set an unknown fault bit");
     }
     Err(MetalError::new("image sample domain", reasons.join("; ")))
+}
+
+/// Refuse a dispatch whose fault word reports an out-of-domain typed store.
+/// Bits 1 and 2 are pinned to `xenora_shader`'s typed-store bounds/data bits.
+fn image_store_domain_result(flags: u32) -> Result<(), MetalError> {
+    if flags == 0 {
+        return Ok(());
+    }
+    let mut reasons = Vec::new();
+    if flags & 1 != 0 {
+        reasons.push("an active lane's typed image store is outside the resource");
+    }
+    if flags & 2 != 0 {
+        reasons.push("an active lane's typed image store data is NaN or infinite");
+    }
+    if flags & !3 != 0 {
+        reasons.push("the kernel set an unknown fault bit");
+    }
+    Err(MetalError::new("image store domain", reasons.join("; ")))
 }
 
 /// Validate the T# the synthetic input carries against a bound RGBA8 texture.

@@ -332,6 +332,14 @@ pub enum Op {
         dmask: u8,
         explicit_mip: bool,
     },
+    /// MIMG 2D typed image store reading one VGPR per DMASK-selected component.
+    ImageStore {
+        data: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+        explicit_mip: bool,
+    },
     /// MIMG 2D image sample (IMAGE_SAMPLE_LZ or IMAGE_SAMPLE_L) writing one
     /// VGPR per DMASK-selected component; `explicit_lod` reads the LOD from
     /// `coord + 2` instead of level zero.
@@ -2674,7 +2682,7 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
         && program.iter().any(|instruction| {
             matches!(
                 instruction.op,
-                Op::ImageSample { .. } | Op::ImageLoad { .. }
+                Op::ImageSample { .. } | Op::ImageLoad { .. } | Op::ImageStore { .. }
             )
         })
     {
@@ -2789,6 +2797,12 @@ fn descriptor_detail(detail: texture_sampling::SamplingError) -> &'static str {
         }
         texture_sampling::SamplingError::InvalidLod => {
             "explicit LOD is not a representable integer mip level"
+        }
+        texture_sampling::SamplingError::NonFiniteStoreData => {
+            "typed image store data is non-finite"
+        }
+        texture_sampling::SamplingError::StoreOutOfBounds => {
+            "typed image store is outside the resource"
         }
     }
 }
@@ -4088,6 +4102,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 let opcode = u16::from(*low & 1) << 7 | u16::from(*op_lo >> 2);
                 enum MimgKind {
                     Load { explicit_mip: bool },
+                    Store { explicit_mip: bool },
                     Sample { explicit_lod: bool },
                 }
                 let kind = match opcode {
@@ -4095,19 +4110,23 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         explicit_mip: false,
                     },
                     1 => MimgKind::Load { explicit_mip: true },
+                    8 => MimgKind::Store {
+                        explicit_mip: false,
+                    },
+                    9 => MimgKind::Store { explicit_mip: true },
                     36 => MimgKind::Sample { explicit_lod: true },
                     39 => MimgKind::Sample {
                         explicit_lod: false,
                     },
                     _ => return Err(error(offset, "unsupported MIMG opcode")),
                 };
-                let load = matches!(kind, MimgKind::Load { .. });
+                let typed = matches!(kind, MimgKind::Load { .. } | MimgKind::Store { .. });
                 // Bounded scope (guide Table 41, printed page 69): non-NSA, DIM
                 // 2D, DLC/GLC/DA/R128/TFE/LWE clear, a nonzero DMASK, and clear
                 // reserved/A16/D16 bits. Samples require normalized addressing
                 // (UNORM clear); integer texel loads require UNORM set.
                 let dmask = *flags & 0xf;
-                let expected_flags = if load { 0x10 } else { 0 };
+                let expected_flags = if typed { 0x10 } else { 0 };
                 if *low & 0xfe != 0x08
                     || *flags & 0xf0 != expected_flags
                     || dmask == 0
@@ -4118,12 +4137,14 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 }
                 let resource = (*srsrc & 0x1f) * 4;
                 let sampler = ((*srsrc >> 5) | ((*ssamp & 0x3) << 3)) * 4;
-                if resource > 98 || (!load && sampler > 102) || (load && sampler != 0) {
+                if resource > 98 || (!typed && sampler > 102) || (typed && sampler != 0) {
                     return Err(error(offset, "unsupported MIMG descriptor registers"));
                 }
                 let address_dwords = match kind {
                     MimgKind::Load { explicit_mip } if explicit_mip => 3,
                     MimgKind::Load { .. } => 2,
+                    MimgKind::Store { explicit_mip } if explicit_mip => 3,
+                    MimgKind::Store { .. } => 2,
                     MimgKind::Sample { explicit_lod } if explicit_lod => 3,
                     MimgKind::Sample { .. } => 2,
                 };
@@ -4136,6 +4157,13 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     match kind {
                         MimgKind::Load { explicit_mip } => Op::ImageLoad {
                             dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            dmask,
+                            explicit_mip,
+                        },
+                        MimgKind::Store { explicit_mip } => Op::ImageStore {
+                            data: *vdata,
                             coord: *vaddr,
                             resource,
                             dmask,
@@ -4605,6 +4633,9 @@ fn execute_wave(
     // The bounded synthetic workgroup has one 1024-byte LDS allocation,
     // zero-initialized before the wave starts.
     let mut lds = [0_u32; 256];
+    // Typed-image stores mutate an overlay of the descriptor backing bytes so a
+    // completed store can be observed by a later typed load in the same wave.
+    let mut image_texture = None::<Vec<u8>>;
     // Index-based control flow so backward branches can rewind the cursor;
     // the fuel bound turns non-terminating loops into execution errors.
     let mut fuel = 1_000_000usize;
@@ -4681,6 +4712,7 @@ fn execute_wave(
                     | Op::WaitScalar
                     | Op::ImageSample { .. }
                     | Op::ImageLoad { .. }
+                    | Op::ImageStore { .. }
                     | Op::DataShareWrite { .. }
                     | Op::DataShareWrite2 { .. }
                     | Op::DataShareRead { .. }
@@ -6345,8 +6377,8 @@ fn execute_wave(
                     Err(error(offset, "lane did not write its output"))
                 };
             }
-            Op::ImageLoad {
-                dst,
+            Op::ImageStore {
+                data,
                 coord,
                 resource,
                 dmask,
@@ -6357,16 +6389,100 @@ fn execute_wave(
                     resource_words[..8].try_into().unwrap(),
                 )
                 .map_err(|detail| error(offset, descriptor_detail(detail)))?;
-                let bytes = buffer
-                    .iter()
-                    .flat_map(|word| word.to_le_bytes())
-                    .collect::<Vec<u8>>();
-                let required = desc
-                    .required_size()
+                if image_texture.is_none() {
+                    let bytes = buffer
+                        .iter()
+                        .flat_map(|word| word.to_le_bytes())
+                        .collect::<Vec<u8>>();
+                    let required = desc
+                        .required_size()
+                        .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let data = bytes
+                        .get(base..base.saturating_add(required))
+                        .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+                    image_texture = Some(data.to_vec());
+                }
+
+                // Validate every active lane before any mutation so a refusal
+                // never exposes a partial store. DMASK-selected source data is
+                // packed consecutively in R,G,B,A order.
+                let mut writes = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let x = read(lane, coord)?;
+                    let y = read(lane, coord + 1)?;
+                    let mip = if explicit_mip {
+                        read(lane, coord + 2)?
+                    } else {
+                        0
+                    };
+                    if texture_sampling::load_rgba8_2d(
+                        image_texture.as_ref().expect("image overlay initialized"),
+                        &desc,
+                        mip,
+                        x,
+                        y,
+                    )
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?
+                    .is_none()
+                    {
+                        return Err(error(offset, "typed image store is outside the resource"));
+                    }
+                    let mut components = [0u8; 4];
+                    let mut slot = data;
+                    for (component, output) in components.iter_mut().enumerate() {
+                        if dmask & (1 << component) == 0 {
+                            continue;
+                        }
+                        let bits = read(lane, slot)?;
+                        *output = texture_sampling::store_unorm8_component(bits)
+                            .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                        slot += 1;
+                    }
+                    writes.push((lane, mip, x, y, components));
+                }
+                for (lane, mip, x, y, components) in writes {
+                    texture_sampling::store_rgba8_2d(
+                        image_texture.as_mut().expect("image overlay initialized"),
+                        &desc,
+                        mip,
+                        x,
+                        y,
+                        components,
+                        dmask,
+                    )
                     .map_err(|detail| error(offset, descriptor_detail(detail)))?;
-                let data = bytes
-                    .get(base..base.saturating_add(required))
-                    .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+                    pending_write[lane] = true;
+                }
+            }
+            Op::ImageLoad {
+                dst,
+                coord,
+                resource,
+                dmask,
+                explicit_mip,
+            } => {
+                if pending_write.iter().any(|pending| *pending) {
+                    return Err(error(offset, "image load before the store wait"));
+                }
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let (desc, base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                if image_texture.is_none() {
+                    let bytes = buffer
+                        .iter()
+                        .flat_map(|word| word.to_le_bytes())
+                        .collect::<Vec<u8>>();
+                    let required = desc
+                        .required_size()
+                        .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let data = bytes
+                        .get(base..base.saturating_add(required))
+                        .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+                    image_texture = Some(data.to_vec());
+                }
+                let data = image_texture.as_ref().expect("image overlay initialized");
 
                 // Every source is read before any destination write. Out-of-range
                 // coordinates and mip levels deterministically read zero in this

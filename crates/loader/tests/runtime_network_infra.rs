@@ -26,6 +26,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
     ("ntdll.dll", "RtlIpv4AddressToStringW"),
+    ("ntdll.dll", "RtlIpv4AddressToStringExW"),
     ("ntdll.dll", "RtlIpv4StringToAddressExW"),
     ("ntdll.dll", "RtlIpv6AddressToStringW"),
     ("ntdll.dll", "RtlIpv6AddressToStringExW"),
@@ -64,6 +65,25 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     let end = g.call("RtlIpv4AddressToStringW", &[OUT, TEXT + 0x40]);
     assert_ne!(end, 0);
     assert_eq!(read_wide(&g, TEXT + 0x40), "127.0.0.1");
+    g.memory.write_u32(OUT + 0x4c, 32).unwrap();
+    assert_eq!(
+        g.call(
+            "RtlIpv4AddressToStringExW",
+            &[OUT, u64::from(443u16.to_be()), TEXT + 0x40, OUT + 0x4c]
+        ),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT + 0x40), "127.0.0.1:443");
+    assert_eq!(g.u32_at(OUT + 0x4c), 14);
+    g.memory.write_u32(OUT + 0x4c, 5).unwrap();
+    assert_eq!(
+        g.call(
+            "RtlIpv4AddressToStringExW",
+            &[OUT, u64::from(443u16.to_be()), TEXT + 0x40, OUT + 0x4c]
+        ),
+        0xC000_000D
+    );
+    assert_eq!(g.u32_at(OUT + 0x4c), 14);
     wide(&mut g, TEXT, "127.00.0.1:443");
     assert_eq!(
         g.call("RtlIpv4StringToAddressExW", &[TEXT, 1, OUT, OUT + 8]),

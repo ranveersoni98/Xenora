@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1079 |
+| Services with a declared ABI | 1081 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1064 |
-| Unique handler implementations | 988 |
-| Implemented | 260 |
-| Partial | 812 |
+| Generated adapters | 1066 |
+| Unique handler implementations | 990 |
+| Implemented | 261 |
+| Partial | 813 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1079 |
+| Conformance-tested through guest dispatch | 1081 |
 | API-set aliases (not services) | 945 |
 | Independently accepted | 0 |
 
@@ -1071,10 +1071,12 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!RoReportFailedDelegate` | `(delegate: ptr, error_info: ptr) -> i32` | partial | E_INVALIDARG for foreign error objects or RO_E_UNSUPPORTED_ERROR for non-system implementations; Xenora has no global error handler to invoke |
 | `oleaut32.dll!SysAllocString` | `(input: ptr) -> ptr` | implemented | null for null input, empty input, oversized input, or allocation failure |
 | `oleaut32.dll!SysAllocStringLen` | `(input: ptr, length: u32) -> ptr` | implemented | null only for oversized input or allocation failure; null input allocates an uninitialized payload of the requested length |
+| `oleaut32.dll!SysAllocStringByteLen` | `(input: ptr, length: u32) -> ptr` | implemented | null for zero length, oversized input, unreadable non-null input, or allocation failure; null input allocates an uninitialized payload of the requested byte length |
 | `oleaut32.dll!SysFreeString` | `(text: ptr) -> void` | implemented | never for null or owned strings; foreign non-null memory faults because ownership cannot be honored |
 | `oleaut32.dll!SysStringLen` | `(text: ptr) -> u32` | implemented | never for null or owned strings; foreign pointers answer zero outside the documented ownership contract |
 | `oleaut32.dll!SysStringByteLen` | `(text: ptr) -> u32` | implemented | never for null or owned strings; foreign pointers answer zero outside the documented ownership contract |
 | `oleaut32.dll!SysReAllocStringLen` | `(text: ptr, input: ptr, length: u32) -> i32` | implemented | E_INVALIDARG for a null BSTR handle pointer or MEM_E_INVALID_SIZE when replacement allocation fails; foreign owned memory faults |
+| `oleaut32.dll!VariantCopyInd` | `(output: ptr, input: ptr) -> i32` | partial | E_INVALIDARG for null or invalid by-reference input, DISP_E_BADVARTYPE for unsupported arrays/interface values, or E_OUTOFMEMORY; scalar and BSTR indirection is dereferenced recursively |
 | `ws2_32.dll!GetAddrInfoW` | `(node: ptr, service: ptr, hints: ptr, result: ptr) -> u32` | partial | WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4 and localhost are resolved in Xenora's loopback-only network |
 | `ws2_32.dll!FreeAddrInfoW` | `(address: ptr) -> void` | implemented | never for allocations returned by GetAddrInfoW; foreign non-null memory faults because ownership cannot be honored |
 | `ws2_32.dll!GetNameInfoW` | `(sockaddr: ptr, sockaddr_len: u32, host: ptr, host_len: u32, service: ptr, service_len: u32, flags: u32) -> u32` | partial | WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent |

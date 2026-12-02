@@ -8809,6 +8809,13 @@ service oleaut32.dll SysAllocStringLen(input: ptr, length: u32) -> ptr
     ref oleauto.h SysAllocStringLen
     test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
 
+service oleaut32.dll SysAllocStringByteLen(input: ptr, length: u32) -> ptr
+    handler sys_alloc_string_byte_len
+    status implemented
+    fails null for zero length, oversized input, unreadable non-null input, or allocation failure; null input allocates an uninitialized payload of the requested byte length
+    ref oleauto.h SysAllocStringByteLen
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
 service oleaut32.dll SysFreeString(text: ptr) -> void
     handler sys_free_string
     status implemented
@@ -8836,6 +8843,13 @@ service oleaut32.dll SysReAllocStringLen(text: ptr, input: ptr, length: u32) -> 
     fails E_INVALIDARG for a null BSTR handle pointer or MEM_E_INVALID_SIZE when replacement allocation fails; foreign owned memory faults
     ref oleauto.h SysReAllocStringLen
     test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service oleaut32.dll VariantCopyInd(output: ptr, input: ptr) -> i32
+    handler variant_copy_ind
+    status partial
+    fails E_INVALIDARG for null or invalid by-reference input, DISP_E_BADVARTYPE for unsupported arrays/interface values, or E_OUTOFMEMORY; scalar and BSTR indirection is dereferenced recursively
+    ref oleauto.h VariantCopyInd
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
 
 service ws2_32.dll GetAddrInfoW(node: ptr, service: ptr, hints: ptr, result: ptr) -> u32
     handler get_addr_info_w

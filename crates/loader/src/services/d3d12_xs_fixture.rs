@@ -104,6 +104,26 @@ impl State {
     }
 }
 
+fn wave48_configure_native(m: &mut GuestMemory, p: u64) -> Result<u64, ExitReason> {
+    if !readable(m, p, 32) || !writable(m, p + 16, 16) {
+        return Ok(INVALID);
+    }
+    let mut b = [0; 32];
+    m.read_bytes(p, &mut b).map_err(fault)?;
+    if word(&b, 0) != 0 || word(&b, 8) != 0 {
+        return Ok(UNSUPPORTED);
+    }
+    let (low, high) = match m.wave48_configure_gpu_va(word(&b, 4)) {
+        Ok(bounds) => bounds,
+        Err(hr) => return Ok(u64::from(hr)),
+    };
+    let mut bounds = [0; 16];
+    bounds[..8].copy_from_slice(&low.to_le_bytes());
+    bounds[8..].copy_from_slice(&high.to_le_bytes());
+    m.write_bytes(p + 16, &bounds).map_err(fault)?;
+    Ok(0)
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>) {
     registry.register_with_status(
         FIX,
@@ -233,8 +253,18 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
             if !readable(m, a.rcx, 4) {
                 return Ok(INVALID);
             }
+            if std::env::var_os("XENORA_VM_TRACE").is_some() {
+                eprintln!("[vm-config] ptr={:#x}", a.rcx);
+                for offset in (0u64..32).step_by(4) {
+                    eprintln!(
+                        "[vm-config] offset={:#04x} value={:?}",
+                        offset,
+                        m.read_u32(a.rcx + offset)
+                    );
+                }
+            }
             if m.read_u32(a.rcx).map_err(fault)? != VM_TAG {
-                return Ok(UNSUPPORTED);
+                return wave48_configure_native(m, a.rcx);
             }
             let mut b = [0; 24];
             if !readable(m, a.rcx, b.len()) {

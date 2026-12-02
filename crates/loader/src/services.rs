@@ -1722,7 +1722,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         "XMemMapPhysicalPages",
         "XMemMapPhysicalPagesScatter",
         "XMemTransferMemory",
-        "XMemVirtualAlloc",
     ] {
         registry.register_with_status(
             "xmem.dll",
@@ -1731,6 +1730,47 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             |_args, _cpu, _mem| Err(ExitReason::IllegalInstruction(0xFE)),
         );
     }
+
+    registry.register_with_status(
+        "xmem.dll",
+        "XMemVirtualAlloc",
+        ServiceStatus::Partial,
+        |a, _, m| {
+            let fifth = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
+            eprintln!(
+                "[xmem-alloc] addr={:#x} size={:#x} type={:#x} attr={:#x} protect={:#x}",
+                a.rcx, a.rdx, a.r8, a.r9, fifth
+            );
+
+            if a.rcx != 0 {
+                return Err(ExitReason::IllegalInstruction(0xFE));
+            }
+            match (a.r8 as u32, a.r9 as u32, fifth) {
+                (0x20402000, 0x21, 4) | (0x20402000, 3, 0x801) => {
+                    Ok(m.wave48_reserve_gpu_va(0, a.rdx).unwrap_or(0))
+                }
+                (0x20003000, 0x183, 0x22004)
+                | (0x20003000, 0x283, 0x2404)
+                | (0x20403000, 0x181, 4) => {
+                    // Wave 52: the last tuple is a bounded reserve+commit
+                    // software compatibility mode. All three use the same
+                    // demand-backed allocator, alignment, logical budget and
+                    // resident-payload accounting. Native page attributes,
+                    // cache behavior and GPU visibility are not modeled.
+                    let result = m.wave49_commit_gpu_va(a.rdx).unwrap_or(0);
+                    if std::env::var_os("XENORA_MEMORY_TRACE").is_some() {
+                        let (logical, resident) = m.wave50_xmem_usage();
+                        eprintln!(
+                            "[xmem-budget] result={:#x} logical_bytes={} resident_payload_bytes={}",
+                            result, logical, resident
+                        );
+                    }
+                    Ok(result)
+                }
+                _ => Err(ExitReason::IllegalInstruction(0xFE)),
+            }
+        },
+    );
 
     if !registry.is_image_provider("xenora_fixture.dll") {
         // 10. Synthetic Test Graphics Device Creation (xenora_fixture.dll)

@@ -610,7 +610,14 @@ pub(super) fn create_semaphore_ex_typed(
     flags: u64,
     access: u64,
 ) -> Result<u64, ExitReason> {
-    if flags != 0 {
+    if std::env::var_os("XENORA_SEMAPHORE_TRACE").is_some() {
+        eprintln!(
+            "[semaphore-ex] attributes={:#x} count={} maximum={} name={:#x} flags_raw={:#x} flags32={:#x} access={:#x}",
+            attributes, count, maximum, name, flags,
+            flags as u32, access
+        );
+    }
+    if (flags as u32) != 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
     create_semaphore_inner(

@@ -9,8 +9,8 @@
 use super::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ServicesState};
 use crate::cpu::ExitReason;
 use crate::graphics::frame::{
-    BackendKind, Command, Footprint, Format, FrameError, HeapType, PipelineDesc, Program, Scissor,
-    TextureDesc, ViewHeapType, Viewport,
+    AddressMode, BackendKind, BorderColor, Command, FilterMode, Footprint, Format, FrameError,
+    HeapType, PipelineDesc, Program, SamplerDesc, Scissor, TextureDesc, ViewHeapType, Viewport,
 };
 use crate::graphics::{
     GraphicsContext, GraphicsError, GraphicsHandle, IndexFormat, ResourceStates,
@@ -123,9 +123,6 @@ fn create_texture(
     memory: &mut GuestMemory,
 ) -> Result<(), FrameError> {
     let bytes: [u8; 24] = read(memory, a[1])?;
-    if word(&bytes, 8) != 1 {
-        return Err(FrameError::Invalid("mip levels"));
-    }
     let flags = word(&bytes, 16);
     if flags & !ALLOW_RENDER_TARGET != 0 {
         return Err(FrameError::Invalid("resource flags"));
@@ -133,6 +130,7 @@ fn create_texture(
     let desc = TextureDesc {
         width: word(&bytes, 0),
         height: word(&bytes, 4),
+        mip_levels: word(&bytes, 8),
         format: Format::from_dxgi(word(&bytes, 12)).ok_or(FrameError::Invalid("format"))?,
         render_target: flags & ALLOW_RENDER_TARGET != 0,
     };
@@ -282,6 +280,7 @@ fn create_pipeline(
     let bytes: [u8; 40] = read(memory, a[1])?;
     let program = match word(&bytes, 0) {
         0 => Program::Color,
+        1 => Program::Textured,
         _ => return Err(FrameError::Invalid("program")),
     };
     let color_format =
@@ -374,17 +373,14 @@ fn copy_buffer_region(
     )
 }
 
-/// `{u64 buffer, u64 offset, u32 rowPitch, u32 mipLevel, u64 texture}`; the
-/// level must be zero.
+/// `{u64 buffer, u64 offset, u32 rowPitch, u32 mipLevel, u64 texture}`.
 fn footprint(memory: &GuestMemory, address: u64) -> Result<Footprint, FrameError> {
     let bytes: [u8; 32] = read(memory, address)?;
-    if word(&bytes, 20) != 0 {
-        return Err(FrameError::Invalid("texture subresource"));
-    }
     Ok(Footprint {
         buffer: handle(quad(&bytes, 0)),
         offset: quad(&bytes, 8),
         row_pitch: word(&bytes, 16),
+        level: word(&bytes, 20),
         texture: handle(quad(&bytes, 24)),
     })
 }
@@ -396,6 +392,145 @@ fn copy_buffer_to_texture(
 ) -> Result<(), FrameError> {
     let footprint = footprint(memory, a[1])?;
     graphics.frame_record(handle(a[0]), Command::CopyBufferToTexture(footprint))
+}
+
+/// `(list, pFootprint, pRegion)`; the region is `{u32 x, y, width, height}`.
+fn copy_buffer_to_texture_region(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    let footprint = footprint(memory, a[1])?;
+    let region: [u8; 16] = read(memory, a[2])?;
+    graphics.frame_record(
+        handle(a[0]),
+        Command::CopyBufferToTextureRegion {
+            footprint,
+            x: word(&region, 0),
+            y: word(&region, 4),
+            width: word(&region, 8),
+            height: word(&region, 12),
+        },
+    )
+}
+
+/// `(heap, slot, resource, pDesc)` where the description is
+/// `{u32 format, u32 mostDetailedMip, u32 mipLevels}`.
+fn create_shader_resource_view(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    let bytes: [u8; 12] = read(memory, a[3])?;
+    let format = Format::from_dxgi(word(&bytes, 0)).ok_or(FrameError::Invalid("format"))?;
+    graphics.frame_create_shader_resource_view(
+        handle(a[0]),
+        uint(a[1]),
+        handle(a[2]),
+        format,
+        word(&bytes, 4),
+        word(&bytes, 8),
+    )
+}
+
+/// A `D3D12_TEXTURE_ADDRESS_MODE`.
+fn address_mode(code: u32) -> Result<AddressMode, FrameError> {
+    Ok(match code {
+        1 => AddressMode::Wrap,
+        2 => AddressMode::Mirror,
+        3 => AddressMode::ClampToEdge,
+        4 => AddressMode::ClampToBorder,
+        5 => AddressMode::MirrorOnce,
+        _ => return Err(FrameError::Invalid("address mode")),
+    })
+}
+
+/// Parse a 52-byte `D3D12_SAMPLER_DESC`: point or linear filters, no
+/// anisotropy, comparison, reduction or LOD bias.
+fn sampler_desc(bytes: &[u8; 52]) -> Result<SamplerDesc, FrameError> {
+    // `D3D12_FILTER`: bit 0 mip, bit 2 magnification, bit 4 minification.
+    let filter = word(bytes, 0);
+    if filter & !0x15 != 0 {
+        return Err(FrameError::Invalid("filter"));
+    }
+    let linear = |bit: u32| {
+        if filter & bit == 0 {
+            FilterMode::Nearest
+        } else {
+            FilterMode::Linear
+        }
+    };
+    let address_u = address_mode(word(bytes, 4))?;
+    let address_v = address_mode(word(bytes, 8))?;
+    // A two-dimensional texture ignores W, but it must still name a mode.
+    address_mode(word(bytes, 12))?;
+    if float(bytes, 16) != 0.0 || word(bytes, 20) > 1 || word(bytes, 24) > 1 {
+        return Err(FrameError::Invalid("LOD bias, anisotropy or comparison"));
+    }
+    let colour: [f32; 4] = std::array::from_fn(|index| float(bytes, 28 + index * 4));
+    let reads_border = [address_u, address_v].contains(&AddressMode::ClampToBorder);
+    let border_color = if colour == [0.0; 4] || !reads_border {
+        BorderColor::TransparentBlack
+    } else if colour == [0.0, 0.0, 0.0, 1.0] {
+        BorderColor::OpaqueBlack
+    } else if colour == [1.0; 4] {
+        BorderColor::OpaqueWhite
+    } else {
+        return Err(FrameError::Invalid("border colour"));
+    };
+    let (min_lod, max_lod) = (float(bytes, 44), float(bytes, 48));
+    if !min_lod.is_finite() || !max_lod.is_finite() || max_lod < 0.0 || min_lod > max_lod {
+        return Err(FrameError::Invalid("LOD range"));
+    }
+    Ok(SamplerDesc {
+        min_filter: linear(0x10),
+        mag_filter: linear(0x04),
+        mip_filter: linear(0x01),
+        address_u,
+        address_v,
+        // No level lies below zero, so a lower bound there changes nothing.
+        min_lod: min_lod.max(0.0),
+        max_lod,
+        border_color,
+        ..SamplerDesc::nearest_clamp()
+    })
+}
+
+fn create_sampler(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    let bytes: [u8; 52] = read(memory, a[2])?;
+    graphics.frame_create_sampler(handle(a[0]), uint(a[1]), sampler_desc(&bytes)?)
+}
+
+fn set_shader_resource(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    _memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    graphics.frame_record(
+        handle(a[0]),
+        Command::SetShaderResource {
+            register: uint(a[1]),
+            slot: uint(a[2]),
+        },
+    )
+}
+
+fn set_sampler(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    _memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    graphics.frame_record(
+        handle(a[0]),
+        Command::SetSampler {
+            register: uint(a[1]),
+            slot: uint(a[2]),
+        },
+    )
 }
 
 fn copy_texture_to_buffer(
@@ -478,13 +613,11 @@ fn set_descriptor_heaps(
     a: &[u64],
     _memory: &mut GuestMemory,
 ) -> Result<(), FrameError> {
-    if a[2] != 0 {
-        return Err(FrameError::Invalid("sampler heap"));
-    }
     graphics.frame_record(
         handle(a[0]),
         Command::SetDescriptorHeaps {
             views: handle(a[1]),
+            samplers: (a[2] != 0).then(|| handle(a[2])),
         },
     )
 }
@@ -584,7 +717,7 @@ fn execute(
 }
 
 /// Every export with its argument count.
-const EXPORTS: [(&str, usize, Body); 33] = [
+const EXPORTS: [(&str, usize, Body); 38] = [
     ("XenoraFrameCreateBuffer", 4, create_buffer),
     ("XenoraFrameCreateTexture2D", 3, create_texture),
     ("XenoraFrameMap", 2, map_resource),
@@ -613,6 +746,23 @@ const EXPORTS: [(&str, usize, Body); 33] = [
     ("XenoraFrameResourceBarrier", 4, resource_barrier),
     ("XenoraFrameCopyBufferRegion", 6, copy_buffer_region),
     ("XenoraFrameCopyBufferToTexture", 2, copy_buffer_to_texture),
+    (
+        "XenoraFrameCopyBufferToTextureRegion",
+        3,
+        copy_buffer_to_texture_region,
+    ),
+    (
+        "XenoraFrameCreateShaderResourceView",
+        4,
+        create_shader_resource_view,
+    ),
+    ("XenoraFrameCreateSampler", 3, create_sampler),
+    (
+        "XenoraFrameSetGraphicsShaderResource",
+        3,
+        set_shader_resource,
+    ),
+    ("XenoraFrameSetGraphicsSampler", 3, set_sampler),
     ("XenoraFrameCopyTextureToBuffer", 2, copy_texture_to_buffer),
     ("XenoraFrameSetRenderTargets", 5, set_render_targets),
     ("XenoraFrameClearRenderTargetView", 4, clear_render_target),

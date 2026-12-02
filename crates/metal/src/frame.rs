@@ -11,31 +11,34 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLDevice, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
     MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect,
-    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
-    MTLViewport,
+    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage, MTLViewport,
 };
 use xenora_frame::{
     BackendKind, BufferSlice, Draw, Elements, Format, FrameBackend, FrameError, Op,
-    PipelineCacheStats, PipelineDesc, Program, Readback, Submission, TextureDesc, validate_op,
+    PipelineCacheStats, PipelineDesc, Program, Readback, Region, SamplerDesc, Submission,
+    TextureBinding, TextureDesc, validate_op,
 };
 
 use crate::compute::{check_command_status, compile_options, is_terminal};
+use crate::sampler::MetalSampler;
 use crate::{MetalError, NativeCompute};
 
 /// Default-heap buffer copies kept between submissions.
 const MAX_CACHED_BUFFERS: usize = 256;
+/// Sampler states kept between submissions.
+const MAX_CACHED_SAMPLERS: usize = 64;
 
 const PROGRAMS: &str = r"
 #include <metal_stdlib>
@@ -66,9 +69,23 @@ vertex Varyings xenora_frame_vertex(
 
 fragment float4 xenora_frame_color(
     Varyings in [[stage_in]],
-    constant float4 &tint [[buffer(0)]])
+    constant float4 *constants [[buffer(0)]])
 {
-    return in.attribute * tint;
+    return in.attribute * constants[0];
+}
+
+fragment float4 xenora_frame_textured(
+    Varyings in [[stage_in]],
+    constant float4 *constants [[buffer(0)]],
+    texture2d<float> source [[texture(0)]],
+    sampler point_or_linear [[sampler(0)]])
+{
+    const float lod = constants[1].x;
+    const float2 uv = in.attribute.xy;
+    const float4 texel = lod >= 0.0
+        ? source.sample(point_or_linear, uv, level(lod))
+        : source.sample(point_or_linear, uv);
+    return texel * constants[0];
 }
 ";
 
@@ -89,6 +106,7 @@ pub struct MetalFrameBackend {
     pipelines: HashMap<PipelineDesc, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     /// Native copies of default-heap buffers by identity: version and bytes.
     buffers: HashMap<u64, (u64, Buffer)>,
+    samplers: Vec<MetalSampler>,
     cache: PipelineCacheStats,
 }
 
@@ -178,6 +196,7 @@ impl MetalFrameBackend {
                 textures: HashMap::new(),
                 pipelines: HashMap::new(),
                 buffers: HashMap::new(),
+                samplers: Vec::new(),
                 cache: PipelineCacheStats::default(),
             })
         })
@@ -226,6 +245,43 @@ impl MetalFrameBackend {
         Ok((buffer, slice.offset))
     }
 
+    fn sampler(&mut self, desc: SamplerDesc) -> Result<MetalSampler, FrameError> {
+        if let Some(held) = self.samplers.iter().find(|held| *held.desc() == desc) {
+            return Ok(held.clone());
+        }
+        let sampler = MetalSampler::new(&self.device, desc)?;
+        if self.samplers.len() >= MAX_CACHED_SAMPLERS {
+            self.samplers.remove(0);
+        }
+        self.samplers.push(sampler.clone());
+        Ok(sampler)
+    }
+
+    /// The Metal texture a binding names: the texture itself, or a view of
+    /// some of its levels.
+    fn view(
+        &self,
+        binding: TextureBinding,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, FrameError> {
+        let source = self.texture(binding.id)?;
+        if binding.first_level == 0 && binding.levels == source.desc.mip_levels {
+            return Ok(source.texture.clone());
+        }
+        // SAFETY: Validation bounded the level range inside the texture, and
+        // a 2D view of one slice keeps the pixel format.
+        unsafe {
+            source
+                .texture
+                .newTextureViewWithPixelFormat_textureType_levels_slices(
+                    pixel_format(source.desc.format),
+                    MTLTextureType::Type2D,
+                    NSRange::new(binding.first_level as usize, binding.levels as usize),
+                    NSRange::new(0, 1),
+                )
+        }
+        .ok_or_else(|| failed("newTextureView"))
+    }
+
     fn pipeline(
         &mut self,
         desc: PipelineDesc,
@@ -243,6 +299,7 @@ impl MetalFrameBackend {
         descriptor.setVertexFunction(Some(&*function("xenora_frame_vertex")?));
         let fragment = match desc.program {
             Program::Color => "xenora_frame_color",
+            Program::Textured => "xenora_frame_textured",
         };
         descriptor.setFragmentFunction(Some(&*function(fragment)?));
         // SAFETY: Attachment slot zero exists on every render pipeline.
@@ -293,6 +350,7 @@ impl MetalFrameBackend {
         &self,
         command: &ProtocolObject<dyn MTLCommandBuffer>,
         id: u64,
+        region: Region,
         bytes: &[u8],
     ) -> Result<(), FrameError> {
         let target = self.texture(id)?;
@@ -300,20 +358,24 @@ impl MetalFrameBackend {
         let blit = command
             .blitCommandEncoder()
             .ok_or_else(|| failed("blitCommandEncoder"))?;
-        let desc = target.desc;
-        // SAFETY: The staging buffer holds the tightly packed level that
-        // validation sized, and the region is the whole texture.
+        let row = region.width as usize * target.desc.format.bytes_per_texel();
+        // SAFETY: Validation placed the rectangle inside its level and sized
+        // the staging bytes to its tightly packed rows.
         unsafe {
             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                 &staging,
                 0,
-                desc.row_bytes(),
-                desc.byte_len(),
-                size(desc.width, desc.height),
+                row,
+                row * region.height as usize,
+                size(region.width, region.height),
                 &target.texture,
                 0,
-                0,
-                ORIGIN,
+                region.level as usize,
+                MTLOrigin {
+                    x: region.x as usize,
+                    y: region.y as usize,
+                    z: 0,
+                },
             );
         }
         blit.endEncoding();
@@ -324,33 +386,36 @@ impl MetalFrameBackend {
         &self,
         command: &ProtocolObject<dyn MTLCommandBuffer>,
         id: u64,
+        level: u32,
     ) -> Result<(Buffer, usize), FrameError> {
         let source = self.texture(id)?;
         let desc = source.desc;
+        let length = desc.level_bytes(level);
+        let (width, height) = desc.level_extent(level);
         let staging = self
             .device
-            .newBufferWithLength_options(desc.byte_len(), MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| failed("newBufferWithLength"))?;
         let blit = command
             .blitCommandEncoder()
             .ok_or_else(|| failed("blitCommandEncoder"))?;
-        // SAFETY: The staging buffer holds exactly the tightly packed level
-        // that the whole-texture region produces.
+        // SAFETY: Validation bounded the level, and the staging buffer holds
+        // exactly the tightly packed rows that its whole extent produces.
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                 &source.texture,
                 0,
-                0,
+                level as usize,
                 ORIGIN,
-                size(desc.width, desc.height),
+                size(width, height),
                 &staging,
                 0,
-                desc.row_bytes(),
-                desc.byte_len(),
+                desc.row_bytes(level),
+                length,
             );
         }
         blit.endEncoding();
-        Ok((staging, desc.byte_len()))
+        Ok((staging, length))
     }
 
     fn encode_pass(
@@ -402,6 +467,10 @@ impl MetalFrameBackend {
                 Some(self.new_buffer(&bytes)?)
             }
         };
+        let sampled = match (draw.texture, draw.sampler) {
+            (Some(binding), Some(sampler)) => Some((self.view(binding)?, self.sampler(sampler)?)),
+            _ => None,
+        };
         encoder.setRenderPipelineState(&pipeline);
         encoder.setViewport(MTLViewport {
             originX: f64::from(draw.viewport.x),
@@ -422,6 +491,10 @@ impl MetalFrameBackend {
             set_vertex_bytes(encoder, draw.vertex_constants.as_slice(), 1);
             set_vertex_bytes(encoder, &stride, 2);
             set_fragment_bytes(encoder, draw.pixel_constants.as_slice(), 0);
+            if let Some((texture, sampler)) = &sampled {
+                encoder.setFragmentTexture_atIndex(Some(texture), 0);
+                encoder.setFragmentSamplerState_atIndex(Some(sampler.raw()), 0);
+            }
             match (&draw.elements, &indices) {
                 (Elements::Range { first, .. }, _) => {
                     encoder.drawPrimitives_vertexStart_vertexCount(
@@ -554,6 +627,8 @@ impl FrameBackend for MetalFrameBackend {
                     false,
                 )
             };
+            // SAFETY: Validation bounded the level count by the full chain.
+            unsafe { descriptor.setMipmapLevelCount(desc.mip_levels as usize) };
             descriptor.setStorageMode(MTLStorageMode::Private);
             let mut usage = MTLTextureUsage::ShaderRead;
             if desc.render_target {
@@ -567,7 +642,10 @@ impl FrameBackend for MetalFrameBackend {
             self.textures.insert(id, Texture { desc, texture });
             // Private storage starts undefined; the contract is zero texels.
             let command = self.command_buffer()?;
-            self.encode_upload(&command, id, &vec![0; desc.byte_len()])?;
+            for level in 0..desc.mip_levels {
+                let zeros = vec![0; desc.level_bytes(level)];
+                self.encode_upload(&command, id, Region::whole(&desc, level), &zeros)?;
+            }
             command.commit();
             Ok(())
         })
@@ -586,16 +664,15 @@ impl FrameBackend for MetalFrameBackend {
             let mut readbacks = Vec::new();
             for op in ops {
                 match op {
-                    Op::UploadTexture { id, bytes } => {
-                        let bytes = Arc::clone(bytes);
-                        self.encode_upload(&command, *id, &bytes)?;
+                    Op::UploadTexture { id, region, bytes } => {
+                        self.encode_upload(&command, *id, *region, bytes)?;
                     }
                     Op::ClearColor { id, color } => {
                         Self::encode_clear(&command, &self.texture(*id)?.texture, *color)?;
                     }
                     Op::RenderPass { color, draws } => self.encode_pass(&command, *color, draws)?,
-                    Op::ReadTexture { id } => {
-                        let (buffer, len) = self.encode_readback(&command, *id)?;
+                    Op::ReadTexture { id, level } => {
+                        let (buffer, len) = self.encode_readback(&command, *id, *level)?;
                         readbacks.push(Staging { buffer, len });
                     }
                 }

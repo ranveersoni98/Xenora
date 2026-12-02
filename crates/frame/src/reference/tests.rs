@@ -6,7 +6,10 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::{BufferSlice, Elements, Format, Scissor, VertexStream, Viewport};
+use crate::{
+    BufferSlice, Elements, Format, Region, SamplerDesc, Scissor, TextureBinding, VertexStream,
+    Viewport,
+};
 
 const TARGET: u64 = 1;
 const BACKGROUND: [u8; 4] = [0, 0, 0, 255];
@@ -58,6 +61,8 @@ fn draw(size: u32, vertices: &[([f32; 4], [f32; 4])], tint: [f32; 4]) -> Draw {
         },
         vertex_constants: constants(&IDENTITY),
         pixel_constants: constants(&tint),
+        texture: None,
+        sampler: None,
     }
 }
 
@@ -69,6 +74,7 @@ fn render(size: u32, draws: Vec<Draw>) -> Vec<u8> {
             TextureDesc {
                 width: size,
                 height: size,
+                mip_levels: 1,
                 format: Format::Rgba8Unorm,
                 render_target: true,
             },
@@ -83,7 +89,10 @@ fn render(size: u32, draws: Vec<Draw>) -> Vec<u8> {
             color: TARGET,
             draws,
         },
-        Op::ReadTexture { id: TARGET },
+        Op::ReadTexture {
+            id: TARGET,
+            level: 0,
+        },
     ];
     let mut submission = backend.submit(&ops).expect("submit");
     let mut results = submission
@@ -286,6 +295,7 @@ fn invalid_ops_execute_nothing() {
     let desc = TextureDesc {
         width: 4,
         height: 4,
+        mip_levels: 1,
         format: Format::Rgba8Unorm,
         render_target: true,
     };
@@ -308,7 +318,10 @@ fn invalid_ops_execute_nothing() {
         Err(FrameError::OutOfRange(_))
     ));
     let mut submission = backend
-        .submit(&[Op::ReadTexture { id: TARGET }])
+        .submit(&[Op::ReadTexture {
+            id: TARGET,
+            level: 0,
+        }])
         .expect("readback");
     let results = submission
         .wait(Duration::ZERO)
@@ -330,6 +343,202 @@ fn invalid_ops_execute_nothing() {
                     ..desc
                 }
             )
+            .is_err()
+    );
+}
+
+const SOURCE: u64 = 2;
+
+/// A quad covering the target whose texture coordinates run from `(0, 0)` to
+/// `(span, span)`, sampling `SOURCE` with the explicit level `lod`, or the
+/// implicit one when `lod` is negative.
+fn textured(size: u32, span: f32, lod: f32, sampler: SamplerDesc) -> Draw {
+    let corner = |x: f32, y: f32| {
+        let u = (x + 1.0) * 0.5 * span;
+        let v = (1.0 - y) * 0.5 * span;
+        ([x, y, 0.5, 1.0], [u, v, 0.0, 0.0])
+    };
+    let vertices = [
+        corner(-1.0, 1.0),
+        corner(1.0, 1.0),
+        corner(1.0, -1.0),
+        corner(-1.0, 1.0),
+        corner(1.0, -1.0),
+        corner(-1.0, -1.0),
+    ];
+    let mut call = draw(size, &vertices, [1.0; 4]);
+    call.pipeline.program = Program::Textured;
+    call.pixel_constants = constants(&[1.0, 1.0, 1.0, 1.0, lod, 0.0, 0.0, 0.0]);
+    call.texture = Some(TextureBinding {
+        id: SOURCE,
+        first_level: 0,
+        levels: 3,
+    });
+    call.sampler = Some(sampler);
+    call
+}
+
+/// A 4 by 4 texture with three levels: a red and green checker, then solid
+/// blue, then solid white.
+fn sampled(draws: Vec<Draw>, size: u32, extra: &[Op]) -> Vec<u8> {
+    let mut backend = SoftwareBackend::new();
+    let source = TextureDesc {
+        width: 4,
+        height: 4,
+        mip_levels: 3,
+        format: Format::Rgba8Unorm,
+        render_target: false,
+    };
+    backend.create_texture(SOURCE, source).expect("source");
+    backend
+        .create_texture(
+            TARGET,
+            TextureDesc {
+                width: size,
+                height: size,
+                mip_levels: 1,
+                format: Format::Rgba8Unorm,
+                render_target: true,
+            },
+        )
+        .expect("target");
+    let checker: Vec<u8> = (0..16)
+        .flat_map(|index| {
+            if (index % 4 + index / 4) % 2 == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            }
+        })
+        .collect();
+    let upload = |level: u32, bytes: Vec<u8>| Op::UploadTexture {
+        id: SOURCE,
+        region: Region::whole(&source, level),
+        bytes: Arc::new(bytes),
+    };
+    let mut ops = vec![
+        upload(0, checker),
+        upload(1, [0, 0, 255, 255].repeat(4)),
+        upload(2, [255; 4].to_vec()),
+    ];
+    ops.extend_from_slice(extra);
+    ops.push(Op::RenderPass {
+        color: TARGET,
+        draws,
+    });
+    ops.push(Op::ReadTexture {
+        id: TARGET,
+        level: 0,
+    });
+    let mut submission = backend.submit(&ops).expect("submit");
+    let results = submission
+        .wait(Duration::ZERO)
+        .expect("wait")
+        .expect("done");
+    (*results[0]).as_ref().to_vec()
+}
+
+#[test]
+fn explicit_and_implicit_levels_sample_the_mip_chain() {
+    let point = SamplerDesc::nearest_clamp();
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    // One texel per two pixels: level 0 shows the checker.
+    let pixels = sampled(vec![textured(8, 1.0, 0.0, point)], 8, &[]);
+    for y in 0..8 {
+        for x in 0..8 {
+            let expected = if (x / 2 + y / 2) % 2 == 0 { red } else { green };
+            assert_eq!(texel(&pixels, 8, x, y), expected, "pixel ({x}, {y})");
+        }
+    }
+    for (lod, expected) in [(1.0, [0, 0, 255, 255]), (2.0, [255; 4])] {
+        let pixels = sampled(vec![textured(8, 1.0, lod, point)], 8, &[]);
+        assert!(pixels.as_chunks::<4>().0.iter().all(|t| *t == expected));
+    }
+    // Two texels per pixel: the implicit level is 1.
+    let pixels = sampled(vec![textured(2, 1.0, -1.0, point)], 2, &[]);
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|t| *t == [0, 0, 255, 255])
+    );
+}
+
+#[test]
+fn a_partial_upload_replaces_only_its_rectangle() {
+    let patch = Op::UploadTexture {
+        id: SOURCE,
+        region: Region {
+            level: 0,
+            x: 2,
+            y: 1,
+            width: 2,
+            height: 3,
+        },
+        bytes: Arc::new([9, 8, 7, 255].repeat(6)),
+    };
+    let pixels = sampled(
+        vec![textured(4, 1.0, 0.0, SamplerDesc::nearest_clamp())],
+        4,
+        &[patch],
+    );
+    for y in 0..4 {
+        for x in 0..4 {
+            let expected = if x >= 2 && y >= 1 {
+                [9, 8, 7, 255]
+            } else if (x + y) % 2 == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            };
+            assert_eq!(texel(&pixels, 4, x, y), expected, "pixel ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn uploads_and_views_outside_the_texture_are_refused() {
+    let desc = TextureDesc {
+        width: 5,
+        height: 3,
+        mip_levels: 3,
+        format: Format::Rgba8Unorm,
+        render_target: false,
+    };
+    assert_eq!(desc.level_extent(1), (2, 1));
+    assert_eq!(desc.level_extent(2), (1, 1));
+    assert_eq!(desc.byte_len(), (15 + 2 + 1) * 4);
+    assert!(
+        TextureDesc {
+            mip_levels: 4,
+            ..desc
+        }
+        .validate()
+        .is_err()
+    );
+    let mut backend = SoftwareBackend::new();
+    backend.create_texture(SOURCE, desc).expect("source");
+    let bad = Region {
+        level: 1,
+        x: 1,
+        y: 0,
+        width: 2,
+        height: 1,
+    };
+    let op = Op::UploadTexture {
+        id: SOURCE,
+        region: bad,
+        bytes: Arc::new(vec![0; 8]),
+    };
+    assert!(backend.submit(&[op]).is_err());
+    assert!(
+        backend
+            .submit(&[Op::ReadTexture {
+                id: SOURCE,
+                level: 3
+            }])
             .is_err()
     );
 }

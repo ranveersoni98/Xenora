@@ -990,38 +990,10 @@ pub(crate) fn co_get_interface_and_release_stream(
     iid_address: u64,
     output: u64,
 ) -> Outcome<i32> {
-    if output == 0 || iid_address == 0 {
-        if stream != 0 {
-            let _ = release_object(context.state, context.memory, stream);
-        }
-        return Ok(E_INVALIDARG);
+    let result = co_unmarshal_interface(context, stream, iid_address, output)?;
+    if stream != 0 {
+        let _ = release_object(context.state, context.memory, stream);
     }
-    context.memory.write_u64(output, 0).map_err(fault)?;
-    let mut result = E_INVALIDARG;
-    if let Some(bytes) = stream_read_bytes(context.state, context.memory, stream, 0, MARSHAL_LEN)
-        && let Some((object, marshaled_iid)) = unmarshal_record(&bytes)
-    {
-        let requested = read_guid(context.memory, iid_address)?;
-        if requested == marshaled_iid {
-            let exists = {
-                let ext = ext(context.state);
-                ext.objects
-                    .get(&object)
-                    .is_some_and(|target| supported(target.kind, &requested))
-            };
-            if exists {
-                match interface_pointer(context.state, context.memory, object, &requested)? {
-                    Some(0) => result = E_OUTOFMEMORY,
-                    Some(pointer) => {
-                        context.memory.write_u64(output, pointer).map_err(fault)?;
-                        result = 0;
-                    }
-                    None => result = E_NOINTERFACE,
-                }
-            }
-        }
-    }
-    let _ = release_object(context.state, context.memory, stream);
     Ok(result)
 }
 

@@ -191,6 +191,20 @@ enum ComputeInput<'a> {
         sampler: &'a ProtocolObject<dyn MTLSamplerState>,
         coords: &'a [u32],
     },
+    /// A translated gfx1030 kernel that typed-reads a bound texture: input
+    /// words go to `[[buffer(0)]]`, output to `[[buffer(1)]]`, and the texture
+    /// to `[[texture(0)]]`. There is no sampler or fault word.
+    WordsImage {
+        words: &'a [u32],
+        texture: &'a ProtocolObject<dyn MTLTexture>,
+    },
+    /// A translated gfx1030 kernel that typed-writes a bound texture and uses
+    /// the one-word typed-store fault flag at `[[buffer(2)]]`.
+    WordsImageStore {
+        words: &'a [u32],
+        texture: &'a ProtocolObject<dyn MTLTexture>,
+        fault: &'a ProtocolObject<dyn MTLBuffer>,
+    },
     /// A translated gfx1030 kernel that samples a bound texture: the input
     /// words go to `[[buffer(0)]]`, output to `[[buffer(1)]]`, and the texture
     /// and sampler to `[[texture(0)]]` and `[[sampler(0)]]`, and the one-word
@@ -209,7 +223,9 @@ impl ComputeInput<'_> {
             Self::Words(words) | Self::WordsZeroed(words) | Self::FlatWords(words) => words.len(),
             Self::Texture(_, pixels) => *pixels,
             Self::SampledTexture { coords, .. } => coords.len() / 2,
-            Self::WordsSampled { words, .. } => words.len(),
+            Self::WordsImage { words, .. }
+            | Self::WordsImageStore { words, .. }
+            | Self::WordsSampled { words, .. } => words.len(),
         }
     }
 }
@@ -1256,6 +1272,79 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         })
     }
 
+    /// Run a compiled gfx1030 kernel that performs integer-coordinate typed
+    /// reads from a bound RGBA8 texture. The input's T# is validated against
+    /// the texture; unlike sampling there is no sampler or runtime fault word.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input, a descriptor/binding mismatch,
+    /// compilation, resource setup, dispatch or completion failure.
+    pub fn run_words_typed_image(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+        texture: &crate::texture_pipeline::MetalRgba8Texture,
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        validate_image_resource_binding(input, texture)?;
+        autoreleasepool(|_| {
+            self.run_sized(
+                source,
+                entry,
+                ComputeInput::WordsImage {
+                    words: input,
+                    texture: texture.raw(),
+                },
+                None,
+            )
+            .map(|result| result.output)
+        })
+    }
+
+    /// Run a compiled gfx1030 kernel that performs integer-coordinate typed
+    /// writes to a bound RGBA8 texture. The input's T# is validated against the
+    /// texture. The kernel takes a zeroed fault word at `[[buffer(2)]]`; a
+    /// nonzero word after completion means an active lane stored outside the
+    /// bounded resource or used non-finite data, and the output is discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input, a descriptor/binding mismatch,
+    /// compilation, resource setup, dispatch or completion failure, or a
+    /// typed-store domain fault.
+    pub fn run_words_typed_image_store(
+        &self,
+        source: &str,
+        entry: &str,
+        input: &[u32],
+        texture: &crate::texture_pipeline::MetalRgba8Texture,
+    ) -> Result<Vec<u32>, MetalError> {
+        validate_words(source, entry, input)?;
+        validate_image_resource_binding(input, texture)?;
+        autoreleasepool(|_| {
+            let fault = self.new_buffer(&[0])?;
+            let output = self
+                .run_sized(
+                    source,
+                    entry,
+                    ComputeInput::WordsImageStore {
+                        words: input,
+                        texture: texture.raw(),
+                        fault: &fault,
+                    },
+                    None,
+                )?
+                .output;
+            // SAFETY: run_sized returned after the command buffer completed, so
+            // the GPU no longer writes the live, one-word shared buffer.
+            let flags = unsafe { fault.contents().cast::<u32>().as_ptr().read() };
+            image_store_domain_result(flags)?;
+            Ok(output)
+        })
+    }
+
     /// Run trusted MSL that also samples a bound RGBA8 texture and sampler.
     ///
     /// The input words reach `[[buffer(0)]]`, the output `[[buffer(1)]]`, and
@@ -1976,7 +2065,9 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             ComputeInput::SampledTexture { coords, .. } => {
                 Some(pool.acquire(&self.device, coords)?)
             }
-            ComputeInput::WordsSampled { words, .. } => Some(pool.acquire(&self.device, words)?),
+            ComputeInput::WordsImage { words, .. }
+            | ComputeInput::WordsImageStore { words, .. }
+            | ComputeInput::WordsSampled { words, .. } => Some(pool.acquire(&self.device, words)?),
             ComputeInput::Texture(..) => None,
         };
         let words = if flat || matches!(input, ComputeInput::WordsZeroed(_)) {
@@ -2063,6 +2154,13 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                     encoder.setTexture_atIndex(Some(texture), 0);
                     encoder.setSamplerState_atIndex(Some(sampler), 0);
                 }
+                ComputeInput::WordsImage { texture, .. } => {
+                    encoder.setTexture_atIndex(Some(texture), 0);
+                }
+                ComputeInput::WordsImageStore { texture, fault, .. } => {
+                    encoder.setTexture_atIndex(Some(texture), 0);
+                    encoder.setBuffer_offset_atIndex(Some(fault), 0, 2);
+                }
                 ComputeInput::WordsSampled {
                     texture,
                     sampler,
@@ -2091,6 +2189,10 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
             ComputeInput::SampledTexture {
                 texture, sampler, ..
             } => (Some(texture.retain()), Some(sampler.retain()), None),
+            ComputeInput::WordsImage { texture, .. } => (Some(texture.retain()), None, None),
+            ComputeInput::WordsImageStore { texture, fault, .. } => {
+                (Some(texture.retain()), None, Some(fault.retain()))
+            }
             ComputeInput::WordsSampled {
                 texture,
                 sampler,
@@ -2275,8 +2377,10 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         }
         let (pipeline, _, _) = self.prepare_compute_pipeline(source, entry)?;
         let width_limit = self.pipeline_group_width_limit(&pipeline);
-        let group_width = MAX_THREADS_PER_GROUP.min(width_limit).max(1);
-        let group_count = word_count.div_ceil(group_width);
+        let group_width = word_count
+            .min(MAX_THREADS_PER_GROUP)
+            .min(width_limit)
+            .max(1);
 
         autoreleasepool(|_| {
             let command = self
@@ -2302,8 +2406,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                 encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
                 encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
             }
-            encoder
-                .dispatchThreadgroups_threadsPerThreadgroup(size(group_count), size(group_width));
+            encoder.dispatchThreads_threadsPerThreadgroup(size(word_count), size(group_width));
             encoder.endEncoding();
             complete_command(&command)
         })
@@ -2352,6 +2455,56 @@ fn sample_domain_result(flags: u32) -> Result<(), MetalError> {
     Err(MetalError::new("image sample domain", reasons.join("; ")))
 }
 
+/// Refuse a dispatch whose fault word reports an out-of-domain typed store.
+/// Bits 1 and 2 are pinned to `xenora_shader`'s typed-store bounds/data bits.
+fn image_store_domain_result(flags: u32) -> Result<(), MetalError> {
+    if flags == 0 {
+        return Ok(());
+    }
+    let mut reasons = Vec::new();
+    if flags & 1 != 0 {
+        reasons.push("an active lane's typed image store is outside the resource");
+    }
+    if flags & 2 != 0 {
+        reasons.push("an active lane's typed image store data is NaN or infinite");
+    }
+    if flags & !3 != 0 {
+        reasons.push("the kernel set an unknown fault bit");
+    }
+    Err(MetalError::new("image store domain", reasons.join("; ")))
+}
+
+/// Validate the T# the synthetic input carries against a bound RGBA8 texture.
+/// Returns the descriptor's last mip level for sampler validation by callers
+/// that have one.
+fn validate_image_resource_binding(
+    input: &[u32],
+    texture: &crate::texture_pipeline::MetalRgba8Texture,
+) -> Result<u32, MetalError> {
+    use xenora_ref::texture_sampling;
+
+    let resource: [u32; 8] = input
+        .get(0..8)
+        .ok_or_else(|| {
+            MetalError::new(
+                "image resource descriptor",
+                "input has fewer than eight descriptor words",
+            )
+        })?
+        .try_into()
+        .expect("a slice of length eight");
+    let (desc, _base) = texture_sampling::parse_resource_descriptor(resource)
+        .map_err(|error| MetalError::new("image resource descriptor", error.to_string()))?;
+    let bound = texture.desc();
+    if (desc.width, desc.height, desc.mips) != (bound.width, bound.height, bound.mips) {
+        return Err(MetalError::new(
+            "image resource descriptor",
+            "descriptor disagrees with the bound texture width, height or mip count",
+        ));
+    }
+    Ok(desc.mips - 1)
+}
+
 /// Validate the T# and S# the synthetic input carries against the bound texture
 /// and sampler state before a translated sample runs.
 ///
@@ -2366,16 +2519,7 @@ fn validate_image_binding(
 ) -> Result<(), MetalError> {
     use xenora_ref::texture_sampling;
 
-    let resource: [u32; 8] = input
-        .get(0..8)
-        .ok_or_else(|| {
-            MetalError::new(
-                "image resource descriptor",
-                "input has fewer than eight descriptor words",
-            )
-        })?
-        .try_into()
-        .expect("a slice of length eight");
+    let last_level = validate_image_resource_binding(input, texture)?;
     let sampler_words: [u32; 4] = input
         .get(8..12)
         .ok_or_else(|| {
@@ -2386,19 +2530,8 @@ fn validate_image_binding(
         })?
         .try_into()
         .expect("a slice of length four");
-    let (desc, _base) = texture_sampling::parse_resource_descriptor(resource)
-        .map_err(|error| MetalError::new("image resource descriptor", error.to_string()))?;
-    let last_level = desc.mips - 1;
     texture_sampling::validate_sampler_descriptor(sampler_words, last_level)
         .map_err(|error| MetalError::new("image sampler descriptor", error.to_string()))?;
-
-    let bound = texture.desc();
-    if (desc.width, desc.height, desc.mips) != (bound.width, bound.height, bound.mips) {
-        return Err(MetalError::new(
-            "image resource descriptor",
-            "descriptor disagrees with the bound texture width, height or mip count",
-        ));
-    }
 
     let state = sampler.desc();
     let nearest = |filter: FilterMode| matches!(filter, FilterMode::Nearest);

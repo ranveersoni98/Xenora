@@ -185,9 +185,8 @@ impl Options {
                     package.push(PathBuf::from(module));
                 }
                 Some("--module") | Some("--system-fixture") | Some("--runtime-image") => {
-                    let mut module = parse_provisioned_module(
-                        &args.next().ok_or("missing module name=path")?,
-                    )?;
+                    let mut module =
+                        parse_provisioned_module(&args.next().ok_or("missing module name=path")?)?;
                     module.system_fixture = arg.to_str() == Some("--system-fixture");
                     module.runtime_image = arg.to_str() == Some("--runtime-image");
                     modules.push(module);

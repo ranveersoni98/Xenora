@@ -2618,8 +2618,11 @@ pub(crate) mod handlers {
         rtl_ipv4_address_to_string_a, rtl_ipv4_address_to_string_ex_a,
         rtl_ipv4_address_to_string_ex_w, rtl_ipv4_address_to_string_w,
     rtl_ipv4_string_to_address_a, rtl_ipv4_string_to_address_ex_a, rtl_ipv4_string_to_address_w,
-        rtl_ipv4_string_to_address_ex_w, rtl_ipv6_address_to_string_ex_w, rtl_ipv6_address_to_string_w,
-        rtl_ipv6_string_to_address_ex_w, rtl_ipv6_string_to_address_w,
+        rtl_ipv4_string_to_address_ex_w, rtl_ipv6_address_to_string_a,
+        rtl_ipv6_address_to_string_ex_a, rtl_ipv6_address_to_string_ex_w,
+        rtl_ipv6_address_to_string_w, rtl_ipv6_string_to_address_a,
+        rtl_ipv6_string_to_address_ex_a, rtl_ipv6_string_to_address_ex_w,
+        rtl_ipv6_string_to_address_w,
     };
 
     // OLE Automation string services.

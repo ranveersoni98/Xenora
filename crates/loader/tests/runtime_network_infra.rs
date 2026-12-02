@@ -33,8 +33,12 @@ const IMPORTS: &[(&str, &str)] = &[
     ("ntdll.dll", "RtlIpv4StringToAddressExA"),
     ("ntdll.dll", "RtlIpv4StringToAddressW"),
     ("ntdll.dll", "RtlIpv4StringToAddressExW"),
+    ("ntdll.dll", "RtlIpv6AddressToStringA"),
+    ("ntdll.dll", "RtlIpv6AddressToStringExA"),
     ("ntdll.dll", "RtlIpv6AddressToStringW"),
     ("ntdll.dll", "RtlIpv6AddressToStringExW"),
+    ("ntdll.dll", "RtlIpv6StringToAddressA"),
+    ("ntdll.dll", "RtlIpv6StringToAddressExA"),
     ("ntdll.dll", "RtlIpv6StringToAddressExW"),
     ("ntdll.dll", "RtlIpv6StringToAddressW"),
 ];
@@ -311,6 +315,48 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         ),
         0xC000_000D
     );
+
+    // ANSI IPv6 conversion uses byte terminators and the same network-order values.
+    narrow(&mut g, ansi, "2001:db8::ff00:42:8329");
+    assert_eq!(
+        g.call("RtlIpv6StringToAddressA", &[ansi, OUT + 0x20, OUT + 0x30]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x20), ansi + 22);
+    assert_eq!(g.memory.read_u8(OUT + 0x30).unwrap(), 0x20);
+    assert_eq!(g.memory.read_u8(OUT + 0x31).unwrap(), 0x01);
+    assert_eq!(g.memory.read_u8(OUT + 0x3f).unwrap(), 0x29);
+    let end6a = g.call("RtlIpv6AddressToStringA", &[OUT + 0x30, ansi + 0x40]);
+    assert_eq!(end6a, ansi + 0x40 + 22);
+    assert_eq!(read_narrow(&g, ansi + 0x40), "2001:db8::ff00:42:8329");
+    narrow(&mut g, ansi, "[fe80::1%7]:443");
+    assert_eq!(
+        g.call(
+            "RtlIpv6StringToAddressExA",
+            &[ansi, OUT + 0x30, OUT + 0x40, OUT + 0x44]
+        ),
+        0
+    );
+    assert_eq!(g.memory.read_u8(OUT + 0x30).unwrap(), 0xfe);
+    assert_eq!(g.memory.read_u8(OUT + 0x3f).unwrap(), 1);
+    assert_eq!(g.u32_at(OUT + 0x40), 7u32.to_be());
+    assert_eq!(g.u16_at(OUT + 0x44), 443u16.to_be());
+    g.memory.write_u32(OUT + 0x48, 64).unwrap();
+    assert_eq!(
+        g.call(
+            "RtlIpv6AddressToStringExA",
+            &[
+                OUT + 0x30,
+                u64::from(g.u32_at(OUT + 0x40)),
+                u64::from(g.u16_at(OUT + 0x44)),
+                ansi + 0x40,
+                OUT + 0x48
+            ]
+        ),
+        0
+    );
+    assert_eq!(read_narrow(&g, ansi + 0x40), "[fe80::1%7]:443");
+    assert_eq!(g.u32_at(OUT + 0x48), 16);
     // Numeric IPv6 getaddrinfo serializes AF_INET6 and sockaddr_in6.
     g.memory.write_bytes(OUT + 0x200, &[0; 48]).unwrap();
     g.memory.write_u32(OUT + 0x204, 23).unwrap();

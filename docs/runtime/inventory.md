@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1565 |
-| Typed registry services | 1121 |
+| Canonical services | 1569 |
+| Typed registry services | 1125 |
 | Manual code registrations | 444 |
 | Canonical libraries | 39 |
-| Implemented | 362 |
-| Partial | 1196 |
+| Implemented | 364 |
+| Partial | 1198 |
 | Stub | 7 |
 | Data-import services | 20 |
 | Aliases of every kind | 1194 |
@@ -47,7 +47,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
-| <code>ntdll.dll</code> | <code>other</code> | 12 | 12 | 0 | 0 | 10 | 2 | 0 | 0 |
+| <code>ntdll.dll</code> | <code>other</code> | 16 | 16 | 0 | 0 | 12 | 4 | 0 | 0 |
 | <code>oleaut32.dll</code> | <code>other</code> | 20 | 20 | 0 | 0 | 10 | 10 | 0 | 0 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>rpcrt4.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 |

@@ -9155,6 +9155,27 @@ service iphlpapi.dll GetIpAddrTable(table: ptr, size: ptr, sorted: u32) -> u32
     ref iphlpapi.h GetIpAddrTable
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll GetAdapterIndex(name: ptr, index: ptr) -> u32
+    handler get_adapter_index
+    status partial
+    fails ERROR_INVALID_PARAMETER for malformed names or null pointers and ERROR_DEV_NOT_EXIST for a well-formed device GUID unknown to Xenora; only the canonical synthetic loopback device name is resolved
+    ref iphlpapi.h GetAdapterIndex
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetFriendlyIfIndex(index: u32) -> u32
+    handler get_friendly_if_index
+    status implemented
+    fails never; returns the documented lower 24 interface-index bits
+    ref iphlpapi.h GetFriendlyIfIndex
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetNumberOfInterfaces(count: ptr) -> u32
+    handler get_number_of_interfaces
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output
+    ref iphlpapi.h GetNumberOfInterfaces
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll GetBestInterface(destination: u32, index: ptr) -> u32
     handler get_best_interface
     status partial

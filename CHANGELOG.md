@@ -16,6 +16,12 @@ exact revision and known limitations.
 
 ### Added
 
+- Guest programs can bind point samplers from a checked `D3D12_SAMPLER_DESC`, including wrap and the three supported border colours. The older scalar-argument sampler retains its historical addressing codes (#2540).
+
+- Guest 2D point samplers can mirror U and V independently or mirror each axis once before clamping. Both existing guest clamp codes remain unchanged; W remains clamp-only (#2529).
+
+- Guest programs can bind single-level BC1 textures for sampling through the graphics services. The shader resource view must match the texture format; render targets remain RGBA8. An original guest exports identical BC1-derived framebuffer bytes through the reference and native Metal CLI backends (#2507).
+
 - Promote the six checked-in MUBUF multi-word and atomic forms (`buffer_load_dwordx2`/`_x4`, `buffer_store_dwordx2`/`_x4`, `buffer_atomic_add`, `buffer_atomic_cmpswap`), the remaining 17 SOPC forms, 20 VOP3 integer/multiply forms, the six DS forms and the three SMEM forms from local readback to `fixture verified`. New headless acceptance cases derive the expected words by hand from each fixture's assembly and the synthetic buffer or data-share ABI, the compare results stated in the assembly, or an exact replay of the fixture's integer dataflow, reproduce them on the production reference interpreter, and reproduce them on a native Metal device with API and shader validation enabled. `docs/shaders/semantic-coverage.md` adds 52 Metal-verified and reference-verified forms (MUBUF 2 to 8, SOPC 1 to 18, VOP3 1 to 21, DS 0 to 6, SMEM 0 to 3); all five Metal cases are wired into `scripts/test-gpu.sh` (#2511, #2514, #2518, #2521, #2522).
 
 - Add an original host-only GameInput-style input model (`xenora-gameinput`, #2519). Deterministic synthetic keyboard, mouse and gamepad devices publish bounded microsecond-timestamped snapshots with current/next/previous/temporal lookup, atomic callback backpressure and explicit lifecycle expiry. Local tests cover malformed input, bounded history, four-thread publication and 10,000 device/reading churn cycles. COM, guest registration, physical HID capture and XInput remain unsupported.

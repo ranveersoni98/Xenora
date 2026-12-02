@@ -211,3 +211,109 @@ fn metal_runs_the_existing_two_queue_guest_fence_fixture() {
         "trace graphics backend=metal frames=2 last_draws=1 width=4 height=3",
     );
 }
+
+// Exercise the production hosted adapter, not an integration-test draw callback.
+fn exported_texture_frame(backend: &str, fixture: &str, guest_path: &str) -> Vec<u8> {
+    let scratch = Scratch::new();
+    let images = scratch.0.join("images");
+    let build = Command::new("sh")
+        .arg(root().join("tests/compat_fixtures/build-guest-textured.sh"))
+        .arg(&images)
+        .output()
+        .unwrap();
+    assert_exit(&build, 0);
+    let frame = scratch.0.join("frame.rgba");
+    let run = runner(&images.join(fixture))
+        .args([
+            "--graphics-backend",
+            backend,
+            "--trace",
+            "--max-steps",
+            "1000000",
+            "--wall-seconds",
+            "15",
+            "--export-guest-file",
+            guest_path,
+        ])
+        .arg(&frame)
+        .output()
+        .unwrap();
+    assert_exit(&run, 0);
+    assert_graphics_trace(
+        &run,
+        &format!("trace graphics backend={backend} frames=1 last_draws=1 width=8 height=8"),
+    );
+    fs::read(frame).unwrap()
+}
+
+fn check_exported_bc1_frame(backend: &str) {
+    let frame = exported_texture_frame(
+        backend,
+        "guest-textured-bc1-export-O1.exe",
+        r"C:\bc1-frame.rgba",
+    );
+    assert_eq!(frame, [0, 255, 0, 255].repeat(64));
+}
+
+#[test]
+fn reference_exports_the_guest_bc1_frame() {
+    check_exported_bc1_frame("reference");
+}
+
+#[test]
+#[ignore = "requires native Metal and BC texture support"]
+fn metal_exports_the_guest_bc1_frame() {
+    check_exported_bc1_frame("metal");
+}
+
+fn check_exported_mirror_frame(backend: &str) {
+    let frame = exported_texture_frame(
+        backend,
+        "guest-textured-mirror-O1.exe",
+        r"C:\mirror-frame.rgba",
+    );
+    // Point samples across one mirrored U period select 0,0,1,1,1,1,0,0.
+    // With MIRROR_ONCE on V, the first six rows select the bottom texels.
+    let top = [10, 10, 20, 20, 20, 20, 10, 10];
+    let bottom = [30, 30, 40, 40, 40, 40, 30, 30];
+    let expected: Vec<u8> = [bottom, bottom, bottom, bottom, bottom, bottom, top, top]
+        .into_iter()
+        .flatten()
+        .flat_map(|r| [r, 0, 0, 255])
+        .collect();
+    assert_eq!(frame, expected);
+}
+
+#[test]
+fn reference_exports_the_guest_mirror_frame() {
+    check_exported_mirror_frame("reference");
+}
+
+#[test]
+#[ignore = "requires a native Metal device"]
+fn metal_exports_the_guest_mirror_frame() {
+    check_exported_mirror_frame("metal");
+}
+
+fn check_guest_sampler_desc(backend: &str) {
+    let pixels =
+        exported_texture_frame(backend, "guest-textured-desc-O1.exe", r"C:\desc-frame.rgba");
+    let top = [10, 10, 20, 20, 10, 10, 20, 20];
+    let bottom = [30, 30, 40, 40, 30, 30, 40, 40];
+    let white = [255; 8];
+    let expected: Vec<u8> = [white, white, top, top, bottom, bottom, white, white]
+        .into_iter()
+        .flatten()
+        .flat_map(|r| if r == 255 { [255; 4] } else { [r, 0, 0, 255] })
+        .collect();
+    assert_eq!(pixels, expected);
+}
+#[test]
+fn reference_samples_guest_wrap_and_border_desc() {
+    check_guest_sampler_desc("reference");
+}
+#[test]
+#[ignore = "requires native Metal"]
+fn metal_samples_guest_wrap_and_border_desc() {
+    check_guest_sampler_desc("metal");
+}

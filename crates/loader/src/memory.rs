@@ -702,12 +702,13 @@ impl GuestMemory {
             Some(4) => 24u64 << 30,
             _ => return Err(MemoryError::AllocationFailed),
         };
-        if size == 0 || size % ALIGN != 0 || size > max || self.wave48_sparse.len() >= 32 {
+        if size == 0 || !size.is_multiple_of(ALIGN) || size > max || self.wave48_sparse.len() >= 32
+        {
             return Err(MemoryError::AllocationFailed);
         }
         let intervals = self.occupied_intervals();
         let base = if requested != 0 {
-            if requested % ALIGN != 0 || requested < LOW {
+            if !requested.is_multiple_of(ALIGN) || requested < LOW {
                 return Err(MemoryError::AllocationFailed);
             }
             requested
@@ -793,7 +794,10 @@ impl GuestMemory {
     pub(crate) fn wave49_commit_gpu_va(&mut self, size: u64) -> Result<u64, MemoryError> {
         const LOW: u64 = 0x10_0000_0000;
         const END: u64 = 0x20_0000_0000;
-        if self.wave48_gpu_count.is_none() || size == 0 || size % ALLOCATION_GRANULARITY != 0 {
+        if self.wave48_gpu_count.is_none()
+            || size == 0
+            || !size.is_multiple_of(ALLOCATION_GRANULARITY)
+        {
             return Err(MemoryError::AllocationFailed);
         }
         let mut used = 0u64;
@@ -1616,12 +1620,18 @@ impl GuestMemory {
     /// True only for a nonempty writable span entirely backed by sparse
     /// committed memory. Ordinary mappings keep the CRT transfer policy.
     pub(crate) fn is_sparse_fill_span(&self, address: u64, len: u64) -> bool {
-        let Ok(len) = usize::try_from(len) else { return false; };
-        len != 0 && self.resolve(address, len, Some("write")).is_ok_and(|pieces| {
-            !pieces.is_empty() && pieces.iter().all(|&(index, _, _)| {
-                self.regions[index].allocation == AllocationKind::Wave49Committed
-            })
-        })
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        len != 0
+            && self
+                .resolve(address, len, Some("write"))
+                .is_ok_and(|pieces| {
+                    !pieces.is_empty()
+                        && pieces.iter().all(|&(index, _, _)| {
+                            self.regions[index].allocation == AllocationKind::Wave49Committed
+                        })
+                })
     }
 
     /// Fill guest memory without allocating a temporary buffer of guest-selected size.

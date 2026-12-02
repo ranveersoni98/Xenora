@@ -20,6 +20,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Add an optional raw-versus-applied scaling comparison to the MetalFX Temporal Fixture window. It uses one rendered frame and one native Metal pass, displays input and actual output dimensions, preserves opaque clear margins, and keeps generated-frame interpolation separate. Eleven focused Swift tests passed locally on Apple M1 Max, including both native MetalFX Spatial and Temporal comparisons and exact offscreen readback controls. Independent acceptance is pending. Guest temporal scaling remains unsupported (#2639).
+
 - Add a local JSON diagnostic export to Program Run. The export captures observed exit status, fixed supervisor stage information, run timing and output-truncation indicators. File names, paths, arguments, raw output and free-form messages are excluded. The app now requires the validated adjacent startup and runtime reports to agree on the outcome and evidence states before showing the runtime report. Local native Swift regression passed, including a real bundled CLI failure export with the original delay-import PE fixture. Independent acceptance is pending (#2624).
 
 - Add a bounded local audio-track source and native AVAudioEngine output for the app media path. The decoder exposes validated timestamped PCM chunks and exact seek trim; the output tracks native sample position, queue depth, pause, drain and underruns. Seven new Swift tests passed locally on Apple M1 Max, including two explicitly enabled native audio output tests using silent authored PCM. The component is available for future synchronized video integration. Guest audio and media playback behavior are unchanged (#2618).

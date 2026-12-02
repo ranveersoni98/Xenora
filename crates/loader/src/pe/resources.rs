@@ -6,6 +6,7 @@
 //! payload addresses are image RVAs. A resource index contains no host or guest
 //! pointers. It is intended for use with the original immutable image bytes.
 
+pub mod guest;
 pub mod manifest;
 pub mod strings;
 pub mod version;

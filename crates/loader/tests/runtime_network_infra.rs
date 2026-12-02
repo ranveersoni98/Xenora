@@ -32,6 +32,10 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetBestInterfaceEx"),
     ("iphlpapi.dll", "GetIfTable"),
     ("iphlpapi.dll", "GetIfEntry"),
+    ("ntdll.dll", "RtlEthernetAddressToStringA"),
+    ("ntdll.dll", "RtlEthernetAddressToStringW"),
+    ("ntdll.dll", "RtlEthernetStringToAddressA"),
+    ("ntdll.dll", "RtlEthernetStringToAddressW"),
     ("ntdll.dll", "RtlIpv4AddressToStringA"),
     ("ntdll.dll", "RtlIpv4AddressToStringExA"),
     ("ntdll.dll", "RtlIpv4AddressToStringW"),
@@ -241,6 +245,56 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     assert_eq!(g.u32_at(OUT + 0x4c), 12);
 
     wide(&mut g, TEXT, "127.0.0.1:443");
+
+    // Ethernet conversion uses uppercase EUI-48 dash notation and prefix parsing.
+    g.memory
+        .write_bytes(OUT + 0x980, &[0xf4, 0xce, 0x46, 0x2d, 0x90, 0x8c])
+        .unwrap();
+    assert_eq!(
+        g.call("RtlEthernetAddressToStringA", &[OUT + 0x980, OUT + 0xa0]),
+        OUT + 0xa0 + 17
+    );
+    let mut formatted = [0u8; 18];
+    g.memory.read_bytes(OUT + 0xa0, &mut formatted).unwrap();
+    assert_eq!(&formatted, b"F4-CE-46-2D-90-8C\0");
+    assert_eq!(
+        g.call("RtlEthernetAddressToStringW", &[OUT + 0x980, OUT + 0xc0]),
+        OUT + 0xc0 + 34
+    );
+    assert_eq!(read_wide(&g, OUT + 0xc0), "F4-CE-46-2D-90-8C");
+    g.memory
+        .write_bytes(TEXT, b"f4-ce-46-2d-90-8c trailing\0")
+        .unwrap();
+    assert_eq!(
+        g.call(
+            "RtlEthernetStringToAddressA",
+            &[TEXT, OUT + 0x90, OUT + 0x980]
+        ),
+        0
+    );
+    let mut ethernet = [0u8; 6];
+    g.memory.read_bytes(OUT + 0x980, &mut ethernet).unwrap();
+    assert_eq!(ethernet, [0xf4, 0xce, 0x46, 0x2d, 0x90, 0x8c]);
+    assert_eq!(g.u64_at(OUT + 0x90), TEXT + 17);
+    wide(&mut g, TEXT, "F4-CE-46-2D-90-8C remainder");
+    assert_eq!(
+        g.call(
+            "RtlEthernetStringToAddressW",
+            &[TEXT, OUT + 0x90, OUT + 0x980]
+        ),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x90), TEXT + 34);
+    wide(&mut g, TEXT, "F4:CE:46:2D:90:8C");
+    assert_eq!(
+        g.call(
+            "RtlEthernetStringToAddressW",
+            &[TEXT, OUT + 0x90, OUT + 0x980]
+        ),
+        0xC000_000D
+    );
+    assert_eq!(g.u64_at(OUT + 0x90), TEXT);
+
     // IPv6 compressed formatting and exact numeric parsing round trip.
     wide(&mut g, TEXT, "2001:0db8:0000:0000:0000:ff00:0042:8329");
     assert_eq!(

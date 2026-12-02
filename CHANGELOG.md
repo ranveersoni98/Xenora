@@ -107,6 +107,8 @@ exact revision and known limitations.
 
 - Add an isolated exact binary80 x87 comparison model for ordered and quiet comparisons, including denormal and invalid-operand exception priority and status/integer flag encodings. It follows the documented AMD denormal policy for integer-flag comparisons; guest decoding and exception delivery remain pending (#2560).
 
+- Add isolated x87 FBLD and FBSTP packed decimal conversions with exact eighteen-digit layout, signed zero, RC rounding, range and exception handling, and explicit refusal of undefined malformed digits. Guest memory, stack and opcode dispatch remain pending (#2604).
+
 - Native fragment draws can sample a live heap-backed RGBA8 texture directly. The draw binds the owning heap’s residency set and rejects a texture or sampler from a different device; no texture re-upload is needed between draws (#2427).
 
 - Add independent known-answer coverage for the MUBUF multi-word and atomic subset in the semantic-review package. `buffer_load_dwordx2`, `buffer_load_dwordx4`, `buffer_store_dwordx2`, `buffer_store_dwordx4`, `buffer_atomic_add` and `buffer_atomic_cmpswap` now have 18 hand-derived cases covering returning and non-returning atomics, compare-equal and compare-unequal swaps, wrapping lane patterns, dropped out-of-image components and out-of-range lanes. The expectations come only from the AMD RDNA 2 ISA guide and the documented synthetic buffer ABI, and each case runs on the compiler, the reference interpreter and the independent semantic-review interpreter. Excluded encodings and incomplete EXEC are refused by all three. CPU-only local evidence; no native Metal run and no Windows or Xbox execution claim (#2478).

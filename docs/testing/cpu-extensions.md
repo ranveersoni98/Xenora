@@ -556,6 +556,48 @@ responsibilities of future instruction integration. No host floating-point
 mode is used. The arithmetic and conversion candidates were checked against
 Intel SDM volumes 1 and 2 and AMD's x87 exception tables by independent reviewers.
 
+### Packed x87 decimal conversions
+
+The conversion model also supports FBLD and FBSTP packed decimal values.
+The first nine memory bytes contain eighteen decimal digits, least
+significant nibble first. The tenth byte carries the sign in bit seven;
+FBLD ignores the remaining bits, and a normal FBSTP result clears them.
+FBLD preserves negative zero and exactly converts all valid magnitudes
+through 999999999999999999. Packed inputs with any nondecimal nibble have
+an architecturally undefined result; the bounded model returns
+`UnsupportedCase` without inventing an architectural exception.
+
+FBSTP uses RC only, rounding once to an integral magnitude and checking
+its eighteen-digit range after rounding. Out-of-range or nonfinite
+operands raise invalid, yielding the documented packed indefinite value
+`00 00 00 00 00 00 00 C0 FF FF` when masked and suppressing the result
+when unmasked. Invalid takes priority over precision. An inexact valid
+store delivers the rounded signed result and precision status even when
+PE is unmasked; C1 records a magnitude increment. Signed zero is retained
+when a negative fraction rounds to zero. The instruction-specific exception
+list contains no denormal exception. For raw pseudo-denormal values the
+model applies AMD's effective exponent-one interpretation with that no-DE
+list; actual restored-payload hardware behavior is unmeasured. The earlier
+binary floating-point and integer store policies are unchanged.
+
+The returned ten-byte value is a conversion result. Guest stack overflow,
+underflow, actual memory access, pop, instruction pointers and deferred
+exception delivery belong to the future opcode integration.
+
+On 2026-12-02, native ARM64 tests at `320dd2ed1` passed 57 focused cases
+with zero failures or ignored cases. Seven independent new tests covered
+all digits at every nibble position, all reserved sign-byte patterns,
+signed zeros, malformed input, all PC/RC combinations, precise decimal
+range boundaries, special operands and exception masks. Workspace format
+and strict loader Clippy passed. Two independent primary-source reviews
+checked the conversion contract. The evidence is class A for the local
+model; no actual guest opcode or hardware result is claimed.
+
+Public sources (class B): [Intel SDM Vol. 1 §4.7, fig. 4-9 and table 4-4](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=96),
+[Intel Vol. 2A FBLD/FBSTP descriptions](https://cdrdv2-public.intel.com/812383/253666-sdm-vol-2a.pdf#page=475),
+[AMD APM Vol. 1 §6.3.2.3](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=338)
+and [AMD APM Vol. 5](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26569.pdf).
+
 ## Guest capability policy
 
 The fixed guest `cpu::cpuid` function now delegates to

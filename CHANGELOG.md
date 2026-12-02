@@ -169,6 +169,8 @@ exact revision and known limitations.
 - Restore bounded MSVC stream prefix, read, sentry, and seek/tell callback services.
 
 - Restore bounded offline libHttpClient request objects and asynchronous network-unreachable completion.
+- Added the public libHttpClient GDK `HCMock*` fixture-response surface (#2631). Eleven partial registrations own bounded mock handles, optional byte-exact method, URL and body filters, response status/body/headers/network fields, ordered matching and repeat-last behavior, and complete through the existing XAsync queue. Only explicit cleartext HTTP loopback fixture targets can match. External, TLS and unmatched requests keep the existing network-unreachable result. Mock callback registration remains explicitly unsupported, and final close requires prior removal or clearing. Six new integration tests and all 100 existing runtime file-type tests passed locally on ARM64. The runtime inventory records 58 partial libHttpClient services, including the 11 additions. Independent source review completed; live network and Xbox hardware behavior remain unverified.
+
 
 - Restore bounded MSVC exception data, idle exception queries, and single-inheritance runtime type checks.
 

@@ -58,9 +58,11 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
+       --system-fixture admits an independently authored snapshot in the synthetic system location
+       --runtime-image admits an identity-checked DLL in that location; existing registry owners cannot be replaced
        --env supplies one variable to the isolated guest environment and may be repeated
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
@@ -71,6 +73,20 @@ const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--packa
 struct ProvisionedModuleArg {
     name: String,
     path: PathBuf,
+    system_fixture: bool,
+    runtime_image: bool,
+}
+
+impl ProvisionedModuleArg {
+    fn flag(&self) -> &'static str {
+        if self.runtime_image {
+            "--runtime-image"
+        } else if self.system_fixture {
+            "--system-fixture"
+        } else {
+            "--module"
+        }
+    }
 }
 
 fn parse_provisioned_module(argument: &OsString) -> Result<ProvisionedModuleArg, String> {
@@ -86,6 +102,8 @@ fn parse_provisioned_module(argument: &OsString) -> Result<ProvisionedModuleArg,
     Ok(ProvisionedModuleArg {
         name: name.to_owned(),
         path: PathBuf::from(path),
+        system_fixture: false,
+        runtime_image: false,
     })
 }
 
@@ -166,10 +184,12 @@ impl Options {
                     }
                     package.push(PathBuf::from(module));
                 }
-                Some("--module") => {
-                    modules.push(parse_provisioned_module(
-                        &args.next().ok_or("missing --module name=path")?,
-                    )?);
+                Some("--module") | Some("--system-fixture") | Some("--runtime-image") => {
+                    let mut module =
+                        parse_provisioned_module(&args.next().ok_or("missing module name=path")?)?;
+                    module.system_fixture = arg.to_str() == Some("--system-fixture");
+                    module.runtime_image = arg.to_str() == Some("--runtime-image");
+                    modules.push(module);
                 }
                 Some("--max-steps") if max_steps.is_none() => {
                     max_steps = Some(
@@ -490,7 +510,7 @@ fn launch_worker(
             let mut argument = OsString::from(&module.name);
             argument.push("=");
             argument.push(&module.path);
-            command.arg("--module").arg(argument);
+            command.arg(module.flag()).arg(argument);
         }
         options.environment.forward(&mut command);
         command.arg("--").args(&options.arguments);
@@ -750,7 +770,13 @@ fn read_modules<'a>(
             .executable_budget
             .min(provisioned.remaining_budget());
         let bytes = read_program(&module.path, None, limit)?;
-        provisioned.insert(module.name.clone(), bytes, imports)?;
+        if module.runtime_image {
+            provisioned.insert_runtime_image(module.name.clone(), bytes, imports)?;
+        } else if module.system_fixture {
+            provisioned.insert_system_fixture(module.name.clone(), bytes, imports)?;
+        } else {
+            provisioned.insert(module.name.clone(), bytes, imports)?;
+        }
     }
 
     // Explicit companions use the same raw-snapshot budget as the provisioned store.

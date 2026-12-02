@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use xenora_streaming::dstorage::{
     Compression, MAX_STORAGE_OUTPUT_BYTES, MAX_STORAGE_PENDING_OUTPUT_BYTES, SourceType,
-    StorageCompletion, StorageError, StorageFactory, StorageFile, StorageQueueDesc, StorageRequest,
+    StorageCompletion, StorageError, StorageFactory, StorageFailure, StorageFile, StorageQueueDesc,
+    StorageRequest,
 };
 use xenora_streaming::queue::Priority;
 use xenora_streaming::signal::{EventMode, StreamEvent, StreamFence};
@@ -112,6 +113,27 @@ fn zlib_stored(payload: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(&((b << 16) | a).to_be_bytes());
     out
+}
+
+fn process_single_memory_request(
+    bytes: Arc<[u8]>,
+    compression: Compression,
+    output_size: usize,
+) -> Result<Vec<u8>, StorageFailure> {
+    let mut factory = StorageFactory::new();
+    let queue = factory
+        .create_queue(queue(Priority::Normal, 1, SourceType::Memory))
+        .unwrap();
+    let len = bytes.len();
+    factory
+        .enqueue_request(
+            queue,
+            StorageRequest::memory(bytes, 0, len, compression, output_size),
+        )
+        .unwrap();
+    factory.submit(queue).unwrap();
+    let (_, result) = take_request(factory.process_next());
+    result
 }
 
 fn take_request(
@@ -588,6 +610,119 @@ fn ten_thousand_memory_request_cycles_leave_no_pending_budget() {
         let (tag, result) = take_request(factory.process_next());
         assert_eq!(tag, index);
         assert_eq!(result.unwrap(), [byte]);
+    }
+    assert_eq!(factory.pending_source_bytes(), 0);
+    assert_eq!(factory.pending_output_bytes(), 0);
+    factory.close_queue(queue).unwrap();
+}
+
+#[test]
+fn systematic_zlib_truncation_and_mutation_never_silently_corrupts_output() {
+    let payload: Vec<u8> = (0..512u32)
+        .map(|index| ((index * 29) ^ (index >> 3) ^ 0x5a) as u8)
+        .collect();
+    let valid = zlib_stored(&payload);
+
+    for len in 0..valid.len() {
+        assert!(
+            process_single_memory_request(memory(&valid[..len]), Compression::Zlib, payload.len(),)
+                .is_err(),
+            "truncated zlib length {len} must fail"
+        );
+    }
+
+    let mut accepted_equivalent = 0usize;
+    for index in 0..valid.len() {
+        let mut mutated = valid.clone();
+        mutated[index] ^= 1;
+        if let Ok(decoded) =
+            process_single_memory_request(memory(&mutated), Compression::Zlib, payload.len())
+        {
+            assert_eq!(
+                decoded, payload,
+                "zlib byte mutation at {index} silently changed decoded plaintext"
+            );
+            accepted_equivalent += 1;
+        }
+    }
+    eprintln!(
+        "dstorage zlib mutation corpus: {accepted_equivalent}/{} mutations accepted as equivalent encodings",
+        valid.len()
+    );
+}
+
+#[test]
+fn raw_deflate_structural_damage_and_trailing_data_are_rejected() {
+    let payload = b"raw deflate structural validation";
+    let valid = deflate_stored(payload);
+    for len in 0..valid.len() {
+        assert!(
+            process_single_memory_request(
+                memory(&valid[..len]),
+                Compression::Deflate,
+                payload.len(),
+            )
+            .is_err(),
+            "truncated raw DEFLATE length {len} must fail"
+        );
+    }
+
+    for index in [1usize, 3] {
+        let mut mutated = valid.clone();
+        mutated[index] ^= 1;
+        assert!(
+            process_single_memory_request(memory(&mutated), Compression::Deflate, payload.len(),)
+                .is_err(),
+            "raw DEFLATE LEN/NLEN mutation at byte {index} must fail"
+        );
+    }
+
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    assert!(
+        process_single_memory_request(memory(&trailing), Compression::Deflate, payload.len())
+            .is_err(),
+        "raw DEFLATE trailing bytes must fail exact-stream validation"
+    );
+}
+
+#[test]
+fn ten_thousand_compressed_request_cycles_leave_no_pending_budget() {
+    let payload = b"abcabcabcabABCDE";
+    let zlib = zlib_stored(payload);
+    let deflate = deflate_stored(payload);
+    let lz4_block = b"\x34abc\x03\x00\x50ABCDE";
+    let frame = uncompressed_lz4_frame(payload);
+    let inputs = [
+        (memory(&zlib), Compression::Zlib),
+        (memory(&deflate), Compression::Deflate),
+        (memory(lz4_block), Compression::Lz4Block),
+        (memory(&frame), Compression::Lz4Frame),
+    ];
+    let mut factory = StorageFactory::new();
+    let queue = factory
+        .create_queue(queue(Priority::High, 1, SourceType::Memory))
+        .unwrap();
+
+    for index in 0..10_000u64 {
+        let (bytes, compression) = &inputs[index as usize % inputs.len()];
+        factory
+            .enqueue_request(
+                queue,
+                StorageRequest::memory(
+                    Arc::clone(bytes),
+                    0,
+                    bytes.len(),
+                    *compression,
+                    payload.len(),
+                )
+                .with_cancellation_tag(index),
+            )
+            .unwrap();
+        factory.submit(queue).unwrap();
+        let (tag, result) = take_request(factory.process_next());
+        assert_eq!(tag, index);
+        assert_eq!(result.unwrap(), payload);
     }
     assert_eq!(factory.pending_source_bytes(), 0);
     assert_eq!(factory.pending_output_bytes(), 0);

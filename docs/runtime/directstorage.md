@@ -94,8 +94,15 @@ systematic byte mutation at every byte position of the independent reference
 frame, requiring that any mutation which still parses decodes exactly the same
 plaintext. A deterministic 1,024-case malformed corpus mutates, truncates,
 inserts into and extends a small valid frame while exercising the bounded
-decoder without panics. Independent LZ4 frame vectors were produced by the
-reference `lz4` command-line program, while their plaintext is recreated
+decoder without panics. Zlib request validation checks every strict truncation
+prefix and one systematic byte mutation at every byte position of an
+independently framed stored stream; any accepted mutation must decode exactly
+the same plaintext. Raw DEFLATE strict prefixes, damaged LEN/NLEN structure and
+trailing bytes are rejected without inventing checksum protection that the
+format does not provide. A focused churn suite also performs 10,000 alternating
+zlib, raw DEFLATE, raw LZ4-block and LZ4-frame compressed request cycles with
+no pending byte budget left behind. Independent LZ4 frame vectors were produced
+by the reference `lz4` command-line program, while their plaintext is recreated
 arithmetically in the tests. Local execution evidence is recorded in
 CLAIM-DSTORAGE-HOST-M1.
 

@@ -9091,6 +9091,13 @@ service ntdll.dll RtlIpv6StringToAddressW(text: ptr, terminator: ptr, address: p
     ref ip2string.h RtlIpv6StringToAddressW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service ntdll.dll RtlIpv6AddressToStringExW(address: ptr, scope: u32, port: u32, output: ptr, length: ptr) -> u32
+    handler rtl_ipv6_address_to_string_ex_w
+    status implemented
+    fails STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required character count including the terminator
+    ref ip2string.h RtlIpv6AddressToStringExW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service ntdll.dll RtlIpv6StringToAddressExW(text: ptr, address: ptr, scope: ptr, port: ptr) -> u32
     handler rtl_ipv6_string_to_address_ex_w
     status partial

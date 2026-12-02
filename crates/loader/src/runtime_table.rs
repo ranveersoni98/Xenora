@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1114] = [
+pub static SERVICES: [ServiceMetadata; 1115] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12022,6 +12022,17 @@ pub static SERVICES: [ServiceMetadata; 1114] = [
     },
     ServiceMetadata {
         library: "ntdll.dll",
+        symbol: "RtlIpv6AddressToStringExW",
+        parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "scope", kind: "u32" }, Parameter { name: "port", kind: "u32" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "length", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required character count including the terminator",
+        reference: "ip2string.h RtlIpv6AddressToStringExW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "ntdll.dll",
         symbol: "RtlIpv6StringToAddressExW",
         parameters: &[Parameter { name: "text", kind: "ptr" }, Parameter { name: "address", kind: "ptr" }, Parameter { name: "scope", kind: "ptr" }, Parameter { name: "port", kind: "ptr" }],
         result: "u32",
@@ -22065,6 +22076,18 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::rtl_ipv6_string_to_address_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ntdll.dll", "RtlIpv6AddressToStringExW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::rtl_ipv6_address_to_string_ex_w(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

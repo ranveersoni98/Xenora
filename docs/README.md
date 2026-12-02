@@ -27,7 +27,7 @@ retired prototype's fixture and coverage record is in
 - [Instruction coverage](shaders/instruction-coverage.md) — Desktop gfx1030 instruction forms, operand limits, and CPU and GPU results.
 - [Semantic coverage](shaders/semantic-coverage.md) — Generated per-family counts of identified, declared, decoded, lowered and verified gfx1030 forms.
 - [gfx1030 semantic campaign](coordination/rdna2-campaign.md) — P0 family backlog, ownership, and verification checkpoints.
-- [MIMG explicit-LOD 2D sampling](shaders/mimg.md) — `IMAGE_SAMPLE_LZ` and `IMAGE_SAMPLE_L`, their T#/S# contract, refusals and Metal binding.
+- [MIMG explicit-LOD 2D sampling](shaders/mimg.md) — `IMAGE_SAMPLE_LZ`, `IMAGE_SAMPLE_L` and bounded typed `IMAGE_LOAD`/`IMAGE_LOAD_MIP`, their T#/S# contract, refusals and Metal binding.
 - [RDNA 2 execution-semantics preparation](shaders/rdna2-preparation.md) — Research-only vectors, contracts and syntax fixtures for packed dot products, EXEC-writing compares, FMA, image loads, DS, multi-word MUBUF, loops and DPP.
 - [Indexed buffer memory and atomics](shaders/buffer-memory.md) — Multi-word MUBUF accesses, disjoint output memory, atomic wait rules and the Metal mapping.
 - [SOP1 EXEC-writing forms](shaders/sop1-saveexec.md) — The twelve Wave32 forms that read, combine and rewrite the execution mask.
@@ -65,8 +65,10 @@ retired prototype's fixture and coverage record is in
 - [USER32 windows and posted messages](runtime/thread-messages.md) — Headless guest windows, procedure callbacks, per-thread queues and lifecycle limits.
 - [Guest graphics command path](runtime/guest-graphics.md) — The guest-callable graphics ABI, ordered resource destruction, and the path from a guest program to a rendered framebuffer.
 - [Live guest presentation](runtime/live-guest-presentation.md) — The `XPF1` Rust-to-Swift frame transport, pending-frame pacing, Metal surface, input forwarding, statistics and honest limits of showing an authored guest's frames as it renders them.
+- [MetalFX upscaling in the Guest Presentation window](app/metalfx-presentation.md) — Capability detection, the scaling decision and its visible fallbacks, scaler reuse, quality presets, versioned graphics settings, tests and preliminary GPU timings.
 - [Packaged scene fixture](../fixtures/pe/package-scene/README.md) — Relocate a guest DLL, render two reference frames and export the guest file through the CLI.
 - [Guest audio runtime](runtime/xaudio2.md) — XAudio2 voices and deferred commands, PCM and ADPCM decoding, audio routing, guest callback scheduling, the native CoreAudio sink and the WASAPI render boundary.
+- [DirectStorage-style host streaming](runtime/directstorage.md) — Bounded host queues, status/fence/event markers, cancellation, memory reads and LZ4 frame decompression, with explicit guest-ABI exclusions.
 - [Guest CPU research](research/cpu-boundary.md) — Public specifications and unresolved console requirements.
 - [Runtime DLL process shutdown fixture](../fixtures/pe/runtime-process-detach/README.md) — Ordered termination notifications, shared and pinned dependencies, worker initiation and abrupt self-termination.
 - [Integrated PE loader fixture](../fixtures/pe/integrated-loader/README.md) — Original C++ executable and DLLs exercising delay imports, static TLS, worker notifications, resource views, repeated loads and process shutdown on both CPU engines.

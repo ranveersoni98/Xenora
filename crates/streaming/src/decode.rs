@@ -44,7 +44,7 @@ const Z_FINISH: c_int = 4;
 const MAX_WINDOW_BITS: c_int = 15;
 
 // `output` contains the declared decoded length plus one overflow byte.
-pub(super) fn inflate(input: &[u8], output: &mut [u8], wrapped: bool) -> bool {
+pub(crate) fn inflate(input: &[u8], output: &mut [u8], wrapped: bool) -> bool {
     let (Ok(avail_in), Ok(avail_out)) = (
         c_uint::try_from(input.len()),
         c_uint::try_from(output.len()),
@@ -123,7 +123,7 @@ fn lz4_length(input: &mut &[u8], nibble: usize, limit: usize) -> Option<usize> {
     Some(length)
 }
 
-pub(super) fn lz4(mut input: &[u8], output: &mut [u8]) -> bool {
+pub(crate) fn lz4(mut input: &[u8], output: &mut [u8]) -> bool {
     let mut written = 0usize;
     let mut last_match = None;
     while let Some((&token, rest)) = input.split_first() {

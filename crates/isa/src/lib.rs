@@ -764,6 +764,61 @@ pub enum Instruction {
         attribute: u8,
         component: u8,
     },
+    /// MIMG image_load 2D RGBA8 typed texel read at the resource base level.
+    ImageLoad {
+        /// First destination VGPR of the DMASK-selected components.
+        dst: u8,
+        /// Two contiguous integer coordinate VGPRs [coord..coord+1] containing (x, y).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask selecting R, G, B and A components as in image_sample_lz.
+        dmask: u8,
+    },
+    /// MIMG image_load_mip 2D RGBA8 typed texel read at an explicit integer mip.
+    ImageLoadMip {
+        /// First destination VGPR of the DMASK-selected components.
+        dst: u8,
+        /// Three contiguous integer coordinate VGPRs [coord..coord+2] containing (x, y, mip).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask selecting R, G, B and A components as in image_sample_lz.
+        dmask: u8,
+    },
+    /// MIMG image_store 2D RGBA8 typed texel write at the resource base level.
+    ImageStore {
+        /// First source VGPR of the DMASK-selected components.
+        data: u8,
+        /// Two contiguous integer coordinate VGPRs [coord..coord+1] containing (x, y).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask selecting R, G, B and A components.
+        dmask: u8,
+    },
+    /// MIMG image_store_mip 2D RGBA8 typed texel write at an explicit integer mip.
+    ImageStoreMip {
+        /// First source VGPR of the DMASK-selected components.
+        data: u8,
+        /// Three contiguous integer coordinate VGPRs [coord..coord+2] containing (x, y, mip).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask selecting R, G, B and A components.
+        dmask: u8,
+    },
+    /// MIMG image_get_resinfo 2D resource dimension query at an integer mip.
+    ImageGetResInfo {
+        /// First destination VGPR of four integer results: width, height, depth and mip count.
+        dst: u8,
+        /// Integer mip-level VGPR.
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// Data mask; the bounded form accepts only 0xf.
+        dmask: u8,
+    },
     /// MIMG image_sample_lz 2D RGBA8 texture sample with level of detail zero.
     ImageSampleLz {
         /// First destination VGPR of the DMASK-selected components.
@@ -937,6 +992,11 @@ impl Instruction {
                 phase: InterpolationPhase::Second,
                 ..
             } => "v_interp_p2_f32_e32",
+            Self::ImageLoad { .. } => "image_load",
+            Self::ImageLoadMip { .. } => "image_load_mip",
+            Self::ImageStore { .. } => "image_store",
+            Self::ImageStoreMip { .. } => "image_store_mip",
+            Self::ImageGetResInfo { .. } => "image_get_resinfo",
             Self::ImageSampleLz { .. } => "image_sample_lz",
             Self::ImageSampleL { .. } => "image_sample_l",
             Self::EndProgram => "s_endpgm",
@@ -1512,6 +1572,79 @@ impl fmt::Display for Instruction {
                 write!(
                     formatter,
                     " v{dst}, v{coordinate}, attr{attribute}.{channel}"
+                )
+            }
+            Self::ImageLoad {
+                dst,
+                coord,
+                resource,
+                dmask,
+            }
+            | Self::ImageLoadMip {
+                dst,
+                coord,
+                resource,
+                dmask,
+            } => {
+                let components = dmask.count_ones() as usize;
+                let destination = if components == 1 {
+                    format!("v{dst}")
+                } else {
+                    format!("v[{dst}:{}]", usize::from(dst) + components - 1)
+                };
+                let last_coord = coord
+                    + if matches!(self, Self::ImageLoadMip { .. }) {
+                        2
+                    } else {
+                        1
+                    };
+                let last_res = resource + 7;
+                write!(
+                    formatter,
+                    " {destination}, v[{coord}:{last_coord}], s[{resource}:{last_res}] dmask:0x{dmask:x} dim:SQ_RSRC_IMG_2D unorm"
+                )
+            }
+            Self::ImageStore {
+                data,
+                coord,
+                resource,
+                dmask,
+            }
+            | Self::ImageStoreMip {
+                data,
+                coord,
+                resource,
+                dmask,
+            } => {
+                let components = dmask.count_ones() as usize;
+                let source = if components == 1 {
+                    format!("v{data}")
+                } else {
+                    format!("v[{data}:{}]", usize::from(data) + components - 1)
+                };
+                let last_coord = coord
+                    + if matches!(self, Self::ImageStoreMip { .. }) {
+                        2
+                    } else {
+                        1
+                    };
+                let last_res = resource + 7;
+                write!(
+                    formatter,
+                    " {source}, v[{coord}:{last_coord}], s[{resource}:{last_res}] dmask:0x{dmask:x} dim:SQ_RSRC_IMG_2D unorm"
+                )
+            }
+            Self::ImageGetResInfo {
+                dst,
+                coord,
+                resource,
+                dmask,
+            } => {
+                let last = usize::from(dst) + 3;
+                let last_res = resource + 7;
+                write!(
+                    formatter,
+                    " v[{dst}:{last}], v{coord}, s[{resource}:{last_res}] dmask:0x{dmask:x} dim:SQ_RSRC_IMG_2D unorm"
                 )
             }
             Self::ImageSampleLz {

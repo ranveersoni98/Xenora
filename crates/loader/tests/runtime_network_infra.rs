@@ -225,6 +225,26 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
             .collect::<Vec<_>>(),
         vec![127, 0, 0, 0]
     );
+    // AF_INET6 exposes the ::1 loopback unicast address without pretending to
+    // have an IPv6 prefix or external route.
+    g.memory.write_u32(OUT + 0x78, 0).unwrap();
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[23, 0, 0, OUT + 0x200, OUT + 0x78]),
+        122
+    );
+    assert_eq!(g.u32_at(OUT + 0x78), 608);
+    g.memory.write_u32(OUT + 0x78, 608).unwrap();
+    assert_eq!(
+        g.call("GetAdaptersAddresses", &[23, 0, 0, OUT + 0x200, OUT + 0x78]),
+        0
+    );
+    let unicast6 = g.u64_at(OUT + 0x218);
+    assert_ne!(unicast6, 0);
+    assert_eq!(g.u32_at(unicast6 + 24), 28);
+    assert_eq!(g.memory.read_u8(unicast6 + 56).unwrap(), 128);
+    let sa6 = g.u64_at(unicast6 + 16);
+    assert_eq!(g.u16_at(sa6), 23);
+    assert_eq!(g.memory.read_u8(sa6 + 23).unwrap(), 1);
     g.memory.write_u32(OUT + 0x78, need).unwrap();
     assert_eq!(
         g.call("GetAdaptersAddresses", &[0, 1, 0, OUT + 0x200, OUT + 0x78]),

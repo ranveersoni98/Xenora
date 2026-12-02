@@ -321,7 +321,9 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         ("FPU", 1, EDX, 0, &[0xD9, 0xE8]),          // fld1
         ("CLFSH", 1, EDX, 19, &[0x0F, 0xAE, 0x3E]), // clflush [rsi]
         ("MMX", 1, EDX, 23, &[0x0F, 0x77]),         // emms
-        ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0x06]),  // fxsave [rsi]
+        // The valid FXSAVE/FXRSTOR memory forms execute in cpu_fxstate_execution;
+        // the feature remains unadvertised pending independent acceptance.
+        ("FXSR", 1, EDX, 24, &[0x0F, 0xAE, 0xC0]), // invalid register FXSAVE
         // The four prefetch hints now run. SSE's MMX-state conversion forms
         // remain absent, so one of them is the honest witness while MMX itself
         // is unsupported (Intel SDM Vol. 1, Table 2-4 and Vol. 2, CVTPI2PS).
@@ -349,8 +351,10 @@ fn unreported_features_each_have_an_instruction_that_is_refused() {
         // honest refused witness while the bit awaits acceptance.
         ("AESNI", 1, ECX, 25, &[0xC4, 0xE2, 0x75, 0xDC, 0xD0]), // reserved VEX.L=1 vaesenc
         ("XSAVE", 1, ECX, 26, &[0x0F, 0x01, 0xD0]),             // xgetbv
-        ("AVX", 1, ECX, 28, &[0xC5, 0xFC, 0x53, 0xC1]),         // vrcpps ymm0, ymm1
-        ("RDRAND", 1, ECX, 30, &[0x0F, 0xC7, 0xF0]),            // rdrand eax
+        // AVX remains unadvertised pending full acceptance.
+        // Packed VRCPPS reserves VEX.vvvv.
+        ("AVX", 1, ECX, 28, &[0xC5, 0xF0, 0x53, 0xC1]),
+        ("RDRAND", 1, ECX, 30, &[0x0F, 0xC7, 0xF0]), // rdrand eax
         // The gathers themselves now run; a register-encoding gather is
         // architecturally invalid (VSIB is memory-only), an honest permanent
         // refusal while the bit awaits independent acceptance.

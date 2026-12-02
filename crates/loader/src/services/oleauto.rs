@@ -118,7 +118,7 @@ pub(crate) fn free_bstr(
         return Ok(true);
     }
     let mut ole = ole(state);
-    if ole.strings.get(&text).is_none() {
+    if !ole.strings.contains_key(&text) {
         return Ok(false);
     }
     if ole.pins.get(&text).copied().unwrap_or(0) != 0 {

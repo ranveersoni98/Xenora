@@ -252,6 +252,9 @@ pub struct Insn {
     /// apply it to their effective address; LOOP and JCXZ select their count
     /// register by it (Intel SDM Vol. 2A, 2.2.1.6).
     pub addr32: bool,
+    /// Effective legacy REX.W prefix, including instructions whose W bit
+    /// selects an image format instead of a scalar operand width.
+    pub rex_w: bool,
     /// Set for a VEX-encoded instruction, which shares `op` with a legacy form.
     pub vex: Option<Vex>,
 }
@@ -383,6 +386,7 @@ fn decode_vex<E, F: FnMut(u64) -> Result<u8, E>>(
     mut cursor: Cursor<F>,
     first: u8,
     segment: Option<Segment>,
+    addr32: bool,
 ) -> Result<Insn, DecodeError<E>> {
     let rip = cursor.rip;
     // The register extension bits and VEX.vvvv are stored inverted.
@@ -444,6 +448,12 @@ fn decode_vex<E, F: FnMut(u64) -> Result<u8, E>>(
         return Err(unsupported);
     }
     let form = &FORMS[usize::from(rule.form)];
+    // SDM Vol. 2A, 2.1.1 reserves the address-size prefix on instructions
+    // without a memory operand. Gather and implicit MASKMOVDQU memory
+    // operands need specialized address paths that are not implemented yet.
+    if addr32 && (rule.vsib || !modrm.is_some_and(|byte| byte >> 6 != 3)) {
+        return Err(unsupported);
+    }
     let length = if long { 32 } else { 16 };
     let size = match form.size {
         OperandSize::Xmm => length,
@@ -472,7 +482,7 @@ fn decode_vex<E, F: FnMut(u64) -> Result<u8, E>>(
         } else {
             let operand;
             (operand, rip_relative) =
-                memory_operand(&mut cursor, modrm, rex_x, rex_b, segment, false, rule.vsib)?;
+                memory_operand(&mut cursor, modrm, rex_x, rex_b, segment, addr32, rule.vsib)?;
             // A gather addresses memory by vector index: the SIB byte and its
             // index are mandatory, as the operation sections specify.
             if rule.vsib && operand.index.is_none() {
@@ -504,7 +514,8 @@ fn decode_vex<E, F: FnMut(u64) -> Result<u8, E>>(
         lock: false,
         rep: false,
         repne: false,
-        addr32: false,
+        addr32,
+        rex_w: false,
         vex: Some(Vex {
             length,
             wide,
@@ -517,8 +528,8 @@ fn decode_vex<E, F: FnMut(u64) -> Result<u8, E>>(
 /// is called only for bytes that belong to the instruction, in order.
 ///
 /// Forms the registry does not declare, LOCK anywhere but on a lockable form
-/// with a memory destination, address-size overrides and an ignored segment
-/// override after FS or GS are rejected rather than approximated.
+/// with a memory destination, unsupported address-size forms and an ignored
+/// segment override after FS or GS are rejected rather than approximated.
 pub fn decode<E>(
     rip: u64,
     fetch: impl FnMut(u64) -> Result<u8, E>,
@@ -594,10 +605,10 @@ pub fn decode<E>(
     // C4 and C5 are always VEX prefixes in 64-bit mode. After 66, F2, F3, LOCK or
     // REX they are an invalid opcode (Intel SDM Vol. 2A, 2.3.2 to 2.3.4).
     if matches!(byte, 0xC4 | 0xC5) {
-        if operand_size || address_size || rep || repne || lock || any_rex {
+        if operand_size || rep || repne || lock || any_rex {
             return Err(DecodeError::Unsupported(byte));
         }
-        return decode_vex(cursor, byte, segment);
+        return decode_vex(cursor, byte, segment, address_size);
     }
 
     let (rex_w, rex_r, rex_x, rex_b) =
@@ -857,6 +868,7 @@ pub fn decode<E>(
         rep: (rep || repne) && form.encoding == Encoding::String,
         repne: repne && form.encoding == Encoding::String,
         addr32: address_size,
+        rex_w,
         vex: None,
     })
 }

@@ -3023,6 +3023,17 @@ FIFO order within a queue. Fence and event markers follow earlier requests,
 including failures. Errors retain the first failure and a count until retrieval.
 Host signal waits have a 60-second maximum.
 
+A separate DirectStorage-style host model in the same crate adds memory-only
+`StorageFactory` queues with priorities, capacity and byte budgets, automatic
+half-capacity request submission, cancellation tags, fence/event/status markers
+and first-failure records. It decodes independent zlib, raw DEFLATE, raw LZ4 and
+LZ4-frame payloads. Focused tests include 10,000-cycle queue and request churn
+with post-cycle budget checks. The model is caller-driven and deterministic,
+has no COM or guest registration, no GPU destination and no authentic Xbox
+`IDStorage*X` ABI. Its exact boundary and unsupported contracts are documented
+in
+[DirectStorage-style host streaming](runtime/directstorage.md).
+
 The optional `metal-staging` feature publishes an `UmaSharedBuffer` only upon
 successful CPU decode. The separate `metal-codecs` feature runs exact archive
 decoding on Metal compute with 16 MiB aggregate input/output limits and bounded

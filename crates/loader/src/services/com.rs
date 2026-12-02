@@ -127,6 +127,13 @@ impl Com {
         self.apartments.remove(&teb);
     }
 
+    /// Public COM apartment type number: 0 for STA, 1 for MTA.
+    pub(super) fn apartment_type(&self, teb: u64) -> Option<u8> {
+        self.apartments
+            .get(&teb)
+            .map(|apartment| u8::from(!apartment.single_threaded))
+    }
+
     pub(super) fn identity(&self, teb: u64) -> Option<ApartmentIdentity> {
         self.apartments
             .get(&teb)
@@ -241,7 +248,7 @@ pub(crate) fn co_create_guid(context: &mut ServiceContext<'_>, guid: OutPtr<16>)
 }
 
 /// Fill `bytes` from the host's cryptographic entropy source.
-fn host_entropy(bytes: &mut [u8]) -> bool {
+pub(super) fn host_entropy(bytes: &mut [u8]) -> bool {
     #[cfg(unix)]
     {
         // `getentropy` accepts at most 256 bytes; every caller here asks for

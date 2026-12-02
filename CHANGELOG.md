@@ -20,6 +20,8 @@ exact revision and known limitations.
 
 - Extend the isolated MMX packed integer model with all 28 SSE, SSE2 and SSSE3 register/m64 compute forms, including explicit feature association, MMX-width horizontal and byte shuffles, PSHUFW and PALIGNR. Guest decoding and feature admission remain pending (#2587).
 
+- Added the native macOS application library and details view. The main window can add authorized local executables or bounded scan folders, persist security-scoped file references, scan metadata asynchronously, search/sort/filter grid and list presentations, mark favorites, identify exact SHA-256 duplicates, store bounded user artwork, notes and per-application arguments/backend settings, and preserve availability states for missing or external files. Details expose the evidence ladder without inflating it: static parsing is the only static level, while higher levels require validated runtime-observed session stages. Interactive execution is not inferred. This is library organization and evidence bookkeeping, not a claim that arbitrary games execute.
+
 - Add Wave32 Local Data Share reads and writes of two separately addressed
   64-bit words. Both offset scales and equal-offset behavior passed synthetic
   tests against the CPU references and native Metal readback on an Apple M1

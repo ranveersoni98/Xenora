@@ -136,6 +136,26 @@ spec = [
 verify = ["reference", "independent", "metal", "llvm_encoding"]
 
 [[form]]
+name = "IMAGE_SAMPLE_D"
+family = "MIMG"
+opcode = 34
+variant = "ImageSampleD"
+operation = "image_sample_d"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "mimg_2d"
+spec = [
+  { document = "guide", section = "8.2.4", page = 72 },
+  { document = "guide", section = "8.2.5", page = 73 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
 name = "IMAGE_GATHER4"
 family = "MIMG"
 opcode = 64

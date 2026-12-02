@@ -636,6 +636,48 @@ pub fn validate_sampler_descriptor(words: [u32; 4], last_level: u32) -> Result<(
     Ok(())
 }
 
+/// Convert the bounded `IMAGE_SAMPLE_D` derivative tuple to an integer mip.
+///
+/// The public RDNA 2 text specifies the derivative register order and says the
+/// derivatives are used in LOD computation, but not the exact hardware LOD
+/// arithmetic or rounding. Xenora therefore uses this explicit bounded contract:
+/// scale each derivative component by the corresponding base-level extent,
+/// take the largest absolute component, and require that maximum footprint to
+/// be a positive exact power of two. A negative power selects mip zero through
+/// magnification clamping; a nonnegative power must name an existing mip. All
+/// other inputs are outside the verified domain.
+pub fn derivative_mip(
+    derivative_bits: [u32; 4],
+    desc: &Rgba8TextureDesc,
+) -> Result<u32, SamplingError> {
+    let derivatives = derivative_bits.map(f32::from_bits);
+    if derivatives.iter().any(|value| !value.is_finite()) {
+        return Err(SamplingError::InvalidLod);
+    }
+    let width = desc.width as f32;
+    let height = desc.height as f32;
+    let first = (derivatives[0].abs() * width).max(derivatives[1].abs() * height);
+    let second = (derivatives[2].abs() * width).max(derivatives[3].abs() * height);
+    let footprint = first.max(second);
+    let bits = footprint.to_bits();
+    if bits & 0x8000_0000 != 0
+        || bits & 0x7f80_0000 == 0x7f80_0000
+        || bits & 0x7fff_ffff == 0
+        || bits & 0x007f_ffff != 0
+    {
+        return Err(SamplingError::InvalidLod);
+    }
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127;
+    if exponent < 0 {
+        return Ok(0);
+    }
+    let mip = exponent as u32;
+    if mip >= desc.mips {
+        return Err(SamplingError::InvalidLod);
+    }
+    Ok(mip)
+}
+
 /// Convert an explicit level of detail to the integer mip level it names.
 ///
 /// Point mip filtering selects a single mip level, so the LOD must be an exact
@@ -655,6 +697,29 @@ pub fn lod_to_mip(lod_bits: u32, desc: &Rgba8TextureDesc) -> Result<u32, Samplin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derivative_mip_accepts_exact_power_of_two_footprints() {
+        let desc = Rgba8TextureDesc::new_packed(8, 8, 4).unwrap();
+        // abs(dudx) * 8 = 2, so the bounded contract selects mip 1.
+        assert_eq!(derivative_mip([0.25f32.to_bits(), 0, 0, 0], &desc), Ok(1));
+        // Vertical screen derivatives use the same tuple positions and max.
+        assert_eq!(derivative_mip([0, 0, 0, 0.5f32.to_bits()], &desc), Ok(2));
+        // A footprint below one texel is magnification and clamps to mip zero.
+        assert_eq!(derivative_mip([0.0625f32.to_bits(), 0, 0, 0], &desc), Ok(0));
+    }
+
+    #[test]
+    fn derivative_mip_rejects_fractional_nonfinite_zero_and_out_of_range_levels() {
+        let desc = Rgba8TextureDesc::new_packed(8, 8, 4).unwrap();
+        for value in [0.0, f32::NAN, f32::INFINITY, 0.3, 2.0] {
+            assert_eq!(
+                derivative_mip([value.to_bits(), 0, 0, 0], &desc),
+                Err(SamplingError::InvalidLod),
+                "{value}"
+            );
+        }
+    }
 
     #[test]
     fn test_four_distinct_texels_in_2x2() {

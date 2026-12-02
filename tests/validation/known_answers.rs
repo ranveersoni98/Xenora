@@ -550,6 +550,7 @@ mod review {
     const IMAGE_SAMPLE_L_LOD1: &[u8] =
         include_bytes!("../../fixtures/rdna2/image-sample-l-lod1.bin");
     const IMAGE_SAMPLE_B: &[u8] = include_bytes!("../../fixtures/rdna2/image-sample-b.bin");
+    const IMAGE_SAMPLE_D: &[u8] = include_bytes!("../../fixtures/rdna2/image-sample-d.bin");
     const IMAGE_GATHER4: &[u8] = include_bytes!("../../fixtures/rdna2/image-gather4.bin");
 
     /// The 20 per-lane (u, v) cases. Every value has a zero low 16-bit half so
@@ -1173,6 +1174,50 @@ mod review {
                 dmask: 0x1,
             }
         )));
+    }
+
+    /// Bounded IMAGE_SAMPLE_D: the explicit derivative constants produce a
+    /// maximum scaled footprint of exactly two texels, selecting mip 1 for
+    /// every lane while the lane coordinate body still selects the texel.
+    #[test]
+    fn image_sample_d_matches_on_compiler_and_both_interpreters() {
+        let input = image_sample_input();
+        for (vgpr, component) in [(8, 0), (9, 1), (10, 2), (11, 3)] {
+            let code = store_destination(IMAGE_SAMPLE_D, vgpr);
+            let expected = image_sample_expected(&input, 1, component);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_sample_d_fixture_carries_the_expected_mimg_form() {
+        let program = xenora_ref::decode(IMAGE_SAMPLE_D).expect("decode derivative sample fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageSampleD {
+                dst: 8,
+                coord: 1,
+                resource: 8,
+                sampler: 16,
+                dmask: 0xf,
+            }
+        )));
+    }
+
+    #[test]
+    fn image_sample_d_rejects_bad_masks_and_register_spans() {
+        let input = image_sample_input();
+        let mimg = IMAGE_SAMPLE_D.len() - 24;
+        for (byte, value, _label) in [
+            (1, 0x0, "empty DMASK"),
+            (5, 253, "destination span"),
+            (4, 251, "coordinate span"),
+        ] {
+            let mut code = IMAGE_SAMPLE_D.to_vec();
+            assert_eq!(code[mimg + 2], 0x88, "IMAGE_SAMPLE_D opcode byte");
+            code[mimg + byte] = value;
+            verify(&code, &input, None);
+        }
     }
 
     /// Bounded IMAGE_SAMPLE_B: wave-uniform u=0.25/v=0.75 make the derivative

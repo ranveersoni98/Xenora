@@ -1629,6 +1629,56 @@ fn image_gather4_under_a_partial_exec_merges_every_destination() {
     );
 }
 
+/// IMAGE_SAMPLE_D lowers explicit derivatives through Xenora's bounded
+/// maximum-scaled-footprint mip proof, checks every coordinate and derivative,
+/// and samples the proven integer level.
+#[test]
+fn image_sample_d_lowers_derivative_mip_domain_and_channels() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/image-sample-d.bin");
+    let compiled = compile(Architecture::Gfx1030, fixture).expect("compile image_sample_d");
+    assert_eq!(
+        compiled.ir.matches("sample_d.2d.f32").count(),
+        4,
+        "{}",
+        compiled.ir
+    );
+    assert_eq!(
+        compiled
+            .msl
+            .matches("sample_d_mip = xenora_power2_mip")
+            .count(),
+        4,
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        compiled.msl.contains("float sample_d_f0"),
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        compiled.msl.contains("level(float(sample_d_safe_mip_"),
+        "{}",
+        compiled.msl
+    );
+    assert_eq!(
+        compiled
+            .msl
+            .matches("atomic_fetch_or_explicit(fault, bad, memory_order_relaxed)")
+            .count(),
+        4,
+        "every explicit-derivative sample is domain-guarded: {}",
+        compiled.msl
+    );
+    for channel in ["r", "g", "b", "a"] {
+        assert!(
+            compiled.ir.contains(&format!("[{channel}] exec=")),
+            "{}",
+            compiled.ir
+        );
+    }
+}
+
 /// IMAGE_SAMPLE_B shares the same sampler/resource binding contract as the
 /// other sampling forms. This is a regression test for the binding verifier's
 /// coverage of opcode 37.

@@ -362,6 +362,17 @@ pub enum Op {
         /// Whether the explicit level is the leading instruction bias of IMAGE_SAMPLE_B.
         biased: bool,
     },
+    /// MIMG 2D image sample with explicit derivatives. The bounded Xenora
+    /// contract derives an exact integer mip from the maximum scaled
+    /// derivative component.
+    ImageSampleD {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
+    /// MIMG 2D single-component gather of the four texels in a bilinear 2x2
     /// MIMG 2D single-component gather of the four texels in a bilinear 2x2
     /// footprint. DMASK must contain exactly one component bit; the four
     /// results always occupy dst..dst+3 in Xenora's documented gather order.
@@ -4134,6 +4145,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     Store { explicit_mip: bool },
                     ResInfo,
                     Sample { explicit_lod: bool, biased: bool },
+                    SampleD,
                     Gather4,
                 }
                 let kind = match opcode {
@@ -4150,6 +4162,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         explicit_lod: true,
                         biased: false,
                     },
+                    34 => MimgKind::SampleD,
                     37 => MimgKind::Sample {
                         explicit_lod: true,
                         biased: true,
@@ -4193,6 +4206,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     MimgKind::Store { .. } => 2,
                     MimgKind::ResInfo => 1,
                     MimgKind::Gather4 => 2,
+                    MimgKind::SampleD => 6,
                     MimgKind::Sample { explicit_lod, .. } if explicit_lod => 3,
                     MimgKind::Sample { .. } => 2,
                 };
@@ -4226,6 +4240,13 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             dst: *vdata,
                             coord: *vaddr,
                             resource,
+                            dmask,
+                        },
+                        MimgKind::SampleD => Op::ImageSampleD {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            sampler,
                             dmask,
                         },
                         MimgKind::Gather4 => Op::ImageGather4 {
@@ -6691,6 +6712,73 @@ fn execute_wave(
                             dst + index as u8,
                             (f32::from(texel[component]) / 255.0).to_bits(),
                         ));
+                    }
+                }
+                for (lane, dst, value) in writes {
+                    if dst == 0 || pending_vmem_contains(&pending_read, dst) {
+                        return Err(error(offset, "write to immutable or pending VGPR"));
+                    }
+                    registers[lane][usize::from(dst)] = Some(value);
+                }
+            }
+            Op::ImageSampleD {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            } => {
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let sampler_words = read_descriptor_words(&scalars, sampler, 4, offset)?;
+                let (desc, base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                texture_sampling::validate_sampler_descriptor(
+                    sampler_words.try_into().unwrap(),
+                    desc.mips - 1,
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let bytes = buffer
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect::<Vec<u8>>();
+                let required = desc
+                    .required_size()
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let data = bytes
+                    .get(base..base.saturating_add(required))
+                    .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let derivatives = [
+                        read(lane, coord)?,
+                        read(lane, coord + 1)?,
+                        read(lane, coord + 2)?,
+                        read(lane, coord + 3)?,
+                    ];
+                    let mip = texture_sampling::derivative_mip(derivatives, &desc)
+                        .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let texel = texture_sampling::sample_rgba8_2d(
+                        data,
+                        &desc,
+                        mip,
+                        f32::from_bits(read(lane, coord + 4)?),
+                        f32::from_bits(read(lane, coord + 5)?),
+                    )
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let mut slot = dst;
+                    for component in 0..4u8 {
+                        if dmask & (1 << component) == 0 {
+                            continue;
+                        }
+                        writes.push((
+                            lane,
+                            slot,
+                            (f32::from(texel[usize::from(component)]) / 255.0).to_bits(),
+                        ));
+                        slot += 1;
                     }
                 }
                 for (lane, dst, value) in writes {

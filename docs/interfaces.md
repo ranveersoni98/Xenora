@@ -2662,6 +2662,22 @@ mip range; the sampler remains the existing point-filtered clamp sampler with
 zero sampler LOD bias. Non-uniform coordinates, fractional bias and general
 implicit derivative LOD computation are unsupported rather than emulated.
 
+### Translated explicit-derivative samples
+
+`NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D
+`IMAGE_SAMPLE_D` form. Its six-word address tuple is `(dudx, dvdx, dudy, dvdy,
+u, v)`, following AMD's public `_D` derivative-register order. AMD's public
+text does not define the exact hardware LOD arithmetic, so Xenora uses an
+explicit bounded contract: each derivative component is scaled by the matching
+base-level width or height, the largest absolute binary32 component must be a
+positive exact power of two, negative powers clamp to mip zero, and nonnegative
+powers must name an existing mip. Zero, non-finite, fractional-power and
+out-of-range derivative footprints are refused through the existing sample-fault
+word. Generated MSL samples with `level(mip)` after the same bit-level check;
+it does not claim arbitrary hardware derivative rounding. Other dimensions,
+formats, NSA, packed forms, cache modifiers and comparison variants remain
+unsupported.
+
 ### Translated single-component gathers
 
 `NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D

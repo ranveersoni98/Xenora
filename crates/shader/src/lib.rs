@@ -507,6 +507,19 @@ enum Op {
         biased: bool,
         exec: u32,
     },
+    /// MIMG 2D texture sample with explicit user derivatives. Xenora's
+    /// bounded contract derives one exact integer mip from the maximum scaled
+    /// derivative component, then samples that level.
+    SampleD {
+        dudx: Value,
+        dvdx: Value,
+        dudy: Value,
+        dvdy: Value,
+        u: Value,
+        v: Value,
+        component: u8,
+        exec: u32,
+    },
     /// MIMG 2D single-component gather. `component` is the DMASK-selected
     /// texture channel and `gather_index` selects one of the four texels in
     /// Xenora's documented counter-clockwise result order.
@@ -647,6 +660,15 @@ impl Op {
                 values
             }
             Self::Sample { u, v, lod, .. } => vec![u, v, lod],
+            Self::SampleD {
+                dudx,
+                dvdx,
+                dudy,
+                dvdy,
+                u,
+                v,
+                ..
+            } => vec![dudx, dvdx, dudy, dvdy, u, v],
             Self::Gather4 { u, v, .. } => vec![u, v],
         }
     }
@@ -949,6 +971,16 @@ impl Op {
                     name(u),
                     name(v),
                     name(lod),
+                )
+            }
+            Self::SampleD {
+                u, v, component, ..
+            } => {
+                let channel = ["r", "g", "b", "a"][usize::from(component)];
+                format!(
+                    "as_type<uint>(tex0.sample(samp0, float2(as_type<float>({}), as_type<float>({})), level(float(sample_d_safe_mip))).{channel})",
+                    name(u),
+                    name(v),
                 )
             }
             Self::Gather4 {
@@ -1714,9 +1746,12 @@ pub fn compile_with(
     } else {
         ""
     };
-    let samples = operations
-        .iter()
-        .any(|(_, operation)| matches!(operation, Op::Sample { .. } | Op::Gather4 { .. }));
+    let samples = operations.iter().any(|(_, operation)| {
+        matches!(
+            operation,
+            Op::Sample { .. } | Op::SampleD { .. } | Op::Gather4 { .. }
+        )
+    });
     let image_loads = operations.iter().any(|(_, operation)| {
         matches!(operation, Op::ImageLoad { .. } | Op::ImageGetResInfo { .. })
     });
@@ -1960,6 +1995,7 @@ pub fn compile_with(
                 _,
                 _
             ) | Op::Sample { .. }
+                | Op::SampleD { .. }
                 | Op::Gather4 { .. }
                 | Op::ImageStore { .. }
         )
@@ -2635,6 +2671,42 @@ pub fn compile_with(
                     ),
                 )
             }
+            Op::SampleD {
+                dudx,
+                dvdx,
+                dudy,
+                dvdy,
+                u,
+                v,
+                component,
+                exec,
+            } => {
+                let channel = ["r", "g", "b", "a"][usize::from(component)];
+                let active = if exec == u32::MAX {
+                    String::new()
+                } else {
+                    format!(" && ((0x{exec:08x}u >> (index & 31u)) & 1u) != 0u")
+                };
+                (
+                    format!(
+                        "sample_d.2d.f32 tex0, samp0, ({dudx}, {dvdx}, {dudy}, {dvdy}, {u}, {v})[{channel}] exec=0x{exec:08x}"
+                    ),
+                    format!(
+                        "uint sample_d_safe_mip_{dest} = 0u;\n    {{ uint bad = 0u; if (!xenora_finite({u}) || !xenora_finite({v})) {{ bad |= {SAMPLE_FAULT_COORDINATES}u; }} if (!xenora_finite({dudx}) || !xenora_finite({dvdx}) || !xenora_finite({dudy}) || !xenora_finite({dvdy})) {{ bad |= {SAMPLE_FAULT_LOD}u; }}
+    float sample_d_f0 = max(abs(as_type<float>({dudx})) * float(tex0.get_width(0u)), abs(as_type<float>({dvdx})) * float(tex0.get_height(0u)));
+    float sample_d_f1 = max(abs(as_type<float>({dudy})) * float(tex0.get_width(0u)), abs(as_type<float>({dvdy})) * float(tex0.get_height(0u)));
+    uint sample_d_mip = xenora_power2_mip(as_type<uint>(max(sample_d_f0, sample_d_f1)), tex0.get_num_mip_levels());
+    if (sample_d_mip == 0xffffffffu) {{ bad |= {SAMPLE_FAULT_LOD}u; }}
+    sample_d_safe_mip_{dest} = sample_d_mip == 0xffffffffu ? 0u : sample_d_mip;
+    if (bad != 0u{active}) {{ atomic_fetch_or_explicit(fault, bad, memory_order_relaxed); }}
+    }}
+    uint {dest} = {};",
+                        operation
+                            .expression(&thread, "", "")
+                            .replace("sample_d_safe_mip", &format!("sample_d_safe_mip_{dest}"))
+                    ),
+                )
+            }
             Op::Sample {
                 u,
                 v,
@@ -2887,7 +2959,7 @@ const IMAGE_STORE_FAULT_DATA: u32 = 2;
 /// check does not depend on the compiler's floating-point mode. A whole level
 /// is -0.0 or the exact binary32 value of a level below `levels`, the domain
 /// `xenora_ref::texture_sampling::lod_to_mip` accepts.
-const SAMPLE_DOMAIN_HELPERS: &str = "static inline bool xenora_finite(uint bits) {\n    return (bits & 0x7f800000u) != 0x7f800000u;\n}\nstatic inline bool xenora_whole_level(uint bits, uint levels) {\n    if (bits == 0x80000000u) { return true; }\n    for (uint level = 0u; level < levels; ++level) {\n        if (bits == as_type<uint>(float(level))) { return true; }\n    }\n    return false;\n}\n";
+const SAMPLE_DOMAIN_HELPERS: &str = "static inline bool xenora_finite(uint bits) {\n    return (bits & 0x7f800000u) != 0x7f800000u;\n}\nstatic inline bool xenora_whole_level(uint bits, uint levels) {\n    if (bits == 0x80000000u) { return true; }\n    for (uint level = 0u; level < levels; ++level) {\n        if (bits == as_type<uint>(float(level))) { return true; }\n    }\n    return false;\n}\nstatic inline uint xenora_power2_mip(uint bits, uint levels) {\n    if ((bits & 0x80000000u) != 0u) { return 0xffffffffu; }\n    if ((bits & 0x7f800000u) == 0x7f800000u) { return 0xffffffffu; }\n    if ((bits & 0x7fffffffu) == 0u) { return 0xffffffffu; }\n    if ((bits & 0x007fffffu) != 0u) { return 0xffffffffu; }\n    int exponent = int((bits >> 23u) & 0xffu) - 127;\n    if (exponent < 0) { return 0u; }\n    if (uint(exponent) >= levels) { return 0xffffffffu; }\n    return uint(exponent);\n}\n";
 
 /// MSL helpers for the integer CLAMP saturation of the packed forms (guide
 /// 6.5, printed page 48): signed and unsigned 16-bit saturation of an exact
@@ -3895,6 +3967,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             | Instruction::ImageSampleB {
                 resource, sampler, ..
             }
+            | Instruction::ImageSampleD {
+                resource, sampler, ..
+            }
             | Instruction::ImageGather4 {
                 resource, sampler, ..
             } if (resource, sampler) != (8, 16) => {
@@ -4156,6 +4231,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 | Instruction::ImageSampleLz { .. }
                 | Instruction::ImageSampleL { .. }
                 | Instruction::ImageSampleB { .. }
+                | Instruction::ImageSampleD { .. }
                 | Instruction::ImageLoad { .. }
                 | Instruction::ImageLoadMip { .. }
                 | Instruction::ImageGetResInfo { .. }
@@ -6090,6 +6166,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             | Instruction::ImageSampleB {
                 dst, coord, dmask, ..
             }
+            | Instruction::ImageSampleD {
+                dst, coord, dmask, ..
+            }
             | Instruction::ImageGather4 {
                 dst, coord, dmask, ..
             } => {
@@ -6119,10 +6198,24 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     Instruction::ImageSampleL { .. } | Instruction::ImageSampleB { .. }
                 );
                 let biased = matches!(instruction.instruction, Instruction::ImageSampleB { .. });
+                let derivative =
+                    matches!(instruction.instruction, Instruction::ImageSampleD { .. });
                 let (u, v) = if biased {
                     (read(coord + 1)?, read(coord + 2)?)
+                } else if derivative {
+                    (read(coord + 4)?, read(coord + 5)?)
                 } else {
                     (read(coord)?, read(coord + 1)?)
+                };
+                let derivatives = if derivative {
+                    Some((
+                        read(coord)?,
+                        read(coord + 1)?,
+                        read(coord + 2)?,
+                        read(coord + 3)?,
+                    ))
+                } else {
+                    None
                 };
                 let lod = if explicit_lod {
                     if biased {
@@ -6174,6 +6267,17 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                                 v,
                                 component,
                                 gather_index: result_index as u8,
+                                exec,
+                            }
+                        } else if let Some((dudx, dvdx, dudy, dvdy)) = derivatives {
+                            Op::SampleD {
+                                dudx,
+                                dvdx,
+                                dudy,
+                                dvdy,
+                                u,
+                                v,
+                                component,
                                 exec,
                             }
                         } else {
@@ -6871,6 +6975,25 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             component,
             explicit_lod,
             biased,
+            exec,
+        },
+        Op::SampleD {
+            dudx,
+            dvdx,
+            dudy,
+            dvdy,
+            u,
+            v,
+            component,
+            exec,
+        } => Op::SampleD {
+            dudx: map(dudx),
+            dvdx: map(dvdx),
+            dudy: map(dudy),
+            dvdy: map(dvdy),
+            u: map(u),
+            v: map(v),
+            component,
             exec,
         },
         Op::Gather4 {

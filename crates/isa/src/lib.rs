@@ -351,6 +351,9 @@ pub enum ExportTarget {
     /// Pixel color attachment 0-3 in Xenora's bounded multi-render-target
     /// contract. VM is required; `done` distinguishes the final pixel export.
     RenderTarget { index: u8, done: bool },
+    /// Pixel depth output in Xenora's bounded export contract. VM is required;
+    /// the X source component carries the depth value.
+    Depth { done: bool },
 }
 
 /// Phase of a pixel parameter interpolation.
@@ -2024,6 +2027,10 @@ impl fmt::Display for Instruction {
                     ExportTarget::RenderTarget { index, done } => {
                         let done = if done { " done" } else { "" };
                         return write!(formatter, " mrt{index}, v{a}, v{b}, v{c}, v{d}{done} vm");
+                    }
+                    ExportTarget::Depth { done } => {
+                        let done = if done { " done" } else { "" };
+                        return write!(formatter, " mrtz, v{a}, v{b}, v{c}, v{d}{done} vm");
                     }
                 };
                 write!(formatter, " {name}, v{a}, v{b}, v{c}, v{d}{flags}")

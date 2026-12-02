@@ -9148,11 +9148,25 @@ service iphlpapi.dll FreeMibTable(table: ptr) -> void
     ref iphlpapi.h FreeMibTable
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll GetIpNetTable(table: ptr, size: ptr, sort: u32) -> u32
+    handler get_ip_net_table
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null size, ERROR_INSUFFICIENT_BUFFER with the four-byte empty-table size, and ERROR_NO_DATA after writing a zero entry count because the loopback-only machine has no ARP neighbors
+    ref iphlpapi.h GetIpNetTable
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll GetIpAddrTable(table: ptr, size: ptr, sorted: u32) -> u32
     handler get_ip_addr_table
     status implemented
     fails ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized loopback row size
     ref iphlpapi.h GetIpAddrTable
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll InitializeUnicastIpAddressEntry(row: ptr) -> void
+    handler initialize_unicast_ip_address_entry
+    status implemented
+    fails guest fault on unwritable row memory
+    ref netioapi.h InitializeUnicastIpAddressEntry
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
 service iphlpapi.dll GetAdapterIndex(name: ptr, index: ptr) -> u32
@@ -9202,6 +9216,34 @@ service iphlpapi.dll GetIfEntry(row: ptr) -> u32
     status partial
     fails ERROR_INVALID_PARAMETER for a null row or ERROR_FILE_NOT_FOUND for an unknown interface index; statistics and link speed are zero because Xenora does not track hardware counters
     ref iphlpapi.h GetIfEntry
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlEthernetAddressToStringA(address: ptr, output: ptr) -> ptr
+    handler rtl_ethernet_address_to_string_a
+    status implemented
+    fails memory faults on unreadable input or unwritable output
+    ref ip2string.h RtlEthernetAddressToStringA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlEthernetAddressToStringW(address: ptr, output: ptr) -> ptr
+    handler rtl_ethernet_address_to_string_w
+    status implemented
+    fails memory faults on unreadable input or unwritable output
+    ref ip2string.h RtlEthernetAddressToStringW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlEthernetStringToAddressA(text: ptr, terminator: ptr, address: ptr) -> u32
+    handler rtl_ethernet_string_to_address_a
+    status implemented
+    fails STATUS_INVALID_PARAMETER for null pointers or when no complete dash-notation EUI-48 prefix exists; success reports the first byte after the six hyphen-separated pairs
+    ref ip2string.h RtlEthernetStringToAddressA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlEthernetStringToAddressW(text: ptr, terminator: ptr, address: ptr) -> u32
+    handler rtl_ethernet_string_to_address_w
+    status implemented
+    fails STATUS_INVALID_PARAMETER for null pointers or when no complete dash-notation EUI-48 prefix exists; success reports the first UTF-16 unit after the six hyphen-separated pairs
+    ref ip2string.h RtlEthernetStringToAddressW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
 service ntdll.dll RtlIpv4AddressToStringA(address: ptr, output: ptr) -> ptr

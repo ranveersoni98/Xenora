@@ -42,7 +42,15 @@ struct AppModelTests {
             InspectionResult(status: Int32(XENORA_OK), report: "inspected", compatJSON: nil)
         }
     ) -> AppModel {
-        AppModel(defaults: defaults, runtime: probe, capabilities: nil, inspectionReader: reader)
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("xenora-app-model-library-\(UUID().uuidString)", isDirectory: true)
+        return AppModel(
+            defaults: defaults,
+            runtime: probe,
+            capabilities: nil,
+            inspectionReader: reader,
+            library: LibraryModel(store: LibraryStore(directory: directory), autoload: false)
+        )
     }
 
     private func waitForInspection(_ model: InspectionModel) async throws {

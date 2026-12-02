@@ -22,12 +22,12 @@ pub use rdna2::{
     FLAT_LOAD_DWORD, FLAT_LOAD_DWORDX4, FLAT_STORE_DWORD, FLAT_STORE_DWORDX4, GLOBAL_LOAD_DWORD,
     GLOBAL_LOAD_DWORDX4, GLOBAL_STORE_DWORD, GLOBAL_STORE_DWORDX4, IMAGE_SAMPLE_LZ, S_BRANCH,
     S_CBRANCH_EXECZ, S_CBRANCH_SCC0, S_CBRANCH_VCCZ, S_ENDPGM, S_MOV_B32, S_WAITCNT,
-    S_WAITCNT_VSCNT, SCRATCH_LOAD_DWORD, SCRATCH_LOAD_DWORDX2, SCRATCH_LOAD_DWORDX4,
-    SCRATCH_STORE_DWORD, SCRATCH_STORE_DWORDX2, SCRATCH_STORE_DWORDX4, V_ADD_F32, V_ADD_NC_U32,
-    V_AND_B32, V_ASHRREV_I32, V_CMP_EQ_I32, V_CMP_EQ_U32, V_CMP_GE_I32, V_CMP_GE_U32, V_CMP_GT_I32,
-    V_CMP_GT_U32, V_CMP_LE_I32, V_CMP_LE_U32, V_CMP_LT_I32, V_CMP_LT_U32, V_CMP_NE_I32,
-    V_CMP_NE_U32, V_INTERP_P1_F32, V_INTERP_P2_F32, V_LSHLREV_B32, V_LSHRREV_B32, V_MOV_B32,
-    V_MUL_F32, V_OR_B32, V_XOR_B32,
+    S_WAITCNT_VSCNT, SCRATCH_LOAD_DWORD, SCRATCH_LOAD_DWORDX2, SCRATCH_LOAD_DWORDX3,
+    SCRATCH_LOAD_DWORDX4, SCRATCH_STORE_DWORD, SCRATCH_STORE_DWORDX2, SCRATCH_STORE_DWORDX3,
+    SCRATCH_STORE_DWORDX4, V_ADD_F32, V_ADD_NC_U32, V_AND_B32, V_ASHRREV_I32, V_CMP_EQ_I32,
+    V_CMP_EQ_U32, V_CMP_GE_I32, V_CMP_GE_U32, V_CMP_GT_I32, V_CMP_GT_U32, V_CMP_LE_I32,
+    V_CMP_LE_U32, V_CMP_LT_I32, V_CMP_LT_U32, V_CMP_NE_I32, V_CMP_NE_U32, V_INTERP_P1_F32,
+    V_INTERP_P2_F32, V_LSHLREV_B32, V_LSHRREV_B32, V_MOV_B32, V_MUL_F32, V_OR_B32, V_XOR_B32,
 };
 
 pub use semantics_gen::{
@@ -445,12 +445,16 @@ pub enum Instruction {
     ScratchLoadDword { data: u8, addr: u8 },
     /// Scratch 64-bit read of two consecutive dwords into consecutive VGPRs.
     ScratchLoadDwordx2 { data: u8, addr: u8 },
+    /// Scratch 96-bit read of three consecutive dwords into consecutive VGPRs.
+    ScratchLoadDwordx3 { data: u8, addr: u8 },
     /// Scratch 128-bit read of four consecutive dwords into consecutive VGPRs.
     ScratchLoadDwordx4 { data: u8, addr: u8 },
     /// Scratch 32-bit write at the per-lane 32-bit private-memory offset `addr`.
     ScratchStoreDword { data: u8, addr: u8 },
     /// Scratch 64-bit write of two consecutive dwords from consecutive VGPRs.
     ScratchStoreDwordx2 { data: u8, addr: u8 },
+    /// Scratch 96-bit write of three consecutive dwords from consecutive VGPRs.
+    ScratchStoreDwordx3 { data: u8, addr: u8 },
     /// Scratch 128-bit write of four consecutive dwords from consecutive VGPRs.
     ScratchStoreDwordx4 { data: u8, addr: u8 },
     /// Global 32-bit read through the per-lane 64-bit address pair `addr`.
@@ -992,9 +996,11 @@ impl Instruction {
             Self::FlatStoreDwordx4 { .. } => "flat_store_dwordx4",
             Self::ScratchLoadDword { .. } => "scratch_load_dword",
             Self::ScratchLoadDwordx2 { .. } => "scratch_load_dwordx2",
+            Self::ScratchLoadDwordx3 { .. } => "scratch_load_dwordx3",
             Self::ScratchLoadDwordx4 { .. } => "scratch_load_dwordx4",
             Self::ScratchStoreDword { .. } => "scratch_store_dword",
             Self::ScratchStoreDwordx2 { .. } => "scratch_store_dwordx2",
+            Self::ScratchStoreDwordx3 { .. } => "scratch_store_dwordx3",
             Self::ScratchStoreDwordx4 { .. } => "scratch_store_dwordx4",
             Self::GlobalLoadDword { .. } => "global_load_dword",
             Self::GlobalLoadDwordx4 { .. } => "global_load_dwordx4",
@@ -1257,6 +1263,13 @@ impl fmt::Display for Instruction {
                     u16::from(data) + 1
                 )
             }
+            Self::ScratchLoadDwordx3 { data, addr } => {
+                write!(
+                    formatter,
+                    " v[{data}:{}], v{addr}, off",
+                    u16::from(data) + 2
+                )
+            }
             Self::ScratchLoadDwordx4 { data, addr } => {
                 write!(
                     formatter,
@@ -1272,6 +1285,13 @@ impl fmt::Display for Instruction {
                     formatter,
                     " v{addr}, v[{data}:{}], off",
                     u16::from(data) + 1
+                )
+            }
+            Self::ScratchStoreDwordx3 { data, addr } => {
+                write!(
+                    formatter,
+                    " v{addr}, v[{data}:{}], off",
+                    u16::from(data) + 2
                 )
             }
             Self::ScratchStoreDwordx4 { data, addr } => {

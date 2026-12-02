@@ -95,6 +95,11 @@ pub const SCRATCH_LOAD_DWORDX2: Opcode = Opcode {
     bits: 0xdc344000,
     bytes: 8,
 };
+pub const SCRATCH_LOAD_DWORDX3: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc3c4000,
+    bytes: 8,
+};
 pub const SCRATCH_LOAD_DWORDX4: Opcode = Opcode {
     mask: 0xfdfcc000,
     bits: 0xdc384000,
@@ -108,6 +113,11 @@ pub const SCRATCH_STORE_DWORD: Opcode = Opcode {
 pub const SCRATCH_STORE_DWORDX2: Opcode = Opcode {
     mask: 0xfdfcc000,
     bits: 0xdc744000,
+    bytes: 8,
+};
+pub const SCRATCH_STORE_DWORDX3: Opcode = Opcode {
+    mask: 0xfdfcc000,
+    bits: 0xdc7c4000,
     bytes: 8,
 };
 pub const SCRATCH_STORE_DWORDX4: Opcode = Opcode {

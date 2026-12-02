@@ -31,6 +31,10 @@ const LOOPBACK_GUID: [u8; 16] = [
     0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x6c, 0x6f, 0x6f, 0x70, 0x00, 0x01,
 ];
 const ADAPTER_SIZE: usize = 448;
+const MIB_IFROW_SIZE: usize = 860;
+const MIB_IFTABLE_SIZE: usize = 4 + MIB_IFROW_SIZE;
+const IF_ADMIN_STATUS_UP: u32 = 1;
+const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
 const IF_MAX_STRING_SIZE: usize = 256;
 const LOOPBACK_NAME: &str = "loopback";
 const LOOPBACK_ALIAS: &str = "Xenora loopback";
@@ -1179,6 +1183,65 @@ pub(crate) fn get_ip_addr_table(
     context
         .memory
         .write_bytes(table, &packed[..required])
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+fn loopback_if_row() -> Vec<u8> {
+    let mut row = vec![0u8; MIB_IFROW_SIZE];
+    let name = r"\DEVICE\TCPIP_{58713751-7490-414E-A058-6C6F6F700001}";
+    for (index, unit) in name.encode_utf16().enumerate() {
+        row[2 * index..2 * index + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let put32 = |row: &mut [u8], offset: usize, value: u32| {
+        row[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put32(&mut row, 512, LOOPBACK_INDEX);
+    put32(&mut row, 516, IF_TYPE_SOFTWARE_LOOPBACK);
+    put32(&mut row, 520, 65_535);
+    // Speed and physical address are not meaningful for the synthetic adapter.
+    put32(&mut row, 540, IF_ADMIN_STATUS_UP);
+    put32(&mut row, 544, IF_OPER_STATUS_OPERATIONAL);
+    let description = LOOPBACK_ALIAS.as_bytes();
+    put32(&mut row, 600, description.len() as u32);
+    row[604..604 + description.len()].copy_from_slice(description);
+    row
+}
+
+/// GetIfTable serializes the one-row MIB-II interface table.
+pub(crate) fn get_if_table(
+    context: &mut ServiceContext<'_>,
+    table: u64,
+    size: u64,
+    sorted: u32,
+) -> Outcome<u32> {
+    let _ = sorted;
+    if size == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let required = MIB_IFTABLE_SIZE as u32;
+    if table == 0 || context.memory.read_u32(size).map_err(fault)? < required {
+        context.memory.write_u32(size, required).map_err(fault)?;
+        return Ok(ERROR_INSUFFICIENT_BUFFER);
+    }
+    let mut image = vec![0u8; MIB_IFTABLE_SIZE];
+    image[..4].copy_from_slice(&1u32.to_le_bytes());
+    image[4..].copy_from_slice(&loopback_if_row());
+    context.memory.write_bytes(table, &image).map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// GetIfEntry fills the MIB-II row for the loopback interface index.
+pub(crate) fn get_if_entry(context: &mut ServiceContext<'_>, row: u64) -> Outcome<u32> {
+    if row == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if context.memory.read_u32(row + 512).map_err(fault)? != LOOPBACK_INDEX {
+        return Ok(ERROR_FILE_NOT_FOUND);
+    }
+    context
+        .memory
+        .write_bytes(row, &loopback_if_row())
         .map_err(fault)?;
     Ok(ERROR_SUCCESS)
 }

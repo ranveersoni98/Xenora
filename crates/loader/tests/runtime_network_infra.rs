@@ -25,6 +25,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
+    ("iphlpapi.dll", "GetIfTable"),
+    ("iphlpapi.dll", "GetIfEntry"),
     ("ntdll.dll", "RtlIpv4AddressToStringA"),
     ("ntdll.dll", "RtlIpv4AddressToStringExA"),
     ("ntdll.dll", "RtlIpv4AddressToStringW"),
@@ -572,6 +574,40 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         vec![127, 0, 0, 1]
     );
     assert_eq!(g.u16_at(OUT + 0x80 + 26), 1, "MIB_IPADDR_PRIMARY row type");
+
+    // MIB-II interface table and entry expose the same single software loopback.
+    let if_table = OUT + 0x300;
+    g.memory.write_u32(OUT + 0x78, 4).unwrap();
+    assert_eq!(g.call("GetIfTable", &[if_table, OUT + 0x78, 0]), 122);
+    assert_eq!(g.u32_at(OUT + 0x78), 864);
+    assert_eq!(g.call("GetIfTable", &[if_table, OUT + 0x78, 0]), 0);
+    assert_eq!(g.u32_at(if_table), 1);
+    let row = if_table + 4;
+    assert_eq!(
+        read_wide(&g, row),
+        r"\DEVICE\TCPIP_{58713751-7490-414E-A058-6C6F6F700001}"
+    );
+    assert_eq!(g.u32_at(row + 512), 1);
+    assert_eq!(g.u32_at(row + 516), 24);
+    assert_eq!(g.u32_at(row + 520), 65_535);
+    assert_eq!(g.u32_at(row + 528), 0);
+    assert_eq!(g.u32_at(row + 540), 1);
+    assert_eq!(g.u32_at(row + 544), 5);
+    assert_eq!(g.u32_at(row + 600), 15);
+    assert_eq!(
+        (0..15)
+            .map(|i| g.memory.read_u8(row + 604 + i).unwrap())
+            .collect::<Vec<_>>(),
+        b"Xenora loopback".to_vec()
+    );
+    let entry = OUT + 0x500;
+    g.memory.write_bytes(entry, &[0; 0x360]).unwrap();
+    g.memory.write_u32(entry + 512, 1).unwrap();
+    assert_eq!(g.call("GetIfEntry", &[entry]), 0);
+    assert_eq!(g.u32_at(entry + 516), 24);
+    assert_eq!(g.u32_at(entry + 600), 15);
+    g.memory.write_u32(entry + 512, 2).unwrap();
+    assert_eq!(g.call("GetIfEntry", &[entry]), 2);
     // Adapter structure uses the documented x64 length/index and loopback type fields.
     g.memory.write_u32(OUT + 0x78, 0).unwrap();
     assert_eq!(

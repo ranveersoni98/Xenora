@@ -9155,6 +9155,20 @@ service iphlpapi.dll GetIpAddrTable(table: ptr, size: ptr, sorted: u32) -> u32
     ref iphlpapi.h GetIpAddrTable
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll GetIfTable(table: ptr, size: ptr, sorted: u32) -> u32
+    handler get_if_table
+    status partial
+    fails ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized one-row table size; statistics and link speed are zero because Xenora does not track hardware counters
+    ref iphlpapi.h GetIfTable
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetIfEntry(row: ptr) -> u32
+    handler get_if_entry
+    status partial
+    fails ERROR_INVALID_PARAMETER for a null row or ERROR_FILE_NOT_FOUND for an unknown interface index; statistics and link speed are zero because Xenora does not track hardware counters
+    ref iphlpapi.h GetIfEntry
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service ntdll.dll RtlIpv4AddressToStringA(address: ptr, output: ptr) -> ptr
     handler rtl_ipv4_address_to_string_a
     status implemented

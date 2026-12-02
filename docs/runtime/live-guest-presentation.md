@@ -210,10 +210,29 @@ stops.
 * Closing the window cancels an active session: the output pipe is disconnected
   first, then the input, so the supervisor abandons the session instead of
   publishing a result.
+* **Restart** is serialized. The old process is cancelled and reaped before
+  the replacement starts, so one window cannot run overlapping guests. Every
+  start attempt receives a fresh session identity and resets frame transport
+  statistics. Cancelling the window while a restart is waiting abandons that
+  restart rather than launching a hidden replacement.
 
 The window waits for the launcher to exit and reports its status. If the
 launcher does not exit within the shutdown grace, the app escalates to `SIGTERM`
 and then `SIGKILL` and says that it had to.
+
+## Window controls, information and capture
+
+The session information disclosure shows the selected executable, backend,
+session identity, bounded input count, current frame hash and controller. The
+aspect control offers the default aspect-preserving fit or an explicitly
+labelled stretch-to-window mode; stretch may distort the image and says so by
+its name. An optional performance overlay reports measured guest cadence,
+display latency and the scaling path; it does not estimate unmeasured
+performance.
+
+Screenshot saves the exact unscaled guest RGBA frame as a PNG in
+`Pictures/Xenora`. It is not a host window capture and contains no overlay,
+scaling, chrome or composited desktop pixels.
 
 ## Waiting for the first frame
 
@@ -271,7 +290,7 @@ Local Apple Silicon checks as of this change:
   monotonic presentation time and clean completion.
 * Swift tests for the decoder (partial input, sequence gaps, digest mismatch,
   oversized messages, resolution changes), input composition, statistics,
-  resource policy and aspect-fit maths.
+  resource policy, aspect-fit/stretch maths and PNG encoding.
 * Swift session tests that launch the real authored-session fixtures, check the
   first frame's digest, forward a button press and confirm the guest's clean
   `done` and exit.
@@ -292,5 +311,5 @@ Local Apple Silicon checks as of this change:
 
 Not verified here: any commercial game, any original Xbox executable, Windows
 behavior, or Xbox hardware. The SwiftUI window's own drawing is covered by its
-aspect-fit tests and by the app build; continuous GPU presentation on every
+aspect/stretch tests and by the app build; continuous GPU presentation on every
 Apple Silicon generation is not claimed.

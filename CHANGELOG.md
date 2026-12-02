@@ -18,7 +18,7 @@ exact revision and known limitations.
 
 ### Added
 
-- Add isolated exact binary80 FSQRT and FRNDINT semantics to the x87 arithmetic model. Square root honors register precision and rounding control; integral rounding uses rounding control only. Guest opcode dispatch and feature admission remain separate (#2590).
+- Improved the Guest Presentation session window lifecycle. Restart now cancels and reaps the previous authored-session process before starting a replacement with a fresh session identity, preventing overlapping guests and stale transport statistics. The window adds explicit aspect-preserving or labelled stretch presentation, an optional measured-performance overlay, session information, and PNG screenshots encoded from exact unscaled guest frame bytes rather than host-composited window contents. This applies only to executables implementing the authored PE session protocol; arbitrary game execution is not claimed.
 
 - Added the native macOS application library and details view. The main window can add authorized local executables or bounded scan folders, persist security-scoped file references, scan metadata asynchronously, search/sort/filter grid and list presentations, mark favorites, identify exact SHA-256 duplicates, store bounded user artwork, notes and per-application arguments/backend settings, and preserve availability states for missing or external files. Details expose the evidence ladder without inflating it: static parsing is the only static level, while higher levels require validated runtime-observed session stages. Interactive execution is not inferred. This is library organization and evidence bookkeeping, not a claim that arbitrary games execute.
 
@@ -88,6 +88,8 @@ exact revision and known limitations.
 - Added a bounded Wave32 `IMAGE_SAMPLE_B` path for non-NSA 2D RGBA8 textures. Decoder, compiler, both CPU interpreters and native Metal support the `(bias, u, v)` address tuple when coordinates are statically wave-uniform, making the derivative LOD zero in Xenora's explicit compute contract; the integral in-range bias is lowered as the Metal sample level. The assembled bias-one fixture passed compiler/CPU/independent comparison, LLVM three-way encoding coverage and Apple M1 Max Metal validation. General implicit derivative LOD computation, non-uniform coordinates, fractional bias and other formats or dimensions remain unsupported. Independent acceptance and Xbox hardware verification are not claimed.
 
 - Add integer-only x87 register arithmetic (FADD, FSUB, FMUL and FDIV) and narrowing floating-point and signed-integer store models, with exact extended-format rounding, range responses and independent known-answer tests. Guest instruction dispatch and deferred exception delivery remain pending (#2412, #2421).
+
+- Add isolated exact binary80 FSQRT and FRNDINT semantics to the x87 arithmetic model. Square root honors register precision and rounding control; integral rounding uses rounding control only. Guest opcode dispatch and feature admission remain separate (#2590).
 
 - Centralize the guest CPUID baseline in a capability model that also derives hypothetical XCR0, XGETBV and processor-feature results. Guest CPUID values remain unchanged; the production system-information service and XGETBV instruction still require coordinated integration (#2425).
 

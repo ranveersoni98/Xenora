@@ -217,3 +217,4 @@ binary16 0.5 pair plus an integer 1024 pair gives 0x3c00 (1.0) in each half
 through `V_PK_ADD_I16`, and a `V_DOT2_I32_I16` of packed ones accumulates 2.0;
 the export clamps both to white.
 
+`tests/acceptance/tests/v9_vop3p_integer_fixtures.rs` runs both integer fixtures as one headless acceptance case: it replays the per-half and per-element semantics above over the packed constants `0x3c01b2a1` and `0x80017fff`, executes the fixtures on the production reference without a GPU, and reproduces the same images on native Metal with API and shader validation enabled (Apple M1 Max). That evidence promoted the twenty implemented VOP3P integer forms to `fixture verified`; independent review remains pending (#2574).

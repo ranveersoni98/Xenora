@@ -26,12 +26,11 @@ Otherwise it calls `XenoraApp.main()`.
 
 | Window | Scene | Contents |
 | --- | --- | --- |
-| Xenora (main window) | `WindowGroup` | `ContentView`: inspection, program runs, authored PE sessions, fixtures, the persistent frame loop and the runtime check. |
+| Xenora (main window) | `WindowGroup` | `ContentView`: a persistent application library sidebar, application details, inspection, program runs, authored PE sessions, fixtures, the persistent frame loop and the runtime check. |
 | Guest Presentation (Shift-Command-G) | `Window` | `LiveGuestDisplayView`: frames from an authored PE guest in a Metal view. See [Live guest presentation](../runtime/live-guest-presentation.md). |
 | MetalFX Temporal Fixture | `Window` | `TemporalFixtureView`: Xenora's own animated test scene, rendered at a reduced resolution and enlarged with bilinear, MetalFX spatial or MetalFX temporal scaling. See [MetalFX temporal upscaling](metalfx-temporal.md). |
 
-The File menu adds Open Executable… (Command-O), Open Guest Presentation and
-Open MetalFX Temporal Fixture.
+The File menu adds Open Executable… (Command-O), Add Executables to Library…, Add Library Folder…, Scan Library, Open Guest Presentation and Open MetalFX Temporal Fixture.
 The View menu adds Show Metal HUD (Shift-Command-H).
 
 ## State ownership
@@ -79,6 +78,60 @@ Rules for app state:
   and the results are delivered to the main actor.
 - Two settings stores read and write the `UserDefaults` instance given to
   `AppModel`, which is `.standard` in the app and a throwaway suite in tests.
+
+
+## Application library
+
+The library is local user data, not a compatibility database and not a cache of
+proprietary content. It is stored under
+`~/Library/Application Support/local.xenora.Xenora/Library/` as a versioned
+JSON snapshot plus bounded PNG artwork. The snapshot is written atomically by
+`LibraryStore`; writes carry monotonically increasing revisions so an older
+save cannot replace a newer one.
+
+Executables and scan folders are represented by security-scoped bookmarks when
+the platform can create them, with a local fallback path for diagnostics and
+last-resort resolution. Bookmark resolution disables user interface and volume
+mounting. A scan therefore reports an unavailable external or network location
+instead of blocking the application while trying to mount it. Folder scans are
+explicitly bounded: at most 64 folders, 1024 discovered results in one scan,
+recursion depth four, hidden files skipped and package contents skipped. These
+bounds are correctness limits, not compatibility statements.
+
+Scanning runs in a detached task. Each executable is opened as a regular file
+through the same validated descriptor path as inspection. Files within the
+static-inspection input limit are passed once to the runtime compatibility
+report, whose parsed PE metadata and SHA-256 are reused when present. Larger
+regular files are streamed only for size and SHA-256 and are marked as not
+statically inspected. Missing files, non-regular files and unreadable files
+are distinct availability states. Scan-derived fields may change, but user
+fields (custom names, notes, favorites, settings and artwork references) are
+preserved.
+
+Entries can be shown as a list or grid, searched, sorted by title, size, add
+date or launch recency, and filtered to all, favorites, recently launched or
+exact-content duplicates. Duplicate detection uses SHA-256 equality only; it
+means identical content under this implementation, not ownership, safety or
+compatibility.
+
+The details page records the evidence ladder explicitly. Static parsing can
+raise an entry only to “Parsing verified”. Higher levels come solely from a
+validated runtime-observed session report: image mapping plus relocation for
+loading, then import binding, guest CPU execution, graphics submission and
+frame presentation. Each stage requires the ordered earlier runtime evidence;
+a later completed stage cannot skip admission, loading, binding or execution.
+“Interactive execution verified” is never inferred by the app. Evidence entries
+carry the scanned SHA-256 when known. Replacing the executable with different
+content therefore makes older evidence historical rather than the current
+classification; the entries remain visible with their content hash, and the
+current level is recomputed from evidence for the current hash. Missing later
+stages, unsupported capabilities and absent reports do not erase that history.
+
+Per-application settings currently consist of program arguments and the
+graphics backend. They are copied into `ProgramRunModel` after selecting the
+executable for inspection and before starting the run. Run completion is
+reported back through a model-owned completion hook rather than a global
+singleton.
 
 ## Where Swift meets Rust
 

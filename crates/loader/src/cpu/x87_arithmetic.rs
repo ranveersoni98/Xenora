@@ -347,18 +347,22 @@ fn finish(value: Magnitude, control: u16, pc: i32, rc: u16, mut flags: u16) -> A
     result(raw, flags, stored.incremented)
 }
 
+fn precision_bits(control: u16) -> Result<i32, Binary80Error> {
+    match (control >> 8) & 3 {
+        0 => Ok(24),
+        2 => Ok(53),
+        3 => Ok(64),
+        _ => Err(Binary80Error::ReservedPrecision),
+    }
+}
+
 pub fn arithmetic(
     op: BinaryOp,
     left: [u8; 10],
     right: [u8; 10],
     control: u16,
 ) -> Result<ArithmeticResult, Binary80Error> {
-    let pc = match (control >> 8) & 3 {
-        0 => 24,
-        2 => 53,
-        3 => 64,
-        _ => return Err(Binary80Error::ReservedPrecision),
-    };
+    let pc = precision_bits(control)?;
     let rc = (control >> 10) & 3;
     let left = Operand::decode(left);
     let mut right = Operand::decode(right);
@@ -435,4 +439,106 @@ pub fn arithmetic(
         return Ok(result(encode(rc == 1, 0, 0), flags, false));
     }
     Ok(finish(magnitude, control, pc, rc, flags))
+}
+
+fn unary_special(operand: Operand, control: u16) -> Option<ArithmeticResult> {
+    match operand.kind {
+        Kind::Unsupported => Some(invalid(control)),
+        Kind::QuietNaN => Some(result(encode(operand.sign, 0x7fff, operand.sig), 0, false)),
+        Kind::SignalingNaN => Some(pre_exception(
+            encode(operand.sign, 0x7fff, operand.sig | QUIET),
+            INVALID,
+            control,
+        )),
+        _ => None,
+    }
+}
+
+fn denormal_flags(operand: Operand, control: u16) -> Result<u16, ArithmeticResult> {
+    if !operand.denormal {
+        Ok(0)
+    } else if control & DENORMAL != 0 {
+        Ok(DENORMAL)
+    } else {
+        Err(ArithmeticResult {
+            value: None,
+            exceptions: DENORMAL,
+            rounded_up: false,
+        })
+    }
+}
+
+/// FSQRT in extended exponent range, rounded once at the selected precision.
+pub fn square_root(raw: [u8; 10], control: u16) -> Result<ArithmeticResult, Binary80Error> {
+    let pc = precision_bits(control)?;
+    let rc = (control >> 10) & 3;
+    let operand = Operand::decode(raw);
+    if let Some(special) = unary_special(operand, control) {
+        return Ok(special);
+    }
+    if operand.kind == Kind::Zero {
+        return Ok(result(raw, 0, false));
+    }
+    // An invalid negative operand takes priority over a denormal input.
+    if operand.sign {
+        return Ok(invalid(control));
+    }
+    if operand.kind == Kind::Infinity {
+        return Ok(result(raw, 0, false));
+    }
+    let flags = match denormal_flags(operand, control) {
+        Ok(flags) => flags,
+        Err(exception) => return Ok(exception),
+    };
+
+    // Normalize the exponent to an even value. The integer radicand fits
+    // in 128 bits and its root gives the 64-bit significand before rounding.
+    let parity = operand.exponent.rem_euclid(2) as u32;
+    let radicand = u128::from(operand.sig) << (63 + parity);
+    let root = radicand.isqrt();
+    let remainder = radicand - root * root;
+    // sqrt(N) is at least root + 1/2 precisely when the integer remainder
+    // exceeds root. A nonzero remainder always leaves a fractional tail
+    // after this extra bit (an odd square cannot equal 4*N).
+    let guard = u128::from(remainder > root);
+    let magnitude = Magnitude {
+        integer: (root << 1) | guard,
+        scale: operand.exponent.div_euclid(2) - 64,
+        sticky: remainder != 0,
+        sign: false,
+    };
+    Ok(finish(magnitude, control, pc, rc, flags))
+}
+
+/// FRNDINT uses rounding control only and retains the binary80 format.
+pub fn round_to_integral(raw: [u8; 10], control: u16) -> ArithmeticResult {
+    let operand = Operand::decode(raw);
+    if let Some(special) = unary_special(operand, control) {
+        return special;
+    }
+    if matches!(operand.kind, Kind::Zero | Kind::Infinity) || operand.exponent >= 63 {
+        return result(raw, 0, false);
+    }
+    let flags = match denormal_flags(operand, control) {
+        Ok(flags) => flags,
+        Err(exception) => return exception,
+    };
+    let rounded = round_at(Magnitude::from_finite(operand), 0, (control >> 10) & 3);
+    let raw = if rounded.units == 0 {
+        encode(operand.sign, 0, 0)
+    } else {
+        let exponent = (127 - rounded.units.leading_zeros()) as i32;
+        encode(
+            operand.sign,
+            (exponent + BIAS) as u16,
+            (rounded.units << (63 - exponent)) as u64,
+        )
+    };
+    // Precision exceptions deliver the rounded register result, even when
+    // unmasked; the caller is responsible for deferred exception delivery.
+    result(
+        raw,
+        flags | if rounded.inexact { PRECISION } else { 0 },
+        rounded.incremented,
+    )
 }

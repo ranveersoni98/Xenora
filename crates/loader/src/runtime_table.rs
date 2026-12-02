@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1111] = [
+pub static SERVICES: [ServiceMetadata; 1113] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11824,6 +11824,28 @@ pub static SERVICES: [ServiceMetadata; 1111] = [
     },
     ServiceMetadata {
         library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceLuidToAlias",
+        parameters: &[Parameter { name: "luid", kind: "ptr" }, Parameter { name: "alias", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer",
+        reference: "iphlpapi.h ConvertInterfaceLuidToAlias",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceAliasToLuid",
+        parameters: &[Parameter { name: "alias", kind: "ptr" }, Parameter { name: "luid", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER outside Xenora's exact loopback alias and writes a zero LUID on failure when output is valid",
+        reference: "iphlpapi.h ConvertInterfaceAliasToLuid",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
         symbol: "ConvertInterfaceLuidToNameW",
         parameters: &[Parameter { name: "luid", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
         result: "u32",
@@ -21857,6 +21879,25 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::convert_interface_guid_to_luid(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceLuidToAlias", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_luid_to_alias(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceAliasToLuid", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_alias_to_luid(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

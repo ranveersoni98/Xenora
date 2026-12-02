@@ -12,6 +12,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "ConvertInterfaceLuidToGuid"),
     ("iphlpapi.dll", "ConvertInterfaceLuidToIndex"),
     ("iphlpapi.dll", "ConvertInterfaceGuidToLuid"),
+    ("iphlpapi.dll", "ConvertInterfaceLuidToAlias"),
+    ("iphlpapi.dll", "ConvertInterfaceAliasToLuid"),
     ("iphlpapi.dll", "ConvertInterfaceLuidToNameW"),
     ("iphlpapi.dll", "ConvertInterfaceLuidToNameA"),
     ("iphlpapi.dll", "ConvertInterfaceNameToLuidW"),
@@ -249,6 +251,35 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         8
     );
     assert_eq!(g.call("ConvertInterfaceNameToLuidA", &[0, OUT + 0x98]), 123);
+
+    // The adapter's friendly alias round-trips through the alias conversion APIs.
+    let alias_chars = "Xenora loopback".encode_utf16().count() as u64 + 1;
+    assert_eq!(
+        g.call(
+            "ConvertInterfaceLuidToAlias",
+            &[OUT + 0x60, TEXT, alias_chars]
+        ),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT), "Xenora loopback");
+    assert_eq!(
+        g.call("ConvertInterfaceAliasToLuid", &[TEXT, OUT + 0x98]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), luid);
+    assert_eq!(
+        g.call(
+            "ConvertInterfaceLuidToAlias",
+            &[OUT + 0x60, TEXT, alias_chars - 1]
+        ),
+        8
+    );
+    wide(&mut g, TEXT, "xenora loopback");
+    assert_eq!(
+        g.call("ConvertInterfaceAliasToLuid", &[TEXT, OUT + 0x98]),
+        87
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), 0);
 
     // RFC 2553 compatibility helpers expose the same loopback identity
     // without exposing error detail on failure.

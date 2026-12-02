@@ -33,6 +33,7 @@ const LOOPBACK_GUID: [u8; 16] = [
 const ADAPTER_SIZE: usize = 448;
 const IF_MAX_STRING_SIZE: usize = 256;
 const LOOPBACK_NAME: &str = "loopback";
+const LOOPBACK_ALIAS: &str = "Xenora loopback";
 
 fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
@@ -469,6 +470,64 @@ pub(crate) fn convert_interface_name_to_luid_a(
     Ok(ERROR_SUCCESS)
 }
 
+/// ConvertInterfaceLuidToAlias writes Xenora's loopback interface alias as UTF-16.
+pub(crate) fn convert_interface_luid_to_alias(
+    context: &mut ServiceContext<'_>,
+    luid: u64,
+    alias: u64,
+    length: u64,
+) -> Outcome<u32> {
+    if luid == 0 || alias == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if context.memory.read_u64(luid).map_err(fault)? != LOOPBACK_LUID {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let units: Vec<_> = LOOPBACK_ALIAS.encode_utf16().collect();
+    if length <= units.len() as u64 {
+        return Ok(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    write_wide(context.memory, alias, &units)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// ConvertInterfaceAliasToLuid resolves Xenora's exact loopback interface alias.
+pub(crate) fn convert_interface_alias_to_luid(
+    context: &mut ServiceContext<'_>,
+    alias: u64,
+    luid_out: u64,
+) -> Outcome<u32> {
+    if luid_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if alias == 0 {
+        context.memory.write_u64(luid_out, 0).map_err(fault)?;
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let mut units = Vec::new();
+    let mut terminated = false;
+    for index in 0..=IF_MAX_STRING_SIZE {
+        let unit = context
+            .memory
+            .read_u16(alias + 2 * index as u64)
+            .map_err(fault)?;
+        if unit == 0 {
+            terminated = true;
+            break;
+        }
+        units.push(unit);
+    }
+    if !terminated || String::from_utf16(&units).ok().as_deref() != Some(LOOPBACK_ALIAS) {
+        context.memory.write_u64(luid_out, 0).map_err(fault)?;
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    context
+        .memory
+        .write_u64(luid_out, LOOPBACK_LUID)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
 /// if_indextoname writes the RFC 2553 ANSI loopback interface name.
 pub(crate) fn if_indextoname(
     context: &mut ServiceContext<'_>,
@@ -886,7 +945,7 @@ pub(crate) fn get_adapters_addresses(
     write_wide(
         context.memory,
         strings + 24,
-        &"Xenora loopback".encode_utf16().collect::<Vec<_>>(),
+        &LOOPBACK_ALIAS.encode_utf16().collect::<Vec<_>>(),
     )?;
     context
         .memory

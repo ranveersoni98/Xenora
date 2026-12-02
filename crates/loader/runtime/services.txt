@@ -8963,6 +8963,20 @@ service iphlpapi.dll ConvertInterfaceGuidToLuid(guid: ptr, luid: ptr) -> u32
     ref iphlpapi.h ConvertInterfaceGuidToLuid
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll ConvertInterfaceLuidToAlias(luid: ptr, alias: ptr, length: u64) -> u32
+    handler convert_interface_luid_to_alias
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer
+    ref iphlpapi.h ConvertInterfaceLuidToAlias
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceAliasToLuid(alias: ptr, luid: ptr) -> u32
+    handler convert_interface_alias_to_luid
+    status implemented
+    fails ERROR_INVALID_PARAMETER outside Xenora's exact loopback alias and writes a zero LUID on failure when output is valid
+    ref iphlpapi.h ConvertInterfaceAliasToLuid
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll ConvertInterfaceLuidToNameW(luid: ptr, name: ptr, length: u64) -> u32
     handler convert_interface_luid_to_name_w
     status implemented

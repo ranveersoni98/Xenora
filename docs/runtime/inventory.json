@@ -13171,6 +13171,16 @@
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "ConvertInterfaceAliasToLuid"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "ConvertInterfaceGuidToLuid"
     },
     {
@@ -13182,6 +13192,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "ConvertInterfaceIndexToLuid"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ConvertInterfaceLuidToAlias"
     },
     {
       "data_import": false,
@@ -27667,10 +27687,10 @@
   "summary": {
     "aliases": 1192,
     "api_set_aliases": 975,
-    "canonical_services": 1555,
+    "canonical_services": 1557,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 353,
+    "implemented": 355,
     "implicit_status_services": 19,
     "libraries": 39,
     "manual_services": 444,
@@ -27678,8 +27698,8 @@
     "partial": 1195,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1111,
-    "typed_services": 1111,
+    "typed_registry_entries": 1113,
+    "typed_services": 1113,
     "wanted_imports": null,
     "wanted_missing": null
   },

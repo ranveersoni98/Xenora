@@ -73,10 +73,25 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_ds_fixtures -- \
 cargo test --locked -p xenora-acceptance --test v9_smem_fixture --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_smem_fixture -- \
     --ignored --nocapture --test-threads=1
+# Checked-in SOP2 scalar-ALU fixtures against the documented hand-derived masks (#2566).
+cargo test --locked -p xenora-acceptance --test v9_sop2_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_sop2_fixtures -- \
+    --ignored --nocapture --test-threads=1
+# Checked-in SOPK immediate and SOP1 unary fixtures against the documented masks (#2569).
+cargo test --locked -p xenora-acceptance --test v9_scalar_immediate_unary_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_scalar_immediate_unary_fixtures -- \
+    --ignored --nocapture --test-threads=1
 
 
 
 
+
+
+
+# Checked-in VOP3P integer and dot-product fixtures against the documented replay (#2574).
+cargo test --locked -p xenora-acceptance --test v9_vop3p_integer_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop3p_integer_fixtures -- \
+    --ignored --nocapture --test-threads=1
 
 cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload --no-run
 timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload -- \

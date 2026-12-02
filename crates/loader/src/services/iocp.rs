@@ -487,8 +487,8 @@ mod tests {
         ));
         let mut cpu = CpuState::new(0, 0);
         cpu.gs_base = TEB;
-        state.attach_scheduler(&cpu).unwrap();
         let mut memory = GuestMemory::default();
+        state.attach_scheduler(&cpu, &memory).unwrap();
         memory
             .map_region(OUT, 0x1000, MemoryPermissions::READ_WRITE)
             .unwrap();

@@ -8255,3 +8255,183 @@ service libwinpthread-1.dll pthread_mutex_destroy(mutex: ptr) -> u32
     fails 16 (EBUSY) while the mutex is locked
     ref winpthreads pthread_mutex_destroy
     test pthread_services::default_mutex_follows_the_ownership_contract
+
+service xenora_fixture.dll SubmitFixtureTask(input: u64, deadline_ms: u64) -> u64
+    handler submit_fixture_task
+    status implemented
+    fails zero with ERROR_NOT_ENOUGH_MEMORY when the queue is full
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll CancelFixtureTask(id: u64) -> u64
+    handler cancel_fixture_task
+    status implemented
+    fails never: cancelling an unknown task answers false
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureWork() -> u64
+    handler dispatch_fixture_work
+    status implemented
+    fails never: dispatching answers how many ran, zero when none are due
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureBackground() -> u64
+    handler dispatch_fixture_background
+    status implemented
+    fails zero with ERROR_NOT_ENOUGH_MEMORY when the workers cannot start
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+service xenora_fixture.dll DispatchFixtureCompletion(output: ptr) -> u64
+    handler dispatch_fixture_completion
+    status implemented
+    fails zero with ERROR_NOACCESS for a null or unwritable record pointer; zero when no completion is pending
+    ref xenora fixture — the manual task dispatch contract
+    test runtime_x15::guest_manual_tasks_deliver_results_once_through_imports
+
+# Module services carry the registry-local catalog and trampoline handles.
+module_service kernel32.dll GetModuleHandleA(name: ptr) -> handle
+    handler get_module_handle_a
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault
+    ref libloaderapi.h GetModuleHandleA
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetModuleHandleW(name: ptr) -> handle
+    handler get_module_handle_w
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_MOD_NOT_FOUND when no loaded module has the name; unreadable guest names can fault
+    ref libloaderapi.h GetModuleHandleW
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetModuleFileNameA(module: handle, buffer: ptr, capacity: u32) -> u32
+    handler get_module_file_name_a
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated; guest writes can fault
+    ref libloaderapi.h GetModuleFileNameA
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetModuleFileNameW(module: handle, buffer: ptr, capacity: u32) -> u32
+    handler get_module_file_name_w
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_MOD_NOT_FOUND for an unknown module or ERROR_INVALID_PARAMETER for a zero capacity, the capacity with ERROR_INSUFFICIENT_BUFFER when the path is truncated; guest writes can fault
+    ref libloaderapi.h GetModuleFileNameW
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetModuleHandleExA(flags: u32, name: ptr, output: ptr) -> bool32
+    handler get_module_handle_ex_a
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault
+    ref libloaderapi.h GetModuleHandleExA
+    test modules::get_module_handle_ex_clears_the_handle_on_failure_and_needs_a_place_for_it
+
+
+module_service kernel32.dll GetModuleHandleExW(flags: u32, name: ptr, output: ptr) -> bool32
+    handler get_module_handle_ex_w
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_INVALID_PARAMETER for bad flags or a null output, ERROR_NOACCESS for an unwritable output, ERROR_MOD_NOT_FOUND when no loaded module matches, or ERROR_NOT_ENOUGH_MEMORY when a reference cannot be added; unreadable guest names can fault
+    ref libloaderapi.h GetModuleHandleExW
+    test modules::get_module_handle_ex_clears_the_handle_on_failure_and_needs_a_place_for_it
+
+
+module_service kernel32.dll RtlPcToFileHeader(pc: ptr, base: ptr) -> ptr
+    handler rtl_pc_to_file_header
+    status partial
+    alias api-ms-win-core-rtlsupport-l1-1-0.dll
+    alias api-ms-win-core-rtlsupport-l1-2-0.dll
+    alias api-ms-win-core-rtlsupport-l1-2-1.dll
+    alias api-ms-win-core-rtlsupport-l1-2-2.dll
+    fails guest writes can fault when a nonnull output is supplied; an address outside every image answers zero
+    ref rtl.h RtlPcToFileHeader
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll K32GetModuleInformation(process: handle, module: handle, info: ptr, size: u32) -> bool32
+    handler k32_get_module_information
+    status partial
+    alias api-ms-win-core-psapi-l1-1-0.dll
+    alias api-ms-win-core-psapi-obsolete-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output
+    ref psapi.h K32GetModuleInformation
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service psapi.dll GetModuleInformation(process: handle, module: handle, info: ptr, size: u32) -> bool32
+    handler k32_get_module_information
+    status partial
+    alias api-ms-win-core-psapi-l1-1-0.dll
+    alias api-ms-win-core-psapi-obsolete-l1-1-0.dll
+    fails 0 with ERROR_INVALID_HANDLE for a foreign process or unknown module, ERROR_NOT_SUPPORTED for a loaded module other than the main image, ERROR_INSUFFICIENT_BUFFER below the documented size, or ERROR_NOACCESS for an unwritable output
+    ref psapi.h GetModuleInformation
+    test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+
+module_service kernel32.dll GetProcAddress(module: handle, name: ptr) -> ptr
+    handler get_proc_address
+    status partial
+    alias api-ms-win-core-libraryloader-l1-1-0.dll
+    alias api-ms-win-core-libraryloader-l1-1-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-0.dll
+    alias api-ms-win-core-libraryloader-l1-2-1.dll
+    alias api-ms-win-core-libraryloader-l1-2-2.dll
+    alias api-ms-win-core-libraryloader-l1-2-3.dll
+    alias api-ms-win-downlevel-kernel32-l1-1-0.dll
+    alias kernelbase.dll
+    fails 0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name; unreadable guest names can fault
+    ref libloaderapi.h GetProcAddress
+    test modules::a_c_program_finds_itself_and_the_built_in_modules

@@ -410,6 +410,19 @@ pub fn bind_module_iat(
     plan: &ModuleBindingPlan,
     memory: &mut GuestMemory,
 ) -> Result<ModuleIatReport, ModuleIatError> {
+    bind_module_iat_selected(images, reservations, graph, plan, memory, None)
+}
+
+/// Validate the complete graph and binding plan, but write only the freshly
+/// mapped consumers. Resident images retain their existing import slots.
+pub(crate) fn bind_module_iat_selected(
+    images: &[ExplicitModuleImage<'_>],
+    reservations: &[ModuleReservation],
+    graph: &ModuleGraph,
+    plan: &ModuleBindingPlan,
+    memory: &mut GuestMemory,
+    fresh: Option<&std::collections::BTreeSet<usize>>,
+) -> Result<ModuleIatReport, ModuleIatError> {
     validate_counts(images, reservations, graph)?;
     validate_reservations(images, reservations)?;
     validate_images(images)?;
@@ -422,11 +435,11 @@ pub fn bind_module_iat(
     validate_binding_plan(graph, &bases, plan)?;
 
     if images.is_empty() {
-        return write_slots(plan, reservations, images, memory);
+        return write_slots(plan, reservations, images, memory, fresh);
     }
 
     let before = memory.clone();
-    match write_slots(plan, reservations, images, memory) {
+    match write_slots(plan, reservations, images, memory, fresh) {
         Ok(report) => Ok(report),
         Err(error) => {
             *memory = before;
@@ -701,6 +714,7 @@ fn write_slots(
     reservations: &[ModuleReservation],
     module_images: &[ExplicitModuleImage<'_>],
     memory: &mut GuestMemory,
+    fresh: Option<&std::collections::BTreeSet<usize>>,
 ) -> Result<ModuleIatReport, ModuleIatError> {
     let mut image_reports: Vec<_> = reservations
         .iter()
@@ -711,6 +725,9 @@ fn write_slots(
         .collect();
 
     for slot in plan.slots() {
+        if fresh.is_some_and(|fresh| !fresh.contains(&slot.consumer.index)) {
+            continue;
+        }
         let outcome = match &slot.outcome {
             BindingOutcome::Resolved(binding) => {
                 // The exact-plan check makes the consumer index valid, and the

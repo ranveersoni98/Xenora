@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Check the import boundary for compiler-emitted Microsoft x64 RTTI calls.
-//! Run `cargo test --locked --target aarch64-apple-darwin -p xenora-loader
-//! --test guest_msvc_rtti_boundary` on Apple Silicon. The builder can also
-//! be run as `sh fixtures/pe/msvc-rtti-boundary/build.sh artifacts/msvc-rtti`.
+//! Check compiler-emitted Microsoft x64 RTTI calls against the recovered
+//! helpers. Run `cargo test --locked --target aarch64-apple-darwin
+//! -p xenora-loader --test guest_msvc_rtti_boundary` on Apple Silicon. The
+//! builder can also be run as
+//! `sh fixtures/pe/msvc-rtti-boundary/build.sh artifacts/msvc-rtti`.
 //!
 //! At O0 and O2 the RTTI-free control runs virtual calls through two base
 //! subobjects. The other three variants preserve compiler-emitted metadata
-//! and each imports one helper for a dynamic type query, pointer downcast
-//! and side cast, or cast to the complete object's address. They stop before
-//! guest entry. Their inert `type_info` vftable is link-only data.
+//! and each calls one helper for a dynamic type query, pointer downcast and
+//! side cast, or cast to the complete object's address. Every variant must
+//! reach guest entry and exit zero. The helpers cover public non-virtual
+//! inheritance; virtual bases, private or ambiguous paths and `bad_cast`
+//! construction remain explicit boundaries covered by unit tests.
 //!
 //! References are [Microsoft's runtime cast contract] and [Clang's lowering].
 //! [Microsoft's runtime cast contract]: https://learn.microsoft.com/en-us/cpp/c-runtime-library/rtdynamiccast
@@ -18,7 +21,6 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use xenora_loader::imports::ImportError;
 use xenora_loader::probe::{ProbeConfig, probe_pe_bytes};
 use xenora_loader::startup::{StartupEvent, StartupLayout, run_synthetic_startup_with_observer};
 use xenora_loader::{
@@ -26,7 +28,7 @@ use xenora_loader::{
 };
 
 #[test]
-fn compiler_emitted_rtti_imports_stop_before_guest_entry() {
+fn compiler_emitted_rtti_helpers_execute_their_contract() {
     let output = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("msvc-rtti-boundary-{}", std::process::id()));
     let script =
@@ -77,44 +79,18 @@ fn compiler_emitted_rtti_imports_stop_before_guest_entry() {
                 100_000,
                 |event| events.push(event),
             );
-            if let Some(symbol) = helper {
-                let Err(error) = result else {
-                    panic!("{image}: startup accepted an unresolved RTTI helper");
-                };
-                assert_eq!(
-                    error.downcast_ref::<ImportError>(),
-                    Some(&ImportError::UnresolvedImport {
-                        module: "vcruntime140.dll".into(),
-                        symbol: symbol.into(),
-                    }),
-                    "{image}: {error}",
-                );
-                assert!(
-                    matches!(
-                        events.as_slice(),
-                        [
-                            StartupEvent::Parsed { .. },
-                            StartupEvent::Mapped { .. },
-                            StartupEvent::Relocated { .. }
-                        ]
-                    ),
-                    "{image}: startup must stop before binding completes"
-                );
-                assert_eq!(state.exit_status(), None, "{image}");
-            } else {
-                let result = result.expect("execute the ordinary polymorphic control");
-                assert_eq!(
-                    result.execution.exit_reason,
-                    ExitReason::ProcessExit(0),
-                    "{image}"
-                );
-                assert_eq!(state.exit_status(), Some(0), "{image}");
-                assert!(result.dbt_metrics.native_bytes_emitted > 0, "{image}");
-                assert!(
-                    matches!(events.last(), Some(StartupEvent::Entering { .. })),
-                    "{image}: control must reach guest entry"
-                );
-            }
+            let result = result.expect("RTTI helper and control images must bind");
+            assert_eq!(
+                result.execution.exit_reason,
+                ExitReason::ProcessExit(0),
+                "{image}"
+            );
+            assert_eq!(state.exit_status(), Some(0), "{image}");
+            assert!(result.dbt_metrics.native_bytes_emitted > 0, "{image}");
+            assert!(
+                matches!(events.last(), Some(StartupEvent::Entering { .. })),
+                "{image}: every image must reach guest entry"
+            );
         }
     }
 }

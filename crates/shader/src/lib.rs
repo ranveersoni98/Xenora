@@ -507,6 +507,16 @@ enum Op {
         biased: bool,
         exec: u32,
     },
+    /// MIMG 2D single-component gather. `component` is the DMASK-selected
+    /// texture channel and `gather_index` selects one of the four texels in
+    /// Xenora's documented counter-clockwise result order.
+    Gather4 {
+        u: Value,
+        v: Value,
+        component: u8,
+        gather_index: u8,
+        exec: u32,
+    },
 }
 
 impl Op {
@@ -637,6 +647,7 @@ impl Op {
                 values
             }
             Self::Sample { u, v, lod, .. } => vec![u, v, lod],
+            Self::Gather4 { u, v, .. } => vec![u, v],
         }
     }
 
@@ -938,6 +949,21 @@ impl Op {
                     name(u),
                     name(v),
                     name(lod),
+                )
+            }
+            Self::Gather4 {
+                u,
+                v,
+                component,
+                gather_index,
+                ..
+            } => {
+                let channel = ["x", "y", "z", "w"][usize::from(component)];
+                let element = ["x", "y", "z", "w"][usize::from(gather_index)];
+                format!(
+                    "as_type<uint>(tex0.gather(samp0, float2(as_type<float>({}), as_type<float>({})), int2(0), component::{channel}).{element})",
+                    name(u),
+                    name(v),
                 )
             }
             Self::ScalarTest {
@@ -1690,7 +1716,7 @@ pub fn compile_with(
     };
     let samples = operations
         .iter()
-        .any(|(_, operation)| matches!(operation, Op::Sample { .. }));
+        .any(|(_, operation)| matches!(operation, Op::Sample { .. } | Op::Gather4 { .. }));
     let image_loads = operations.iter().any(|(_, operation)| {
         matches!(operation, Op::ImageLoad { .. } | Op::ImageGetResInfo { .. })
     });
@@ -1934,6 +1960,7 @@ pub fn compile_with(
                 _,
                 _
             ) | Op::Sample { .. }
+                | Op::Gather4 { .. }
                 | Op::ImageStore { .. }
         )
     }) {
@@ -2584,6 +2611,30 @@ pub fn compile_with(
                 ),
                 format!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
+            Op::Gather4 {
+                u,
+                v,
+                component,
+                gather_index,
+                exec,
+            } => {
+                let channel = ["r", "g", "b", "a"][usize::from(component)];
+                let active = if exec == u32::MAX {
+                    String::new()
+                } else {
+                    format!(" && ((0x{exec:08x}u >> (index & 31u)) & 1u) != 0u")
+                };
+                (
+                    format!(
+                        "gather4.2d.f32 tex0, samp0, ({u}, {v})[{channel}][{gather_index}] exec=0x{exec:08x}"
+                    ),
+                    format!(
+                        "{{ uint bad = 0u; if (!xenora_finite({u}) || !xenora_finite({v})) {{ bad |= {SAMPLE_FAULT_COORDINATES}u; }} if (bad != 0u{active}) {{ atomic_fetch_or_explicit(fault, bad, memory_order_relaxed); }} }}
+    uint {dest} = {};",
+                        operation.expression(&thread, "", "")
+                    ),
+                )
+            }
             Op::Sample {
                 u,
                 v,
@@ -3691,6 +3742,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 Instruction::ImageSampleLz { .. }
                     | Instruction::ImageSampleL { .. }
                     | Instruction::ImageSampleB { .. }
+                    | Instruction::ImageGather4 { .. }
                     | Instruction::ImageLoad { .. }
                     | Instruction::ImageLoadMip { .. }
                     | Instruction::ImageGetResInfo { .. }
@@ -3836,10 +3888,14 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             }
             Instruction::ImageSampleLz {
                 resource, sampler, ..
-            } if (resource, sampler) != (8, 16) => {
-                "sampling outside synthetic resource binding ABI s[8:15] and s[16:19]"
             }
-            Instruction::ImageSampleL {
+            | Instruction::ImageSampleL {
+                resource, sampler, ..
+            }
+            | Instruction::ImageSampleB {
+                resource, sampler, ..
+            }
+            | Instruction::ImageGather4 {
                 resource, sampler, ..
             } if (resource, sampler) != (8, 16) => {
                 "sampling outside synthetic resource binding ABI s[8:15] and s[16:19]"
@@ -6033,9 +6089,18 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             }
             | Instruction::ImageSampleB {
                 dst, coord, dmask, ..
+            }
+            | Instruction::ImageGather4 {
+                dst, coord, dmask, ..
             } => {
                 let first_slot = usize::from(dst);
-                let end_slot = first_slot + dmask.count_ones() as usize;
+                let gather4 = matches!(instruction.instruction, Instruction::ImageGather4 { .. });
+                let end_slot = first_slot
+                    + if gather4 {
+                        4
+                    } else {
+                        dmask.count_ones() as usize
+                    };
                 if end_slot > registers.len() {
                     return Err(error(
                         "image sample destination span exceeds the register file",
@@ -6073,9 +6138,22 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 };
                 // Guide Table 41, printed page 69: DMASK bit 0 = red, bit 1 =
                 // green, bit 2 = blue, bit 3 = alpha; selected components are
-                // written to consecutive destination VGPRs in that order.
-                let components = (0..4u8).filter(|&component| dmask & (1 << component) != 0);
-                for (slot, component) in (first_slot..end_slot).zip(components) {
+                // written to consecutive destination VGPRs in that order. A
+                // gather has exactly one selected texture channel but always
+                // writes its four footprint texels.
+                let components: Vec<u8> = if gather4 {
+                    vec![dmask.trailing_zeros() as u8]
+                } else {
+                    (0..4u8)
+                        .filter(|&component| dmask & (1 << component) != 0)
+                        .collect()
+                };
+                for (result_index, slot) in (first_slot..end_slot).enumerate() {
+                    let component = if gather4 {
+                        components[0]
+                    } else {
+                        components[result_index]
+                    };
                     if slot == 0
                         || pending_load.as_ref().is_some_and(|writes| {
                             writes.iter().any(|(register, _)| *register == slot)
@@ -6090,14 +6168,24 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     facts.push(KnownBits::UNKNOWN);
                     operations.push((
                         offset,
-                        Op::Sample {
-                            u,
-                            v,
-                            lod,
-                            component,
-                            explicit_lod,
-                            biased,
-                            exec,
+                        if gather4 {
+                            Op::Gather4 {
+                                u,
+                                v,
+                                component,
+                                gather_index: result_index as u8,
+                                exec,
+                            }
+                        } else {
+                            Op::Sample {
+                                u,
+                                v,
+                                lod,
+                                component,
+                                explicit_lod,
+                                biased,
+                                exec,
+                            }
                         },
                     ));
                     registers[slot] = Some(merge_lanes(
@@ -6783,6 +6871,19 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             component,
             explicit_lod,
             biased,
+            exec,
+        },
+        Op::Gather4 {
+            u,
+            v,
+            component,
+            gather_index,
+            exec,
+        } => Op::Gather4 {
+            u: map(u),
+            v: map(v),
+            component,
+            gather_index,
             exec,
         },
     }

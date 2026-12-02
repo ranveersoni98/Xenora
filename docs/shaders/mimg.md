@@ -223,6 +223,44 @@ all four channels of mip 1 texel (0, 1), and passes compiler,
 production-reference, second-interpreter, LLVM encoding and native Apple M1 Max
 Metal comparison.
 
+## Bounded single-component gather
+
+`IMAGE_GATHER4` is implemented for the same non-NSA linear RGBA8 unorm 2D
+T#/S# scope as `IMAGE_SAMPLE_LZ`. Its two-word non-NSA address tuple is
+`(u, v)`. Unlike an ordinary sample, DMASK must contain exactly one bit: it
+selects the single R, G, B or A channel gathered from each texel. The four
+results always occupy four consecutive destination VGPRs, independent of the
+single DMASK bit. Multi-bit and empty DMASK encodings, packed forms, NSA,
+other dimensions and formats, cache/modifier bits and explicit-LOD gather
+variants remain unsupported and are refused.
+
+The operation reads the 2x2 footprint used for bilinear filtering at mip zero.
+AMD's public RDNA 2 text specifies the single-component 2x2 gather and DMASK
+rule but does not state the order of the four returned texels. Xenora therefore
+makes the translation contract explicit rather than claiming hidden AMD
+evidence: destination slots 0-3 are the samples at unnormalized half-texel
+offsets `(-,+)`, `(+,+)`, `(+,-)` and `(-,-)`, the counter-clockwise order
+documented by Apple for Metal `texture2d::gather`. This is a bounded Xenora
+ordering contract informed by the lowering target, not independently verified
+Xbox or AMD hardware evidence.
+
+The generated MSL evaluates `tex0.gather` once for each destination position in
+the current scalar-value IR, selects the DMASK channel with Metal's
+`component::x/y/z/w` operand and extracts `.x/.y/.z/.w` in the order above.
+Because the kernel is compute code, Metal's documented default gather LOD is
+zero. Active non-finite coordinates set the existing sample-domain fault word;
+inactive EXEC lanes preserve their prior destination values. Clamp addressing
+follows the same validated point-filtered sampler descriptor as the other
+bounded sampling forms.
+
+The assembled fixture copies the 20-case sampling coordinate grid, observes
+all four destination positions of a red gather and then mutates only the valid
+DMASK nibble to verify green, blue and alpha selection. CPU production-reference,
+second-interpreter, compiler, LLVM encoding and native Apple M1 Max Metal
+readback results match, including edge and clamp cases. This validates the
+documented Xenora contract on Metal; it does not raise the evidence class of
+the unspecified AMD result ordering.
+
 ## Resource-information queries
 
 `IMAGE_GET_RESINFO` is implemented for the same linear RGBA8 unorm 2D T#
@@ -263,5 +301,5 @@ partially active sample keeps the prior destination value in the lanes the EXEC
 mask excludes. The fixtures are assembled with `llvm-mc` and compared with its
 disassembly, which also checks the single-component destination text. Local
 native sampling verification is on Apple M4 with Metal API and shader validation.
-Typed-store and resource-information native verification is on Apple M1 Max with the same validation
+Typed-store, resource-information and gather native verification is on Apple M1 Max with the same validation
 layers. Independent acceptance is pending.

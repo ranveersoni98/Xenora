@@ -893,6 +893,59 @@ fn decodes_image_sample_lz_and_rejects_malformed_variants() {
 }
 
 #[test]
+fn decodes_image_gather4_and_rejects_multi_component_dmask() {
+    // image_gather4 v[4:7], v[2:3], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+    // Opcode 64 sets the opcode bit at instruction bit 24, hence the f1 byte.
+    let words = [0xf100_0108_u32, 0x0040_0402_u32];
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let decoded = decode(Architecture::Gfx1030, &bytes).expect("decode image_gather4");
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(
+        decoded[0].instruction,
+        Instruction::ImageGather4 {
+            dst: 4,
+            coord: 2,
+            resource: 0,
+            sampler: 8,
+            dmask: 0x1,
+        }
+    );
+    assert_eq!(
+        decoded[0].instruction.to_string(),
+        "image_gather4 v[4:7], v[2:3], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D"
+    );
+
+    for first in [0xf100_0308_u32, 0xf100_0f08_u32] {
+        let bytes: Vec<u8> = [first, 0x0040_0402]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let error = decode(Architecture::Gfx1030, &bytes).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            DecodeErrorKind::UnsupportedForm {
+                mnemonic: "image_gather4",
+                ..
+            }
+        ));
+    }
+
+    // Gather always writes four positions, so v253..v256 is outside the file.
+    let bytes: Vec<u8> = [0xf100_0108_u32, 0x0040_fd02]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let error = decode(Architecture::Gfx1030, &bytes).unwrap_err();
+    assert!(matches!(
+        error.kind,
+        DecodeErrorKind::UnsupportedForm {
+            mnemonic: "image_gather4",
+            ..
+        }
+    ));
+}
+
+#[test]
 fn decodes_image_get_resinfo_and_rejects_partial_dmask() {
     // image_get_resinfo v[5:8], v1, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
     let words = [0xf038_1f08_u32, 0x0002_0501_u32];
@@ -1651,6 +1704,19 @@ fn reference_op(instruction: Instruction) -> Op {
             explicit_lod: true,
             biased: true,
         },
+        Instruction::ImageGather4 {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+        } => Op::ImageGather4 {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+        },
         Instruction::Export { .. } | Instruction::Interpolate { .. } => {
             panic!("compute reference matrix received a graphics instruction")
         }
@@ -2247,16 +2313,15 @@ fn displays_single_component_image_destination_like_llvm() {
             &include_bytes!("../../../fixtures/rdna2/image-sample-l-lod0.bin")[..],
             "image_sample_l v[5:8], v[2:4], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
         ),
+        (
+            &include_bytes!("../../../fixtures/rdna2/image-gather4.bin")[..],
+            "image_gather4 v[5:8], v[2:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+        ),
     ] {
         let decoded = decode(Architecture::Gfx1030, fixture).unwrap();
         let image = decoded
             .iter()
-            .find(|instruction| {
-                instruction
-                    .instruction
-                    .mnemonic()
-                    .starts_with("image_sample")
-            })
+            .find(|instruction| instruction.instruction.mnemonic().starts_with("image_"))
             .expect("image sample instruction");
         assert_eq!(image.instruction.to_string(), expected);
     }
@@ -2335,6 +2400,7 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod0.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod1.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-b.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-gather4.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b32.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b64.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-wide-compare.bin"),
@@ -2343,11 +2409,11 @@ fn compares_fixture_instructions_against_llvm() {
     ] {
         count += compare_against_llvm(fixture, &mut forms);
     }
-    // Independently disassembling the 65 checked-in fixtures, high-register
+    // Independently disassembling the 66 checked-in fixtures, high-register
     // probe and 758-row assembled matrix with LLVM gfx1030 yields these
     // totals. Each mnemonic is checked against LLVM before it enters forms.
-    assert_eq!(count, 2424, "instructions compared");
-    assert_eq!(forms.len(), 397, "forms compared: {forms:?}");
+    assert_eq!(count, 2454, "instructions compared");
+    assert_eq!(forms.len(), 398, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()
@@ -2381,13 +2447,14 @@ fn sopp_execnz_fixture_matches_llvm() {
 #[test]
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 fn typed_mimg_fixtures_match_llvm() {
-    let fixtures: [&[u8]; 6] = [
+    let fixtures: [&[u8]; 7] = [
         include_bytes!("../../../fixtures/rdna2/image-load.bin"),
         include_bytes!("../../../fixtures/rdna2/image-load-mip.bin"),
         include_bytes!("../../../fixtures/rdna2/image-store.bin"),
         include_bytes!("../../../fixtures/rdna2/image-store-mip.bin"),
         include_bytes!("../../../fixtures/rdna2/image-store-dmask5.bin"),
         include_bytes!("../../../fixtures/rdna2/image-get-resinfo.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-gather4.bin"),
     ];
     let mut forms = std::collections::BTreeSet::new();
     let mut count = 0;
@@ -2400,6 +2467,7 @@ fn typed_mimg_fixtures_match_llvm() {
         "image_store",
         "image_store_mip",
         "image_get_resinfo",
+        "image_gather4",
     ] {
         assert!(forms.contains(form), "missing {form}: {forms:?}");
     }

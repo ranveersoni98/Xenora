@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1149] = [
+pub static SERVICES: [ServiceMetadata; 1150] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -2252,9 +2252,20 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "ptr",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_INVALID_ADDRESS or ERROR_NOT_ENOUGH_MEMORY",
+        failure: "0 with ERROR_INVALID_PARAMETER, ERROR_INVALID_ADDRESS or ERROR_NOT_ENOUGH_MEMORY; executable protections are refused",
         reference: "memoryapi.h VirtualAlloc",
         tests: &["virtual_memory_is_mapped_released_and_bounded"],
+    },
+    ServiceMetadata {
+        library: "kernel32.dll",
+        symbol: "VirtualAlloc2",
+        parameters: &[Parameter { name: "process", kind: "ptr" }, Parameter { name: "base_address", kind: "ptr" }, Parameter { name: "size", kind: "u64" }, Parameter { name: "kind", kind: "u32" }, Parameter { name: "protect", kind: "u32" }, Parameter { name: "extended_parameters", kind: "ptr" }, Parameter { name: "parameter_count", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["kernelbase.dll"],
+        failure: "0 with ERROR_INVALID_PARAMETER, ERROR_INVALID_ADDRESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_INVALID_HANDLE or ERROR_NOT_SUPPORTED; supports MemExtendedParameterAddressRequirements",
+        reference: "memoryapi.h VirtualAlloc2",
+        tests: &["runtime_advanced_memory_contract::virtualalloc2_honors_address_requirements_and_recovers_after_refusal"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -2263,7 +2274,7 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "bool32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
-        failure: "0 with ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER or ERROR_INVALID_ADDRESS",
+        failure: "0 with ERROR_INVALID_PARAMETER or ERROR_INVALID_ADDRESS",
         reference: "memoryapi.h VirtualFree",
         tests: &["virtual_memory_is_mapped_released_and_bounded"],
     },
@@ -2274,7 +2285,7 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "bool32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED or ERROR_INVALID_ADDRESS; executable protections and non-VirtualAlloc ownership are unsupported; invalid spans change nothing",
+        failure: "0 with ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED or ERROR_INVALID_ADDRESS; supports non-executable protections and one-shot PAGE_GUARD on committed pages; executable protections and non-VirtualAlloc ownership are unsupported; invalid spans change nothing",
         reference: "memoryapi.h VirtualProtect",
         tests: &["virtual_memory_query_and_protect_committed_pages", "virtual_memory_protect_failures_leave_memory_unchanged", "virtual_memory_services_cover_static_committed_regions"],
     },
@@ -2285,7 +2296,7 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER or ERROR_INVALID_ADDRESS",
+        failure: "0 with ERROR_INVALID_PARAMETER or ERROR_INVALID_ADDRESS; reports MEM_COMMIT, MEM_RESERVE and MEM_FREE across private, mapped and image regions",
         reference: "memoryapi.h VirtualQuery",
         tests: &["virtual_memory_query_and_protect_committed_pages", "virtual_memory_protect_failures_leave_memory_unchanged", "virtual_memory_services_cover_static_committed_regions"],
     },
@@ -10407,7 +10418,7 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices",
+        failure: "0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_INVALID_HANDLE for invalid handles, ERROR_ACCESS_DENIED when file access is insufficient, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the anonymous backing budget or handle space",
         reference: "memoryapi.h CreateFileMappingW",
         tests: &["runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases"],
     },
@@ -10418,7 +10429,7 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices",
+        failure: "0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_INVALID_HANDLE for invalid handles, ERROR_ACCESS_DENIED when file access is insufficient, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the anonymous backing budget or handle space",
         reference: "memoryapi.h CreateFileMappingA",
         tests: &["runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases"],
     },
@@ -10429,7 +10440,7 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented",
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_INVALID_PARAMETER for unaligned offsets or out-of-range sizes, ERROR_ACCESS_DENIED for incompatible access, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed",
         reference: "memoryapi.h MapViewOfFile",
         tests: &["runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping"],
     },
@@ -10440,7 +10451,7 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset and placed views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented",
+        failure: "0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_INVALID_PARAMETER for unaligned offsets or out-of-range sizes, ERROR_INVALID_ADDRESS for invalid or occupied base addresses, ERROR_ACCESS_DENIED for incompatible access, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed",
         reference: "memoryapi.h MapViewOfFileEx",
         tests: &["runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping"],
     },
@@ -10451,7 +10462,7 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "0 with ERROR_INVALID_PARAMETER for a range no live view contains, exactly as documented; paging-file-backed views have no file to write back, but the backing store observes the flush",
+        failure: "0 with ERROR_INVALID_PARAMETER for a range no live view contains, or ERROR_INVALID_ADDRESS if the mapped view region is missing",
         reference: "memoryapi.h FlushViewOfFile",
         tests: &["runtime_file_mapping::flushing_checks_the_range_of_a_live_view"],
     },
@@ -10462,7 +10473,7 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         result: "u64",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-memory-l1-1-0.dll"],
-        failure: "0 with ERROR_INVALID_HANDLE for an address no live view starts at, exactly as documented; the view copies out to its backing store before its memory releases",
+        failure: "0 with ERROR_INVALID_HANDLE for an address no live view starts at, or ERROR_INVALID_ADDRESS if the mapped view region is missing",
         reference: "memoryapi.h UnmapViewOfFile",
         tests: &["runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases"],
     },
@@ -14492,6 +14503,20 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u32(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::virtual_alloc(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("kernel32.dll", "VirtualAlloc2", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u32(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::virtual_alloc2(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

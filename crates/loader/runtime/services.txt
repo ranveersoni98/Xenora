@@ -1804,15 +1804,23 @@ service kernel32.dll VirtualAlloc(address: ptr, size: u64, kind: u32, protect: u
     handler virtual_alloc
     status partial
     alias api-ms-win-core-memory-l1-1-0.dll
-    fails 0 with ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_INVALID_ADDRESS or ERROR_NOT_ENOUGH_MEMORY
+    fails 0 with ERROR_INVALID_PARAMETER, ERROR_INVALID_ADDRESS or ERROR_NOT_ENOUGH_MEMORY; executable protections are refused
     ref memoryapi.h VirtualAlloc
     test virtual_memory_is_mapped_released_and_bounded
+
+service kernel32.dll VirtualAlloc2(process: ptr, base_address: ptr, size: u64, kind: u32, protect: u32, extended_parameters: ptr, parameter_count: u32) -> ptr
+    handler virtual_alloc2
+    status partial
+    alias kernelbase.dll
+    fails 0 with ERROR_INVALID_PARAMETER, ERROR_INVALID_ADDRESS, ERROR_NOT_ENOUGH_MEMORY, ERROR_INVALID_HANDLE or ERROR_NOT_SUPPORTED; supports MemExtendedParameterAddressRequirements
+    ref memoryapi.h VirtualAlloc2
+    test runtime_advanced_memory_contract::virtualalloc2_honors_address_requirements_and_recovers_after_refusal
 
 service kernel32.dll VirtualFree(address: ptr, size: u64, kind: u32) -> bool32
     handler virtual_free
     status partial
     alias api-ms-win-core-memory-l1-1-0.dll
-    fails 0 with ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER or ERROR_INVALID_ADDRESS
+    fails 0 with ERROR_INVALID_PARAMETER or ERROR_INVALID_ADDRESS
     ref memoryapi.h VirtualFree
     test virtual_memory_is_mapped_released_and_bounded
 
@@ -1825,7 +1833,7 @@ service kernel32.dll VirtualProtect(address: ptr, size: u64, protect: u32, old: 
     handler virtual_protect
     status partial
     alias api-ms-win-core-memory-l1-1-0.dll
-    fails 0 with ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED or ERROR_INVALID_ADDRESS; executable protections and non-VirtualAlloc ownership are unsupported; invalid spans change nothing
+    fails 0 with ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED or ERROR_INVALID_ADDRESS; supports non-executable protections and one-shot PAGE_GUARD on committed pages; executable protections and non-VirtualAlloc ownership are unsupported; invalid spans change nothing
     ref memoryapi.h VirtualProtect
     test virtual_memory_query_and_protect_committed_pages
     test virtual_memory_protect_failures_leave_memory_unchanged
@@ -1835,7 +1843,7 @@ service kernel32.dll VirtualQuery(address: ptr, information: out<48>, length: u6
     handler virtual_query
     status partial
     alias api-ms-win-core-memory-l1-1-0.dll
-    fails 0 with ERROR_INVALID_PARAMETER or ERROR_INVALID_ADDRESS
+    fails 0 with ERROR_INVALID_PARAMETER or ERROR_INVALID_ADDRESS; reports MEM_COMMIT, MEM_RESERVE and MEM_FREE across private, mapped and image regions
     ref memoryapi.h VirtualQuery
     test virtual_memory_query_and_protect_committed_pages
     test virtual_memory_protect_failures_leave_memory_unchanged
@@ -7851,7 +7859,7 @@ service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
 service kernel32.dll CreateFileMappingW(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64
     handler create_file_mapping_w
     status partial
-    fails 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices
+    fails 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_INVALID_HANDLE for invalid handles, ERROR_ACCESS_DENIED when file access is insufficient, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the anonymous backing budget or handle space
     ref memoryapi.h CreateFileMappingW
     alias api-ms-win-core-memory-l1-1-0.dll
     test runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases
@@ -7859,7 +7867,7 @@ service kernel32.dll CreateFileMappingW(file: ptr, attrs: ptr, protect: u64, siz
 service kernel32.dll CreateFileMappingA(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64
     handler create_file_mapping_a
     status partial
-    fails 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_NOT_SUPPORTED for file-backed content that cannot be served honestly yet, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the backing budget or handle space, exactly as documented for the machine's choices
+    fails 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_INVALID_HANDLE for invalid handles, ERROR_ACCESS_DENIED when file access is insufficient, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the anonymous backing budget or handle space
     ref memoryapi.h CreateFileMappingA
     alias api-ms-win-core-memory-l1-1-0.dll
     test runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases
@@ -7867,7 +7875,7 @@ service kernel32.dll CreateFileMappingA(file: ptr, attrs: ptr, protect: u64, siz
 service kernel32.dll MapViewOfFile(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64) -> u64
     handler map_view_of_file
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_INVALID_PARAMETER for unaligned offsets or out-of-range sizes, ERROR_ACCESS_DENIED for incompatible access, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed
     ref memoryapi.h MapViewOfFile
     alias api-ms-win-core-memory-l1-1-0.dll
     test runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping
@@ -7875,7 +7883,7 @@ service kernel32.dll MapViewOfFile(object: ptr, access: u64, offset_high: u64, o
 service kernel32.dll MapViewOfFileEx(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64, base_address: ptr) -> u64
     handler map_view_of_file_ex
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_NOT_SUPPORTED for offset and placed views that are not modelled, ERROR_INVALID_PARAMETER for a size beyond the mapping, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed, exactly as documented
+    fails 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_INVALID_PARAMETER for unaligned offsets or out-of-range sizes, ERROR_INVALID_ADDRESS for invalid or occupied base addresses, ERROR_ACCESS_DENIED for incompatible access, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed
     ref memoryapi.h MapViewOfFileEx
     alias api-ms-win-core-memory-l1-1-0.dll
     test runtime_file_mapping::oversized_view_requests_fail_without_disturbing_the_mapping
@@ -7883,14 +7891,14 @@ service kernel32.dll MapViewOfFileEx(object: ptr, access: u64, offset_high: u64,
 service kernel32.dll FlushViewOfFile(base_address: ptr, size: u64) -> u64
     handler flush_view_of_file
     status partial
-    fails 0 with ERROR_INVALID_PARAMETER for a range no live view contains, exactly as documented; paging-file-backed views have no file to write back, but the backing store observes the flush
+    fails 0 with ERROR_INVALID_PARAMETER for a range no live view contains, or ERROR_INVALID_ADDRESS if the mapped view region is missing
     ref memoryapi.h FlushViewOfFile
     test runtime_file_mapping::flushing_checks_the_range_of_a_live_view
 
 service kernel32.dll UnmapViewOfFile(base_address: ptr) -> u64
     handler unmap_view_of_file
     status partial
-    fails 0 with ERROR_INVALID_HANDLE for an address no live view starts at, exactly as documented; the view copies out to its backing store before its memory releases
+    fails 0 with ERROR_INVALID_HANDLE for an address no live view starts at, or ERROR_INVALID_ADDRESS if the mapped view region is missing
     ref memoryapi.h UnmapViewOfFile
     alias api-ms-win-core-memory-l1-1-0.dll
     test runtime_file_mapping::shared_memory_mappings_are_zeroed_views_the_program_releases

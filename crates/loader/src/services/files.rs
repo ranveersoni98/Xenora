@@ -11,9 +11,10 @@ use super::{
 };
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
-use crate::memory::{GuestMemory, MemoryError};
-use std::sync::Arc;
+use crate::memory::{GuestMemory, MemoryError, SPARSE_PAGE_SIZE, SparsePageStorage};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const FILE_API: &str = "api-ms-win-core-file-l1-1-0.dll";
 const INVALID_HANDLE: u64 = u64::MAX;
@@ -35,6 +36,7 @@ const DISK_FULL: u32 = 112;
 const MAX_FILES: usize = 256;
 const MAX_DIRECTORIES: usize = 256;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOGICAL_FILE_SIZE: u64 = i64::MAX as u64;
 const MAX_TRANSFER: usize = 1024 * 1024;
 /// FILE_FLAG_OVERLAPPED in CreateFile's flags-and-attributes argument.
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
@@ -407,7 +409,10 @@ fn copy_file(
     {
         return Err(FILE_EXISTS);
     }
-    objects.files.insert(target.to_owned(), data);
+    let copied = data.lock().expect("synthetic file").clone();
+    objects
+        .files
+        .insert(target.to_owned(), Arc::new(Mutex::new(copied)));
     Ok(())
 }
 
@@ -602,10 +607,13 @@ fn find_first(
             objects
                 .files
                 .iter()
-                .map(|(path, data)| (path, 0x80, data.len() as u64)),
+                .map(|(path, data)| (path, 0x80, data.lock().expect("synthetic file").len())),
         )
         .chain(objects.hardlinks.iter().map(|(alias, canonical)| {
-            let size = objects.files.get(canonical).map_or(0, Vec::len) as u64;
+            let size = objects
+                .files
+                .get(canonical)
+                .map_or(0, |data| data.lock().expect("synthetic file").len());
             (alias, 0x80, size)
         }))
         .chain(objects.symlinks.keys().map(|link| (link, 0x80 | 0x400, 0)));
@@ -1009,6 +1017,31 @@ pub(super) fn get_volume_path_names_typed(
     Ok(1)
 }
 
+fn storage_used_bytes(storage: &SparsePageStorage) -> usize {
+    usize::try_from(storage.len().min(storage.allocated_bytes() as u64)).unwrap_or(usize::MAX)
+}
+
+fn storage_write_growth(storage: &SparsePageStorage, position: u64, bytes: &[u8]) -> usize {
+    let old_used = storage_used_bytes(storage);
+    let new_pages = storage
+        .pages
+        .len()
+        .saturating_add(storage.new_pages_for_write(position, bytes));
+    let new_allocated = (new_pages as u64).saturating_mul(SPARSE_PAGE_SIZE as u64);
+    let new_len = storage
+        .len()
+        .max(position.saturating_add(bytes.len() as u64));
+    let new_used = usize::try_from(new_len.min(new_allocated)).unwrap_or(usize::MAX);
+    new_used.saturating_sub(old_used)
+}
+
+fn files_used_bytes(files: &BTreeMap<String, Arc<Mutex<SparsePageStorage>>>) -> usize {
+    files
+        .values()
+        .map(|file| storage_used_bytes(&file.lock().expect("synthetic file")))
+        .sum()
+}
+
 /// GetDiskFreeSpace answers the confined synthetic volume exactly as
 /// documented: the drive's byte budget and the bytes its files hold, in
 /// clusters of one 4096-byte sector.
@@ -1047,7 +1080,7 @@ pub(super) fn get_disk_free_space_typed(
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
     let objects = state.objects.lock().expect("guest object state");
-    let used = objects.files.values().map(Vec::len).sum::<usize>();
+    let used = objects.drive_used_bytes();
     const SECTOR_BYTES: usize = 4096;
     let clusters = |bytes: usize| (bytes / SECTOR_BYTES) as u32;
     for (at, value) in outputs.into_iter().zip([
@@ -1243,11 +1276,17 @@ pub(super) fn create_file_typed(
         if objects.files.len() >= MAX_FILES {
             return state.fail(teb, DISK_FULL, INVALID_HANDLE);
         }
-        objects.files.insert(path.clone(), Vec::new());
+        objects.files.insert(
+            path.clone(),
+            Arc::new(Mutex::new(SparsePageStorage::default())),
+        );
         let now = state.clock.now_filetime();
         objects.file_times.insert(path.clone(), [now; 3]);
     } else if matches!(disposition, 2 | 5) {
-        *objects.files.get_mut(&path).expect("existing file") = Vec::new();
+        objects.files.insert(
+            path.clone(),
+            Arc::new(Mutex::new(SparsePageStorage::default())),
+        );
     }
     if matches!(disposition, 2 | 4) {
         state.fail(teb, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
@@ -1449,12 +1488,9 @@ pub(super) fn read_write_file_typed(
             .map_err(ExitReason::MemoryFault)?;
         return Ok(1);
     }
-    let used = if writing {
-        files.values().map(Vec::len).sum::<usize>()
-    } else {
-        0
-    };
-    let data = files.get_mut(&file.path).expect("open file exists");
+    let used = if writing { files_used_bytes(files) } else { 0 };
+    let data = files.get(&file.path).expect("open file exists");
+    let mut file_data = data.lock().expect("synthetic file");
     let position = overlapped_transfer.as_ref().map_or_else(
         || file.position.load(Ordering::Relaxed),
         |(offset, _)| *offset,
@@ -1465,25 +1501,22 @@ pub(super) fn read_write_file_typed(
         } else {
             let Some(end) = position
                 .checked_add(count as u64)
-                .filter(|end| *end <= MAX_BYTES as u64)
+                .filter(|end| *end <= MAX_LOGICAL_FILE_SIZE)
             else {
                 return state.fail(teb, DISK_FULL, 0);
             };
-            let end = end as usize;
-            let growth = end.saturating_sub(data.len());
-            if growth > MAX_BYTES - used {
-                return state.fail(teb, DISK_FULL, 0);
-            }
+            let _ = end;
             let mut input = vec![0; count];
             if buffer == 0 || memory.read_bytes(buffer, &mut input).is_err() {
                 return state.fail(teb, ERROR_NOACCESS, 0);
             }
-            if growth != 0 {
-                data.try_reserve_exact(growth)
-                    .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
-                data.resize(end, 0);
+            let growth = storage_write_growth(&file_data, position, &input);
+            if growth > MAX_BYTES.saturating_sub(used) {
+                return state.fail(teb, DISK_FULL, 0);
             }
-            data[position as usize..end].copy_from_slice(&input);
+            file_data
+                .write_at(position, &input)
+                .map_err(ExitReason::MemoryFault)?;
             let canonical = hardlinks
                 .get(&file.path)
                 .map_or(file.path.as_str(), String::as_str);
@@ -1492,18 +1525,18 @@ pub(super) fn read_write_file_typed(
             count
         }
     } else {
-        let start = position.min(data.len() as u64) as usize;
-        let transferred = count.min(data.len() - start);
-        if transferred != 0
-            && (buffer == 0
-                || memory
-                    .write_bytes(buffer, &data[start..start + transferred])
-                    .is_err())
-        {
-            return state.fail(teb, ERROR_NOACCESS, 0);
+        let available = file_data.len().saturating_sub(position);
+        let transferred = usize::try_from(available).unwrap_or(usize::MAX).min(count);
+        if transferred != 0 {
+            let mut output = vec![0; transferred];
+            file_data.read_at(position, &mut output);
+            if buffer == 0 || memory.write_bytes(buffer, &output).is_err() {
+                return state.fail(teb, ERROR_NOACCESS, 0);
+            }
         }
         transferred
     };
+    drop(file_data);
     if transferred_out != 0 {
         memory
             .write_u32(transferred_out, transferred as u32)
@@ -1892,6 +1925,7 @@ pub(super) fn get_file_information_by_handle_typed(
         let Some(data) = objects.files.get(&file.path) else {
             return state.fail(teb, FILE_NOT_FOUND, 0);
         };
+        let file_len = data.lock().expect("synthetic file").len();
         let link_count = 1 + objects
             .hardlinks
             .values()
@@ -1911,8 +1945,8 @@ pub(super) fn get_file_information_by_handle_typed(
             bytes[offset..offset + 8].copy_from_slice(&times[slot].to_le_bytes());
         }
         bytes[28..32].copy_from_slice(&VOLUME_SERIAL.to_le_bytes());
-        bytes[32..36].copy_from_slice(&((data.len() >> 32) as u32).to_le_bytes());
-        bytes[36..40].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes[32..36].copy_from_slice(&((file_len >> 32) as u32).to_le_bytes());
+        bytes[36..40].copy_from_slice(&(file_len as u32).to_le_bytes());
         bytes[40..44].copy_from_slice(&link_count.to_le_bytes());
     }
     if out == 0 || memory.write_bytes(out, &bytes).is_err() {
@@ -1944,7 +1978,7 @@ pub(super) fn get_compressed_file_size_a_typed(
         ) else {
             return state.fail(teb, FILE_NOT_FOUND, 0xFFFF_FFFF);
         };
-        data.len() as u64
+        data.lock().expect("synthetic file").len()
     };
     if high_out != 0 {
         if memory.check_write(high_out, 4).is_err() {
@@ -2166,7 +2200,9 @@ pub(super) fn get_temp_file_name_typed(
     if objects.files.len() >= MAX_FILES {
         return state.fail(teb, DISK_FULL, 0);
     }
-    objects.files.insert(path, Vec::new());
+    objects
+        .files
+        .insert(path, Arc::new(Mutex::new(SparsePageStorage::default())));
     let mut output_bytes = name.into_bytes();
     output_bytes.push(0);
     if memory.write_bytes(output, &output_bytes).is_err() {
@@ -2364,13 +2400,16 @@ impl super::ObjectState {
         if self.files.len() >= MAX_FILES {
             return false;
         }
-        self.files.insert(path.to_owned(), Vec::new());
+        self.files.insert(
+            path.to_owned(),
+            Arc::new(Mutex::new(SparsePageStorage::default())),
+        );
         let now = self.stamp_now();
         self.file_times.insert(path.to_owned(), [now; 3]);
         true
     }
 
-    pub(super) fn drive_file(&self, path: &str) -> Option<&[u8]> {
+    pub(super) fn drive_file_arc(&self, path: &str) -> Option<Arc<Mutex<SparsePageStorage>>> {
         let followed = self
             .drive_follow(path, true)
             .unwrap_or_else(|| path.to_owned());
@@ -2378,7 +2417,24 @@ impl super::ObjectState {
             .hardlinks
             .get(&followed)
             .map_or(followed.as_str(), String::as_str);
-        self.files.get(canonical).map(Vec::as_slice)
+        self.files.get(canonical).cloned()
+    }
+
+    pub(super) fn drive_file_len(&self, path: &str) -> Option<u64> {
+        self.drive_file_arc(path)
+            .map(|data| data.lock().expect("synthetic file").len())
+    }
+
+    pub(super) fn drive_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        self.drive_file_arc(path).and_then(|data| {
+            data.lock()
+                .expect("synthetic file")
+                .to_vec_bounded(MAX_BYTES)
+        })
+    }
+
+    pub(super) fn drive_used_bytes(&self) -> usize {
+        files_used_bytes(&self.files)
     }
 
     pub(super) fn drive_is_readonly(&self, path: &str) -> bool {
@@ -2523,7 +2579,8 @@ impl super::ObjectState {
             .hardlinks
             .get(&followed)
             .map_or(followed.as_str(), String::as_str);
-        if self.files.get_mut(canonical).map(Vec::clear).is_some() {
+        if let Some(file) = self.files.get(canonical) {
+            file.lock().expect("synthetic file").clear();
             let canonical = canonical.to_owned();
             self.touch_write_time(&canonical);
             return true;
@@ -2541,27 +2598,29 @@ impl super::ObjectState {
         let followed = self
             .drive_follow(path, true)
             .unwrap_or_else(|| path.to_owned());
-        let used: usize = self.files.values().map(Vec::len).sum();
+        let used = self.drive_used_bytes();
         let canonical = self
             .hardlinks
             .get(&followed)
             .map_or(followed.as_str(), String::as_str);
-        let data = self.files.get_mut(canonical)?;
+        let data = self.files.get(canonical)?;
         let Some(end) = position
             .checked_add(bytes.len() as u64)
-            .filter(|end| *end <= MAX_BYTES as u64)
+            .filter(|end| *end <= MAX_LOGICAL_FILE_SIZE)
         else {
             return Some(false);
         };
-        let (start, end) = (position as usize, end as usize);
-        let growth = end.saturating_sub(data.len());
-        if growth > MAX_BYTES - used {
-            return Some(false);
+        let _ = end;
+        {
+            let mut file_data = data.lock().expect("synthetic file");
+            let growth = storage_write_growth(&file_data, position, bytes);
+            if growth > MAX_BYTES.saturating_sub(used) {
+                return Some(false);
+            }
+            if file_data.write_at(position, bytes).is_err() {
+                return Some(false);
+            }
         }
-        if growth != 0 {
-            data.resize(end, 0);
-        }
-        data[start..end].copy_from_slice(bytes);
         let canonical = canonical.to_owned();
         self.touch_write_time(&canonical);
         Some(true)
@@ -2737,8 +2796,8 @@ pub(super) fn get_file_size_typed(
     let length = objects
         .files
         .get(&file.path)
-        .map(Vec::len)
-        .unwrap_or_default() as u64;
+        .map(|data| data.lock().expect("synthetic file").len())
+        .unwrap_or_default();
     if high_out != 0 {
         if memory.check_write(high_out, 4).is_err() {
             return state.fail(teb, ERROR_NOACCESS, 0xFFFF_FFFF);
@@ -2765,8 +2824,10 @@ pub(super) fn get_file_size_ex_typed(
         .files
         .get(&file.path)
         .expect("open file exists")
+        .lock()
+        .expect("synthetic file")
         .len();
-    if output == 0 || memory.write_u64(output, bytes as u64).is_err() {
+    if output == 0 || memory.write_u64(output, bytes).is_err() {
         return state.fail(teb, ERROR_NOACCESS, 0);
     }
     Ok(1)
@@ -2861,7 +2922,7 @@ pub(super) fn get_file_attributes_ex_typed(
             .get(&path)
             .map_or(path.as_str(), String::as_str),
     ) {
-        (0x80u32, content.len() as u64)
+        (0x80u32, content.lock().expect("synthetic file").len())
     } else {
         let parent = parent(&path);
         let error = if parent.is_empty() || objects.directories.contains(parent) {
@@ -3282,7 +3343,7 @@ pub(super) fn set_file_pointer_typed(
     let length = objects
         .files
         .get(&file.path)
-        .map(|data| data.len() as i64)
+        .map(|data| data.lock().expect("synthetic file").len() as i64)
         .unwrap_or(0);
     let base = match method as u32 {
         0 => 0,
@@ -3389,24 +3450,11 @@ pub(super) fn set_end_of_file_typed(
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
     let position = file.position.load(Ordering::Relaxed);
-    if position > MAX_BYTES as u64 {
+    if position > MAX_LOGICAL_FILE_SIZE {
         return state.fail(teb, DISK_FULL, 0);
     }
-    let used = files.values().map(Vec::len).sum::<usize>();
-    let data = files.get_mut(&file.path).expect("open file exists");
-    let length = position as usize;
-    let growth = length.saturating_sub(data.len());
-    if growth > MAX_BYTES - used {
-        return state.fail(teb, DISK_FULL, 0);
-    }
-    data.try_reserve_exact(growth)
-        .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
-    if length < data.len() {
-        data.truncate(length);
-        data.shrink_to_fit();
-    } else {
-        data.resize(length, 0);
-    }
+    let data = files.get(&file.path).expect("open file exists");
+    data.lock().expect("synthetic file").set_len(position);
     let canonical = hardlinks
         .get(&file.path)
         .map_or(file.path.as_str(), String::as_str);
@@ -3435,7 +3483,14 @@ pub(super) fn set_file_pointer_ex_typed(
     let origin = match method as u32 {
         0 => None,
         1 => Some(file.position.load(Ordering::Relaxed)),
-        2 => Some(files.get(&file.path).expect("open file exists").len() as u64),
+        2 => Some(
+            files
+                .get(&file.path)
+                .expect("open file exists")
+                .lock()
+                .expect("synthetic file")
+                .len(),
+        ),
         _ => return state.fail(teb, ERROR_INVALID_PARAMETER, 0),
     };
     let position = match origin {
@@ -3607,7 +3662,10 @@ mod tests {
         let mut objects = ObjectState::default();
         assert!(objects.drive_create("fünf.txt"));
         objects.drive_write("fünf.txt", 0, "données".as_bytes());
-        assert_eq!(objects.drive_file("fünf.txt"), Some("données".as_bytes()));
+        assert_eq!(
+            objects.drive_file_bytes("fünf.txt").as_deref(),
+            Some("données".as_bytes())
+        );
     }
 
     /// Hard links share the one file under several names, exactly as the
@@ -3625,13 +3683,19 @@ mod tests {
 
         // The link is a second name of the same file, not a copy.
         assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
-        assert_eq!(objects.drive_file("d\\alias"), Some(b"one".as_slice()));
+        assert_eq!(
+            objects.drive_file_bytes("d\\alias").as_deref(),
+            Some(b"one".as_slice())
+        );
         // A write through either name is visible through both.
         objects.drive_write("d\\alias", 3, b"two");
-        assert_eq!(objects.drive_file("d\\orig"), Some(b"onetwo".as_slice()));
+        assert_eq!(
+            objects.drive_file_bytes("d\\orig").as_deref(),
+            Some(b"onetwo".as_slice())
+        );
         objects.drive_write("d\\orig", 6, b"three");
         assert_eq!(
-            objects.drive_file("d\\alias"),
+            objects.drive_file_bytes("d\\alias").as_deref(),
             Some(b"onetwothree".as_slice())
         );
 
@@ -3645,16 +3709,16 @@ mod tests {
         // Deleting an alias only drops that name.
         assert!(objects.drive_remove("d\\second"));
         assert_eq!(
-            objects.drive_file("d\\orig"),
+            objects.drive_file_bytes("d\\orig").as_deref(),
             Some(b"onetwothree".as_slice())
         );
 
         // Deleting the canonical name promotes a surviving alias, and the
         // file lives on under it.
         assert!(objects.drive_remove("d\\orig"));
-        assert_eq!(objects.drive_file("d\\orig"), None);
+        assert_eq!(objects.drive_file_len("d\\orig"), None);
         assert_eq!(
-            objects.drive_file("d\\alias"),
+            objects.drive_file_bytes("d\\alias").as_deref(),
             Some(b"onetwothree".as_slice())
         );
         assert!(!objects.hardlinks.contains_key("d\\alias"));
@@ -3662,12 +3726,12 @@ mod tests {
         // A further write through the survivor keeps the file growing.
         objects.drive_write("d\\alias", 11, b"!");
         assert_eq!(
-            objects.drive_file("d\\alias"),
+            objects.drive_file_bytes("d\\alias").as_deref(),
             Some(b"onetwothree!".as_slice())
         );
         // The last name dying ends the file.
         assert!(objects.drive_remove("d\\alias"));
-        assert_eq!(objects.drive_file("d\\alias"), None);
+        assert_eq!(objects.drive_file_len("d\\alias"), None);
     }
 
     /// Hard link naming rules: the target must be a file, the link name
@@ -3708,9 +3772,8 @@ mod tests {
     fn symlinks_resolve_survive_and_terminate() {
         let mut objects = ObjectState::default();
         objects.directories.insert("dir".to_owned());
-        objects
-            .files
-            .insert("dir\\real.txt".to_owned(), b"content".to_vec());
+        assert!(objects.drive_create("dir\\real.txt"));
+        objects.drive_write("dir\\real.txt", 0, b"content");
         // A link beside its target resolves relatively to its own parent.
         assert!(objects.drive_symlink("real.txt", "dir\\link.txt"));
         assert_eq!(
@@ -3771,12 +3834,21 @@ mod tests {
         assert!(objects.drive_hardlink("d\\orig", "d\\alias"));
         // Moving the alias leaves the canonical name and content alone.
         objects.drive_rename("d\\alias", "d\\renamed");
-        assert_eq!(objects.drive_file("d\\orig"), Some(b"data".as_slice()));
-        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
-        assert_eq!(objects.drive_file("d\\alias"), None);
+        assert_eq!(
+            objects.drive_file_bytes("d\\orig").as_deref(),
+            Some(b"data".as_slice())
+        );
+        assert_eq!(
+            objects.drive_file_bytes("d\\renamed").as_deref(),
+            Some(b"data".as_slice())
+        );
+        assert_eq!(objects.drive_file_len("d\\alias"), None);
         // Moving the canonical name carries the alias along.
         objects.drive_rename("d\\orig", "d\\moved");
-        assert_eq!(objects.drive_file("d\\renamed"), Some(b"data".as_slice()));
+        assert_eq!(
+            objects.drive_file_bytes("d\\renamed").as_deref(),
+            Some(b"data".as_slice())
+        );
         assert_eq!(
             objects.hardlinks.get("d\\renamed").map(String::as_str),
             Some("d\\moved")

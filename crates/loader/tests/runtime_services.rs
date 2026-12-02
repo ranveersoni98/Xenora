@@ -4029,7 +4029,8 @@ fn virtual_memory_is_mapped_released_and_bounded() {
     guest.memory.write_u64(address, 7).unwrap();
     for (args, error) in [
         ([0, 0, COMMIT_RESERVE, 0x04], 87),
-        ([0, 4096, 0x1000, 0x04], 50),
+        ([0, 4096, 0x1000, 0x04], 487),
+        ([0, 4096, 0x4000, 0x04], 87),
         ([0, 4096, COMMIT_RESERVE, 0x40], 87),
         ([address, 4096, COMMIT_RESERVE, 0x04], 487),
         ([0, u64::MAX, COMMIT_RESERVE, 0x04], 87),
@@ -4040,7 +4041,7 @@ fn virtual_memory_is_mapped_released_and_bounded() {
     }
     for (args, error) in [
         ([address, 4096, RELEASE], 87),
-        ([address, 0, 0x4000], 50),
+        ([address, 0, 0x1000], 87),
         ([address + 4096, 0, RELEASE], 487),
     ] {
         assert_eq!(guest.call("VirtualFree", &args), 0, "{args:x?}");
@@ -4200,6 +4201,11 @@ fn virtual_memory_protect_failures_leave_memory_unchanged() {
 
     assert_eq!(
         guest.call("VirtualQuery", &[address + 0x2000, SCRATCH, 48]),
+        48
+    );
+    assert_eq!(guest.memory.read_u32(SCRATCH + 32).unwrap(), 0x10000);
+    assert_eq!(
+        guest.call("VirtualQuery", &[0x8000_0000_0000, SCRATCH, 48]),
         0
     );
     assert_eq!(guest.last_error(), 487);

@@ -2336,3 +2336,196 @@ fn wave5c_media_platform_lite_and_clock() {
     assert_eq!(guest.call("MFShutdown", &[]), 0);
     guest.fails("MFShutdown", &[]);
 }
+
+
+#[test]
+fn wave12_media_attributes_integer_guid_and_lifetime() {
+    const MF: &str = "mfplat.dll";
+    const OBJ: &str = "xenora_mf_attributes.dll";
+    const IMPORTS: &[(&str, &str)] = &[
+        (MF, "MFCreateAttributes"),
+        (MF, "MFCreateMediaType"),
+        (OBJ, "SetUINT32"),
+        (OBJ, "GetUINT32"),
+        (OBJ, "GetUINT64"),
+        (OBJ, "GetItemType"),
+        (OBJ, "SetGUID"),
+        (OBJ, "GetGUID"),
+        (OBJ, "GetCount"),
+        (OBJ, "DeleteItem"),
+        (OBJ, "QueryInterface"),
+        (OBJ, "Release"),
+        (OBJ, "CopyAllItems"),
+    ];
+    let mut g = Guest::new(IMPORTS, &[]);
+    let out = SCRATCH + 0x100;
+    let key = out + 32;
+    let key2 = out + 48;
+    let value = out + 64;
+    let result = out + 96;
+    g.memory.write_bytes(key, &[1; 16]).unwrap();
+    g.memory.write_bytes(key2, &[2; 16]).unwrap();
+    g.memory.write_bytes(value, &[3; 16]).unwrap();
+    assert_eq!(g.call("MFCreateAttributes", &[out, 4]), 0);
+    let a = g.u64_at(out);
+    assert_eq!(g.call("MFCreateMediaType", &[out]), 0);
+    let b = g.u64_at(out);
+    let table = g.u64_at(a);
+    assert_ne!(table, 0);
+    assert_ne!(g.u64_at(table + 21 * 8), 0);
+    assert_eq!(g.call("SetUINT32", &[a, key, 42]), 0);
+    assert_eq!(g.call("GetUINT32", &[a, key, result]), 0);
+    assert_eq!(g.u32_at(result), 42);
+    assert_eq!(g.call("GetItemType", &[a, key, result]), 0);
+    assert_eq!(g.u32_at(result), 19);
+    assert_eq!(g.call("GetUINT64", &[a, key, result]), 0xc00d36bd);
+    assert_eq!(g.call("SetGUID", &[a, key2, value]), 0);
+    assert_eq!(g.call("CopyAllItems", &[a, b]), 0);
+    assert_eq!(g.call("GetCount", &[b, result]), 0);
+    assert_eq!(g.u32_at(result), 2);
+    assert_eq!(g.call("GetGUID", &[b, key2, result]), 0);
+    assert_eq!(g.u64_at(result), 0x0303030303030303);
+    assert_eq!(g.call("DeleteItem", &[b, key]), 0);
+    assert_eq!(g.call("GetUINT32", &[b, key, result]), 0xc00d36e6);
+    g.memory
+        .write_bytes(
+            value,
+            &[
+                0xa8, 0x0f, 0xae, 0x44, 0x31, 0xea, 0x09, 0x41, 0x8d, 0x2e, 0x4c, 0xae, 0x49, 0x97,
+                0xc5, 0x55,
+            ],
+        )
+        .unwrap();
+    assert_eq!(g.call("QueryInterface", &[a, value, out]), 0x80004002);
+    assert_eq!(g.u64_at(out), 0);
+    assert_eq!(g.call("QueryInterface", &[b, value, out]), 0);
+    assert_eq!(g.u64_at(out), b);
+    assert_eq!(g.call("Release", &[b]), 1);
+    assert_eq!(g.call("Release", &[b]), 0);
+    assert_eq!(g.call("Release", &[a]), 0);
+}
+
+
+#[test]
+fn wave15_pcm_source_reader_and_sample_lifetime() {
+    const MF: &str = "mfplat.dll";
+    const P: &str = "xenora_mf_pcm.dll";
+    const A: &str = "xenora_mf_attributes.dll";
+    const I: &[(&str, &str)] = &[
+        (MF, "MFCreateSourceResolver"),
+        ("mfreadwrite.dll", "MFCreateSourceReaderFromMediaSource"),
+        (P, "CreateObjectFromURL"),
+        (P, "GetNativeMediaType"),
+        (P, "ReadSample"),
+        (P, "SampleContiguous"),
+        (P, "BufferLock"),
+        (P, "BufferUnlock"),
+        (P, "BufferRelease"),
+        (P, "SampleRelease"),
+        (P, "ReaderRelease"),
+        (P, "SourceRelease"),
+        (P, "ResolverRelease"),
+        (P, "GetStreamSelection"),
+        (A, "GetUINT32"),
+        (A, "Release"),
+        ("kernel32.dll", "CreateFileW"),
+        ("kernel32.dll", "WriteFile"),
+        ("kernel32.dll", "CloseHandle"),
+    ];
+    let mut g = Guest::new(I, &[]);
+    let path = SCRATCH + 0x100;
+    let data = SCRATCH + 0x200;
+    let out = SCRATCH + 0x400;
+    let key = out + 0x100;
+    let wide: Vec<u8> = "C:\\fixture.wav"
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    g.memory.write_bytes(path, &wide).unwrap();
+    let mut wav = b"RIFF".to_vec();
+    wav.extend(40u32.to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(8000u32.to_le_bytes());
+    wav.extend(16000u32.to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(4u32.to_le_bytes());
+    wav.extend([1, 2, 3, 4]);
+    g.memory.write_bytes(data, &wav).unwrap();
+    let h = g.call("CreateFileW", &[path, 0xc0000000, 0, 0, 2, 0, 0]);
+    assert_ne!(h, u64::MAX);
+    assert_eq!(g.call("WriteFile", &[h, data, wav.len() as u64, out, 0]), 1);
+    assert_eq!(g.call("CloseHandle", &[h]), 1);
+    assert_eq!(g.call("MFCreateSourceResolver", &[out]), 0);
+    let resolver = g.u64_at(out);
+    assert_eq!(
+        g.call(
+            "CreateObjectFromURL",
+            &[resolver, path, 1, 0, out + 8, out + 16]
+        ),
+        0
+    );
+    assert_eq!(g.u32_at(out + 8), 0);
+    let src = g.u64_at(out + 16);
+    assert_eq!(
+        g.call("MFCreateSourceReaderFromMediaSource", &[src, 0, out]),
+        0
+    );
+    let reader = g.u64_at(out);
+    assert_eq!(g.call("GetStreamSelection", &[reader, 0, out + 8]), 0);
+    assert_eq!(g.u32_at(out + 8), 1);
+    assert_eq!(g.call("GetNativeMediaType", &[reader, 0, 0, out + 16]), 0);
+    let mt = g.u64_at(out + 16);
+    g.memory
+        .write_bytes(
+            key,
+            &[
+                0xe7, 0xea, 0xae, 0x5f, 0x90, 0x02, 0x31, 0x4c, 0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d,
+                0x9d, 0xba,
+            ],
+        )
+        .unwrap();
+    assert_eq!(g.call("GetUINT32", &[mt, key, out + 24]), 0);
+    assert_eq!(g.u32_at(out + 24), 8000);
+    assert_eq!(g.call("Release", &[mt]), 0);
+    assert_eq!(
+        g.call(
+            "ReadSample",
+            &[reader, 0, 0, out + 8, out + 16, out + 24, out + 32]
+        ),
+        0
+    );
+    assert_eq!(g.u32_at(out + 16), 0);
+    let sample = g.u64_at(out + 32);
+    assert_ne!(sample, 0);
+    assert_eq!(g.call("SampleContiguous", &[sample, out + 40]), 0);
+    let buffer = g.u64_at(out + 40);
+    assert_eq!(
+        g.call("BufferLock", &[buffer, out + 48, out + 56, out + 60]),
+        0
+    );
+    assert_eq!(g.u32_at(out + 60), 4);
+    let payload = g.u64_at(out + 48);
+    assert_eq!(g.u32_at(payload), 0x04030201);
+    assert_eq!(g.call("BufferUnlock", &[buffer]), 0);
+    assert_eq!(g.call("BufferRelease", &[buffer]), 1);
+    assert_eq!(g.call("SampleRelease", &[sample]), 0);
+    assert_eq!(
+        g.call(
+            "ReadSample",
+            &[reader, 0, 0, out + 8, out + 16, out + 24, out + 32]
+        ),
+        0
+    );
+    assert_eq!(g.u32_at(out + 16), 2);
+    assert_eq!(g.u64_at(out + 32), 0);
+    assert_eq!(g.u64_at(out + 24), 2500);
+    assert_eq!(g.call("ReaderRelease", &[reader]), 0);
+    assert_eq!(g.call("SourceRelease", &[src]), 0);
+    assert_eq!(g.call("ResolverRelease", &[resolver]), 0);
+}

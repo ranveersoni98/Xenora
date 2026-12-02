@@ -80,7 +80,7 @@ The selected PE reached relocation before an unresolved import stopped startup. 
 | `crates/loader/src/services/iocp.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/mapped_section.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/media_foundation.rs` | Recovered lite startup accounting and system-time query. Full platform startup and media objects remain unsupported by this module. Test: runtime_file_types wave5c_media_platform_lite_and_clock. |
-| `crates/loader/src/services/mf_attributes.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/mf_attributes.rs` | Recovered bounded attributes, media type, and synthetic PCM source-reader objects. Unsupported methods return not implemented and retain stub status. Tests: runtime_file_types wave12 and wave15. |
 | `crates/loader/src/services/modules.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/msvc_condition.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/msvc_exception_data.rs` | Restored bounded exception data and pure-call services. Test: runtime_file_types wave8. |

@@ -1224,3 +1224,230 @@ fn find_first_ex_admits_bounded_levels_and_refuses_unknown_selectors() {
         }
     }
 }
+
+#[test]
+fn wave5_msvc_file_open() {
+    const NARROW: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z";
+    const WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
+
+    const IMPORTS: &[(&str, &str)] = &[
+        ("msvcp140.dll", NARROW),
+        ("msvcp140.dll", WIDE),
+        ("ucrtbase.dll", "fwrite"),
+        ("ucrtbase.dll", "fread"),
+        ("ucrtbase.dll", "fclose"),
+        ("ucrtbase.dll", "_ftelli64"),
+        ("ucrtbase.dll", "_fseeki64"),
+    ];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+
+    let name = SCRATCH + 0x100;
+    let buffer = SCRATCH + 0x200;
+
+    guest.memory.write_bytes(name, b"C:\\wave5.bin\0").unwrap();
+
+    assert_eq!(guest.call(NARROW, &[name, 0x21, 0x40]), 0);
+
+    let file = guest.call(NARROW, &[name, 0x22, 0x40]);
+    assert_ne!(file, 0);
+
+    guest.memory.write_bytes(buffer, b"Xenora").unwrap();
+
+    assert_eq!(guest.call("fwrite", &[buffer, 1, 6, file]), 6);
+    assert_eq!(guest.call("fclose", &[file]) as i32, 0);
+
+    let name = wide(&mut guest, "C:\\wave5.bin");
+    let file = guest.call(WIDE, &[name, 0x25, 0x40]);
+
+    assert_ne!(file, 0);
+    assert_eq!(guest.call("_ftelli64", &[file]), 6);
+
+    assert_eq!(guest.call("_fseeki64", &[file, 0, 0]) as i32, 0);
+
+    let output = SCRATCH + 0x400;
+
+    assert_eq!(guest.call("fread", &[output, 1, 6, file]), 6);
+
+    for (i, byte) in b"Xenora".iter().enumerate() {
+        assert_eq!(guest.memory.read_u8(output + i as u64).unwrap(), *byte);
+    }
+
+    assert_eq!(guest.call("fclose", &[file]) as i32, 0);
+    assert_eq!(guest.call(WIDE, &[name, 0, 0x40]), 0);
+
+    guest.fails(WIDE, &[name, 0x21, 0x10]);
+}
+
+
+#[test]
+fn wave3_secure_wide_formatting() {
+    const A: &str = "__stdio_common_vswprintf_s";
+    const B: &str = "__stdio_common_vsnwprintf_s";
+    const API: &str = "api-ms-win-crt-stdio-l1-1-0.dll";
+    const IMPORTS: &[(&str, &str)] = &[(API, A), (API, B)];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+
+    let format = SCRATCH + 0x100;
+    let buffer = SCRATCH + 0x200;
+    let arguments = SCRATCH + 0x300;
+
+    for (i, unit) in "Hello".encode_utf16().chain([0]).enumerate() {
+        guest.memory.write_u16(format + i as u64 * 2, unit).unwrap();
+    }
+
+    assert_eq!(guest.call(A, &[0, buffer, 16, format, 0, arguments]), 5);
+
+    assert_eq!(guest.memory.read_u16(buffer).unwrap(), 72);
+    assert_eq!(guest.memory.read_u16(buffer + 10).unwrap(), 0);
+
+    assert_eq!(
+        guest.call(A, &[0, buffer, 3, format, 0, arguments]) as i32,
+        -1
+    );
+
+    assert_eq!(guest.memory.read_u16(buffer).unwrap(), 0);
+
+    assert_eq!(
+        guest.call(B, &[0, buffer, 3, u64::MAX, format, 0, arguments]) as i32,
+        -1
+    );
+
+    assert_eq!(guest.memory.read_u16(buffer).unwrap(), 72);
+    assert_eq!(guest.memory.read_u16(buffer + 2).unwrap(), 101);
+    assert_eq!(guest.memory.read_u16(buffer + 4).unwrap(), 0);
+}
+
+
+#[test]
+fn wave4_stat64_layout() {
+    const IMPORTS: &[(&str, &str)] = &[
+        ("kernel32.dll", "CreateFileW"),
+        ("kernel32.dll", "WriteFile"),
+        ("kernel32.dll", "CloseHandle"),
+        ("api-ms-win-crt-filesystem-l1-1-0.dll", "_wstat64"),
+        ("api-ms-win-crt-filesystem-l1-1-0.dll", "_wstat64i32"),
+    ];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let handle = create_file(&mut guest, "C:\\wave4.bin", GENERIC_WRITE);
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+
+    let data = SCRATCH + 0x200;
+    let written = SCRATCH + 0x300;
+
+    guest.memory.write_bytes(data, b"test").unwrap();
+    assert_eq!(guest.call("WriteFile", &[handle, data, 4, written, 0]), 1);
+    assert_eq!(guest.call("CloseHandle", &[handle]), 1);
+
+    let name = wide(&mut guest, "C:\\wave4.bin");
+    let stat = SCRATCH + 0x400;
+
+    guest.memory.write_u64(stat + 56, 0x12345678).unwrap();
+
+    assert_eq!(guest.call("_wstat64", &[name, stat]) as i32, 0);
+    assert_eq!(guest.memory.read_u64(stat + 24).unwrap(), 4);
+    assert_eq!(guest.memory.read_u16(stat + 8).unwrap(), 1);
+
+    for offset in [32, 40, 48] {
+        assert_eq!(guest.memory.read_u64(stat + offset).unwrap(), u64::MAX);
+    }
+
+    assert_eq!(guest.memory.read_u64(stat + 56).unwrap(), 0x12345678);
+
+    guest.memory.write_u64(stat + 48, 0x87654321).unwrap();
+    assert_eq!(guest.call("_wstat64i32", &[name, stat]) as i32, 0);
+    assert_eq!(guest.memory.read_u32(stat + 20).unwrap(), 4);
+    assert_eq!(guest.memory.read_u64(stat + 48).unwrap(), 0x87654321);
+
+    let missing = wide(&mut guest, "C:\\missing-wave4.bin");
+    assert_eq!(guest.call("_wstat64", &[missing, stat]) as i32, -1);
+    assert_eq!(guest.call("_wstat64", &[name, 0]) as i32, -1);
+}
+
+
+#[test]
+fn wave4_wide_stream_formatting() {
+    const API: &str = "api-ms-win-crt-stdio-l1-1-0.dll";
+    const PRINT: &str = "__stdio_common_vfwprintf";
+
+    const IMPORTS: &[(&str, &str)] = &[(API, "__acrt_iob_func"), (API, PRINT), (API, "fputc")];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let stdout = guest.call("__acrt_iob_func", &[1]);
+    let arguments = SCRATCH + 0x300;
+
+    guest.memory.write_u64(arguments, 42).unwrap();
+
+    let format = wide(&mut guest, "Value=%d\n");
+
+    assert_eq!(
+        guest.call(PRINT, &[0, stdout, format, 0, arguments]) as i32,
+        9
+    );
+
+    assert_eq!(guest.state.standard_output().as_slice(), b"Value=42\r\n");
+
+    assert_eq!(guest.call("fputc", &[65, stdout]) as i32, -1);
+
+    assert_eq!(guest.call(PRINT, &[0, 0, format, 0, arguments]) as i32, -1);
+
+    assert_eq!(guest.call(PRINT, &[0, stdout, 0, 0, arguments]) as i32, -1);
+}
+
+
+#[test]
+fn wave4_wide_numeric_scan() {
+    const API: &str = "api-ms-win-crt-stdio-l1-1-0.dll";
+    const SCAN: &str = "__stdio_common_vswscanf";
+    const IMPORTS: &[(&str, &str)] = &[(API, SCAN)];
+
+    let mut guest = Guest::new(IMPORTS, &[]);
+
+    let input = SCRATCH + 0x100;
+    let format = SCRATCH + 0x200;
+    let args = SCRATCH + 0x300;
+    let result = SCRATCH + 0x400;
+
+    fn put_wide(guest: &mut Guest, address: u64, value: &str) {
+        for (i, unit) in value.encode_utf16().chain([0]).enumerate() {
+            guest
+                .memory
+                .write_u16(address + i as u64 * 2, unit)
+                .unwrap();
+        }
+    }
+
+    put_wide(&mut guest, input, "-42 123");
+    put_wide(&mut guest, format, "%d %u");
+
+    guest.memory.write_u64(args, result).unwrap();
+    guest.memory.write_u64(args + 8, result + 4).unwrap();
+
+    assert_eq!(
+        guest.call(SCAN, &[0, input, u64::MAX, format, 0, args]) as i32,
+        2
+    );
+
+    assert_eq!(guest.memory.read_u32(result).unwrap() as i32, -42);
+    assert_eq!(guest.memory.read_u32(result + 4).unwrap(), 123);
+
+    put_wide(&mut guest, input, "123");
+    put_wide(&mut guest, format, "%d");
+
+    assert_eq!(guest.call(SCAN, &[0, input, 2, format, 0, args]) as i32, 1);
+    assert_eq!(guest.memory.read_u32(result).unwrap(), 12);
+
+    put_wide(&mut guest, input, "abc");
+
+    assert_eq!(
+        guest.call(SCAN, &[0, input, u64::MAX, format, 0, args]) as i32,
+        0
+    );
+
+    assert_eq!(guest.call(SCAN, &[0, 0, 0, format, 0, args]) as i32, -1);
+
+    put_wide(&mut guest, format, "%s");
+    guest.fails(SCAN, &[0, input, u64::MAX, format, 0, args]);
+}

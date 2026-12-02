@@ -8435,3 +8435,63 @@ module_service kernel32.dll GetProcAddress(module: handle, name: ptr) -> ptr
     fails 0 with ERROR_INVALID_HANDLE for an unloaded module, ERROR_PROC_NOT_FOUND when neither the dynamic exports nor the service table resolve the name; unreadable guest names can fault
     ref libloaderapi.h GetProcAddress
     test modules::a_c_program_finds_itself_and_the_built_in_modules
+
+service msvcp140.dll ?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z(name: ptr, flags: i32, protection: i32) -> ptr
+    handler fiopen_narrow
+    status partial
+    fails null on open failure; unsupported sharing or modes stop the guest
+    ref Microsoft STL file streams and CRT file opening
+    test runtime_file_types::wave5_msvc_file_open
+
+
+service msvcp140.dll ?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z(name: ptr, flags: i32, protection: i32) -> ptr
+    handler fiopen_wide
+    status partial
+    fails null on open failure; unsupported sharing or modes stop the guest
+    ref Microsoft STL file streams and CRT file opening
+    test runtime_file_types::wave5_msvc_file_open
+
+
+service ucrtbase.dll __stdio_common_vfwprintf(options: u64, stream: ptr, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vfwprintf
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails -1 on invalid parameters or stream errors; unsupported formatting stops the guest
+    ref Microsoft CRT vfwprintf and wide formatted output
+    test runtime_file_types::wave4_wide_stream_formatting
+
+
+service ucrtbase.dll __stdio_common_vsnwprintf_s(options: u64, buffer: ptr, count: u64, maximum: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vsnwprintf_s
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails -1 on truncation or invalid parameters
+    ref Microsoft Learn, _vsnwprintf_s
+    test runtime_file_types::wave3_secure_wide_formatting
+
+
+service ucrtbase.dll __stdio_common_vswprintf_s(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vswprintf_s
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails -1 on invalid parameters or insufficient capacity
+    ref Microsoft Learn, vswprintf_s
+    test runtime_file_types::wave3_secure_wide_formatting
+
+
+service ucrtbase.dll __stdio_common_vswscanf(options: u64, buffer: ptr, count: u64, format: ptr, locale: ptr, arguments: ptr) -> i32
+    handler vswscanf
+    status partial
+    alias api-ms-win-crt-stdio-l1-1-0.dll
+    fails EOF on invalid input; unsupported conversions stop the guest
+    ref Microsoft CRT vswscanf and scanf format specification
+    test runtime_file_types::wave4_wide_numeric_scan
+
+
+service ucrtbase.dll _wstat64(name: ptr, output: ptr) -> i32
+    handler _wstat64
+    status partial
+    alias api-ms-win-crt-filesystem-l1-1-0.dll
+    fails -1 with errno EINVAL or ENOENT
+    ref Microsoft CRT stat functions; mingw-w64 struct _stat64
+    test runtime_file_types::wave4_stat64_layout

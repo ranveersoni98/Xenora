@@ -16,15 +16,16 @@ import UniformTypeIdentifiers
 struct LiveGuestDisplayView: View {
     static let windowID = "guest-presentation"
 
-    @StateObject private var model = LiveGuestSessionModel()
+    @State private var model = LiveGuestSessionModel()
     @State private var executable: URL?
     @State private var backend: AuthoredPESessionBackend = .metal
     @State private var importing = false
     @State private var rendererError: String?
-    @State private var graphics = GraphicsSettingsStore.shared
+    @Bindable var graphics: GraphicsSettingsStore
     @State private var presentationReport: GuestPresentationReport?
     @State private var sessionGeneration = 0
-    private let capabilities = GraphicsCapabilities.systemDefault
+    /// `nil` without a Metal device.
+    let capabilities: GraphicsCapabilities?
 
     private var statusColor: Color {
         switch model.phase {

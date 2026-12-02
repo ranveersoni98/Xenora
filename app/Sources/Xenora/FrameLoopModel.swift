@@ -107,21 +107,22 @@ struct NativeFrameLoopAPI: FrameLoopAPI {
 
 /// Persistent guest rendering model (Gate 3, #266; Gate 4, #276).
 @MainActor
-final class FrameLoopModel: ObservableObject {
-    @Published var state: UInt32 = UInt32(XENORA_LOOP_NONE)
-    @Published var completed: UInt32 = 0
-    @Published var frameId: UInt32 = XENORA_NO_FRAME
-    @Published var image: CGImage?
-    @Published var errorMessage: String?
-    @Published var isInteractive: Bool = false
+@Observable
+final class FrameLoopModel {
+    var state: UInt32 = UInt32(XENORA_LOOP_NONE)
+    var completed: UInt32 = 0
+    var frameId: UInt32 = XENORA_NO_FRAME
+    var image: CGImage?
+    var errorMessage: String?
+    var isInteractive: Bool = false
     /// Completed frames per second over the last half second, measured on the host.
-    @Published var hostFps: Double?
-    @Published private(set) var controller: DetectedController?
-    @Published private(set) var controllers: [DetectedController] = []
-    @Published private(set) var isStopping = false
-    @Published private(set) var journalRecordCount: UInt64?
-    @Published private(set) var journalExportError: String?
-    @Published private(set) var controllerVibrationError: String?
+    var hostFps: Double?
+    private(set) var controller: DetectedController?
+    private(set) var controllers: [DetectedController] = []
+    private(set) var isStopping = false
+    private(set) var journalRecordCount: UInt64?
+    private(set) var journalExportError: String?
+    private(set) var controllerVibrationError: String?
 
     private struct AppliedVibration: Equatable {
         var sequence: UInt32
@@ -139,20 +140,20 @@ final class FrameLoopModel: ObservableObject {
 
     private let api: any FrameLoopAPI
     private let makeVibrationSink: @MainActor () -> any ControllerVibrationSink
-    private var vibrationSinks: [Int: any ControllerVibrationSink] = [:]
+    @ObservationIgnored private var vibrationSinks: [Int: any ControllerVibrationSink] = [:]
     private let readControllers: @MainActor () -> [DetectedController]
     private let sleepBeforePoll: (@MainActor (Duration) async throws -> Void)?
     private static let horizontalButtons = UInt32(XENORA_INPUT_LEFT | XENORA_INPUT_RIGHT)
-    private var screenDirection: UInt32 = 0
-    private var lastSentInput = xenora_controller_input()
-    private var lastSentXInputs = [SentXInput](repeating: SentXInput(), count: 4)
-    private var xinputAssignments = [ObjectIdentifier?](repeating: nil, count: 4)
-    private var controllerInputError: String?
-    private var lastAppliedVibrations = [AppliedVibration?](repeating: nil, count: 4)
-    private var session: xenora_session = 0
-    private var pollTask: Task<Void, Never>?
-    private var rgba = [UInt8](repeating: 0, count: Int(XENORA_FIXTURE_FRAME_WIDTH * XENORA_FIXTURE_FRAME_HEIGHT * 4))
-    private var rateSample: (time: ContinuousClock.Instant, completed: UInt32)?
+    @ObservationIgnored private var screenDirection: UInt32 = 0
+    @ObservationIgnored private var lastSentInput = xenora_controller_input()
+    @ObservationIgnored private var lastSentXInputs = [SentXInput](repeating: SentXInput(), count: 4)
+    @ObservationIgnored private var xinputAssignments = [ObjectIdentifier?](repeating: nil, count: 4)
+    @ObservationIgnored private var controllerInputError: String?
+    @ObservationIgnored private var lastAppliedVibrations = [AppliedVibration?](repeating: nil, count: 4)
+    @ObservationIgnored private var session: xenora_session = 0
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var rgba = [UInt8](repeating: 0, count: Int(XENORA_FIXTURE_FRAME_WIDTH * XENORA_FIXTURE_FRAME_HEIGHT * 4))
+    @ObservationIgnored private var rateSample: (time: ContinuousClock.Instant, completed: UInt32)?
 
     init(
         api: any FrameLoopAPI = NativeFrameLoopAPI(),

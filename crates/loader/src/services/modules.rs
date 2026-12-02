@@ -29,7 +29,7 @@ use crate::memory::{GuestMemory, MainImage, MemoryError};
 use crate::module_graph::{
     ExportKey, FileNameError, normalize_module_reference, parse_forwarder, validate_file_name,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -251,6 +251,11 @@ struct DynamicModules {
     modules: Vec<DynamicModule>,
     by_name: BTreeMap<String, usize>,
     by_base: BTreeMap<u64, usize>,
+    /// Monotonic publication counter: suspended pre-existing threads never
+    /// receive attach for later loads, even when a base is reused.
+    ready_epoch: u64,
+    /// Held from callback selection until all thread callbacks complete.
+    notifying: bool,
     initialization_order: Vec<u64>,
     // Non-root members of batches with a circular component. Their only
     // reference belongs to the batch; individual reference changes are refused.
@@ -266,6 +271,7 @@ pub(crate) enum ModulePhase {
 
 struct DynamicModule {
     phase: ModulePhase,
+    ready_epoch: u64,
     /// Logical closed-world file name, with its original ASCII casing.
     name: String,
     base: u64,
@@ -544,8 +550,11 @@ impl Modules {
         let index = dynamic.modules.len();
         dynamic.by_name.insert(canonical_name.clone(), index);
         dynamic.by_base.insert(base, index);
+        dynamic.ready_epoch += 1;
+        let ready_epoch = dynamic.ready_epoch;
         dynamic.modules.push(DynamicModule {
             phase: ModulePhase::Ready,
+            ready_epoch,
             name: registration.name,
             base,
             size,
@@ -583,6 +592,10 @@ impl Modules {
     pub(crate) fn set_dynamic_phase(&self, base: u64, phase: ModulePhase) {
         let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
         if let Some(&index) = dynamic.by_base.get(&base) {
+            if phase == ModulePhase::Ready && dynamic.modules[index].phase != ModulePhase::Ready {
+                dynamic.ready_epoch += 1;
+                dynamic.modules[index].ready_epoch = dynamic.ready_epoch;
+            }
             dynamic.modules[index].phase = phase;
             if phase == ModulePhase::Initializing {
                 dynamic
@@ -636,6 +649,67 @@ impl Modules {
     pub(crate) fn runtime_bases(&self) -> Vec<u64> {
         let dynamic = self.dynamic.lock().expect("dynamic module catalog");
         dynamic.modules.iter().map(|module| module.base).collect()
+    }
+
+    pub(crate) fn ready_epoch(&self) -> u64 {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .ready_epoch
+    }
+
+    pub(crate) fn notifying(&self) -> bool {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .notifying
+    }
+
+    /// Snapshot callbacks in completed initialization order. For attach,
+    /// consider only modules ready when the worker was created; a clean
+    /// detach considers every module still ready when the thread exits.
+    pub(crate) fn begin_thread_notification(
+        &self,
+        attach_cutoff: Option<u64>,
+    ) -> Result<VecDeque<crate::module_runtime::InitializerCall>, ExitReason> {
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        if dynamic.notifying
+            || dynamic
+                .modules
+                .iter()
+                .any(|m| m.phase != ModulePhase::Ready)
+        {
+            return Err(ExitReason::ServiceAbiViolation);
+        }
+        let mut modules: Vec<_> = dynamic
+            .modules
+            .iter()
+            .filter(|module| attach_cutoff.is_none_or(|cutoff| module.ready_epoch <= cutoff))
+            .collect();
+        modules.sort_by_key(|module| module.ready_epoch);
+        if attach_cutoff.is_none() {
+            modules.reverse();
+        }
+        let reason = if attach_cutoff.is_some() { 2 } else { 3 };
+        let mut calls = VecDeque::new();
+        for module in modules {
+            if let Some(init) = &module.detach {
+                calls.extend(crate::module_runtime::notification_calls(
+                    module.base,
+                    reason,
+                    init,
+                ));
+            }
+        }
+        dynamic.notifying = !calls.is_empty();
+        Ok(calls)
+    }
+
+    pub(crate) fn end_thread_notification(&self) {
+        self.dynamic
+            .lock()
+            .expect("dynamic module catalog")
+            .notifying = false;
     }
 
     fn restrict_cycle_batch_members(&self, bases: &[u64], root: u64) {
@@ -1024,7 +1098,7 @@ fn module_handle_ex(
         return state.fail(teb, MODULE_NOT_FOUND, false);
     };
     if flags & UNCHANGED_REFCOUNT == 0
-        && (state.process_shutdown_started() || !modules.can_acquire_dynamic_reference(handle))
+        && (modules.notifying() || state.process_shutdown_started() || !modules.can_acquire_dynamic_reference(handle))
     {
         return state.fail(teb, ERROR_NOT_SUPPORTED, false);
     }
@@ -1175,6 +1249,7 @@ pub fn get_proc_address(
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let modules = registry.module_catalog.clone();
+    state.set_thread_module_catalog(modules.clone());
     let catalog = |modules: &ModuleCatalog| modules.clone();
 
     for (symbol, wide, extended) in [
@@ -1193,7 +1268,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             move |args, teb, memory, _scratch| {
                 let catalog_handle = modules.clone();
                 let modules = modules.get().expect("built-in module catalog");
-                if state.process_shutdown_started() {
+                if modules.notifying() || state.process_shutdown_started() {
                     return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
                 }
                 let flags = if extended { args.r8 as u32 } else { 0 };
@@ -1447,7 +1522,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, teb, memory, _scratch| {
             let catalog_handle = release.clone();
             let modules = release.get().expect("built-in module catalog");
-            if release_state.process_shutdown_started() {
+            if modules.notifying() || release_state.process_shutdown_started() {
                 return release_state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
             }
             {

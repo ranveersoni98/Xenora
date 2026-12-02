@@ -396,6 +396,25 @@ owned slot and storage on every remaining thread; thread exit releases that
 thread's storage. A later load may reuse a released TLS index. Initial package
 TLS preparation and the guest dynamic `TlsAlloc` service have separate
 ownership contracts.
+Scheduled provisioning sends DLL thread notifications in the actual guest
+thread context. A worker created after a provisioned runtime DLL has
+initialized is notified before its start routine (`DLL_THREAD_ATTACH`, reason
+2). A normal return or `ExitThread` notifies every currently initialized
+runtime DLL (`DLL_THREAD_DETACH`, reason 3), including a thread that existed
+before the load. `TerminateThread` sends no detach; unloading sends only
+process detach. TLS callbacks precede DllMain and callback return values
+are ignored. Xenora visits modules in completed initialization order for attach
+and the reverse for detach. A callback sequence retains its DLLs and runs
+exclusively in scheduler turns with the normal instruction budget. New
+LoadLibrary, LoadLibraryEx and FreeLibrary calls during this sequence fail with
+`ERROR_NOT_SUPPORTED`; a sequence that would start during an unfinished
+process initialization or unload stops with a service ABI fault. A callback
+that blocks or recursively calls ExitThread likewise faults. A budget stop
+during the main thread notification retains the callback frame and its
+exclusive lifetime state for a matching CPU continuation. This bounded model covers
+provisioned runtime DLLs. The startup package's thread notifications and
+DisableThreadLibraryCalls are outside this path.
+[Microsoft documents the reason codes and Windows lifecycle](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain).
 `FreeLibrary` unloads a dynamically loaded module when its count reaches
 zero and it is neither pinned nor resident. The module's detach sequence
 runs first on the calling thread: its TLS callbacks and then its `DllMain`,

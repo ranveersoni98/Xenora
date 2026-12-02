@@ -135,6 +135,7 @@ pub(crate) enum RunState {
 
 pub(crate) struct GuestThread {
     teb: u64,
+    static_tls_array: Option<u64>,
     /// Taken by the scheduler while the thread runs.
     pub(crate) cpu: Option<CpuState>,
     pub(crate) run: RunState,
@@ -146,7 +147,73 @@ pub(crate) struct GuestThread {
     allocations: Vec<u64>,
     /// Set by ExitThread and TerminateThread.
     pub(crate) exit: Option<u32>,
+    pub(crate) clean_exit: bool,
+    pub(crate) attach_cutoff: Option<u64>,
+    pub(crate) notification: Option<ThreadNotification>,
     fls_cleanup_started: bool,
+}
+
+/// A DLL callback sequence running in the actual guest thread.
+pub(crate) struct ThreadNotification {
+    pub(crate) calls: VecDeque<crate::module_runtime::InitializerCall>,
+    pub(crate) saved: CpuState,
+    pub(crate) exit: Option<u32>,
+    stack: u64,
+}
+
+impl ThreadNotification {
+    pub(crate) fn new(
+        cpu: &CpuState,
+        calls: VecDeque<crate::module_runtime::InitializerCall>,
+        exit: Option<u32>,
+    ) -> Result<Self, ExitReason> {
+        // Keep the interrupted routine's frame intact. The callback gets its
+        // own 32-byte home area and a return address at 8 modulo 16.
+        let stack = (cpu.get(Register::Rsp) & !15)
+            .checked_sub(40)
+            .ok_or(ExitReason::ServiceAbiViolation)?;
+        Ok(Self {
+            calls,
+            saved: cpu.clone(),
+            exit,
+            stack,
+        })
+    }
+
+    pub(crate) fn next(
+        &mut self,
+        cpu: &mut CpuState,
+        memory: &mut GuestMemory,
+    ) -> Result<bool, ExitReason> {
+        let Some(call) = self.calls.pop_front() else {
+            *cpu = self.saved.clone();
+            return Ok(false);
+        };
+        memory
+            .check_write(self.stack, 40)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u64(self.stack, crate::tls::TLS_CALLBACK_RETURN)
+            .map_err(ExitReason::MemoryFault)?;
+        *cpu = self.saved.clone();
+        cpu.set(Register::Rsp, self.stack);
+        cpu.set(Register::Rcx, call.args[0]);
+        cpu.set(Register::Rdx, call.args[1]);
+        cpu.set(Register::R8, call.args[2]);
+        cpu.set(Register::R9, call.args[3]);
+        cpu.rip = call.entry;
+        Ok(true)
+    }
+
+    pub(crate) fn valid_return(&self, cpu: &CpuState) -> bool {
+        use Register::{R12, R13, R14, R15, Rbp, Rbx, Rdi, Rsi, Rsp};
+        cpu.get(Rsp) == self.stack + 8
+            && cpu.gs_base == self.saved.gs_base
+            && [R12, R13, R14, R15, Rbp, Rbx, Rdi, Rsi]
+                .into_iter()
+                .all(|reg| cpu.get(reg) == self.saved.get(reg))
+            && cpu.xmm[6..] == self.saved.xmm[6..]
+    }
 }
 
 struct FlsThreadExit {
@@ -286,9 +353,11 @@ pub(crate) struct ThreadTable {
     /// Main thread wait of a run that stopped on its budget, and the context
     /// that continues it.
     continued: Option<(CpuState, Pending)>,
+    continued_notification: Option<(CpuState, ThreadNotification)>,
     slots: BTreeSet<u64>,
     last_id: u32,
     sequence: u64,
+    module_catalog: super::modules::ModuleCatalog,
 }
 
 impl ThreadTable {
@@ -388,7 +457,9 @@ fn map_thread(
 /// of the thread slot right after the TEB, the TEB thread-local-storage
 /// pointer answers it as `gs:0x58` requires, and every initial package image's
 /// template becomes independent initialized storage whose slot the array
-/// carries before the worker enters. The compiler-emitted access sequence —
+/// carries before the worker enters. Even without initial templates the array
+/// is reserved so that a later runtime DLL can allocate static TLS on the
+/// calling worker. The compiler-emitted access sequence —
 /// index variable, `gs:0x58` array pointer, indexed slot — then reads the
 /// worker's own copy exactly as it does on the initial thread.
 fn prepare_worker_static_tls(
@@ -397,9 +468,6 @@ fn prepare_worker_static_tls(
     templates: &[crate::module_tls::StaticTlsTemplate],
     allocations: &mut Vec<u64>,
 ) -> Result<(), MemoryError> {
-    if templates.is_empty() {
-        return Ok(());
-    }
     let teb = base + TEB_OFFSET;
     let array = teb + TEB_SIZE;
     allocations.push(memory.map_thread_region(
@@ -412,18 +480,93 @@ fn prepare_worker_static_tls(
 }
 
 impl ServicesState {
+    /// Snapshot the TLS arrays of all other live guest threads while the
+    /// scheduler is inside a single loader service. Suspended and blocked
+    /// workers still own their arrays and must get the same module index.
+    pub(super) fn other_static_tls_arrays(
+        &self,
+        caller_teb: u64,
+        caller_array: u64,
+        memory: &GuestMemory,
+    ) -> Result<Vec<u64>, MemoryError> {
+        let table = self.threads.lock().expect("guest thread table");
+        let mut arrays = BTreeSet::from([caller_array]);
+        for thread in table.threads.values() {
+            let address = thread
+                .teb
+                .checked_add(crate::startup::TEB_TLS_POINTER)
+                .ok_or(MemoryError::Overflow)?;
+            let array = memory.read_u64(address)?;
+            if thread.static_tls_array != Some(array) || array == 0 {
+                return Err(MemoryError::UnmappedAddress(array));
+            }
+            if thread.teb == caller_teb {
+                continue;
+            }
+            if !arrays.insert(array) {
+                return Err(MemoryError::OverlappingRegion {
+                    base: array,
+                    size: crate::tls::TLS_ARRAY_SIZE as u64,
+                });
+            }
+        }
+        let mut previous_end = None;
+        for &base in &arrays {
+            if previous_end.is_some_and(|end| end > base) {
+                return Err(MemoryError::OverlappingRegion {
+                    base,
+                    size: crate::tls::TLS_ARRAY_SIZE as u64,
+                });
+            }
+            previous_end = Some(
+                base.checked_add(crate::tls::TLS_ARRAY_SIZE as u64)
+                    .ok_or(MemoryError::Overflow)?,
+            );
+        }
+        arrays.remove(&caller_array);
+        Ok(arrays.into_iter().collect())
+    }
+
+    pub(super) fn set_thread_module_catalog(&self, catalog: super::modules::ModuleCatalog) {
+        self.threads
+            .lock()
+            .expect("guest thread table")
+            .module_catalog = catalog;
+    }
+
     /// Adopt the calling context as the main guest thread.
-    pub(crate) fn attach_scheduler(&self, main: &CpuState) -> Result<u32, ExitReason> {
+    pub(crate) fn attach_scheduler(
+        &self,
+        main: &CpuState,
+        memory: &GuestMemory,
+    ) -> Result<u32, ExitReason> {
         let mut table = self.threads.lock().expect("guest thread table");
         if self.hooks.attached.swap(true, Ordering::SeqCst) {
             return Err(ExitReason::ServiceAbiViolation);
         }
+        let notification = match table.continued_notification.take() {
+            Some((context, notification)) if context == *main => Some(notification),
+            Some(_) => {
+                // The caller replaced a budget-stopped continuation. Its
+                // callback cannot resume without the published CPU context.
+                if let Some(modules) = table.module_catalog.get() {
+                    modules.end_thread_notification();
+                }
+                None
+            }
+            None => None,
+        };
         // IDs are never reused, even by a later run.
         table.last_id = table.last_id.max(self.thread_id);
         table.threads.insert(
             self.thread_id,
             GuestThread {
                 teb: main.gs_base,
+                static_tls_array: main
+                    .gs_base
+                    .checked_add(crate::startup::TEB_TLS_POINTER)
+                    .and_then(|address| memory.read_u64(address).ok())
+                    .filter(|array| *array != 0),
                 cpu: Some(main.clone()),
                 run: RunState::Ready,
                 suspend: 0,
@@ -435,6 +578,9 @@ impl ServicesState {
                 slot: None,
                 allocations: Vec::new(),
                 exit: None,
+                clean_exit: false,
+                attach_cutoff: None,
+                notification,
                 fls_cleanup_started: false,
             },
         );
@@ -464,6 +610,18 @@ impl ServicesState {
             let wait = table.waits.remove(&context.gs_base);
             table.continued = wait.map(|wait| (context.clone(), wait));
         }
+        table.continued_notification = continues.and_then(|context| {
+            table
+                .threads
+                .get_mut(&self.thread_id)
+                .and_then(|thread| thread.notification.take())
+                .map(|notification| (context.clone(), notification))
+        });
+        if table.continued_notification.is_none()
+            && let Some(modules) = table.module_catalog.get()
+        {
+            modules.end_thread_notification();
+        }
         table.threads.clear();
         table.queue.clear();
         table.waits.clear();
@@ -491,8 +649,12 @@ impl ServicesState {
                 .ok_or(ExitReason::IllegalInstruction(0xFE))?;
             let thread = table.threads.get_mut(&id).expect("thread found above");
             // Cleanup belongs to workers and runs at most once per worker.
+            if thread.notification.is_some() {
+                return Err(ExitReason::ServiceAbiViolation);
+            }
             if thread.slot.is_none() || thread.fls_cleanup_started {
                 thread.exit = Some(code);
+                thread.clean_exit = true;
                 return Err(ExitReason::GuestThreadExited);
             }
             thread.fls_cleanup_started = true;
@@ -525,6 +687,7 @@ impl ServicesState {
             return ExitReason::IllegalInstruction(0xFE);
         };
         thread.exit = Some(code);
+        thread.clean_exit = true;
         ExitReason::GuestThreadExited
     }
 
@@ -562,6 +725,14 @@ impl ServicesState {
         memory
             .callback_frames
             .retain(|&(teb, _), _| teb != thread.teb);
+        // The initial thread's array is a fixed startup mapping, so its
+        // runtime TLS must be released separately when that thread exits.
+        // Merely detaching the scheduler on a budget stop does not end it.
+        if thread.slot.is_none()
+            && let Some(array) = thread.static_tls_array
+        {
+            memory.release_runtime_tls_array(array);
+        }
         for base in thread.allocations {
             memory.release_thread_region(base);
         }
@@ -772,10 +943,15 @@ impl ServicesState {
         );
         table.slots.insert(slot);
         table.last_id = id;
+        let attach_cutoff = table
+            .module_catalog
+            .get()
+            .map(|modules| modules.ready_epoch());
         table.threads.insert(
             id,
             GuestThread {
                 teb: base + TEB_OFFSET,
+                static_tls_array: Some(base + TEB_OFFSET + TEB_SIZE),
                 cpu: Some(cpu),
                 run: RunState::Ready,
                 suspend: u32::from(request.suspended),
@@ -784,6 +960,9 @@ impl ServicesState {
                 slot: Some(slot),
                 allocations,
                 exit: None,
+                clean_exit: false,
+                attach_cutoff,
+                notification: None,
                 fls_cleanup_started: false,
             },
         );

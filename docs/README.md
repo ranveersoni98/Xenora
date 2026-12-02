@@ -55,6 +55,7 @@ retired prototype's fixture and coverage record is in
 - [x86-64 instruction registry](cpu/instruction-registry.md) — Shared decoder, generated tables, semantics, native lowering and how to add a verified instruction form.
 - [Static CPU-coverage triage](diagnostics/import-audit/cpu-coverage.md) — Reproduce the frozen PE-byte blocker summary, distinguish first-in-traversal from lowest RVA, and hand observed groups to the right owners.
 - [Runtime service registry](runtime/registry.md), [typed service coverage](runtime/services.md) and the [live inventory](runtime/inventory.md) — Import resolution, typed Win64 adapters, manual registrations, aliases and status metadata.
+- [PE32+ resource inspection](runtime/pe-resources.md) — Checked executable and DLL resource directory indexing, string and version data, identity-only manifests and original fixture readback.
 - [Static import audit](diagnostics/import-audit/README.md), [gap triage](diagnostics/import-audit/gap-triage.md) and [frozen gap classification](diagnostics/import-audit/frozen-gap-classification.md) — Interpretation of the ignored PE-byte census, its evidence boundary, artifact validation, non-runtime follow-up triage and the current disposition of the frozen unresolved import set.
 - [XTRE startup slice](runtime/xtre.md) — Validated application configuration, isolated sessions, scoped synthetic storage, opt-in reference or native Metal graphics startup, bounded persistent authored sessions, ordered milestones, first-failure diagnostics and the original executable acceptance fixtures.
 - [Package entry observation](runtime/package-entry-observer.md) — Root executable entry boundaries and the initial guest thread environment block.
@@ -79,6 +80,7 @@ retired prototype's fixture and coverage record is in
 - [Vertical acceptance](testing/acceptance.md) — Original guest workloads for milestones V1 to V8, their evidence records and blocked cases.
 - [AMD RDNA2 desktop GPU (gfx1030) form acceptance](testing/shader-form-acceptance.md) — Independence, command, log and promotion rules for fixture-verified instruction forms.
 - [Engineering progress](progress.md) — Verification commands, metric definitions, and open release gates.
+- [Compiled SIMD guests and CPU feature discovery](testing/cpu-extensions.md) — Dual-engine PE witnesses, state preservation and the current instruction and capability gaps.
 - [CPU test runtime and shard selection](testing/cpu-coverage.md) — Measured CPU gate cost and deterministic test-target shards.
 - [Test inventory comparison](testing/test-inventory.md) — Detect missing or newly ignored Cargo tests across commits.
 - [Static import gap re-probe](diagnostics/import-audit/reprobe.md) — Group current registry bindings from a saved snapshot by the frozen audit's startup clusters, without guest execution.

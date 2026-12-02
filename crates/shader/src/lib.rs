@@ -2569,17 +2569,17 @@ pub fn compile_with(
                     .map(|(_, component)| format!("!xenora_finite({component})"))
                     .collect::<Vec<_>>()
                     .join(" || ");
-                let channel = |component: usize, name: &str| {
+                let channel = |component: usize| {
                     if dmask & (1u8 << component) != 0 {
                         format!("xenora_store_unorm8({})", components[component])
                     } else {
-                        format!("xenora_store_old.{name}")
+                        "0.0f".to_string()
                     }
                 };
-                let red = channel(0, "r");
-                let green = channel(1, "g");
-                let blue = channel(2, "b");
-                let alpha = channel(3, "a");
+                let red = channel(0);
+                let green = channel(1);
+                let blue = channel(2);
+                let alpha = channel(3);
                 let form = if explicit_mip {
                     "image_store_mip"
                 } else {
@@ -2588,7 +2588,7 @@ pub fn compile_with(
                 (
                     format!("{form}.2d.rgba8 tex0, ({x}, {y}, {mip}) exec=0x{exec:08x}"),
                     format!(
-                        "{{ uint bad = 0u; if (!((({mip}) < tex0.get_num_mip_levels()) && (({x}) < tex0.get_width({mip})) && (({y}) < tex0.get_height({mip})))) {{ bad |= {IMAGE_STORE_FAULT_BOUNDS}u; }} if ({finite}) {{ bad |= {IMAGE_STORE_FAULT_DATA}u; }} if (bad != 0u{active}) {{ atomic_fetch_or_explicit(fault, bad, memory_order_relaxed); }} if (bad == 0u{active}) {{ float4 xenora_store_old = tex0.read(uint2({x}, {y}), {mip}); tex0.write(float4({red}, {green}, {blue}, {alpha}), uint2({x}, {y}), {mip}); }} }}"
+                        "{{ uint bad = 0u; if (!((({mip}) < tex0.get_num_mip_levels()) && (({x}) < tex0.get_width({mip})) && (({y}) < tex0.get_height({mip})))) {{ bad |= {IMAGE_STORE_FAULT_BOUNDS}u; }} if ({finite}) {{ bad |= {IMAGE_STORE_FAULT_DATA}u; }} if (bad != 0u{active}) {{ atomic_fetch_or_explicit(fault, bad, memory_order_relaxed); }} if (bad == 0u{active}) {{ tex0.write(float4({red}, {green}, {blue}, {alpha}), uint2({x}, {y}), {mip}); }} }}"
                     ),
                 )
             }

@@ -17,6 +17,8 @@ const ERROR_SUCCESS: u32 = 0;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_ARITHMETIC_OVERFLOW: u32 = 534;
+const MAX_EVENT_STRING_UNITS: usize = 32_768;
 const MAX_EVENT_DATA: u32 = 128;
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0x4554_0000);
 
@@ -116,6 +118,33 @@ fn validate_event_data(context: &mut ServiceContext<'_>, count: u32, data: u64) 
         }
     }
     Ok(ERROR_SUCCESS)
+}
+
+/// EventWriteString validates one NUL-terminated UTF-16 event string.
+/// The event is then discarded because Xenora has no ETW session model.
+pub(crate) fn event_write_string(
+    context: &mut ServiceContext<'_>,
+    handle: u64,
+    _level: u32,
+    _keyword: u64,
+    string: u64,
+) -> Outcome<u32> {
+    if !eventing(context.state).providers.contains_key(&handle) {
+        return Ok(ERROR_INVALID_HANDLE);
+    }
+    if string == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    for index in 0..MAX_EVENT_STRING_UNITS {
+        let unit = context
+            .memory
+            .read_u16(string + 2 * index as u64)
+            .map_err(fault)?;
+        if unit == 0 {
+            return Ok(ERROR_SUCCESS);
+        }
+    }
+    Ok(ERROR_ARITHMETIC_OVERFLOW)
 }
 
 /// EventWrite validates the event descriptor and every user payload descriptor.

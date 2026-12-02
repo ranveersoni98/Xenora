@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1087] = [
+pub static SERVICES: [ServiceMetadata; 1088] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11868,6 +11868,17 @@ pub static SERVICES: [ServiceMetadata; 1087] = [
     },
     ServiceMetadata {
         library: "advapi32.dll",
+        symbol: "EventWriteString",
+        parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "level", kind: "u32" }, Parameter { name: "keyword", kind: "u64" }, Parameter { name: "string", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER for a null string or ERROR_ARITHMETIC_OVERFLOW beyond Xenora's documented 64 KiB event boundary; validated events are discarded because Xenora has no ETW session/listener model",
+        reference: "evntprov.h EventWriteString",
+        tests: &["runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "advapi32.dll",
         symbol: "EventWriteTransfer",
         parameters: &[Parameter { name: "handle", kind: "u64" }, Parameter { name: "descriptor", kind: "ptr" }, Parameter { name: "activity", kind: "ptr" }, Parameter { name: "related", kind: "ptr" }, Parameter { name: "count", kind: "u32" }, Parameter { name: "data", kind: "ptr" }],
         result: "u32",
@@ -21636,6 +21647,17 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::event_write(&mut context, a0, a1, a2, a3)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("advapi32.dll", "EventWriteString", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::event_write_string(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

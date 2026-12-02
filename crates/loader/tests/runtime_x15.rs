@@ -2943,14 +2943,20 @@ fn guest_gdk_process_queue_slot_stores_and_answers_as_documented() {
         result
     };
     let output = PROCESS_FIXTURE_STACK_TOP - 0x400;
-    // Nothing set: the documented zero answer.
-    let unset = call("XTaskQueueGetCurrentProcessTaskQueue", &[]);
+    call("XTaskQueueSetCurrentProcessTaskQueue", &[0]);
+    let unset = call("XTaskQueueGetCurrentProcessTaskQueue", &[output]);
     assert_eq!(unset.execution.final_state.get(Register::Rax), 0);
-    // The slot stores the handle as given and answers it back.
+    assert_eq!(unset.image.memory.read_u64(output).unwrap(), 0);
     let created = call("XTaskQueueCreate", &[0, 0, output]);
     assert_eq!(created.execution.final_state.get(Register::Rax), 0);
     let queue = created.image.memory.read_u64(output).unwrap();
     call("XTaskQueueSetCurrentProcessTaskQueue", &[queue]);
-    let answer = call("XTaskQueueGetCurrentProcessTaskQueue", &[]);
-    assert_eq!(answer.execution.final_state.get(Register::Rax), queue);
+    call("XTaskQueueCloseHandle", &[queue]);
+    let answer = call("XTaskQueueGetCurrentProcessTaskQueue", &[output]);
+    assert_eq!(answer.execution.final_state.get(Register::Rax), 1);
+    let duplicate = answer.image.memory.read_u64(output).unwrap();
+    assert_ne!(duplicate, 0);
+    assert_ne!(duplicate, queue);
+    call("XTaskQueueCloseHandle", &[duplicate]);
+    call("XTaskQueueSetCurrentProcessTaskQueue", &[0]);
 }

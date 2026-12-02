@@ -67,13 +67,108 @@ fn links_constant_and_varying_graphics_fixtures() {
     assert!(
         varying
             .msl
-            .contains("float4 parameter [[user(locn0), center_perspective]]")
+            .contains("float4 parameter0 [[user(locn0), center_perspective]]")
     );
     for component in 0..4 {
         assert!(varying.ir.contains(&format!(
             "interpolate.center_perspective.f32 attr0[{component}]"
         )));
     }
+}
+
+#[test]
+fn links_two_independent_parameter_exports_and_interpolation_slots() {
+    let vertex = include_bytes!("../../../fixtures/rdna2/x9-multivarying-vs.bin");
+    let pixel = include_bytes!("../../../fixtures/rdna2/x9-multivarying-ps.bin");
+    let compiled = compile_graphics(Gfx1030, vertex, pixel).expect("compile multivarying fixture");
+    for index in 0..2 {
+        assert!(
+            compiled.msl.contains(&format!(
+                "float4 parameter{index} [[user(locn{index}), center_perspective]]"
+            )),
+            "{}",
+            compiled.msl
+        );
+        assert!(
+            compiled.ir.contains(&format!("export.f32x4 param{index},")),
+            "{}",
+            compiled.ir
+        );
+    }
+    for (attribute, component) in [(0, 0), (0, 1), (1, 2), (1, 3)] {
+        assert!(
+            compiled.ir.contains(&format!(
+                "interpolate.center_perspective.f32 attr{attribute}[{component}]"
+            )),
+            "{}",
+            compiled.ir
+        );
+        assert!(
+            compiled
+                .msl
+                .contains(&format!("input.parameter{attribute}[{component}]")),
+            "{}",
+            compiled.msl
+        );
+    }
+}
+
+#[test]
+fn links_contiguous_mrt0_to_mrt2_exports_and_requires_final_done() {
+    let pixel = include_bytes!("../../../fixtures/rdna2/x9-mrt-ps.bin");
+    let compiled = compile_graphics(Gfx1030, CONSTANT_VS, pixel).expect("compile MRT fixture");
+    for index in 0..3 {
+        assert!(
+            compiled
+                .msl
+                .contains(&format!("float4 color{index} [[color({index})]]")),
+            "{}",
+            compiled.msl
+        );
+        assert!(
+            compiled.ir.contains(&format!("export.f32x4 mrt{index},")),
+            "{}",
+            compiled.ir
+        );
+    }
+    assert!(
+        !compiled.msl.contains("color3 [[color(3)]]"),
+        "{}",
+        compiled.msl
+    );
+
+    let mut early_done = pixel.to_vec();
+    early_done[9] |= 0x08; // Set DONE on the first, non-final MRT export.
+    let error = compile_graphics(Gfx1030, CONSTANT_VS, &early_done).unwrap_err();
+    assert!(error.to_string().contains("DONE"), "{error}");
+
+    let mut missing_done = pixel.to_vec();
+    missing_done[25] &= !0x08; // Clear DONE on the final MRT export.
+    let error = compile_graphics(Gfx1030, CONSTANT_VS, &missing_done).unwrap_err();
+    assert!(error.to_string().contains("DONE"), "{error}");
+}
+
+#[test]
+fn links_depth_export_and_requires_final_done() {
+    let pixel = include_bytes!("../../../fixtures/rdna2/x9-depth-ps.bin");
+    let compiled = compile_graphics(Gfx1030, CONSTANT_VS, pixel).expect("compile depth fixture");
+    assert!(
+        compiled.msl.contains("float depth [[depth(any)]]"),
+        "{}",
+        compiled.msl
+    );
+    assert!(compiled.ir.contains("export.f32 mrtz"), "{}", compiled.ir);
+    assert!(compiled.msl.contains("output.depth ="), "{}", compiled.msl);
+
+    let mut early_done = pixel.to_vec();
+    early_done[13] |= 0x08;
+    let error = compile_graphics(Gfx1030, CONSTANT_VS, &early_done).unwrap_err();
+    assert!(error.to_string().contains("DONE"), "{error}");
+
+    let mut missing_done = pixel.to_vec();
+    missing_done[21] &= !0x08;
+    let error = compile_graphics(Gfx1030, CONSTANT_VS, &missing_done).unwrap_err();
+    assert!(error.to_string().contains("DONE"), "{error}");
 }
 
 #[test]
@@ -163,7 +258,7 @@ fn refuses_invalid_export_sources_stage_and_placement() {
 fn refuses_unsupported_interpolation_and_graphics_resources() {
     for (index, replacement, expected_offset, expected) in [
         (0, 1, 0, "instruction is unsupported"),
-        (1, 4, 0, "instruction is unsupported"),
+        (1, 0x20, 0, "instruction is unsupported"),
         (4, 2, 4, "matching second interpolation phase"),
         (5, 1, 4, "matching second interpolation phase"),
         (6, 0x25, 4, "matching second interpolation phase"),

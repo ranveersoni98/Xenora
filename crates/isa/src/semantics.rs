@@ -183,21 +183,60 @@ pub enum Operation {
     RoundNearestEven,
     /// Binary32 rounding down to an integral value (guide 12.8).
     Floor,
+    /// MIMG `image_load`: typed texel read at the resource base level.
+    ImageLoad,
+    /// MIMG `image_load_mip`: typed texel read at an explicit integer mip level.
+    ImageLoadMip,
+    /// MIMG `image_store`: typed texel write at the resource base level.
+    ImageStore,
+    /// MIMG `image_store_mip`: typed texel write at an explicit integer mip level.
+    ImageStoreMip,
+    /// MIMG `image_get_resinfo`: integer width, height, depth and mip-count query.
+    ImageGetResInfo,
     /// MIMG `image_sample_lz`: sample a 2D texture at level of detail zero.
     ImageSampleLz,
     /// MIMG `image_sample_l`: sample a 2D texture at an explicit level of
     /// detail read from the address tuple.
     ImageSampleL,
-    /// DS indexed dword write.
+    /// MIMG `image_sample_b`: sample a 2D texture with an LOD bias read from
+    /// the address tuple.
+    ImageSampleB,
+    /// MIMG `image_sample_d`: sample a 2D texture using explicit derivatives.
+    ImageSampleD,
+    /// MIMG `image_gather4`: gather one selected component from a 2x2 texel footprint.
+    ImageGather4,
+    /// DS single-address write.
     DataShareWrite,
-    /// DS indexed pair of dword writes.
+    /// DS indexed pair of separately addressed writes.
     DataShareWrite2,
-    /// DS indexed dword read.
+    /// DS single-address read.
     DataShareRead,
-    /// DS indexed pair of dword reads.
+    /// DS indexed pair of separately addressed reads.
     DataShareRead2,
     /// DS indexed wrapping unsigned dword add, optionally returning the old value.
     DataShareAtomicAdd,
+    /// DS indexed dword bitwise read-modify-write, optionally returning the old word.
+    DataShareAtomicBitwise,
+    /// DS indexed signed or unsigned dword minimum, optionally returning the prior word.
+    DataShareAtomicMin,
+    /// DS indexed signed or unsigned dword maximum, optionally returning the prior word.
+    DataShareAtomicMax,
+    /// DS indexed wrapping unsigned dword subtraction.
+    DataShareAtomicSub,
+    /// DS indexed wrapping unsigned reverse subtraction.
+    DataShareAtomicRsub,
+    /// DS indexed bounded unsigned increment.
+    DataShareAtomicInc,
+    /// DS indexed bounded unsigned decrement.
+    DataShareAtomicDec,
+    /// DS masked clear followed by OR into a dword.
+    DataShareAtomicMskor,
+    /// DS dword compare and store.
+    DataShareAtomicCmpst,
+    /// DS dword exchange, returning the previous word.
+    DataShareAtomicExchange,
+    /// DS exchange at two independently addressed dwords with paired return.
+    DataShareAtomicExchange2,
     /// Synchronize the waves of the synthetic threadgroup.
     Barrier,
     /// Signed or unsigned 32-bit integer to binary32 (guide 12.8).
@@ -894,12 +933,32 @@ pub enum OperandRule {
     DsWrite,
     /// DS two-address write: ADDR, DATA0 and DATA1 are byte-wise VGPR fields.
     DsWrite2,
+    /// DS pair of qword writes using two consecutive-register sources.
+    DsWrite2B64,
     /// DS single-address read: ADDR is a VGPR input and VDST a written VGPR.
     DsRead,
+    /// DS single-address read of 64 bits.
+    DsReadB64,
+    /// DS single-address read of 96 bits.
+    DsReadB96,
+    /// DS single-address read of 128 bits.
+    DsReadB128,
+    /// DS single-address write of 64 bits.
+    DsWriteB64,
+    /// DS single-address write of 96 bits.
+    DsWriteB96,
+    /// DS single-address write of 128 bits.
+    DsWriteB128,
     /// DS two-address read: ADDR is a VGPR input and VDST the first of two written VGPRs.
     DsRead2,
+    /// DS pair of qword reads into four consecutive VGPRs.
+    DsRead2B64,
     /// DS atomic with return: ADDR and DATA0 are VGPR inputs and VDST is written.
     DsAtomicReturn,
+    /// LDS address, two data words and one returning VGPR.
+    DsAtomicDualReturn,
+    /// LDS address, two data words and two consecutive returning VGPRs.
+    DsAtomicPairReturn,
     /// MIMG 2D sample (IMAGE_SAMPLE_LZ and IMAGE_SAMPLE_L): VDATA is the first
     /// destination VGPR, VADDR the first address VGPR, SRSRC the base of an
     /// eight-aligned SGPR resource descriptor and SSAMP the base of a

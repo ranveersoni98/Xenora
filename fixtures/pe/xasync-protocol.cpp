@@ -30,7 +30,7 @@ __declspec(dllimport) void XAsyncComplete(XAsyncBlock*, long, unsigned long long
 __declspec(dllimport) long XAsyncGetStatus(XAsyncBlock*, bool);
 __declspec(dllimport) long XAsyncGetResult(XAsyncBlock*, const void*, unsigned long long, void*, unsigned long long*);
 __declspec(dllimport) void XAsyncCancel(XAsyncBlock*);
-__declspec(dllimport) void* XTaskQueueGetCurrentProcessTaskQueue();
+__declspec(dllimport) bool XTaskQueueGetCurrentProcessTaskQueue(void**);
 __declspec(dllimport) void XTaskQueueSetCurrentProcessTaskQueue(void*);
 __declspec(dllimport) void ExitProcess(unsigned int);
 __declspec(dllimport) void* CreateThread(void*, unsigned long long, unsigned int (*)(void*), void*, unsigned int, unsigned int*);
@@ -148,9 +148,14 @@ extern "C" void entry() {
 #ifdef XENORA_PROCESS_QUEUE
     // The process queue pair: a block with no queue of its own schedules
     // through the process one, exactly as the documentation describes.
-    if (XTaskQueueGetCurrentProcessTaskQueue() != queue) {
+    void* processQueue = 0;
+    if (!XTaskQueueGetCurrentProcessTaskQueue(&processQueue) || !processQueue) {
         ExitProcess(40);
     }
+    // The returned handle is separately owned. Dispatch through it to prove
+    // that the process fallback reaches the same queue, then release it.
+    XTaskQueueDispatch(processQueue, 0, 0);
+    XTaskQueueCloseHandle(processQueue);
 #endif
 #ifdef XENORA_WAIT
     // A waiting status query blocks only this guest thread: the worker runs,
@@ -211,5 +216,8 @@ extern "C" void entry() {
         ExitProcess(20);
     }
     XTaskQueueCloseHandle(queue);
+#ifdef XENORA_PROCESS_QUEUE
+    XTaskQueueSetCurrentProcessTaskQueue(0);
+#endif
     ExitProcess(0);
 }

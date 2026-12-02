@@ -170,6 +170,20 @@ pub enum Op {
         addr: u8,
         dwords: u8,
     },
+    /// SCRATCH read of `dwords` consecutive dwords at the per-lane 32-bit
+    /// private-memory byte offset in `addr`.
+    ScratchLoad {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
+    /// SCRATCH write of `dwords` consecutive dwords at the per-lane 32-bit
+    /// private-memory byte offset in `addr`.
+    ScratchStore {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
     WaitRead,
     WaitWrite,
     /// SMEM `S_BUFFER_LOAD_DWORD`, `_X2` and `_X4` into consecutive SGPRs.
@@ -322,9 +336,36 @@ pub enum Op {
     },
     /// Threadgroup barrier; a no-op in the production one-wave workgroup model.
     Barrier,
-    /// MIMG 2D image sample (IMAGE_SAMPLE_LZ or IMAGE_SAMPLE_L) writing one
-    /// VGPR per DMASK-selected component; `explicit_lod` reads the LOD from
-    /// `coord + 2` instead of level zero.
+    /// MIMG 2D typed image load (IMAGE_LOAD or IMAGE_LOAD_MIP) writing one
+    /// VGPR per DMASK-selected component; `explicit_mip` reads the integer mip
+    /// from `coord + 2` instead of the descriptor base level.
+    ImageLoad {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+        explicit_mip: bool,
+    },
+    /// MIMG 2D resource-information query writing width, height, depth and
+    /// mip count to four consecutive VGPRs. Out-of-range mip selections read
+    /// zero under Xenora's bounded contract.
+    ImageGetResInfo {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+    },
+    /// MIMG 2D typed image store reading one VGPR per DMASK-selected component.
+    ImageStore {
+        data: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+        explicit_mip: bool,
+    },
+    /// MIMG 2D image sample (IMAGE_SAMPLE_LZ, IMAGE_SAMPLE_L or bounded
+    /// IMAGE_SAMPLE_B) writing one VGPR per DMASK-selected component;
+    /// `explicit_lod` reads the LOD from the address tuple instead of level zero.
     ImageSample {
         dst: u8,
         coord: u8,
@@ -332,6 +373,29 @@ pub enum Op {
         sampler: u8,
         dmask: u8,
         explicit_lod: bool,
+        /// Whether the explicit level is the leading instruction bias of IMAGE_SAMPLE_B.
+        biased: bool,
+    },
+    /// MIMG 2D image sample with explicit derivatives. The bounded Xenora
+    /// contract derives an exact integer mip from the maximum scaled
+    /// derivative component.
+    ImageSampleD {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
+    /// MIMG 2D single-component gather of the four texels in a bilinear 2x2
+    /// MIMG 2D single-component gather of the four texels in a bilinear 2x2
+    /// footprint. DMASK must contain exactly one component bit; the four
+    /// results always occupy dst..dst+3 in Xenora's documented gather order.
+    ImageGather4 {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
     },
     End,
 }
@@ -2661,9 +2725,16 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
         )
     });
     if uses_flat
-        && program
-            .iter()
-            .any(|instruction| matches!(instruction.op, Op::ImageSample { .. }))
+        && program.iter().any(|instruction| {
+            matches!(
+                instruction.op,
+                Op::ImageSample { .. }
+                    | Op::ImageGather4 { .. }
+                    | Op::ImageLoad { .. }
+                    | Op::ImageStore { .. }
+                    | Op::ImageGetResInfo { .. }
+            )
+        })
     {
         return Err(error(0, "flat and image memory cannot be mixed"));
     }
@@ -2776,6 +2847,12 @@ fn descriptor_detail(detail: texture_sampling::SamplingError) -> &'static str {
         }
         texture_sampling::SamplingError::InvalidLod => {
             "explicit LOD is not a representable integer mip level"
+        }
+        texture_sampling::SamplingError::NonFiniteStoreData => {
+            "typed image store data is non-finite"
+        }
+        texture_sampling::SamplingError::StoreOutOfBounds => {
+            "typed image store is outside the resource"
         }
     }
 }
@@ -2926,6 +3003,50 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 };
                 (op, 8)
             }
+            // SCRATCH loads and stores (guide 9.5 and 12.18.2): zero
+            // immediate offset, null SADDR 0x7d, no cache-control or LDS bits.
+            // The bounded implementable subset covers naturally endian-defined
+            // dword widths; byte/short forms remain unsupported.
+            [
+                0,
+                0x40,
+                opcode @ (0x30 | 0x34 | 0x38 | 0x3c | 0x70 | 0x74 | 0x78 | 0x7c),
+                0xdc,
+                addr,
+                data,
+                0x7d,
+                vdst,
+                ..,
+            ] => {
+                let load = matches!(opcode, 0x30 | 0x34 | 0x38 | 0x3c);
+                let dwords = match opcode {
+                    0x34 | 0x74 => 2,
+                    0x3c | 0x7c => 3,
+                    0x38 | 0x78 => 4,
+                    _ => 1,
+                };
+                if load && *data != 0 || !load && *vdst != 0 {
+                    return Err(error(offset, "malformed scratch memory operands"));
+                }
+                let data = if load { *vdst } else { *data };
+                if usize::from(data) + dwords > 256 {
+                    return Err(error(offset, "scratch register range exceeds the file"));
+                }
+                let op = if load {
+                    Op::ScratchLoad {
+                        data,
+                        addr: *addr,
+                        dwords: dwords as u8,
+                    }
+                } else {
+                    Op::ScratchStore {
+                        data,
+                        addr: *addr,
+                        dwords: dwords as u8,
+                    }
+                };
+                (op, 8)
+            }
             // FLAT/GLOBAL loads and stores (guide 13.1.x): zero immediate
             // offset, null SADDR 0x7d, no cache-control or LDS bits. SEG=0 is
             // flat and SEG=2 global; both share the synthetic flat space.
@@ -3054,6 +3175,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     71 => ScalarUnary::Andn2Wrexec,
                     _ => ScalarUnary::Absolute,
                 };
+                // SAVEEXEC / WREXEC have their own operand domain. The eleven
+                // integer unary forms in this subset cannot source VCC.
+                if *op < 60 && matches!(source, 106 | 107) {
+                    return Err(error(offset, "unsupported scalar unary VCC source"));
+                }
                 let (source, length) = decode_scalar(*source, tail, offset)?;
                 (Op::ScalarUnary(kind, destination & 0x7f, source), length)
             }
@@ -4069,22 +4195,63 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             [_, _, _, 0xd8, ..] => return Err(error(offset, "unsupported DS encoding")),
             [0, 0, 0x8a, 0xbf, ..] => (Op::Barrier, 4),
             // MIMG (guide 8.2 and 13.9 Table 100, printed page 277): byte 3
-            // carries the ENCODING 0b111100 and the opcode's high bit; byte 2
-            // its low six bits and byte 0 its low bit. Non-NSA is two dwords.
-            [low, flags, op_lo, 0xf0, vaddr, vdata, srsrc, ssamp, ..] => {
-                let opcode = u16::from(*low & 1) << 7 | u16::from(*op_lo >> 2);
-                let explicit_lod = match opcode {
-                    39 => false,
-                    36 => true,
+            // carries the ENCODING 0b111100 and opcode bit 6; byte 2 the low
+            // six bits and byte 0 its high bit. Non-NSA is two dwords.
+            [low, flags, op_lo, encoding, vaddr, vdata, srsrc, ssamp, ..]
+                if encoding & 0xfe == 0xf0 =>
+            {
+                let opcode = u16::from(*low & 1) << 7
+                    | u16::from(encoding & 1) << 6
+                    | u16::from(*op_lo >> 2);
+                enum MimgKind {
+                    Load { explicit_mip: bool },
+                    Store { explicit_mip: bool },
+                    ResInfo,
+                    Sample { explicit_lod: bool, biased: bool },
+                    SampleD,
+                    Gather4,
+                }
+                let kind = match opcode {
+                    0 => MimgKind::Load {
+                        explicit_mip: false,
+                    },
+                    1 => MimgKind::Load { explicit_mip: true },
+                    8 => MimgKind::Store {
+                        explicit_mip: false,
+                    },
+                    9 => MimgKind::Store { explicit_mip: true },
+                    14 => MimgKind::ResInfo,
+                    36 => MimgKind::Sample {
+                        explicit_lod: true,
+                        biased: false,
+                    },
+                    34 => MimgKind::SampleD,
+                    37 => MimgKind::Sample {
+                        explicit_lod: true,
+                        biased: true,
+                    },
+                    39 => MimgKind::Sample {
+                        explicit_lod: false,
+                        biased: false,
+                    },
+                    64 => MimgKind::Gather4,
                     _ => return Err(error(offset, "unsupported MIMG opcode")),
                 };
+                let typed = matches!(
+                    kind,
+                    MimgKind::Load { .. } | MimgKind::Store { .. } | MimgKind::ResInfo
+                );
                 // Bounded scope (guide Table 41, printed page 69): non-NSA, DIM
-                // 2D, DLC/UNORM/GLC/DA/R128/TFE/LWE clear, a nonzero DMASK, and
-                // clear reserved/A16/D16 bits.
+                // 2D, DLC/GLC/DA/R128/TFE/LWE clear, a nonzero DMASK, and clear
+                // reserved/A16/D16 bits. Samples require normalized addressing
+                // (UNORM clear); integer texel loads require UNORM set.
                 let dmask = *flags & 0xf;
+                let expected_flags = if typed { 0x10 } else { 0 };
                 if *low & 0xfe != 0x08
-                    || *flags & 0xf0 != 0
+                    || *flags & 0xf0 != expected_flags
                     || dmask == 0
+                    || (matches!(kind, MimgKind::ResInfo) && dmask != 0xf)
+                    || (matches!(kind, MimgKind::Gather4) && !dmask.is_power_of_two())
                     || *op_lo & 0x3 != 0
                     || *ssamp & 0xfc != 0
                 {
@@ -4092,22 +4259,78 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 }
                 let resource = (*srsrc & 0x1f) * 4;
                 let sampler = ((*srsrc >> 5) | ((*ssamp & 0x3) << 3)) * 4;
-                if resource > 98 || sampler > 102 {
+                if resource > 98 || (!typed && sampler > 102) || (typed && sampler != 0) {
                     return Err(error(offset, "unsupported MIMG descriptor registers"));
                 }
-                let data_end = u32::from(*vdata) + dmask.count_ones();
-                let address_end = u32::from(*vaddr) + if explicit_lod { 3 } else { 2 };
+                let address_dwords = match kind {
+                    MimgKind::Load { explicit_mip } if explicit_mip => 3,
+                    MimgKind::Load { .. } => 2,
+                    MimgKind::Store { explicit_mip } if explicit_mip => 3,
+                    MimgKind::Store { .. } => 2,
+                    MimgKind::ResInfo => 1,
+                    MimgKind::Gather4 => 2,
+                    MimgKind::SampleD => 6,
+                    MimgKind::Sample { explicit_lod, .. } if explicit_lod => 3,
+                    MimgKind::Sample { .. } => 2,
+                };
+                let data_dwords = if matches!(kind, MimgKind::Gather4) {
+                    4
+                } else {
+                    dmask.count_ones()
+                };
+                let data_end = u32::from(*vdata) + data_dwords;
+                let address_end = u32::from(*vaddr) + address_dwords;
                 if data_end > 256 || address_end > 256 {
                     return Err(error(offset, "unsupported MIMG register span"));
                 }
                 (
-                    Op::ImageSample {
-                        dst: *vdata,
-                        coord: *vaddr,
-                        resource,
-                        sampler,
-                        dmask,
-                        explicit_lod,
+                    match kind {
+                        MimgKind::Load { explicit_mip } => Op::ImageLoad {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            dmask,
+                            explicit_mip,
+                        },
+                        MimgKind::Store { explicit_mip } => Op::ImageStore {
+                            data: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            dmask,
+                            explicit_mip,
+                        },
+                        MimgKind::ResInfo => Op::ImageGetResInfo {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            dmask,
+                        },
+                        MimgKind::SampleD => Op::ImageSampleD {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            sampler,
+                            dmask,
+                        },
+                        MimgKind::Gather4 => Op::ImageGather4 {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            sampler,
+                            dmask,
+                        },
+                        MimgKind::Sample {
+                            explicit_lod,
+                            biased,
+                        } => Op::ImageSample {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            sampler,
+                            dmask,
+                            explicit_lod,
+                            biased,
+                        },
                     },
                     8,
                 )
@@ -4409,6 +4632,8 @@ impl OutputProof {
                     | Op::Store { .. }
                     | Op::FlatLoad { .. }
                     | Op::FlatStore { .. }
+                    | Op::ScratchLoad { .. }
+                    | Op::ScratchStore { .. }
                     | Op::AtomicAdd { .. }
                     | Op::AtomicCmpSwap { .. }
             )
@@ -4433,6 +4658,13 @@ impl OutputProof {
             }
             Op::FlatStore { addr, dwords, .. } => {
                 return self.prove_flat(addr, dwords, true, offset);
+            }
+            Op::ScratchLoad { data, dwords, .. } => {
+                self.clear(data, usize::from(dwords));
+                return Ok(());
+            }
+            Op::ScratchStore { .. } => {
+                return Ok(());
             }
             Op::AtomicAdd {
                 data,
@@ -4464,8 +4696,16 @@ impl OutputProof {
                 self.clear(dst, 2);
                 return Ok(());
             }
-            Op::ImageSample { dst, dmask, .. } => {
+            Op::ImageSample { dst, dmask, .. } | Op::ImageLoad { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
+                return Ok(());
+            }
+            Op::ImageGather4 { dst, .. } => {
+                self.clear(dst, 4);
+                return Ok(());
+            }
+            Op::ImageGetResInfo { dst, .. } => {
+                self.clear(dst, 4);
                 return Ok(());
             }
             Op::Swap(dst, src) => {
@@ -4564,6 +4804,12 @@ fn execute_wave(
     // The bounded synthetic workgroup has one 1024-byte LDS allocation,
     // zero-initialized before the wave starts.
     let mut lds = [0_u32; 256];
+    // Xenora's bounded scratch allocation is 64 zero-initialized private bytes
+    // per work-item. It is thread memory, so lanes never share or alias it.
+    let mut scratch = vec![[0_u8; 64]; lanes];
+    // Typed-image stores mutate an overlay of the descriptor backing bytes so a
+    // completed store can be observed by a later typed load in the same wave.
+    let mut image_texture = None::<Vec<u8>>;
     // Index-based control flow so backward branches can rewind the cursor;
     // the fuel bound turns non-terminating loops into execution errors.
     let mut fuel = 1_000_000usize;
@@ -4632,6 +4878,8 @@ fn execute_wave(
                     | Op::Store { .. }
                     | Op::FlatLoad { .. }
                     | Op::FlatStore { .. }
+                    | Op::ScratchLoad { .. }
+                    | Op::ScratchStore { .. }
                     | Op::AtomicAdd { .. }
                     | Op::AtomicCmpSwap { .. }
                     | Op::ScalarLoad { .. }
@@ -4639,6 +4887,8 @@ fn execute_wave(
                     | Op::WaitWrite
                     | Op::WaitScalar
                     | Op::ImageSample { .. }
+                    | Op::ImageLoad { .. }
+                    | Op::ImageStore { .. }
                     | Op::DataShareWrite { .. }
                     | Op::DataShareWrite2 { .. }
                     | Op::DataShareRead { .. }
@@ -5036,6 +5286,77 @@ fn execute_wave(
                     }
                 }
                 pending_read = Some(PendingVmem { writes });
+            }
+            Op::ScratchLoad {
+                data: dst,
+                addr,
+                dwords,
+            } => {
+                if dst == 0 || pending_read.is_some() {
+                    return Err(error(
+                        offset,
+                        "invalid scratch load destination or overlapping load",
+                    ));
+                }
+                if pending_write.iter().any(|pending| *pending) {
+                    return Err(error(offset, "scratch load before the store wait"));
+                }
+                for component in 0..dwords {
+                    if pending_ds_return.as_ref().is_some_and(|returned| {
+                        returned.iter().flatten().any(|(first, _, second)| {
+                            *first == dst + component
+                                || second.is_some_and(|(register, _)| register == dst + component)
+                        })
+                    }) {
+                        return Err(error(offset, "VGPR writes pending a data-share wait"));
+                    }
+                }
+                let width_bytes = u64::from(dwords) * 4;
+                let mut writes = Vec::new();
+                for (lane, lane_memory) in scratch.iter().enumerate().take(lanes) {
+                    let byte = u64::from(read(lane, addr)?);
+                    let in_range = byte + width_bytes <= 64;
+                    for component in 0..u64::from(dwords) {
+                        let value = if in_range {
+                            let base = (byte + component * 4) as usize;
+                            u32::from_le_bytes([
+                                lane_memory[base],
+                                lane_memory[base + 1],
+                                lane_memory[base + 2],
+                                lane_memory[base + 3],
+                            ])
+                        } else {
+                            0
+                        };
+                        writes.push((lane, dst + component as u8, value));
+                    }
+                }
+                pending_read = Some(PendingVmem { writes });
+            }
+            Op::ScratchStore {
+                data: src,
+                addr,
+                dwords,
+            } => {
+                if pending_read.is_some() {
+                    return Err(error(offset, "scratch store before the load wait"));
+                }
+                let width_bytes = u64::from(dwords) * 4;
+                for lane in 0..lanes {
+                    let byte = u64::from(read(lane, addr)?);
+                    let in_range = byte + width_bytes <= 64;
+                    let mut values = Vec::new();
+                    for component in 0..dwords {
+                        values.push(read(lane, src + component)?);
+                    }
+                    if in_range {
+                        for (component, value) in values.into_iter().enumerate() {
+                            let base = (byte + component as u64 * 4) as usize;
+                            scratch[lane][base..base + 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    pending_write[lane] = true;
+                }
             }
             Op::FlatLoad {
                 data: dst,
@@ -6303,6 +6624,317 @@ fn execute_wave(
                     Err(error(offset, "lane did not write its output"))
                 };
             }
+            Op::ImageGetResInfo {
+                dst,
+                coord,
+                resource,
+                dmask,
+            } => {
+                if dmask != 0xf {
+                    return Err(error(
+                        offset,
+                        "resource-information queries require dmask:0xf in the bounded contract",
+                    ));
+                }
+                if dst > 252 {
+                    return Err(error(
+                        offset,
+                        "resource-information destination span exceeds the register file",
+                    ));
+                }
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let (desc, _base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+
+                // Read every mip source before writing any destination: the
+                // destination range may overlap the coordinate register. An
+                // out-of-range mip is outside the public hardware contract, so
+                // Xenora's bounded query contract deterministically reads zero.
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let mip = read(lane, coord)?;
+                    let valid = mip < desc.mips;
+                    let layout = valid.then(|| desc.mip_layouts[mip as usize]);
+                    let values = [
+                        layout.map_or(0, |layout| layout.width as u32),
+                        layout.map_or(0, |layout| layout.height as u32),
+                        if valid { 1 } else { 0 },
+                        if valid { desc.mips } else { 0 },
+                    ];
+                    for (component, value) in values.into_iter().enumerate() {
+                        writes.push((lane, dst + component as u8, value));
+                    }
+                }
+                for (lane, dst, value) in writes {
+                    if dst == 0 || pending_vmem_contains(&pending_read, dst) {
+                        return Err(error(offset, "write to immutable or pending VGPR"));
+                    }
+                    registers[lane][usize::from(dst)] = Some(value);
+                }
+            }
+            Op::ImageStore {
+                data,
+                coord,
+                resource,
+                dmask,
+                explicit_mip,
+            } => {
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let (desc, base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                if image_texture.is_none() {
+                    let bytes = buffer
+                        .iter()
+                        .flat_map(|word| word.to_le_bytes())
+                        .collect::<Vec<u8>>();
+                    let required = desc
+                        .required_size()
+                        .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let data = bytes
+                        .get(base..base.saturating_add(required))
+                        .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+                    image_texture = Some(data.to_vec());
+                }
+
+                // Validate every active lane before any mutation so a refusal
+                // never exposes a partial store. DMASK-selected source data is
+                // packed consecutively in R,G,B,A order.
+                let mut writes = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let x = read(lane, coord)?;
+                    let y = read(lane, coord + 1)?;
+                    let mip = if explicit_mip {
+                        read(lane, coord + 2)?
+                    } else {
+                        0
+                    };
+                    if texture_sampling::load_rgba8_2d(
+                        image_texture.as_ref().expect("image overlay initialized"),
+                        &desc,
+                        mip,
+                        x,
+                        y,
+                    )
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?
+                    .is_none()
+                    {
+                        return Err(error(offset, "typed image store is outside the resource"));
+                    }
+                    let mut components = [0u8; 4];
+                    let mut slot = data;
+                    for (component, output) in components.iter_mut().enumerate() {
+                        if dmask & (1 << component) == 0 {
+                            continue;
+                        }
+                        let bits = read(lane, slot)?;
+                        *output = texture_sampling::store_unorm8_component(bits)
+                            .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                        slot += 1;
+                    }
+                    writes.push((lane, mip, x, y, components));
+                }
+                for (lane, mip, x, y, components) in writes {
+                    texture_sampling::store_rgba8_2d(
+                        image_texture.as_mut().expect("image overlay initialized"),
+                        &desc,
+                        mip,
+                        x,
+                        y,
+                        components,
+                    )
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    pending_write[lane] = true;
+                }
+            }
+            Op::ImageLoad {
+                dst,
+                coord,
+                resource,
+                dmask,
+                explicit_mip,
+            } => {
+                if pending_write.iter().any(|pending| *pending) {
+                    return Err(error(offset, "image load before the store wait"));
+                }
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let (desc, base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                if image_texture.is_none() {
+                    let bytes = buffer
+                        .iter()
+                        .flat_map(|word| word.to_le_bytes())
+                        .collect::<Vec<u8>>();
+                    let required = desc
+                        .required_size()
+                        .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let data = bytes
+                        .get(base..base.saturating_add(required))
+                        .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+                    image_texture = Some(data.to_vec());
+                }
+                let data = image_texture.as_ref().expect("image overlay initialized");
+
+                // Every source is read before any destination write. Out-of-range
+                // coordinates and mip levels deterministically read zero in this
+                // bounded typed-load contract.
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let x = read(lane, coord)?;
+                    let y = read(lane, coord + 1)?;
+                    let mip = if explicit_mip {
+                        read(lane, coord + 2)?
+                    } else {
+                        0
+                    };
+                    let texel = texture_sampling::load_rgba8_2d(data, &desc, mip, x, y)
+                        .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let mut slot = dst;
+                    for component in 0..4u8 {
+                        if dmask & (1 << component) == 0 {
+                            continue;
+                        }
+                        let value = texel.map_or(0, |texel| {
+                            (f32::from(texel[usize::from(component)]) / 255.0).to_bits()
+                        });
+                        writes.push((lane, slot, value));
+                        slot += 1;
+                    }
+                }
+                for (lane, dst, value) in writes {
+                    if dst == 0 || pending_vmem_contains(&pending_read, dst) {
+                        return Err(error(offset, "write to immutable or pending VGPR"));
+                    }
+                    registers[lane][usize::from(dst)] = Some(value);
+                }
+            }
+            Op::ImageGather4 {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            } => {
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let sampler_words = read_descriptor_words(&scalars, sampler, 4, offset)?;
+                let (desc, base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                texture_sampling::validate_sampler_descriptor(
+                    sampler_words.try_into().unwrap(),
+                    desc.mips - 1,
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let bytes = buffer
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect::<Vec<u8>>();
+                let required = desc
+                    .required_size()
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let data = bytes
+                    .get(base..base.saturating_add(required))
+                    .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+                let component = usize::try_from(dmask.trailing_zeros()).unwrap();
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let u = read(lane, coord)?;
+                    let v = read(lane, coord + 1)?;
+                    let texels = texture_sampling::gather4_rgba8_2d(
+                        data,
+                        &desc,
+                        f32::from_bits(u),
+                        f32::from_bits(v),
+                    )
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    for (index, texel) in texels.iter().enumerate() {
+                        writes.push((
+                            lane,
+                            dst + index as u8,
+                            (f32::from(texel[component]) / 255.0).to_bits(),
+                        ));
+                    }
+                }
+                for (lane, dst, value) in writes {
+                    if dst == 0 || pending_vmem_contains(&pending_read, dst) {
+                        return Err(error(offset, "write to immutable or pending VGPR"));
+                    }
+                    registers[lane][usize::from(dst)] = Some(value);
+                }
+            }
+            Op::ImageSampleD {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            } => {
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let sampler_words = read_descriptor_words(&scalars, sampler, 4, offset)?;
+                let (desc, base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                texture_sampling::validate_sampler_descriptor(
+                    sampler_words.try_into().unwrap(),
+                    desc.mips - 1,
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let bytes = buffer
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect::<Vec<u8>>();
+                let required = desc
+                    .required_size()
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let data = bytes
+                    .get(base..base.saturating_add(required))
+                    .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let derivatives = [
+                        read(lane, coord)?,
+                        read(lane, coord + 1)?,
+                        read(lane, coord + 2)?,
+                        read(lane, coord + 3)?,
+                    ];
+                    let mip = texture_sampling::derivative_mip(derivatives, &desc)
+                        .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let texel = texture_sampling::sample_rgba8_2d(
+                        data,
+                        &desc,
+                        mip,
+                        f32::from_bits(read(lane, coord + 4)?),
+                        f32::from_bits(read(lane, coord + 5)?),
+                    )
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let mut slot = dst;
+                    for component in 0..4u8 {
+                        if dmask & (1 << component) == 0 {
+                            continue;
+                        }
+                        writes.push((
+                            lane,
+                            slot,
+                            (f32::from(texel[usize::from(component)]) / 255.0).to_bits(),
+                        ));
+                        slot += 1;
+                    }
+                }
+                for (lane, dst, value) in writes {
+                    if dst == 0 || pending_vmem_contains(&pending_read, dst) {
+                        return Err(error(offset, "write to immutable or pending VGPR"));
+                    }
+                    registers[lane][usize::from(dst)] = Some(value);
+                }
+            }
             Op::ImageSample {
                 dst,
                 coord,
@@ -6310,6 +6942,7 @@ fn execute_wave(
                 sampler,
                 dmask,
                 explicit_lod,
+                biased,
             } => {
                 // The T# and S# descriptors are wave-uniform: read and validate
                 // them once, then sample for each active lane.
@@ -6337,13 +6970,39 @@ fn execute_wave(
 
                 // Active lanes sample and write one VGPR per DMASK component.
                 // All sources are read before any destination is written, so a
-                // destination may overlap a coordinate register.
+                // destination may overlap a coordinate register. A biased sample
+                // is bounded to wave-uniform coordinate bits: then the derivative
+                // LOD is zero and the instruction bias is the explicit mip level.
+                if biased {
+                    let mut uniform_coordinates = None;
+                    for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                        let coordinates = (read(lane, coord + 1)?, read(lane, coord + 2)?);
+                        if let Some(expected) = uniform_coordinates {
+                            if coordinates != expected {
+                                return Err(error(
+                                    offset,
+                                    "biased image sample coordinates are not wave-uniform",
+                                ));
+                            }
+                        } else {
+                            uniform_coordinates = Some(coordinates);
+                        }
+                    }
+                }
                 let mut writes: Vec<(usize, u8, u32)> = Vec::new();
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
-                    let u = read(lane, coord)?;
-                    let v = read(lane, coord + 1)?;
+                    let (u, v) = if biased {
+                        (read(lane, coord + 1)?, read(lane, coord + 2)?)
+                    } else {
+                        (read(lane, coord)?, read(lane, coord + 1)?)
+                    };
                     let mip = if explicit_lod {
-                        texture_sampling::lod_to_mip(read(lane, coord + 2)?, &desc)
+                        let lod_word = if biased {
+                            read(lane, coord)?
+                        } else {
+                            read(lane, coord + 2)?
+                        };
+                        texture_sampling::lod_to_mip(lod_word, &desc)
                             .map_err(|detail| error(offset, descriptor_detail(detail)))?
                     } else {
                         0

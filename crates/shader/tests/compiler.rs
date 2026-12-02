@@ -1321,7 +1321,7 @@ fn refuses_image_sample_after_a_later_descriptor_write() {
 /// The six assembled MIMG image-sample fixtures. Each writes a different DMASK
 /// component or an explicit LOD, so the compiled IR and MSL name the form, the
 /// sampled channels and the level.
-const IMAGE_SAMPLE_FIXTURES: [(&[u8], &str, &str, u32); 6] = [
+const IMAGE_SAMPLE_FIXTURES: [(&[u8], &str, &str, u32); 7] = [
     (
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmask1.bin"),
         "sample_lz.2d.f32",
@@ -1355,6 +1355,12 @@ const IMAGE_SAMPLE_FIXTURES: [(&[u8], &str, &str, u32); 6] = [
     (
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod1.bin"),
         "sample_l.2d.f32",
+        "rgba",
+        0x3f80_0000,
+    ),
+    (
+        include_bytes!("../../../fixtures/rdna2/image-sample-b.bin"),
+        "sample_b.2d.f32",
         "rgba",
         0x3f80_0000,
     ),
@@ -1487,7 +1493,7 @@ fn image_samples_guard_their_runtime_domain() {
         let lod_checks = msl
             .matches("tex0.get_num_mip_levels())) { bad |= 1u; }")
             .count();
-        if form == "sample_l.2d.f32" {
+        if form == "sample_l.2d.f32" || form == "sample_b.2d.f32" {
             assert_eq!(lod_checks, samples, "explicit LOD check: {msl}");
             assert!(
                 compiled.ir.contains(", lod t"),
@@ -1520,6 +1526,175 @@ fn image_sample_domain_guard_follows_a_partial_exec() {
     assert!(compiled.ir.contains("exec=0x00000005"), "{}", compiled.ir);
 }
 
+/// IMAGE_GATHER4 writes four positions even though DMASK selects exactly one
+/// texture channel. The lowering must preserve the documented position order
+/// and guard every generated gather expression.
+#[test]
+fn image_gather4_lowers_positions_channel_and_domain_guards() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/image-gather4.bin");
+    let compiled = compile(Architecture::Gfx1030, fixture).expect("compile image_gather4");
+    assert_eq!(
+        compiled.ir.matches("gather4.2d.f32").count(),
+        4,
+        "{}",
+        compiled.ir
+    );
+    for position in 0..4 {
+        assert!(
+            compiled.ir.contains(&format!("[r][{position}]")),
+            "missing position {position}: {}",
+            compiled.ir
+        );
+    }
+    assert_eq!(
+        compiled.msl.matches(".gather(samp0").count(),
+        4,
+        "{}",
+        compiled.msl
+    );
+    assert!(compiled.msl.contains("component::x"), "{}", compiled.msl);
+    assert_eq!(
+        compiled
+            .msl
+            .matches("atomic_fetch_or_explicit(fault, bad, memory_order_relaxed)")
+            .count(),
+        4,
+        "every gather expression is domain-guarded: {}",
+        compiled.msl
+    );
+    assert!(
+        !compiled.msl.contains("xenora_whole_level(t"),
+        "gather has no explicit LOD call: {}",
+        compiled.msl
+    );
+
+    for (dmask, component) in [(2u8, "y"), (4, "z"), (8, "w")] {
+        let mut fixture = fixture.to_vec();
+        let mimg = fixture.len() - 24;
+        assert_eq!(fixture[mimg + 1], 1);
+        fixture[mimg + 1] = dmask;
+        let compiled =
+            compile(Architecture::Gfx1030, &fixture).expect("compile gather DMASK variant");
+        assert!(
+            compiled.msl.contains(&format!("component::{component}")),
+            "{}",
+            compiled.msl
+        );
+    }
+}
+
+/// The four gather destinations are independent architectural writes. Under a
+/// partial EXEC mask each active value merges with that destination's prior
+/// lane value instead of overwriting inactive lanes.
+#[test]
+fn image_gather4_under_a_partial_exec_merges_every_destination() {
+    let mut program: Vec<u32> = (0..12).map(|index| 0xbe88_0380 + (index << 16)).collect();
+    program.extend_from_slice(&IMAGE_SAMPLE_LOADS);
+    program.extend([
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0x7e04_0280, // v_mov_b32_e32 v2, 0
+        0x7e06_0280, // v_mov_b32_e32 v3, 0
+        0x7e0a_0280, // v_mov_b32_e32 v5, 0
+        0x7e0c_0280, // v_mov_b32_e32 v6, 0
+        0x7e0e_0280, // v_mov_b32_e32 v7, 0
+        0x7e10_0280, // v_mov_b32_e32 v8, 0
+        0xbefe_0385, // s_mov_b32 exec_lo, 5
+        0xf100_0108, // image_gather4 v[5:8], v[2:3], s[8:15], s[16:19] dmask:0x1
+        0x0082_0502,
+        0xbefe_03c1, // s_mov_b32 exec_lo, -1
+        0xe070_2000, // buffer_store_dword v5, v0, s[4:7], 0 idxen
+        0x8001_0500,
+        0xbbfd_0000,
+        0xbf81_0000,
+    ]);
+    let compiled = compile(Architecture::Gfx1030, &words(&program))
+        .expect("compile partially active image_gather4");
+    assert_eq!(
+        compiled.ir.matches("merge.lanes mask=0x00000005").count(),
+        4,
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled.ir.matches("exec=0x00000005").count() >= 4,
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled
+            .msl
+            .contains("if (bad != 0u && ((0x00000005u >> (index & 31u)) & 1u) != 0u)"),
+        "{}",
+        compiled.msl
+    );
+}
+
+/// IMAGE_SAMPLE_D lowers explicit derivatives through Xenora's bounded
+/// maximum-scaled-footprint mip proof, checks every coordinate and derivative,
+/// and samples the proven integer level.
+#[test]
+fn image_sample_d_lowers_derivative_mip_domain_and_channels() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/image-sample-d.bin");
+    let compiled = compile(Architecture::Gfx1030, fixture).expect("compile image_sample_d");
+    assert_eq!(
+        compiled.ir.matches("sample_d.2d.f32").count(),
+        4,
+        "{}",
+        compiled.ir
+    );
+    assert_eq!(
+        compiled
+            .msl
+            .matches("sample_d_mip = xenora_power2_mip")
+            .count(),
+        4,
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        compiled.msl.contains("float sample_d_f0"),
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        compiled.msl.contains("level(float(sample_d_safe_mip_"),
+        "{}",
+        compiled.msl
+    );
+    assert_eq!(
+        compiled
+            .msl
+            .matches("atomic_fetch_or_explicit(fault, bad, memory_order_relaxed)")
+            .count(),
+        4,
+        "every explicit-derivative sample is domain-guarded: {}",
+        compiled.msl
+    );
+    for channel in ["r", "g", "b", "a"] {
+        assert!(
+            compiled.ir.contains(&format!("[{channel}] exec=")),
+            "{}",
+            compiled.ir
+        );
+    }
+}
+
+/// IMAGE_SAMPLE_B shares the same sampler/resource binding contract as the
+/// other sampling forms. This is a regression test for the binding verifier's
+/// coverage of opcode 37.
+#[test]
+fn image_sample_b_uses_the_synthetic_binding_contract() {
+    let fixture = include_bytes!("../../../fixtures/rdna2/image-sample-b.bin");
+    compile(Architecture::Gfx1030, fixture).expect("compile image_sample_b");
+    let mut wrong = fixture.to_vec();
+    // Move the sampler field from s[16:19] to s[12:15] in the second MIMG word.
+    let mimg = wrong.len() - 24;
+    assert_eq!(wrong[mimg + 6], 0x82);
+    wrong[mimg + 6] = 0x62;
+    let error = compile(Architecture::Gfx1030, &wrong).unwrap_err();
+    assert!(matches!(error, CompileError::Verify { .. }), "{error:?}");
+}
+
 /// A program without an image sample keeps the two-buffer kernel signature.
 #[test]
 fn programs_without_samples_bind_no_fault_word() {
@@ -1528,6 +1703,121 @@ fn programs_without_samples_bind_no_fault_word() {
         assert!(!compiled.msl.contains("fault"), "{}", compiled.msl);
         assert!(!compiled.msl.contains("xenora_finite"), "{}", compiled.msl);
     }
+}
+
+/// The preparation witnesses are now the first typed-load contract fixtures:
+/// non-NSA 2D image_load/image_load_mip with UNORM integer addressing, a
+/// linear RGBA8 resource and a zero out-of-range result.
+const IMAGE_LOAD_FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/image-load.bin");
+const IMAGE_LOAD_MIP_FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/image-load-mip.bin");
+const IMAGE_GET_RESINFO_FIXTURE: &[u8] =
+    include_bytes!("../../../fixtures/rdna2/image-get-resinfo.bin");
+
+#[test]
+fn typed_image_loads_compile_to_bounded_texture_reads() {
+    for (fixture, form) in [
+        (IMAGE_LOAD_FIXTURE, "image_load.2d.f32"),
+        (IMAGE_LOAD_MIP_FIXTURE, "image_load_mip.2d.f32"),
+    ] {
+        let compiled = compile(Architecture::Gfx1030, fixture).expect("compile typed image load");
+        assert!(compiled.ir.contains(form), "{}: {}", form, compiled.ir);
+        assert!(
+            compiled
+                .msl
+                .contains("texture2d<float, access::read> tex0 [[texture(0)]]"),
+            "typed reads use read access: {}",
+            compiled.msl
+        );
+        assert!(
+            !compiled.msl.contains("sampler samp0")
+                && !compiled.msl.contains("fault [[buffer(2)]]"),
+            "typed loads have no sampler or sample fault word: {}",
+            compiled.msl
+        );
+        assert_eq!(
+            compiled.msl.matches("tex0.read(uint2").count(),
+            4,
+            "dmask 0xf reads R, G, B and A: {}",
+            compiled.msl
+        );
+        assert_eq!(
+            compiled.msl.matches("tex0.get_num_mip_levels()").count(),
+            4,
+            "every component bounds-checks the mip: {}",
+            compiled.msl
+        );
+        assert!(
+            compiled.msl.contains("tex0.get_width") && compiled.msl.contains("tex0.get_height"),
+            "coordinates are bounds-checked before every read: {}",
+            compiled.msl
+        );
+    }
+}
+
+#[test]
+fn image_get_resinfo_compiles_to_bounded_texture_dimension_queries() {
+    let compiled = compile(Architecture::Gfx1030, IMAGE_GET_RESINFO_FIXTURE)
+        .expect("compile resource-information fixture");
+    assert!(
+        compiled.ir.contains("image_get_resinfo.2d.u32"),
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled
+            .msl
+            .contains("texture2d<float, access::read> tex0 [[texture(0)]]"),
+        "resource queries use read-only texture metadata access: {}",
+        compiled.msl
+    );
+    for component in ["width", "height", "depth", "mip_count"] {
+        assert!(
+            compiled.ir.contains(component),
+            "missing {component}: {}",
+            compiled.ir
+        );
+    }
+    assert_eq!(
+        compiled.msl.matches("tex0.get_num_mip_levels()").count(),
+        5,
+        "four validity checks plus the mip-count result: {}",
+        compiled.msl
+    );
+    assert!(
+        compiled.msl.contains("tex0.get_width") && compiled.msl.contains("tex0.get_height"),
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        !compiled.msl.contains("sampler samp0") && !compiled.msl.contains("fault [[buffer(2)]]"),
+        "queries have no sampler or fault word: {}",
+        compiled.msl
+    );
+}
+
+#[test]
+fn typed_image_load_requires_the_two_resource_descriptor_loads() {
+    let mut program: Vec<u32> = (0..12).map(|index| 0xbe88_0380 + (index << 16)).collect();
+    program.extend([
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0), without the resource loads
+        0x7e04_0280, // v_mov_b32_e32 v2, 0
+        0x7e06_0280, // v_mov_b32_e32 v3, 0
+        0xf000_1f08, // image_load v5, v[2:3], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+        0x0002_0502,
+        0xbf81_0000, // s_endpgm
+    ]);
+    let error = compile(Architecture::Gfx1030, &words(&program)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CompileError::DescriptorProvenance {
+                register: 8,
+                expected: "s_buffer_load_dwordx4 s[8:11], s[0:3], 0x0",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 fn words(words: &[u32]) -> Vec<u8> {
@@ -2655,4 +2945,84 @@ fn mubuf_rejects_overlapping_output_memory_writes() {
             ..
         })
     ));
+}
+
+#[test]
+fn scratch_private_fixture_compiles_to_thread_private_memory() {
+    let code = include_bytes!("../../../fixtures/rdna2/scratch-private.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.compute_output,
+        Some(ComputeOutputMemory::LaneLocal)
+    );
+    assert!(
+        compiled.msl.contains("thread uchar xenora_scratch[64]"),
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        compiled.ir.contains("scratch.store.u32 private"),
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled.msl.contains("uint(xenora_scratch"),
+        "{}",
+        compiled.msl
+    );
+}
+
+#[test]
+fn scratch_private_x3_fixture_compiles_to_thread_private_memory() {
+    let code = include_bytes!("../../../fixtures/rdna2/scratch-private-x3.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.compute_output,
+        Some(ComputeOutputMemory::LaneLocal)
+    );
+    assert!(compiled.ir.contains("scratch.store.u32 private"));
+    assert!(compiled.ir.contains("scratch.load.u32 private"));
+}
+
+#[test]
+fn scratch_private_subword_fixture_compiles_to_thread_private_memory() {
+    let code = include_bytes!("../../../fixtures/rdna2/scratch-private-subword.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.compute_output,
+        Some(ComputeOutputMemory::LaneLocal)
+    );
+    for mnemonic in ["u8", "s8", "u16", "s16"] {
+        assert!(
+            compiled
+                .ir
+                .contains(&format!("scratch.load.{mnemonic} private")),
+            "{}",
+            compiled.ir
+        );
+    }
+    assert!(compiled.ir.contains("scratch.store.u8 private"));
+    assert!(compiled.ir.contains("scratch.store.u16 private"));
+}
+
+#[test]
+fn scratch_private_immediate_fixture_compiles_to_thread_private_memory() {
+    let code = include_bytes!("../../../fixtures/rdna2/scratch-private-imm.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.compute_output,
+        Some(ComputeOutputMemory::LaneLocal)
+    );
+    assert!(
+        compiled.ir.contains("scratch.load.u32 private"),
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled.ir.contains("scratch.store.u32 private"),
+        "{}",
+        compiled.ir
+    );
+    assert!(compiled.msl.contains("long(4)"), "{}", compiled.msl);
+    assert!(compiled.msl.contains("long(-4)"), "{}", compiled.msl);
 }

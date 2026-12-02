@@ -301,3 +301,80 @@ fn reserved_version_dictionary_and_block_size_fields_are_rejected() {
         assert!(decode_lz4_frame(&changed).is_err());
     }
 }
+
+#[test]
+fn systematic_truncation_and_byte_mutation_do_not_corrupt_output_silently() {
+    let frame = unhex(INDEPENDENT_BLOCKS_FRAME);
+    let expected = expected_payload();
+    assert_eq!(decode_lz4_frame(&frame).expect("valid frame"), expected);
+
+    // Every strict prefix is incomplete, including prefixes that end exactly
+    // inside a block header, checksum or terminal end mark.
+    for len in 0..frame.len() {
+        assert!(
+            decode_lz4_frame(&frame[..len]).is_err(),
+            "truncated length {len} must fail"
+        );
+    }
+
+    // The reference vector carries block and content checksums. Some encoded
+    // mutations can describe the same bytes through a different valid LZ4
+    // encoding, so success is not itself malformed; however a successful
+    // mutation must never decode to different plaintext.
+    let mut accepted_equivalent = 0usize;
+    for index in 0..frame.len() {
+        let mut changed = frame.clone();
+        changed[index] ^= 1 << (index % 8);
+        if let Ok(decoded) = decode_lz4_frame(&changed) {
+            assert_eq!(
+                decoded, expected,
+                "byte mutation at {index} silently changed decoded plaintext"
+            );
+            accepted_equivalent += 1;
+        }
+    }
+    eprintln!(
+        "lz4 systematic byte corpus: {} bytes, {} equivalent encodings accepted",
+        frame.len(),
+        accepted_equivalent
+    );
+}
+
+#[test]
+fn deterministic_malformed_frame_corpus_is_bounded_and_panic_free() {
+    let base = uncompressed_frame(&expected_payload()[..1024]);
+    let mut state = 0x4c5a_3456_789a_bcdeu64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    for case in 0..1024usize {
+        let mut input = base.clone();
+        for _ in 0..(random() % 7 + 1) {
+            let position = (random() as usize) % input.len();
+            input[position] ^= (random() as u8) | 1;
+        }
+        match random() % 4 {
+            0 => {
+                let end = (random() as usize) % (input.len() + 1);
+                input.truncate(end);
+            }
+            1 => {
+                let position = (random() as usize) % (input.len() + 1);
+                input.insert(position, random() as u8);
+            }
+            2 => input.extend_from_slice(&(random() as u32).to_le_bytes()),
+            _ => {}
+        }
+        let decoded = decode_lz4_frame(&input);
+        if let Ok(bytes) = decoded {
+            assert!(
+                bytes.len() <= xenora_streaming::lz4frame::MAX_LZ4_FRAME_OUTPUT_BYTES,
+                "case {case} exceeded the output bound"
+            );
+        }
+    }
+}

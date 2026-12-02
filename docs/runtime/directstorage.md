@@ -89,9 +89,15 @@ covered by archive tests, raw LZ4, LZ4 frames, multi-megabyte memory copies,
 staging limits and output byte budgets. A focused churn suite also performs
 10,000 queue create/close cycles and 10,000 submit/process memory-request
 cycles, then verifies that no queue entry, pending source byte or pending output
-byte remains. Independent LZ4 frame vectors were produced by the reference
-`lz4` command-line program, while their plaintext is recreated arithmetically
-in the tests. Local execution evidence is recorded in CLAIM-DSTORAGE-HOST-M1.
+byte remains. LZ4 frame hardening checks every strict truncation prefix and one
+systematic byte mutation at every byte position of the independent reference
+frame, requiring that any mutation which still parses decodes exactly the same
+plaintext. A deterministic 1,024-case malformed corpus mutates, truncates,
+inserts into and extends a small valid frame while exercising the bounded
+decoder without panics. Independent LZ4 frame vectors were produced by the
+reference `lz4` command-line program, while their plaintext is recreated
+arithmetically in the tests. Local execution evidence is recorded in
+CLAIM-DSTORAGE-HOST-M1.
 
 Remaining unsupported contracts are guest COM/API registration, authentic
 Xbox `IDStorage*X` interface layout, GPU buffer or texture destinations,

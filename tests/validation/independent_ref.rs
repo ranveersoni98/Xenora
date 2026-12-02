@@ -233,6 +233,18 @@ enum Insn {
         addr: u8,
         dwords: u8,
     },
+    /// SCRATCH private-memory load at a per-lane byte offset.
+    ScratchLoad {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
+    /// SCRATCH private-memory store at a per-lane byte offset.
+    ScratchStore {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
     WaitRead,
     WaitWrite,
     /// SMEM `s_buffer_load_dword`, `_x2` or `_x4` from the synthetic input
@@ -389,6 +401,7 @@ struct Lane {
     pending_write: bool,
     /// Old/read values of one outstanding returning DS instruction.
     pending_ds: PendingDsValue,
+    scratch: [u8; 64],
     store_executed: bool,
     /// A lane-local failure; the lane stops executing.
     error: Option<String>,
@@ -519,6 +532,8 @@ impl WriteProof {
                     | Insn::Store { .. }
                     | Insn::FlatLoad { .. }
                     | Insn::FlatStore { .. }
+                    | Insn::ScratchLoad { .. }
+                    | Insn::ScratchStore { .. }
                     | Insn::AtomicAdd { .. }
                     | Insn::AtomicCmpSwap { .. }
             )
@@ -548,6 +563,11 @@ impl WriteProof {
             Insn::FlatStore { addr, dwords, .. } => {
                 return self.prove_flat(addr, dwords, true, offset);
             }
+            Insn::ScratchLoad { data, dwords, .. } => {
+                self.clear(data, usize::from(dwords));
+                return Ok(());
+            }
+            Insn::ScratchStore { .. } => return Ok(()),
             Insn::AtomicAdd {
                 data,
                 index,
@@ -685,6 +705,7 @@ fn run_wave(
                 pending_read: None,
                 pending_write: false,
                 pending_ds: None,
+                scratch: [0; 64],
                 store_executed: false,
                 error: None,
             }
@@ -3075,6 +3096,62 @@ fn lane_step(
             }
             return Ok(());
         }
+        Insn::ScratchLoad { data, addr, dwords } => {
+            if data == 0 || lane.pending_read.is_some() {
+                return Err(format!("{offset:#x}: invalid or overlapping scratch load"));
+            }
+            if lane.pending_write {
+                return Err(format!("{offset:#x}: scratch load before the store wait"));
+            }
+            for component in 0..dwords {
+                check_destination(data + component, pending_read, lane.pending_ds, offset)?;
+            }
+            let byte = u64::from(read_vgpr(lane, addr, offset)?);
+            let width_bytes = u64::from(dwords) * 4;
+            let in_range = byte + width_bytes <= 64;
+            let mut values = [0; 4];
+            if in_range {
+                for component in 0..u64::from(dwords) {
+                    let base = (byte + component * 4) as usize;
+                    values[component as usize] = u32::from_le_bytes([
+                        lane.scratch[base],
+                        lane.scratch[base + 1],
+                        lane.scratch[base + 2],
+                        lane.scratch[base + 3],
+                    ]);
+                }
+            }
+            lane.pending_read = Some(PendingRead {
+                base: data,
+                width: match dwords {
+                    2 => LoadWidth::Dwordx2,
+                    4 => LoadWidth::Dwordx4,
+                    _ => LoadWidth::Dword,
+                },
+                values,
+            });
+            return Ok(());
+        }
+        Insn::ScratchStore { data, addr, dwords } => {
+            if lane.pending_read.is_some() {
+                return Err(format!("{offset:#x}: scratch store before the load wait"));
+            }
+            let byte = u64::from(read_vgpr(lane, addr, offset)?);
+            let width_bytes = u64::from(dwords) * 4;
+            let in_range = byte + width_bytes <= 64;
+            let mut values = Vec::new();
+            for component in 0..dwords {
+                values.push(read_vgpr(lane, data + component, offset)?);
+            }
+            if in_range {
+                for (component, value) in values.into_iter().enumerate() {
+                    let base = (byte + component as u64 * 4) as usize;
+                    lane.scratch[base..base + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            lane.pending_write = true;
+            return Ok(());
+        }
         Insn::FlatLoad { data, addr, dwords } => {
             if data == 0 || lane.pending_read.is_some() {
                 return Err(format!("{offset:#x}: invalid or overlapping load"));
@@ -4440,6 +4517,44 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             };
             return Ok((insn, 8));
         }
+    }
+    // SCRATCH (SEG 1) dword, dwordx2 and dwordx4 loads and stores: zero
+    // immediate offset, null SADDR, cache-control bits clear and no LDS route.
+    if first & 0xfc00_0000 == 0xdc00_0000 && first & 0xc000 == 0x4000 {
+        if first & 0x0003_3fff != 0 {
+            return Err(fail("scratch operand outside the synthetic space"));
+        }
+        let op = (first >> 18) & 0x7f;
+        let (load, dwords) = match op {
+            12 => (true, 1_u8),
+            13 => (true, 2),
+            14 => (true, 4),
+            28 => (false, 1),
+            29 => (false, 2),
+            30 => (false, 4),
+            _ => return Err(fail("unsupported scratch opcode")),
+        };
+        let second = word(code, offset + 4)?;
+        let bytes = second.to_le_bytes();
+        let (addr, data_field, saddr, vdst) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+        if saddr != 0x7d {
+            return Err(fail("scratch scalar address is not null"));
+        }
+        if load && data_field != 0 || !load && vdst != 0 {
+            return Err(fail("malformed scratch memory operands"));
+        }
+        let data = if load { vdst } else { data_field };
+        if usize::from(data) + usize::from(dwords) > 256 {
+            return Err(fail("scratch register range exceeds the file"));
+        }
+        return Ok((
+            if load {
+                Insn::ScratchLoad { data, addr, dwords }
+            } else {
+                Insn::ScratchStore { data, addr, dwords }
+            },
+            8,
+        ));
     }
     // FLAT (SEG 0) and GLOBAL (SEG 2) dword and dwordx4 loads and stores:
     // zero immediate offset, null SADDR, every cache-control bit clear.

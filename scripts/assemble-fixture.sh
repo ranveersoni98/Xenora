@@ -33,7 +33,7 @@ fixtures='add bitwise-branch float-exact or shifts ashr
     image-load image-load-mip image-store image-store-mip image-store-dmask5 image-get-resinfo
     vector-convert vop3-mul32 vop3-half-unary-coverage rgb565-rgba8
     mubuf-atomic mubuf-load-x2 mubuf-load-x4 mubuf-store-x2 mubuf-store-x4
-    flat-copy-x4 flat-global-forms'
+    flat-copy-x4 flat-global-forms scratch-private'
 
 prep_fixtures='prep-vop3p-dot prep-vopc-cmpx prep-fma prep-mimg-image-load prep-mimg-image-load-mip prep-ds-exchange
     prep-mubuf-multiword prep-sopp-loop-zero prep-sopp-loop-one prep-sopp-loop-multi

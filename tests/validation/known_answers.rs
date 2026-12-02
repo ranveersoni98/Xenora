@@ -1409,7 +1409,7 @@ mod review {
     #[test]
     fn float_results_and_rejections_follow_the_guide_domain() {
         let fixture = include_bytes!("../../fixtures/rdna2/float-exact.bin");
-        let input = [
+        let input: [u32; 8] = [
             0,
             0x003f_ffff,
             0x0040_0000,
@@ -3010,6 +3010,68 @@ mod review {
                 vec![0xa5a5_a578, 0xa5a5_a5ef],
             ),
         ]
+    }
+
+    #[test]
+    fn scratch_private_fixture_roundtrips_dword_widths_on_both_interpreters() {
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
+        let input: [u32; 8] = [0, 1, 7, 0x1000_0000, 0xffff_ff00, 31, 0xaaaa_bbbb, 5];
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| (*value).wrapping_add(0x40).wrapping_mul(3))
+            .collect();
+        verify(code, &input, Some(&expected));
+    }
+
+    #[test]
+    fn scratch_private_supports_misaligned_accesses_and_bounds_whole_accesses() {
+        let fixture = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
+        let input: [u32; 4] = [3, 0x1000, 0xffff_ff00, 8];
+        let base_expected = |value: u32, first_width: u32| {
+            let base = value.wrapping_add(0x40);
+            base.wrapping_mul(first_width)
+                .wrapping_add(base.wrapping_mul(2))
+        };
+
+        // Inline integer move encodings: the three scratch offsets occupy the
+        // low source byte at file offsets 52, 64 and 76. Move every access by
+        // one byte; the byte-addressed private memory still round-trips.
+        let mut misaligned = fixture.to_vec();
+        for (position, immediate) in [(52, 0x81), (64, 0x89), (76, 0x91)] {
+            misaligned[position] = immediate;
+        }
+        let expected: Vec<u32> = input.iter().map(|value| base_expected(*value, 1)).collect();
+        verify(&misaligned, &input, Some(&expected));
+
+        // A four-byte access at byte 61 crosses the end of the 64-byte bounded
+        // allocation. Xenora's documented whole-access rule ignores the store
+        // and makes the matching load zero; the x2/x4 accesses still succeed.
+        let mut out_of_range = fixture.to_vec();
+        out_of_range[52] = 0xbd; // inline integer 61
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(2))
+            .collect();
+        verify(&out_of_range, &input, Some(&expected));
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device with API and shader validation"]
+    fn scratch_private_native_metal_known_answers() {
+        assert_eq!(std::env::var("MTL_DEBUG_LAYER").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MTL_SHADER_VALIDATION").as_deref(), Ok("1"));
+        let code = include_bytes!("../../fixtures/rdna2/scratch-private.bin");
+        let compiled = compile(Architecture::Gfx1030, code).unwrap();
+        let input: Vec<u32> = (0..64).map(|lane| lane * 37 + 5).collect();
+        let expected: Vec<u32> = input
+            .iter()
+            .map(|value| value.wrapping_add(0x40).wrapping_mul(3))
+            .collect();
+        let actual = xenora_metal::NativeCompute::new()
+            .unwrap()
+            .run_words(&compiled.msl, xenora_shader::ENTRY_POINT, &input)
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

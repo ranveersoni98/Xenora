@@ -4,11 +4,11 @@ use std::fmt;
 
 pub use xenora_isa::{
     Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DataShareArithmeticOp,
-    DataShareBitwiseOp, DataShareExchangeOp, DataShareMinMaxOp, DataShareOp, DataSharePairStride,
-    DataShareReadWidth, DataShareWideWidth, DataShareWriteWidth, Dpp16Control, DppKind, DppSource,
-    ExportTarget, ImageSampleOp, Instruction, InterpolationPhase, PackedSelect, ScalarAluOp,
-    ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource,
-    ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op,
+    DataShareBitwiseOp, DataShareD16ReadWidth, DataShareExchangeOp, DataShareMinMaxOp, DataShareOp,
+    DataSharePairStride, DataShareReadWidth, DataShareWideWidth, DataShareWriteWidth, Dpp16Control,
+    DppKind, DppSource, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase, PackedSelect,
+    ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
+    ScalarSource, ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op,
     VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op,
     VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
     VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp,
@@ -539,6 +539,66 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 data0,
                 offset: combined,
             },
+            DataShareOp::SwizzleB32 => {
+                if data0 != 0 || data1 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused DS DATA0 and DATA1 to be zero",
+                    ));
+                }
+                // Guide section 12.13.1: the example and pseudocode do not
+                // agree on the source-lane mapping of nonzero rotate masks.
+                if (0xc000..0xe000).contains(&combined) && combined & 31 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "masked DS_SWIZZLE rotate is outside the verified domain",
+                    ));
+                }
+                Instruction::DataShareSwizzle {
+                    dst: vdst,
+                    data: addr,
+                    pattern: combined,
+                }
+            }
+            DataShareOp::PermuteB32 | DataShareOp::BpermuteB32 => {
+                if data1 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused DS DATA1 to be zero",
+                    ));
+                }
+                Instruction::DataSharePermute {
+                    dst: vdst,
+                    addr,
+                    data0,
+                    offset: combined,
+                    scatter: op == DataShareOp::PermuteB32,
+                }
+            }
+            DataShareOp::WriteAddTidB32 => {
+                if addr != 0 || data1 != 0 || vdst != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS fields to be zero",
+                    ));
+                }
+                Instruction::DataShareWriteAddTid {
+                    data0,
+                    offset: combined,
+                }
+            }
+            DataShareOp::ReadAddTidB32 => {
+                if addr != 0 || data0 != 0 || data1 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS fields to be zero",
+                    ));
+                }
+                Instruction::DataShareReadAddTid {
+                    dst: vdst,
+                    offset: combined,
+                }
+            }
             DataShareOp::WriteB8 | DataShareOp::WriteB16 => {
                 if data1 != 0 || vdst != 0 {
                     return Err(unsupported(
@@ -556,6 +616,24 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     data0,
                     offset: combined,
                     width,
+                }
+            }
+            DataShareOp::WriteB8D16Hi | DataShareOp::WriteB16D16Hi => {
+                if data1 != 0 || vdst != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS data and destination fields to be zero",
+                    ));
+                }
+                Instruction::DataShareWriteD16High {
+                    addr,
+                    data0,
+                    offset: combined,
+                    width: if op == DataShareOp::WriteB8D16Hi {
+                        DataShareWriteWidth::Byte
+                    } else {
+                        DataShareWriteWidth::Halfword
+                    },
                 }
             }
             DataShareOp::Write2B32 | DataShareOp::Write2St64B32 => {
@@ -605,6 +683,35 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     addr,
                     offset: combined,
                     width,
+                }
+            }
+            DataShareOp::ReadU8D16
+            | DataShareOp::ReadU8D16Hi
+            | DataShareOp::ReadI8D16
+            | DataShareOp::ReadI8D16Hi
+            | DataShareOp::ReadU16D16
+            | DataShareOp::ReadU16D16Hi => {
+                if data0 != 0 || data1 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS data fields to be zero",
+                    ));
+                }
+                let (width, high) = match op {
+                    DataShareOp::ReadU8D16 => (DataShareD16ReadWidth::U8, false),
+                    DataShareOp::ReadU8D16Hi => (DataShareD16ReadWidth::U8, true),
+                    DataShareOp::ReadI8D16 => (DataShareD16ReadWidth::I8, false),
+                    DataShareOp::ReadI8D16Hi => (DataShareD16ReadWidth::I8, true),
+                    DataShareOp::ReadU16D16 => (DataShareD16ReadWidth::U16, false),
+                    DataShareOp::ReadU16D16Hi => (DataShareD16ReadWidth::U16, true),
+                    _ => unreachable!("only D16 reads reach this branch"),
+                };
+                Instruction::DataShareReadD16 {
+                    dst: vdst,
+                    addr,
+                    offset: combined,
+                    width,
+                    high,
                 }
             }
             DataShareOp::Read2B32 | DataShareOp::Read2St64B32 => {
@@ -756,6 +863,21 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 data0,
                 offset: combined,
             },
+            DataShareOp::AddF32 | DataShareOp::AddRtnF32 => {
+                let returns = op == DataShareOp::AddRtnF32;
+                if data1 != 0 || (!returns && vdst != 0) {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS fields to be zero",
+                    ));
+                }
+                Instruction::DataShareAtomicAddF32 {
+                    dst: returns.then_some(vdst),
+                    addr,
+                    data0,
+                    offset: combined,
+                }
+            }
             DataShareOp::AndB32
             | DataShareOp::OrB32
             | DataShareOp::XorB32
@@ -855,12 +977,16 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             | DataShareOp::MskorRtnB32
             | DataShareOp::CmpstB32
             | DataShareOp::CmpstRtnB32
+            | DataShareOp::CmpstF32
+            | DataShareOp::CmpstRtnF32
             | DataShareOp::WrxchgRtnB32 => {
                 let (kind, dst) = match op {
                     DataShareOp::MskorB32 => (DataShareExchangeOp::MaskedOr, None),
                     DataShareOp::MskorRtnB32 => (DataShareExchangeOp::MaskedOr, Some(vdst)),
                     DataShareOp::CmpstB32 => (DataShareExchangeOp::CompareStore, None),
                     DataShareOp::CmpstRtnB32 => (DataShareExchangeOp::CompareStore, Some(vdst)),
+                    DataShareOp::CmpstF32 => (DataShareExchangeOp::CompareStoreF32, None),
+                    DataShareOp::CmpstRtnF32 => (DataShareExchangeOp::CompareStoreF32, Some(vdst)),
                     DataShareOp::WrxchgRtnB32 => (DataShareExchangeOp::Exchange, Some(vdst)),
                     _ => unreachable!(
                         "only DS exchange and conditional operations reach this branch"
@@ -1143,10 +1269,10 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let mnemonic = op.mnemonic();
         let dst = ((first >> 16) & 0x7f) as u8;
         match op.semantics().operands {
-            OperandRule::Sop1Move if !matches!(dst, 0..=107 | 126..=127) => {
+            OperandRule::Sop1Move if !matches!(dst, 0..=107 | 124 | 126..=127) => {
                 return Err(unsupported(
                     mnemonic,
-                    "expected a normal SGPR or EXEC/VCC destination",
+                    "expected a normal SGPR, M0, or EXEC/VCC destination",
                 ));
             }
             OperandRule::Sop1Sgpr if dst > 105 => {

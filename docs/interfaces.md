@@ -2316,6 +2316,35 @@ through `ServicesState`. See the [guest audio contract](runtime/xaudio2.md)
 for supported formats, guest ABI, reproducible tests and limits. Commercial
 Xbox execution is unsupported.
 
+## Host media timestamp synchronization
+
+`xenora-media` provides a host-only synchronization primitive for decoded
+video frames. Media time uses 100-nanosecond integer units. The master clock
+is an audio sample clock between 8,000 and 384,000 Hz, converted with exact
+non-accumulating integer arithmetic. Streams are bounded to twenty-four hours,
+the clock clamps at the declared duration, and each audio-clock advance call is
+bounded to ten minutes at the stream rate.
+
+Decoded frames carry an opaque caller identifier, a nonnegative presentation
+timestamp and a positive duration. The queue is bounded to at most 32 frames.
+Validation rejects zero-duration or overlong frames, timestamp overflow, frames
+outside the stream duration, regressed or overlapping timestamps, input after
+end-of-stream and a full queue. `AvSynchronizer::evaluate` deterministically
+returns waiting, paused, hold, present, drop, loop-restart or end-of-stream
+states. A frame may be presented up to the configured lateness tolerance after
+its nominal end and is dropped beyond it; a queued newer frame that is already
+due supersedes a stale frame even inside that tolerance. The default tolerance
+is 20 ms and the maximum is ten seconds.
+
+Seeking is bounded to the declared duration, clears queued frames and requires
+the caller to feed replacement frames. Finite and infinite looping restart the
+clock at zero after end of input; zero-duration streams cannot loop. The type is
+internally synchronized, cloneable, closeable and performs bounded work per
+call. This interface does not expose Media Foundation COM objects, source
+readers, byte streams, codecs, containers, AVFoundation/VideoToolbox integration,
+DRM or protected content. It is original host middleware only, documented in
+[Host audio/video synchronization core](runtime/media-sync.md).
+
 ## Synthetic tiled textures
 
 The texture crate reads original fixtures in an array-layer-major layout. Each

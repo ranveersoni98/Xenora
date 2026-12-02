@@ -281,6 +281,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-media"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-metal"
 version = "0.1.0"
 dependencies = [

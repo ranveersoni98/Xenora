@@ -137,7 +137,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                 };
                 let mut bytes = [0; 32];
                 bytes[..8].copy_from_slice(&(address + 8).to_le_bytes());
-                for (slot, entry) in bytes[8..].chunks_exact_mut(8).zip(entries) {
+                for (slot, entry) in bytes[8..].as_chunks_mut::<8>().0.iter_mut().zip(entries) {
                     slot.copy_from_slice(&entry.to_le_bytes());
                 }
                 if let Err(e) = m.write_bytes(address, &bytes) {

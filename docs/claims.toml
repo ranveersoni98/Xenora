@@ -314,6 +314,39 @@ test = "cargo test --locked -p xenora-audio --test output native_finish_drains_a
 uncertainty = "One local default output device and a silent PCM test waveform. Ring consumption and successful owner cleanup were observed; physical waveform and other device behavior were not measured."
 
 [[claim]]
+id = "CLAIM-DSTORAGE-PUBLIC-SEMANTICS"
+class = "B"
+claim = "Public DirectStorage documentation describes prioritized capacity-bounded queues, staged requests with optional half-capacity automatic submission, cancellation-tag masks, signal/status/error records, memory destinations and a 16-byte alignment rule for compressed file offsets in the console-facing documentation."
+sources = [
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-enqueuerequest",
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-submit",
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-cancelrequestswithtag",
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-enqueuestatus",
+    "https://learn.microsoft.com/en-us/windows/win32/dstorage/dstorage/nf-dstorage-idstoragequeue-retrieveerrorrecord",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/features/console/storage/directstorage/directstorage-overview",
+]
+retrieved = "2026-12-02"
+architecture = "Public Win32 DirectStorage documentation and public GDK DirectStorage overview"
+test = "Read the referenced public API pages and overview; no SDK header, console interface or hardware was accessed."
+uncertainty = "The pages do not establish Xbox COM interface identifiers, vtable ordering or real-title behavior. Xenora implements a documented host model rather than ABI compatibility."
+
+[[claim]]
+id = "CLAIM-DSTORAGE-HOST-M1"
+class = "A"
+claim = "The original host DirectStorage-style queues and LZ4 frame decoder passed focused positive, negative, cancellation, status, budget, file-range, multi-megabyte and independent reference-vector tests locally on Apple silicon."
+sources = [
+    "crates/streaming/src/dstorage.rs",
+    "crates/streaming/src/lz4frame.rs",
+    "crates/streaming/tests/dstorage.rs",
+    "crates/streaming/tests/lz4frame.rs",
+    "docs/runtime/directstorage.md",
+]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64, Rust 1.100.0"
+test = "cargo test --locked -p xenora-streaming --test dstorage && cargo test --locked -p xenora-streaming --test lz4frame"
+uncertainty = "Local synthetic host evidence only. No guest program, COM ABI, Xbox console, GPU destination, commercial title or GDeflate stream was exercised."
+
+[[claim]]
 id = "CLAIM-GDEFLATE-PUBLIC-FORMAT"
 class = "B"
 claim = "The implemented container and bitstream semantics are derived only from RFC 1951, expired public IETF draft draft-uralsky-gdeflate-00, and Microsoft's public DirectStorage/GDeflate documentation."

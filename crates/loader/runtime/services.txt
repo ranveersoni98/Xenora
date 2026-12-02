@@ -8527,3 +8527,579 @@ service msvcp140.dll ?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH
     fails with the memory fault unmapped or overflowing object storage answers
     ref ios ctor-dtor state
     test runtime_file_types::recovered_wide_ios_setstate_preserves_existing_bits
+
+service combase.dll WindowsCreateString(source: ptr, length: u32, string: ptr) -> i32
+    handler windows_create_string
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output, E_POINTER for a null source with nonzero length, E_OUTOFMEMORY when guest allocation fails, or MEM_E_INVALID_SIZE for an oversized request
+    ref winstring.h WindowsCreateString
+    test runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory
+    test runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes
+
+service combase.dll WindowsCreateStringReference(source: ptr, length: u32, header: ptr, string: ptr) -> i32
+    handler windows_create_string_reference
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for null header or output or a missing terminator, E_POINTER for invalid input memory, or E_OUTOFMEMORY when bookkeeping cannot be created
+    ref winstring.h WindowsCreateStringReference
+    test runtime_winrt_strings::winrt_fast_pass_strings_reference_memory_and_duplicates_copy_it
+
+service combase.dll WindowsDeleteString(string: handle) -> i32
+    handler windows_delete_string
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails never; null, empty, unknown and fast-pass strings are documented no-ops
+    ref winstring.h WindowsDeleteString
+    test runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory
+
+service combase.dll WindowsDuplicateString(string: handle, new_string: ptr) -> i32
+    handler windows_duplicate_string
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output or unknown non-null string, or E_OUTOFMEMORY when copying a fast-pass string fails
+    ref winstring.h WindowsDuplicateString
+    test runtime_winrt_strings::winrt_fast_pass_strings_reference_memory_and_duplicates_copy_it
+    test runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes
+
+service combase.dll WindowsGetStringLen(string: handle) -> u32
+    handler windows_get_string_len
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails never for a valid string; invalid handles are outside the documented contract and answer zero in this bounded implementation
+    ref winstring.h WindowsGetStringLen
+    test runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory
+
+service combase.dll WindowsGetStringRawBuffer(string: handle, length: ptr) -> ptr
+    handler windows_get_string_raw_buffer
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails never for a valid string; invalid handles are outside the documented contract and answer null in this bounded implementation
+    ref winstring.h WindowsGetStringRawBuffer
+    test runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory
+
+service combase.dll WindowsIsStringEmpty(string: handle) -> u32
+    handler windows_is_string_empty
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails never for a valid string
+    ref winstring.h WindowsIsStringEmpty
+    test runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory
+
+service combase.dll WindowsCompareStringOrdinal(first: handle, second: handle, result: ptr) -> i32
+    handler windows_compare_string_ordinal
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null result or unknown non-null string
+    ref winstring.h WindowsCompareStringOrdinal
+    test runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units
+    test runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes
+
+service combase.dll WindowsConcatString(first: handle, second: handle, new_string: ptr) -> i32
+    handler windows_concat_string
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output or length overflow, or E_OUTOFMEMORY when allocation fails
+    ref winstring.h WindowsConcatString
+    test runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units
+
+service combase.dll WindowsPreallocateStringBuffer(length: u32, characters: ptr, buffer: ptr) -> i32
+    handler windows_preallocate_string_buffer
+    status partial
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_POINTER for null outputs, MEM_E_INVALID_SIZE for oversized requests, or E_OUTOFMEMORY when allocation fails; zero-length buffer promotion details remain bounded
+    ref winstring.h WindowsPreallocateStringBuffer
+    test runtime_winrt_strings::winrt_string_buffers_promote_validate_and_delete_deterministically
+    test runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes
+
+service combase.dll WindowsPromoteStringBuffer(buffer: handle, string: ptr) -> i32
+    handler windows_promote_string_buffer
+    status partial
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_POINTER for a null output or E_INVALIDARG for an unknown buffer or overwritten terminator; zero-length buffer promotion details remain bounded
+    ref winstring.h WindowsPromoteStringBuffer
+    test runtime_winrt_strings::winrt_string_buffers_promote_validate_and_delete_deterministically
+
+service combase.dll WindowsDeleteStringBuffer(buffer: handle) -> i32
+    handler windows_delete_string_buffer
+    status partial
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for an unknown non-null or already promoted buffer; null is a no-op
+    ref winstring.h WindowsDeleteStringBuffer
+    test runtime_winrt_strings::winrt_string_buffers_promote_validate_and_delete_deterministically
+
+service combase.dll WindowsTrimStringStart(string: handle, trim_string: handle, new_string: ptr) -> i32
+    handler windows_trim_string_start
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output, empty trim set, or unknown non-null string, or E_OUTOFMEMORY when allocation fails
+    ref winstring.h WindowsTrimStringStart
+    test runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units
+    test runtime_winrt_strings::winrt_string_apis_reject_invalid_arguments_without_partial_writes
+
+service combase.dll WindowsTrimStringEnd(string: handle, trim_string: handle, new_string: ptr) -> i32
+    handler windows_trim_string_end
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output, empty trim set, or unknown non-null string, or E_OUTOFMEMORY when allocation fails
+    ref winstring.h WindowsTrimStringEnd
+    test runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units
+
+service combase.dll WindowsStringHasEmbeddedNull(string: handle, has_embedded_null: ptr) -> i32
+    handler windows_string_has_embedded_null
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output or unknown non-null string
+    ref winstring.h WindowsStringHasEmbeddedNull
+    test runtime_winrt_strings::winrt_strings_copy_duplicate_embedded_nulls_and_release_memory
+
+service bcrypt.dll BCryptCreateHash(algorithm: handle, hash: ptr, object: ptr, object_length: u32, secret: ptr, secret_length: u32, flags: u64) -> u64
+    handler bcrypt_create_hash
+    status partial
+    fails STATUS_INVALID_PARAMETER for null or inconsistent outputs, caller object lengths below Xenora's published ObjectLength, secrets (MAC algorithms are not yet registered) or unknown flags; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY beyond the process table
+    ref bcrypt.h BCryptCreateHash
+    test runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules
+    test runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory
+
+service bcrypt.dll BCryptHashData(hash: handle, input: ptr, input_length: u32, flags: u64) -> u64
+    handler bcrypt_hash_data
+    status implemented
+    fails STATUS_INVALID_PARAMETER for unknown flags, a null non-empty input or unreadable input; STATUS_INVALID_HANDLE for a foreign, destroyed or finished non-reusable hash
+    ref bcrypt.h BCryptHashData
+    test runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules
+    test runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory
+
+service bcrypt.dll BCryptFinishHash(hash: handle, output: ptr, output_length: u32, flags: u64) -> u64
+    handler bcrypt_finish_hash
+    status implemented
+    fails STATUS_INVALID_PARAMETER for unknown flags, a null or unwritable output, or any size other than the fixed digest length; STATUS_INVALID_HANDLE for a foreign, destroyed or finished non-reusable hash
+    ref bcrypt.h BCryptFinishHash
+    test runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules
+    test runtime_bcrypt_hash::bcrypt_md5_sha1_and_reusable_sha256_known_answers
+
+service bcrypt.dll BCryptDestroyHash(hash: handle) -> u64
+    handler bcrypt_destroy_hash
+    status implemented
+    fails STATUS_INVALID_HANDLE for a foreign or already destroyed hash
+    ref bcrypt.h BCryptDestroyHash
+    test runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules
+    test runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory
+
+service bcrypt.dll BCryptGetProperty(object: handle, property: ptr, output: ptr, output_length: u32, result_length: ptr, flags: u64) -> u64
+    handler bcrypt_get_property
+    status partial
+    fails STATUS_INVALID_HANDLE for a foreign object, STATUS_INVALID_PARAMETER for malformed strings or outputs, STATUS_BUFFER_TOO_SMALL for a short output, and STATUS_NOT_SUPPORTED for properties outside AlgorithmName, HashDigestLength, HashBlockLength and ObjectLength
+    ref bcrypt.h BCryptGetProperty
+    test runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules
+    test runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory
+
+service combase.dll CoGetApartmentType(apartment_type: ptr, qualifier: ptr) -> i32
+    handler co_get_apartment_type
+    status implemented
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_INVALIDARG for null outputs or CO_E_NOTINITIALIZED before COM initialization
+    ref combaseapi.h CoGetApartmentType
+    test runtime_com_extensions::com_apartment_type_and_mta_cookies_follow_lifetime
+
+service combase.dll CoIncrementMTAUsage(cookie: ptr) -> i32
+    handler co_increment_mta_usage
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_POINTER for a null cookie output; Xenora models process-local MTA lifetime but does not create host worker threads
+    ref combaseapi.h CoIncrementMTAUsage
+    test runtime_com_extensions::com_apartment_type_and_mta_cookies_follow_lifetime
+
+service combase.dll CoDecrementMTAUsage(cookie: handle) -> i32
+    handler co_decrement_mta_usage
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_INVALIDARG for a foreign or already consumed cookie
+    ref combaseapi.h CoDecrementMTAUsage
+    test runtime_com_extensions::com_apartment_type_and_mta_cookies_follow_lifetime
+
+service combase.dll CoWaitForMultipleHandles(flags: u32, timeout: u32, count: u32, handles: ptr, index: ptr) -> i32
+    handler co_wait_for_multiple_handles
+    status partial
+    fails E_INVALIDARG for malformed inputs, RPC_E_NO_SYNC for a zero count, RPC_S_CALLPENDING on timeout; APC alertability and mutex abandonment are not modelled
+    ref combaseapi.h CoWaitForMultipleHandles
+    test runtime_com_extensions::com_wait_for_multiple_handles_reports_signaled_index_and_timeout
+
+service combase.dll CreateStreamOnHGlobal(global: handle, delete_on_release: bool32, stream: ptr) -> i32
+    handler create_stream_on_hglobal
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_POINTER for a null output, E_INVALIDARG for memory not owned by the process heap, or E_OUTOFMEMORY; CopyTo, locking and Clone explicitly fail as unsupported
+    ref combaseapi.h CreateStreamOnHGlobal
+    test runtime_com_extensions::memory_stream_vtable_read_write_seek_stat_and_cleanup
+    test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
+
+service combase.dll CoCreateFreeThreadedMarshaler(outer: ptr, marshaler: ptr) -> i32
+    handler co_create_free_threaded_marshaler
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_POINTER for a null output or E_OUTOFMEMORY; aggregation delegation is stored but cross-apartment proxy semantics are not modelled
+    ref combaseapi.h CoCreateFreeThreadedMarshaler
+    test runtime_com_extensions::free_threaded_marshaler_has_guest_vtable_lifetime
+
+service combase.dll CoMarshalInterface(stream: ptr, iid: ptr, object: ptr, destination: u32, reserved: ptr, flags: u32) -> i32
+    handler co_marshal_interface
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails CO_E_NOTINITIALIZED before COM initialization, E_INVALIDARG or E_NOINTERFACE for invalid inputs, CO_E_NOT_SUPPORTED outside MSHCTX_INPROC/MSHLFLAGS_NORMAL or for objects Xenora did not create
+    ref combaseapi.h CoMarshalInterface
+    test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
+
+service combase.dll CoGetInterfaceAndReleaseStream(stream: ptr, iid: ptr, object: ptr) -> i32
+    handler co_get_interface_and_release_stream
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_INVALIDARG for malformed data and releases the stream even on failure; only Xenora in-proc marshal records are supported
+    ref combaseapi.h CoGetInterfaceAndReleaseStream
+    test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
+
+service combase.dll CoReleaseMarshalData(stream: ptr) -> i32
+    handler co_release_marshal_data
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_INVALIDARG for malformed or foreign marshal data; only Xenora in-proc marshal records are supported
+    ref combaseapi.h CoReleaseMarshalData
+    test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
+
+service combase.dll RoGetAgileReference(options: u32, iid: ptr, object: ptr, agile_reference: ptr) -> i32
+    handler ro_get_agile_reference
+    status partial
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_POINTER for a null output, E_INVALIDARG for bad options or foreign objects, E_NOINTERFACE for an unsupported interface; INoMarshal and platform proxy behavior are not modelled
+    ref combaseapi.h RoGetAgileReference
+    test runtime_com_extensions::agile_reference_resolves_host_objects_with_reference_lifetime
+
+service combase.dll RoInitialize(model: u32) -> i32
+    handler ro_initialize
+    status implemented
+    fails E_INVALIDARG for an unknown RO_INIT_TYPE or RPC_E_CHANGED_MODE for the opposite model
+    ref roapi.h RoInitialize
+    test runtime_winrt_activation::winrt_activation_registers_buffer_class_and_lifetime
+
+service combase.dll RoUninitialize() -> void
+    handler ro_uninitialize
+    status implemented
+    fails never; unmatched calls are ignored as documented for balanced-use infrastructure
+    ref roapi.h RoUninitialize
+    test runtime_winrt_activation::winrt_activation_registers_buffer_class_and_lifetime
+
+service combase.dll RoActivateInstance(class: handle, instance: ptr) -> i32
+    handler ro_activate_instance
+    status partial
+    fails E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Windows.Storage.Streams.Buffer registration, E_NOTIMPL because Buffer has no zero-argument constructor, or E_OUTOFMEMORY
+    ref roapi.h RoActivateInstance
+    test runtime_winrt_activation::winrt_activation_registers_buffer_class_and_lifetime
+
+service combase.dll RoGetActivationFactory(class: handle, iid: ptr, factory: ptr) -> i32
+    handler ro_get_activation_factory
+    status partial
+    fails E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Buffer registration, or E_NOINTERFACE outside the interfaces implemented by the agile factory object
+    ref roapi.h RoGetActivationFactory
+    test runtime_winrt_activation::buffer_factory_views_and_byte_access_share_object_lifetime
+
+service wintypes.dll RoGetBufferMarshaler(marshaler: ptr) -> i32
+    handler ro_get_buffer_marshaler
+    status partial
+    fails E_POINTER for a null output or E_OUTOFMEMORY; the returned object's IMarshal methods explicitly report unsupported wire marshaling
+    ref robuffer.h RoGetBufferMarshaler
+    test runtime_winrt_activation::buffer_marshaler_is_a_real_owned_object_with_explicit_unsupported_methods
+
+service combase.dll GetRestrictedErrorInfo(error_info: ptr) -> i32
+    handler get_restricted_error_info
+    status implemented
+    fails E_POINTER for null output; S_FALSE when no system restricted error exists on the thread
+    ref roerrorapi.h GetRestrictedErrorInfo
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service combase.dll SetRestrictedErrorInfo(error_info: ptr) -> i32
+    handler set_restricted_error_info
+    status implemented
+    fails E_INVALIDARG for foreign objects or RO_E_UNSUPPORTED_ERROR for non-system implementations
+    ref roerrorapi.h SetRestrictedErrorInfo
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service combase.dll RoOriginateError(error: i32, message: handle) -> u32
+    handler ro_originate_error
+    status implemented
+    fails FALSE for success HRESULTs, null or empty messages, or unreadable invalid strings
+    ref roerrorapi.h RoOriginateError
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service combase.dll RoOriginateErrorW(error: i32, max_chars: u32, message: ptr) -> u32
+    handler ro_originate_error_w
+    status implemented
+    fails FALSE for success HRESULTs or empty messages; input is bounded to 512 UTF-16 units
+    ref roerrorapi.h RoOriginateErrorW
+    test runtime_winrt_activation::originate_error_w_bounds_and_truncates_messages
+
+service combase.dll RoTransformError(old_error: i32, new_error: i32, message: handle) -> u32
+    handler ro_transform_error
+    status implemented
+    fails FALSE when errors are identical or both success codes
+    ref roerrorapi.h RoTransformError
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service combase.dll IsErrorPropagationEnabled() -> u32
+    handler is_error_propagation_enabled
+    status implemented
+    fails never
+    ref roerrorapi.h IsErrorPropagationEnabled
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service combase.dll RoGetMatchingRestrictedErrorInfo(error: i32, error_info: ptr) -> i32
+    handler ro_get_matching_restricted_error_info
+    status partial
+    fails E_POINTER for null output or S_FALSE without a matching current-thread error; cross-thread logical-context lookup is not modelled
+    ref roerrorapi.h RoGetMatchingRestrictedErrorInfo
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service combase.dll RoReportFailedDelegate(delegate: ptr, error_info: ptr) -> i32
+    handler ro_report_failed_delegate
+    status partial
+    fails E_INVALIDARG for foreign error objects or RO_E_UNSUPPORTED_ERROR for non-system implementations; Xenora has no global error handler to invoke
+    ref roerrorapi.h RoReportFailedDelegate
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service oleaut32.dll SysAllocString(input: ptr) -> ptr
+    handler sys_alloc_string
+    status implemented
+    fails null for null input, empty input, oversized input, or allocation failure
+    ref oleauto.h SysAllocString
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service oleaut32.dll SysAllocStringLen(input: ptr, length: u32) -> ptr
+    handler sys_alloc_string_len
+    status implemented
+    fails null only for oversized input or allocation failure; null input allocates an uninitialized payload of the requested length
+    ref oleauto.h SysAllocStringLen
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service oleaut32.dll SysAllocStringByteLen(input: ptr, length: u32) -> ptr
+    handler sys_alloc_string_byte_len
+    status implemented
+    fails null for zero length, oversized input, unreadable non-null input, or allocation failure; null input allocates an uninitialized payload of the requested byte length
+    ref oleauto.h SysAllocStringByteLen
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
+service oleaut32.dll SysFreeString(text: ptr) -> void
+    handler sys_free_string
+    status implemented
+    fails never for null or owned strings; foreign non-null memory faults because ownership cannot be honored
+    ref oleauto.h SysFreeString
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service oleaut32.dll SysStringLen(text: ptr) -> u32
+    handler sys_string_len
+    status implemented
+    fails never for null or owned strings; foreign pointers answer zero outside the documented ownership contract
+    ref oleauto.h SysStringLen
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service oleaut32.dll SysStringByteLen(text: ptr) -> u32
+    handler sys_string_byte_len
+    status implemented
+    fails never for null or owned strings; foreign pointers answer zero outside the documented ownership contract
+    ref oleauto.h SysStringByteLen
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service oleaut32.dll SysReAllocStringLen(text: ptr, input: ptr, length: u32) -> i32
+    handler sys_realloc_string_len
+    status implemented
+    fails E_INVALIDARG for a null BSTR handle pointer or MEM_E_INVALID_SIZE when replacement allocation fails; foreign owned memory faults
+    ref oleauto.h SysReAllocStringLen
+    test runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state
+
+service oleaut32.dll VariantCopyInd(output: ptr, input: ptr) -> i32
+    handler variant_copy_ind
+    status partial
+    fails E_INVALIDARG for null or invalid by-reference input, DISP_E_BADVARTYPE for unsupported arrays/interface values, or E_OUTOFMEMORY; scalar and BSTR indirection is dereferenced recursively
+    ref oleauto.h VariantCopyInd
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
+service ws2_32.dll GetAddrInfoW(node: ptr, service: ptr, hints: ptr, result: ptr) -> u32
+    handler get_addr_info_w
+    status partial
+    fails WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4 and localhost are resolved in Xenora's loopback-only network
+    ref ws2tcpip.h GetAddrInfoW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ws2_32.dll FreeAddrInfoW(address: ptr) -> void
+    handler free_addr_info_w
+    status implemented
+    fails never for allocations returned by GetAddrInfoW; foreign non-null memory faults because ownership cannot be honored
+    ref ws2tcpip.h FreeAddrInfoW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ws2_32.dll GetNameInfoW(sockaddr: ptr, sockaddr_len: u32, host: ptr, host_len: u32, service: ptr, service_len: u32, flags: u32) -> u32
+    handler get_name_info_w
+    status partial
+    fails WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent
+    ref ws2tcpip.h GetNameInfoW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetAdaptersAddresses(family: u32, flags: u32, reserved: ptr, output: ptr, size: ptr) -> u32
+    handler get_adapters_addresses
+    status partial
+    fails ERROR_INVALID_PARAMETER for malformed input or ERROR_INSUFFICIENT_BUFFER with the required size; Xenora exposes one loopback adapter without address-list records or external routes
+    ref iphlpapi.h GetAdaptersAddresses
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceIndexToLuid(index: u32, luid: ptr) -> u32
+    handler convert_interface_index_to_luid
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or ERROR_FILE_NOT_FOUND for an interface outside Xenora's loopback machine
+    ref iphlpapi.h ConvertInterfaceIndexToLuid
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceLuidToGuid(luid: ptr, guid: ptr) -> u32
+    handler convert_interface_luid_to_guid
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null input/output or ERROR_FILE_NOT_FOUND for unknown LUIDs
+    ref iphlpapi.h ConvertInterfaceLuidToGuid
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetExtendedUdpTable(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32
+    handler get_extended_udp_table
+    status partial
+    fails ERROR_INVALID_PARAMETER outside IPv4 UDP_TABLE_OWNER_PID input or ERROR_NOT_SUPPORTED on allocation failure; rows expose loopback sockets owned by this process
+    ref iphlpapi.h GetExtendedUdpTable
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll FreeMibTable(table: ptr) -> void
+    handler free_mib_table
+    status implemented
+    fails never for Xenora MIB allocations; foreign non-null memory faults because ownership cannot be honored
+    ref iphlpapi.h FreeMibTable
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetIpAddrTable(table: ptr, size: ptr, sorted: u32) -> u32
+    handler get_ip_addr_table
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized loopback row size
+    ref iphlpapi.h GetIpAddrTable
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv4AddressToStringW(address: ptr, output: ptr) -> ptr
+    handler rtl_ipv4_address_to_string_w
+    status implemented
+    fails null for null input or output
+    ref ip2string.h RtlIpv4AddressToStringW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv4StringToAddressExW(text: ptr, strict: u32, address: ptr, port: ptr) -> u32
+    handler rtl_ipv4_string_to_address_ex_w
+    status implemented
+    fails STATUS_INVALID_PARAMETER for malformed input
+    ref ip2string.h RtlIpv4StringToAddressExW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service advapi32.dll EventRegister(provider_id: ptr, callback: ptr, context_value: ptr, output: ptr) -> u32
+    handler event_register
+    status partial
+    fails ERROR_INVALID_PARAMETER for null or zero provider identity; ETW controller callbacks and sessions are not modelled
+    ref evntprov.h EventRegister
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service advapi32.dll EventUnregister(handle: u64) -> u32
+    handler event_unregister
+    status implemented
+    fails ERROR_INVALID_HANDLE for foreign or already-unregistered providers
+    ref evntprov.h EventUnregister
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service advapi32.dll EventWriteTransfer(handle: u64, descriptor: ptr, activity: ptr, related: ptr, count: u32, data: ptr) -> u32
+    handler event_write_transfer
+    status partial
+    fails ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validated events are discarded because Xenora has no ETW session/listener model
+    ref evntprov.h EventWriteTransfer
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service advapi32.dll EventActivityIdControl(control: u32, activity: ptr) -> u32
+    handler event_activity_id_control
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or an unknown documented control code
+    ref evntprov.h EventActivityIdControl
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service advapi32.dll EventSetInformation(handle: u64, information_class: u32, information: ptr, length: u32) -> u32
+    handler event_set_information
+    status partial
+    fails ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, or ERROR_NOT_SUPPORTED because session information mutation is not modelled
+    ref evntprov.h EventSetInformation
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service rpcrt4.dll UuidCreate(output: ptr) -> u32
+    handler uuid_create
+    status implemented
+    fails never for writable output; the UUID is locally generated and has RFC-compatible version/variant bits
+    ref rpcdce.h UuidCreate
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service oleaut32.dll SysAddRefString(text: ptr) -> i32
+    handler sys_add_ref_string
+    status partial
+    fails E_INVALIDARG for null and faults foreign memory; Xenora BSTRs are immutable owner-tracked allocations so reference increment is a documented no-op boundary
+    ref oleauto.h SysAddRefString
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
+service oleaut32.dll SysReAllocString(text: ptr, input: ptr) -> i32
+    handler sys_realloc_string
+    status implemented
+    fails E_INVALIDARG for null text pointer or allocation failure
+    ref oleauto.h SysReAllocString
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
+service oleaut32.dll VariantInit(variant: ptr) -> void
+    handler variant_init
+    status implemented
+    fails never for writable memory; null memory faults as an invalid raw output pointer
+    ref oleauto.h VariantInit
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
+service oleaut32.dll VariantClear(variant: ptr) -> i32
+    handler variant_clear
+    status partial
+    fails E_INVALIDARG for null input or DISP_E_BADVARTYPE for interface, array, vector, or by-reference forms whose ownership Xenora cannot prove
+    ref oleauto.h VariantClear
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
+service oleaut32.dll VariantCopy(output: ptr, input: ptr) -> i32
+    handler variant_copy
+    status partial
+    fails E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for interface, array, vector, or by-reference forms; scalar payloads are copied bitwise and BSTRs deeply
+    ref oleauto.h VariantCopy
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
+service oleaut32.dll SysReleaseString(text: ptr) -> void
+    handler sys_release_string
+    status implemented
+    fails never for null or owned strings; foreign non-null memory faults because ownership cannot be honored
+    ref oleauto.h SysReleaseString
+    test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle

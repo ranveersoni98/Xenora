@@ -362,6 +362,16 @@ pub enum Op {
         /// Whether the explicit level is the leading instruction bias of IMAGE_SAMPLE_B.
         biased: bool,
     },
+    /// MIMG 2D single-component gather of the four texels in a bilinear 2x2
+    /// footprint. DMASK must contain exactly one component bit; the four
+    /// results always occupy dst..dst+3 in Xenora's documented gather order.
+    ImageGather4 {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
     End,
 }
 
@@ -2694,6 +2704,7 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
             matches!(
                 instruction.op,
                 Op::ImageSample { .. }
+                    | Op::ImageGather4 { .. }
                     | Op::ImageLoad { .. }
                     | Op::ImageStore { .. }
                     | Op::ImageGetResInfo { .. }
@@ -4110,15 +4121,20 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             [_, _, _, 0xd8, ..] => return Err(error(offset, "unsupported DS encoding")),
             [0, 0, 0x8a, 0xbf, ..] => (Op::Barrier, 4),
             // MIMG (guide 8.2 and 13.9 Table 100, printed page 277): byte 3
-            // carries the ENCODING 0b111100 and the opcode's high bit; byte 2
-            // its low six bits and byte 0 its low bit. Non-NSA is two dwords.
-            [low, flags, op_lo, 0xf0, vaddr, vdata, srsrc, ssamp, ..] => {
-                let opcode = u16::from(*low & 1) << 7 | u16::from(*op_lo >> 2);
+            // carries the ENCODING 0b111100 and opcode bit 6; byte 2 the low
+            // six bits and byte 0 its high bit. Non-NSA is two dwords.
+            [low, flags, op_lo, encoding, vaddr, vdata, srsrc, ssamp, ..]
+                if encoding & 0xfe == 0xf0 =>
+            {
+                let opcode = u16::from(*low & 1) << 7
+                    | u16::from(encoding & 1) << 6
+                    | u16::from(*op_lo >> 2);
                 enum MimgKind {
                     Load { explicit_mip: bool },
                     Store { explicit_mip: bool },
                     ResInfo,
                     Sample { explicit_lod: bool, biased: bool },
+                    Gather4,
                 }
                 let kind = match opcode {
                     0 => MimgKind::Load {
@@ -4142,6 +4158,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                         explicit_lod: false,
                         biased: false,
                     },
+                    64 => MimgKind::Gather4,
                     _ => return Err(error(offset, "unsupported MIMG opcode")),
                 };
                 let typed = matches!(
@@ -4158,6 +4175,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     || *flags & 0xf0 != expected_flags
                     || dmask == 0
                     || (matches!(kind, MimgKind::ResInfo) && dmask != 0xf)
+                    || (matches!(kind, MimgKind::Gather4) && !dmask.is_power_of_two())
                     || *op_lo & 0x3 != 0
                     || *ssamp & 0xfc != 0
                 {
@@ -4174,10 +4192,16 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     MimgKind::Store { explicit_mip } if explicit_mip => 3,
                     MimgKind::Store { .. } => 2,
                     MimgKind::ResInfo => 1,
+                    MimgKind::Gather4 => 2,
                     MimgKind::Sample { explicit_lod, .. } if explicit_lod => 3,
                     MimgKind::Sample { .. } => 2,
                 };
-                let data_end = u32::from(*vdata) + dmask.count_ones();
+                let data_dwords = if matches!(kind, MimgKind::Gather4) {
+                    4
+                } else {
+                    dmask.count_ones()
+                };
+                let data_end = u32::from(*vdata) + data_dwords;
                 let address_end = u32::from(*vaddr) + address_dwords;
                 if data_end > 256 || address_end > 256 {
                     return Err(error(offset, "unsupported MIMG register span"));
@@ -4202,6 +4226,13 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             dst: *vdata,
                             coord: *vaddr,
                             resource,
+                            dmask,
+                        },
+                        MimgKind::Gather4 => Op::ImageGather4 {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            sampler,
                             dmask,
                         },
                         MimgKind::Sample {
@@ -4574,6 +4605,10 @@ impl OutputProof {
             }
             Op::ImageSample { dst, dmask, .. } | Op::ImageLoad { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
+                return Ok(());
+            }
+            Op::ImageGather4 { dst, .. } => {
+                self.clear(dst, 4);
                 return Ok(());
             }
             Op::ImageGetResInfo { dst, .. } => {
@@ -6600,6 +6635,61 @@ fn execute_wave(
                         });
                         writes.push((lane, slot, value));
                         slot += 1;
+                    }
+                }
+                for (lane, dst, value) in writes {
+                    if dst == 0 || pending_vmem_contains(&pending_read, dst) {
+                        return Err(error(offset, "write to immutable or pending VGPR"));
+                    }
+                    registers[lane][usize::from(dst)] = Some(value);
+                }
+            }
+            Op::ImageGather4 {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            } => {
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let sampler_words = read_descriptor_words(&scalars, sampler, 4, offset)?;
+                let (desc, base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                texture_sampling::validate_sampler_descriptor(
+                    sampler_words.try_into().unwrap(),
+                    desc.mips - 1,
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let bytes = buffer
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect::<Vec<u8>>();
+                let required = desc
+                    .required_size()
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let data = bytes
+                    .get(base..base.saturating_add(required))
+                    .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+                let component = usize::try_from(dmask.trailing_zeros()).unwrap();
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let u = read(lane, coord)?;
+                    let v = read(lane, coord + 1)?;
+                    let texels = texture_sampling::gather4_rgba8_2d(
+                        data,
+                        &desc,
+                        f32::from_bits(u),
+                        f32::from_bits(v),
+                    )
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    for (index, texel) in texels.iter().enumerate() {
+                        writes.push((
+                            lane,
+                            dst + index as u8,
+                            (f32::from(texel[component]) / 255.0).to_bits(),
+                        ));
                     }
                 }
                 for (lane, dst, value) in writes {

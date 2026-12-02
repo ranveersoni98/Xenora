@@ -505,6 +505,13 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     sampler,
                     dmask,
                 },
+                ImageSampleOp::ImageGather4 => Instruction::ImageGather4 {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
                 ImageSampleOp::ImageLoad => Instruction::ImageLoad {
                     dst,
                     coord,
@@ -1025,6 +1032,12 @@ fn image_sample_operands(
             "resource-information queries require dmask:0xf in the bounded contract",
         ));
     }
+    if op == ImageSampleOp::ImageGather4 && !dmask.is_power_of_two() {
+        return Err(unsupported(
+            mnemonic,
+            "gather4 requires exactly one DMASK component bit",
+        ));
+    }
     // In word 1: bits 0..7 are VADDR, 8..15 VDATA, 16..20 SRSRC (>> 2) and
     // 21..25 SSAMP (>> 2). The reserved bits 26..29 and the A16/D16 flags must
     // be clear.
@@ -1046,16 +1059,24 @@ fn image_sample_operands(
         ));
     }
 
-    // One destination VGPR per DMASK-selected component.
-    let components = u16::from(dmask.count_ones() as u8);
+    // One destination VGPR per DMASK-selected component, except gather4 which
+    // always returns the four texels of its 2x2 footprint.
+    let components = if op == ImageSampleOp::ImageGather4 {
+        4
+    } else {
+        u16::from(dmask.count_ones() as u8)
+    };
     if u16::from(dst) + components - 1 > 255 {
         return Err(unsupported(mnemonic, "destination span exceeds v255"));
     }
-    // The address tuple is (u, v) for LZ, (u, v, lod) for L and
+    // The address tuple is (u, v) for LZ and GATHER4, (u, v, lod) for L and
     // (bias, u, v) for B.
     let address_components: u16 = match op {
         ImageSampleOp::ImageGetResInfo => 1,
-        ImageSampleOp::ImageSampleLz | ImageSampleOp::ImageLoad | ImageSampleOp::ImageStore => 2,
+        ImageSampleOp::ImageSampleLz
+        | ImageSampleOp::ImageGather4
+        | ImageSampleOp::ImageLoad
+        | ImageSampleOp::ImageStore => 2,
         ImageSampleOp::ImageSampleL
         | ImageSampleOp::ImageSampleB
         | ImageSampleOp::ImageLoadMip

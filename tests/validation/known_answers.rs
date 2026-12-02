@@ -550,6 +550,7 @@ mod review {
     const IMAGE_SAMPLE_L_LOD1: &[u8] =
         include_bytes!("../../fixtures/rdna2/image-sample-l-lod1.bin");
     const IMAGE_SAMPLE_B: &[u8] = include_bytes!("../../fixtures/rdna2/image-sample-b.bin");
+    const IMAGE_GATHER4: &[u8] = include_bytes!("../../fixtures/rdna2/image-gather4.bin");
 
     /// The 20 per-lane (u, v) cases. Every value has a zero low 16-bit half so
     /// the fixture can pack both into one word (see `packed`).
@@ -1099,6 +1100,72 @@ mod review {
                 } if actual == explicit
             )));
         }
+    }
+
+    /// Independently derive one gather result in the documented Metal order:
+    /// (-,+), (+,+), (+,-), (-,-), with half-texel unnormalized deltas. The
+    /// gathered channel is fixed by DMASK; the four destination slots are the
+    /// four footprint positions.
+    fn image_gather4_expected(input: &[u32], component: usize, result: usize) -> Vec<u32> {
+        input
+            .iter()
+            .map(|&word| {
+                let u = f32::from_bits((word & 0xffff) << 16);
+                let v = f32::from_bits(word & 0xffff_0000);
+                let du = 0.5 / 4.0;
+                let dv = 0.5 / 4.0;
+                let (x, y) = match result {
+                    0 => (u - du, v + dv),
+                    1 => (u + du, v + dv),
+                    2 => (u + du, v - dv),
+                    3 => (u - du, v - dv),
+                    _ => unreachable!(),
+                };
+                let (x, y) = texel_index(x, y, 0);
+                (f32::from(texel_byte(0, x, y, component)) / 255.0).to_bits()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_gather4_matches_on_compiler_and_both_interpreters() {
+        let input = image_sample_input();
+        for (vgpr, result) in [(5, 0), (6, 1), (7, 2), (8, 3)] {
+            let code = store_destination(IMAGE_GATHER4, vgpr);
+            let expected = image_gather4_expected(&input, 0, result);
+            verify(&code, &input, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn image_gather4_rejects_multi_component_dmask_and_a_short_destination_span() {
+        let input = image_sample_input();
+        let mimg = IMAGE_GATHER4.len() - 24;
+        for (byte, value, _label) in [
+            (1, 0x3, "multi-component DMASK"),
+            (1, 0x0, "empty DMASK"),
+            (5, 253, "destination v[253:256]"),
+        ] {
+            let mut code = IMAGE_GATHER4.to_vec();
+            assert_eq!(code[mimg], 0x08, "gather MIMG first byte");
+            code[mimg + byte] = value;
+            verify(&code, &input, None);
+        }
+    }
+
+    #[test]
+    fn image_gather4_fixture_carries_the_expected_mimg_form() {
+        let program = xenora_ref::decode(IMAGE_GATHER4).expect("decode gather4 fixture");
+        assert!(program.iter().any(|instruction| matches!(
+            instruction.op,
+            xenora_ref::Op::ImageGather4 {
+                dst: 5,
+                coord: 2,
+                resource: 8,
+                sampler: 16,
+                dmask: 0x1,
+            }
+        )));
     }
 
     /// Bounded IMAGE_SAMPLE_B: wave-uniform u=0.25/v=0.75 make the derivative

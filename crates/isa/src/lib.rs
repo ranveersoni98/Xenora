@@ -864,6 +864,19 @@ pub enum Instruction {
         /// Data mask as for [`Self::ImageSampleLz`].
         dmask: u8,
     },
+    /// MIMG image_gather4 2D RGBA8 single-component 2x2 gather.
+    ImageGather4 {
+        /// First destination VGPR of the four gather results.
+        dst: u8,
+        /// Two contiguous coordinate VGPRs [coord..coord+1] containing (u, v).
+        coord: u8,
+        /// First SGPR of the eight-word resource descriptor s[resource..resource+7].
+        resource: u8,
+        /// First SGPR of the four-word sampler descriptor s[sampler..sampler+3].
+        sampler: u8,
+        /// Exactly one R/G/B/A bit selecting the gathered component.
+        dmask: u8,
+    },
     /// Terminates the wave and waits for outstanding memory operations.
     EndProgram,
 }
@@ -1015,6 +1028,7 @@ impl Instruction {
             Self::ImageSampleLz { .. } => "image_sample_lz",
             Self::ImageSampleL { .. } => "image_sample_l",
             Self::ImageSampleB { .. } => "image_sample_b",
+            Self::ImageGather4 { .. } => "image_gather4",
             Self::EndProgram => "s_endpgm",
         }
     }
@@ -1683,8 +1697,20 @@ impl fmt::Display for Instruction {
                 resource,
                 sampler,
                 dmask,
+            }
+            | Self::ImageGather4 {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
             } => {
-                let components = dmask.count_ones() as usize;
+                let gather4 = matches!(self, Self::ImageGather4 { .. });
+                let components = if gather4 {
+                    4
+                } else {
+                    dmask.count_ones() as usize
+                };
                 let destination = if components == 1 {
                     format!("v{dst}")
                 } else {

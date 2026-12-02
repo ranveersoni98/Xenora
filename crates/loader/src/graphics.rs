@@ -14,6 +14,10 @@
 //! - Guest Swap Chain / Present -> Frame presentation & framebuffer readback.
 
 use crate::memory::{GuestMemory, MemoryError};
+use crate::root_signature_codec::{
+    self, Binding, Parameter as Rts0Parameter, Range as Rts0Range,
+    RootSignature as Rts0RootSignature,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -554,76 +558,184 @@ pub struct RootSignatureDesc {
     pub static_sampler_count: u32,
 }
 
-/// The supported root signature: one pixel-stage table holding `t0` and
-/// one holding `s0`, at these root parameter indices.
+/// One table/register binding the current translated graphics ABI requires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequiredTableBinding {
+    parameter: usize,
+    /// Descriptor offset from the table base that names register zero.
+    descriptor_offset: u32,
+}
+
+/// The runtime root signature. The validated RTS0 model is the authoritative
+/// layout; the two required bindings are the current synthetic translated
+/// shader ABI's pixel-stage `t0` and `s0` inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RootSignature {
     /// The device that created this root signature.
     device: GraphicsHandle,
-    srv_parameter: u32,
-    sampler_parameter: u32,
+    model: Rts0RootSignature,
+    srv: RequiredTableBinding,
+    sampler: RequiredTableBinding,
 }
 
 impl RootSignature {
-    fn from_desc(device: GraphicsHandle, desc: &RootSignatureDesc) -> Result<Self, GraphicsError> {
-        if desc.static_sampler_count != 0 {
-            return Err(GraphicsError::Unsupported("static samplers"));
+    fn visibility_code(visibility: ShaderVisibility) -> u32 {
+        match visibility {
+            ShaderVisibility::All => 0,
+            ShaderVisibility::Vertex => 1,
+            ShaderVisibility::Hull => 2,
+            ShaderVisibility::Domain => 3,
+            ShaderVisibility::Geometry => 4,
+            ShaderVisibility::Pixel => 5,
         }
-        if desc.parameters.len() != 2 {
-            return Err(GraphicsError::Unsupported(
-                "root signature other than one SRV table and one sampler table",
-            ));
+    }
+
+    fn range_kind(kind: u32) -> Result<DescriptorRangeType, GraphicsError> {
+        match kind {
+            0 => Ok(DescriptorRangeType::Srv),
+            1 => Err(GraphicsError::Unsupported("UAV descriptor range")),
+            2 => Err(GraphicsError::Unsupported("CBV descriptor range")),
+            3 => Ok(DescriptorRangeType::Sampler),
+            _ => Err(GraphicsError::Unsupported("descriptor range type")),
+        }
+    }
+
+    /// Resolve APPEND offsets and enforce the bounded table capacity shared
+    /// by every shader-visible heap in this runtime.
+    fn table_offsets(ranges: &[Rts0Range]) -> Result<Vec<u32>, GraphicsError> {
+        let mut cursor = 0u32;
+        let mut offsets = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if range.count == 0 || range.count > MAX_DESCRIPTORS_PER_HEAP {
+                return Err(GraphicsError::Unsupported(
+                    "descriptor range outside heap capacity",
+                ));
+            }
+            let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+                cursor
+            } else {
+                range.offset
+            };
+            let end = start
+                .checked_add(range.count)
+                .ok_or(GraphicsError::Unsupported(
+                    "descriptor range outside heap capacity",
+                ))?;
+            if end > MAX_DESCRIPTORS_PER_HEAP {
+                return Err(GraphicsError::Unsupported(
+                    "descriptor range outside heap capacity",
+                ));
+            }
+            offsets.push(start);
+            cursor = end;
+        }
+        Ok(offsets)
+    }
+
+    /// Admit a validated RTS0 layout to the current bounded runtime. Tables
+    /// may contain multiple SRV or sampler descriptors and additional unused
+    /// tables, but CBV/UAV ranges, root constants and root descriptors remain
+    /// explicit errors because no executable shader binding consumes them yet.
+    fn from_model(device: GraphicsHandle, model: Rts0RootSignature) -> Result<Self, GraphicsError> {
+        model
+            .validate()
+            .map_err(|_| GraphicsError::Unsupported("invalid root signature layout"))?;
+        if model.flags != 0 {
+            return Err(GraphicsError::Unsupported("root signature flags"));
         }
         let mut srv = None;
         let mut sampler = None;
-        for (index, parameter) in (0u32..).zip(&desc.parameters) {
-            let RootParameter::DescriptorTable { ranges, visibility } = parameter else {
+        for (parameter, parameter_desc) in model.parameters.iter().enumerate() {
+            let Binding::Table(ranges) = &parameter_desc.binding else {
                 return Err(GraphicsError::Unsupported(
                     "root constants or root descriptors",
                 ));
             };
-            if *visibility != ShaderVisibility::Pixel {
-                return Err(GraphicsError::Unsupported("shader stage other than pixel"));
-            }
-            let [range] = ranges.as_slice() else {
-                return Err(GraphicsError::Unsupported(
-                    "descriptor table with other than one range",
-                ));
-            };
-            if range.num_descriptors != 1
-                || range.base_shader_register != 0
-                || range.register_space != 0
-                || !matches!(
-                    range.offset_in_descriptors_from_table_start,
-                    0 | DESCRIPTOR_RANGE_OFFSET_APPEND
-                )
-            {
-                return Err(GraphicsError::Unsupported(
-                    "descriptor range other than one descriptor at register 0, space 0",
-                ));
-            }
-            let slot = match range.range_type {
-                DescriptorRangeType::Srv => &mut srv,
-                DescriptorRangeType::Sampler => &mut sampler,
-                DescriptorRangeType::Uav => return Err(GraphicsError::Unsupported("UAV range")),
-                DescriptorRangeType::Cbv => return Err(GraphicsError::Unsupported("CBV range")),
-            };
-            if slot.replace(index).is_some() {
-                return Err(GraphicsError::Unsupported(
-                    "more than one table of one range type",
-                ));
+            let offsets = Self::table_offsets(ranges)?;
+            let pixel_visible = matches!(parameter_desc.visibility, 0 | 5);
+            for (range, start) in ranges.iter().zip(offsets) {
+                let kind = Self::range_kind(range.kind)?;
+                if range.flags != 0 {
+                    return Err(GraphicsError::Unsupported(
+                        "descriptor range flags in the bounded runtime",
+                    ));
+                }
+                if !pixel_visible || range.register != 0 || range.space != 0 {
+                    continue;
+                }
+                let required = RequiredTableBinding {
+                    parameter,
+                    descriptor_offset: start,
+                };
+                let slot = match kind {
+                    DescriptorRangeType::Srv => &mut srv,
+                    DescriptorRangeType::Sampler => &mut sampler,
+                    DescriptorRangeType::Uav | DescriptorRangeType::Cbv => unreachable!(),
+                };
+                if slot.replace(required).is_some() {
+                    return Err(GraphicsError::Unsupported(
+                        "ambiguous pixel register-zero descriptor binding",
+                    ));
+                }
             }
         }
         match (srv, sampler) {
-            (Some(srv_parameter), Some(sampler_parameter)) => Ok(Self {
+            (Some(srv), Some(sampler)) => Ok(Self {
                 device,
-                srv_parameter,
-                sampler_parameter,
+                model,
+                srv,
+                sampler,
             }),
             _ => Err(GraphicsError::Unsupported(
                 "root signature without both an SRV and a sampler table",
             )),
         }
+    }
+
+    fn from_desc(device: GraphicsHandle, desc: &RootSignatureDesc) -> Result<Self, GraphicsError> {
+        if desc.static_sampler_count != 0 {
+            return Err(GraphicsError::Unsupported("static samplers"));
+        }
+        let mut parameters = Vec::with_capacity(desc.parameters.len());
+        for parameter in &desc.parameters {
+            let RootParameter::DescriptorTable { ranges, visibility } = parameter else {
+                return Err(GraphicsError::Unsupported(
+                    "root constants or root descriptors",
+                ));
+            };
+            let ranges = ranges
+                .iter()
+                .map(|range| {
+                    let kind = match range.range_type {
+                        DescriptorRangeType::Srv => 0,
+                        DescriptorRangeType::Sampler => 3,
+                        DescriptorRangeType::Uav | DescriptorRangeType::Cbv => {
+                            return Err(GraphicsError::Unsupported("CBV or UAV descriptor range"));
+                        }
+                    };
+                    Ok(Rts0Range {
+                        kind,
+                        count: range.num_descriptors,
+                        register: range.base_shader_register,
+                        space: range.register_space,
+                        flags: 0,
+                        offset: range.offset_in_descriptors_from_table_start,
+                    })
+                })
+                .collect::<Result<Vec<_>, GraphicsError>>()?;
+            parameters.push(Rts0Parameter {
+                visibility: Self::visibility_code(*visibility),
+                binding: Binding::Table(ranges),
+            });
+        }
+        Self::from_model(
+            device,
+            Rts0RootSignature {
+                version: 1,
+                flags: 0,
+                parameters,
+            },
+        )
     }
 }
 
@@ -638,12 +750,28 @@ enum Descriptor {
 }
 
 /// Per-execution root signature, heap and table bindings.
-#[derive(Default)]
 struct TableBindings {
     root_signature: Option<(GraphicsHandle, RootSignature)>,
     srv_heap: Option<u32>,
     sampler_heap: Option<u32>,
-    tables: [Option<GpuDescriptorHandle>; 2],
+    tables: [Option<GpuDescriptorHandle>; 64],
+}
+
+impl Default for TableBindings {
+    fn default() -> Self {
+        Self {
+            root_signature: None,
+            srv_heap: None,
+            sampler_heap: None,
+            tables: [None; 64],
+        }
+    }
+}
+
+impl TableBindings {
+    fn clear_tables(&mut self) {
+        self.tables = [None; 64];
+    }
 }
 
 /// A shader-visible descriptor heap.
@@ -1909,6 +2037,7 @@ impl GraphicsContext {
         dest: CpuDescriptorHandle,
         heap_type: DescriptorHeapType,
         descriptor: Descriptor,
+        viewed_device: Option<GraphicsHandle>,
     ) -> Result<(), GraphicsError> {
         let (heap_id, index) = Self::decode_descriptor_handle(dest.0, false)
             .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -1918,6 +2047,11 @@ impl GraphicsContext {
             .ok_or(GraphicsError::InvalidDescriptor)?;
         if heap.heap_type != heap_type {
             return Err(GraphicsError::InvalidDescriptor);
+        }
+        if viewed_device.is_some_and(|device| device != heap.device) {
+            return Err(GraphicsError::Unsupported(
+                "descriptor heap and viewed resource belong to different devices",
+            ));
         }
         let slot = heap
             .slots
@@ -1973,6 +2107,7 @@ impl GraphicsContext {
             dest,
             DescriptorHeapType::CbvSrvUav,
             Descriptor::Srv { resource, format },
+            Some(res.device),
         )
     }
 
@@ -1987,11 +2122,14 @@ impl GraphicsContext {
             dest,
             DescriptorHeapType::Sampler,
             Descriptor::Sampler(*desc),
+            None,
         )
     }
 
-    /// `CreateRootSignature` from an unserialized description. Only one
-    /// pixel-stage table for `t0` and one for `s0` are supported.
+    /// `CreateRootSignature` from an unserialized description. The validated
+    /// layout must resolve the current shader ABI's pixel-stage `t0` and
+    /// `s0` bindings; see `RootSignature::from_model` for the bounded table
+    /// forms that are admitted.
     pub fn create_root_signature(
         &mut self,
         device: GraphicsHandle,
@@ -2001,6 +2139,29 @@ impl GraphicsContext {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
         let root_signature = RootSignature::from_desc(device, desc)?;
+        let handle = self.allocate_handle();
+        self.root_signatures.insert(handle, root_signature);
+        Ok(handle)
+    }
+
+    /// Create a bounded runtime root signature from a standalone RTS0
+    /// payload. The payload is decoded and revalidated with the public codec.
+    /// The current executable shader ABI still requires pixel-visible `t0`
+    /// and `s0`, but descriptor tables may contain bounded multi-descriptor
+    /// SRV or sampler ranges and additional unused tables. Unsupported root
+    /// constants, root descriptors, CBV/UAV ranges, static samplers and root
+    /// flags fail rather than being ignored.
+    pub fn create_root_signature_rts0(
+        &mut self,
+        device: GraphicsHandle,
+        payload: &[u8],
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let root = root_signature_codec::RootSignature::decode_rts0(payload)
+            .map_err(|_| GraphicsError::Unsupported("invalid RTS0 root signature payload"))?;
+        let root_signature = RootSignature::from_model(device, root)?;
         let handle = self.allocate_handle();
         self.root_signatures.insert(handle, root_signature);
         Ok(handle)
@@ -2026,9 +2187,20 @@ impl GraphicsContext {
         list: GraphicsHandle,
         heaps: &[GraphicsHandle],
     ) -> Result<(), GraphicsError> {
+        let list_device = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .device;
         let mut types = Vec::with_capacity(heaps.len());
         for &heap in heaps {
-            let heap_type = self.descriptor_heap(heap)?.heap_type;
+            let heap = self.descriptor_heap(heap)?;
+            if heap.device != list_device {
+                return Err(GraphicsError::Unsupported(
+                    "descriptor heap belongs to another device",
+                ));
+            }
+            let heap_type = heap.heap_type;
             if types.contains(&heap_type) {
                 return Err(GraphicsError::InvalidDescriptor);
             }
@@ -2048,8 +2220,19 @@ impl GraphicsContext {
         list: GraphicsHandle,
         root_signature: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
-        if !self.root_signatures.contains_key(&root_signature) {
-            return Err(GraphicsError::InvalidDescriptor);
+        let signature = self
+            .root_signatures
+            .get(&root_signature)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let list_device = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .device;
+        if signature.device != list_device {
+            return Err(GraphicsError::Unsupported(
+                "root signature belongs to another device",
+            ));
         }
         self.recording_list(list)?
             .commands
@@ -2574,20 +2757,28 @@ impl GraphicsContext {
                     // Changing the heaps invalidates tables bound in the old
                     // ones; setting the same heaps again keeps them.
                     if (srv_heap, sampler_heap) != (bindings.srv_heap, bindings.sampler_heap) {
-                        bindings.tables = [None; 2];
+                        bindings.clear_tables();
                     }
                     bindings.srv_heap = srv_heap;
                     bindings.sampler_heap = sampler_heap;
                 }
                 GraphicsCommand::SetGraphicsRootSignature { root_signature } => {
-                    let layout = *self
+                    let layout = self
                         .root_signatures
                         .get(root_signature)
-                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                        .ok_or(GraphicsError::InvalidDescriptor)?
+                        .clone();
+                    if layout.device != cmd_list.device {
+                        return Err(GraphicsError::Unsupported(
+                            "root signature belongs to another device",
+                        ));
+                    }
                     // A different root signature invalidates every root
                     // argument; setting the bound one again keeps them.
-                    if bindings.root_signature.map(|(handle, _)| handle) != Some(*root_signature) {
-                        bindings.tables = [None; 2];
+                    if bindings.root_signature.as_ref().map(|(handle, _)| handle)
+                        != Some(root_signature)
+                    {
+                        bindings.clear_tables();
                     }
                     bindings.root_signature = Some((*root_signature, layout));
                 }
@@ -2597,23 +2788,41 @@ impl GraphicsContext {
                 } => {
                     let (_, layout) = bindings
                         .root_signature
+                        .as_ref()
                         .ok_or(GraphicsError::InvalidDescriptor)?;
-                    let bound_heap = if *root_parameter_index == layout.srv_parameter {
-                        bindings.srv_heap
-                    } else if *root_parameter_index == layout.sampler_parameter {
-                        bindings.sampler_heap
-                    } else {
+                    let parameter = layout
+                        .model
+                        .parameters
+                        .get(*root_parameter_index as usize)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let Binding::Table(ranges) = &parameter.binding else {
                         return Err(GraphicsError::InvalidDescriptor);
                     };
-                    // The base must name a slot of the bound heap of the
-                    // table's type; its contents are read at the draw.
+                    let sampler_table = ranges[0].kind == 3;
+                    let bound_heap = if sampler_table {
+                        bindings.sampler_heap
+                    } else {
+                        bindings.srv_heap
+                    };
+                    // The base must name an aligned slot of the bound heap of
+                    // the table's type, and every descriptor in every range
+                    // must fit that heap. Descriptor contents are read at the
+                    // draw so destroying or rewriting a slot is observed then.
                     let (heap_id, index) = Self::decode_descriptor_handle(base.0, true)
                         .ok_or(GraphicsError::InvalidDescriptor)?;
-                    if bound_heap != Some(heap_id)
-                        || index >= self.descriptor_heaps[&heap_id].slots.len()
-                    {
+                    if bound_heap != Some(heap_id) {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
+                    let heap = self
+                        .descriptor_heaps
+                        .get(&heap_id)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    if heap.device != cmd_list.device || layout.device != cmd_list.device {
+                        return Err(GraphicsError::Unsupported(
+                            "descriptor binding belongs to another device",
+                        ));
+                    }
+                    Self::validate_table_capacity(ranges, index, heap.slots.len())?;
                     bindings.tables[*root_parameter_index as usize] = Some(*base);
                 }
                 GraphicsCommand::DrawIndexedInstanced {
@@ -2645,7 +2854,10 @@ impl GraphicsContext {
                         .resources
                         .get(&vertex_handle)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
-                    let textured = bindings.root_signature.map(|(_, signature)| signature);
+                    let textured = bindings
+                        .root_signature
+                        .as_ref()
+                        .map(|(_, signature)| signature);
                     let min_stride = if textured.is_some() { 32 } else { 16 };
                     if vertex_stride < min_stride
                         || target_handle == Some(vertex_handle)
@@ -2756,7 +2968,7 @@ impl GraphicsContext {
                     start_vertex_location,
                     start_instance_location,
                 } => {
-                    if let Some((_, root_signature)) = bindings.root_signature {
+                    if let Some((_, root_signature)) = bindings.root_signature.as_ref() {
                         // A textured triangle list: every complete triangle
                         // from the start vertex is drawn in order, and a
                         // trailing partial triangle is discarded. Fewer than
@@ -3034,11 +3246,11 @@ impl GraphicsContext {
     fn validate_sampled_texture_binding(
         &self,
         bindings: &TableBindings,
-        signature: RootSignature,
+        signature: &RootSignature,
         device: GraphicsHandle,
         target: Option<GraphicsHandle>,
     ) -> Result<(), GraphicsError> {
-        let srv = self.resolve_table(bindings, signature.srv_parameter, bindings.srv_heap)?;
+        let srv = self.resolve_table(bindings, signature.srv, bindings.srv_heap)?;
         let Descriptor::Srv { resource, .. } = srv else {
             return Err(GraphicsError::InvalidDescriptor);
         };
@@ -3126,18 +3338,15 @@ impl GraphicsContext {
         &self,
         memory: &GuestMemory,
         bindings: &TableBindings,
-        root_signature: RootSignature,
+        root_signature: &RootSignature,
         (vertex_resource, vertex_offset, vertex_stride): (Option<GraphicsHandle>, usize, usize),
         vertex_indices: [usize; 3],
         (viewport, clear_color): ((usize, usize), [u8; 4]),
         (renderer, backend_id): (Option<&TexturedBackendRenderer<'_>>, GraphicsBackendId),
     ) -> Result<(Vec<u8>, Vec<bool>), GraphicsError> {
-        let srv = self.resolve_table(bindings, root_signature.srv_parameter, bindings.srv_heap)?;
-        let sampler = self.resolve_table(
-            bindings,
-            root_signature.sampler_parameter,
-            bindings.sampler_heap,
-        )?;
+        let srv = self.resolve_table(bindings, root_signature.srv, bindings.srv_heap)?;
+        let sampler =
+            self.resolve_table(bindings, root_signature.sampler, bindings.sampler_heap)?;
         let (Descriptor::Srv { resource, format }, Descriptor::Sampler(sampler)) = (srv, sampler)
         else {
             return Err(GraphicsError::InvalidDescriptor);
@@ -3188,16 +3397,49 @@ impl GraphicsContext {
         Ok((pixels, coverage))
     }
 
-    /// The descriptor that the table at `parameter` names in the bound heap.
+    /// Validate that every descriptor in a table range lies inside the heap
+    /// whose base slot is `base_index`. APPEND is resolved in declaration
+    /// order, matching the creation-time layout validation.
+    fn validate_table_capacity(
+        ranges: &[Rts0Range],
+        base_index: usize,
+        heap_len: usize,
+    ) -> Result<(), GraphicsError> {
+        let mut cursor = 0u32;
+        for range in ranges {
+            let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+                cursor
+            } else {
+                range.offset
+            };
+            let end = start
+                .checked_add(range.count)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            let heap_end = base_index
+                .checked_add(end as usize)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            if heap_end > heap_len {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            cursor = end;
+        }
+        Ok(())
+    }
+
+    /// The descriptor that the table binding for the current shader input
+    /// names in the bound heap.
     fn resolve_table(
         &self,
         bindings: &TableBindings,
-        parameter: u32,
+        required: RequiredTableBinding,
         bound_heap: Option<u32>,
     ) -> Result<Descriptor, GraphicsError> {
-        let base = bindings.tables[parameter as usize].ok_or(GraphicsError::InvalidDescriptor)?;
-        let (heap_id, index) =
-            Self::decode_descriptor_handle(base.0, true).ok_or(GraphicsError::InvalidDescriptor)?;
+        let base = bindings.tables[required.parameter].ok_or(GraphicsError::InvalidDescriptor)?;
+        let handle = base
+            .offset(required.descriptor_offset)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let (heap_id, index) = Self::decode_descriptor_handle(handle.0, true)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
         if bound_heap != Some(heap_id) {
             return Err(GraphicsError::InvalidDescriptor);
         }

@@ -74,12 +74,12 @@ keys, secret agreement and CNG persistence are not implemented.
 
 ## Loopback networking and IP Helper data
 
-IPv4 and IPv6 text conversion parse and format network-order addresses and ports, including RFC 5952 mixed notation and extended IPv4 port formatting and IPv6 scope/port forms.
+IPv4 and IPv6 text conversion parse and format network-order addresses and ports, including documented IPv6 prefix terminators and RFC 5952 mixed notation and extended IPv4 port formatting and IPv6 scope/port forms. Winsock `inet_pton`/`inet_ntop` and the Unicode `InetPtonW`/`InetNtopW` forms support strict IPv4 and IPv6 presentation conversion without requiring Winsock initialization. Legacy classful `inet_addr` decimal, octal, hexadecimal and shortened forms are implemented separately.
 `GetAddrInfoW` accepts numeric IPv4 and `localhost` and serializes x64
 `addrinfoW`/socket address memory owned by the returned allocation; symbolic
 DNS and service-name lookup are intentionally absent, while numeric IPv6
 socket forms are supported. `GetNameInfoW` is numeric-only. Xenora exposes one software loopback adapter, stable synthetic
-interface LUID/GUID forward/reverse LUID/GUID/name/alias conversion plus RFC 2553 index/name helpers and IPv4 prefix-mask conversion, one loopback IPv4 table row and a process-local UDP
+interface LUID/GUID forward/reverse LUID/GUID/name/alias conversion plus RFC 2553 index/name helpers and IPv4 prefix-mask conversion, loopback-only best-interface selection and legacy adapter-index queries, one loopback IPv4 table row, a one-row MIB-II interface table and a process-local UDP
 owner-PID table. `GetAdaptersAddresses` currently omits DNS
 substructures. No external route or network hardware is claimed.
 

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1136] = [
+pub static SERVICES: [ServiceMetadata; 1143] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12098,6 +12098,83 @@ pub static SERVICES: [ServiceMetadata; 1136] = [
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
     ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetAdapterIndex",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "index", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for malformed names or null pointers and ERROR_DEV_NOT_EXIST for a well-formed device GUID unknown to Xenora; only the canonical synthetic loopback device name is resolved",
+        reference: "iphlpapi.h GetAdapterIndex",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetFriendlyIfIndex",
+        parameters: &[Parameter { name: "index", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never; returns the documented lower 24 interface-index bits",
+        reference: "iphlpapi.h GetFriendlyIfIndex",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetNumberOfInterfaces",
+        parameters: &[Parameter { name: "count", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output",
+        reference: "iphlpapi.h GetNumberOfInterfaces",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetBestInterface",
+        parameters: &[Parameter { name: "destination", kind: "u32" }, Parameter { name: "index", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1",
+        reference: "iphlpapi.h GetBestInterface",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetBestInterfaceEx",
+        parameters: &[Parameter { name: "destination", kind: "ptr" }, Parameter { name: "index", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null pointers or unsupported address families or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1 or ::1",
+        reference: "netioapi.h GetBestInterfaceEx",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetIfTable",
+        parameters: &[Parameter { name: "table", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }, Parameter { name: "sorted", kind: "u32" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized one-row table size; statistics and link speed are zero because Xenora does not track hardware counters",
+        reference: "iphlpapi.h GetIfTable",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetIfEntry",
+        parameters: &[Parameter { name: "row", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for a null row or ERROR_FILE_NOT_FOUND for an unknown interface index; statistics and link speed are zero because Xenora does not track hardware counters",
+        reference: "iphlpapi.h GetIfEntry",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
         library: "ntdll.dll",
         symbol: "RtlIpv4AddressToStringA",
         parameters: &[Parameter { name: "address", kind: "ptr" }, Parameter { name: "output", kind: "ptr" }],
@@ -12214,7 +12291,7 @@ pub static SERVICES: [ServiceMetadata; 1136] = [
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "STATUS_INVALID_PARAMETER for malformed input; only a complete numeric IPv6 string is accepted and prefix terminator behavior is not yet modelled",
+        failure: "STATUS_INVALID_PARAMETER when no numeric IPv6 prefix exists; success parses the longest valid ANSI prefix and reports its byte terminator, while scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExA",
         reference: "ip2string.h RtlIpv6StringToAddressA",
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
@@ -12247,7 +12324,7 @@ pub static SERVICES: [ServiceMetadata; 1136] = [
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "STATUS_INVALID_PARAMETER for malformed input; scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW",
+        failure: "STATUS_INVALID_PARAMETER when no numeric IPv6 prefix exists; success parses the longest valid prefix and reports its terminator, while scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW",
         reference: "ip2string.h RtlIpv6StringToAddressW",
         tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
     },
@@ -22427,6 +22504,67 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_ip_addr_table(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetAdapterIndex", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_adapter_index(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetFriendlyIfIndex", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_friendly_if_index(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetNumberOfInterfaces", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_number_of_interfaces(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetBestInterface", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_best_interface(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetBestInterfaceEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_best_interface_ex(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetIfTable", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_if_table(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetIfEntry", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_if_entry(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

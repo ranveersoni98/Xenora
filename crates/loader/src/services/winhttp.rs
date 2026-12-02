@@ -4,7 +4,8 @@
 //!
 //! The object layer models sessions, connections and requests. The transport
 //! layer performs one cleartext HTTP/1.1 request/response exchange per connection
-//! with `Connection: close`. TLS, asynchronous callbacks,
+//! with `Connection: close`, limited to loopback addresses and `localhost`.
+//! No DNS resolution is performed. TLS, asynchronous callbacks,
 //! cancellation, authentication, proxying and connection reuse remain
 //! unsupported. Requests can follow supported cleartext redirects or expose
 //! the original redirect response when automatic following is disabled.
@@ -15,9 +16,8 @@ use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, 
 use crate::memory::GuestMemory;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod request_headers;
@@ -44,7 +44,6 @@ const ERROR_WINHTTP_INVALID_URL: u32 = 12005;
 const ERROR_WINHTTP_INVALID_OPTION: u32 = 12009;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
-const ERROR_WINHTTP_NAME_NOT_RESOLVED: u32 = 12007;
 const ERROR_WINHTTP_INCORRECT_HANDLE_TYPE: u32 = 12018;
 const ERROR_WINHTTP_INCORRECT_HANDLE_STATE: u32 = 12019;
 const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
@@ -275,13 +274,22 @@ const MAX_REDIRECTS: u32 = 10;
 
 /// Resolves a redirect `Location` against the transport target, rewriting the
 /// target fields in place. Absolute URLs crack through the same parser the
-/// public cracking service uses; a location the parser rejects is treated as
-/// relative, matching the public implementation evidence: a `/`-rooted
-/// location replaces the path, anything else resolves against the parent
-/// directory of the current path.
+/// public cracking service uses with credentials forbidden. A colon in the
+/// first path segment identifies an absolute URI, which must parse successfully.
+/// A `/`-rooted relative location replaces the path, and other relative paths
+/// resolve against the parent directory of the current path. Network-path
+/// references are unsupported because they identify a different authority.
 fn resolve_redirect(transport: &mut TransportState, location: &str) -> Result<(), u32> {
-    let wide: Vec<u16> = location.encode_utf16().collect();
-    if let Ok(parsed) = url::parser::parse(&wide, false) {
+    if location.starts_with("//") || location.contains('\\') {
+        return Err(ERROR_WINHTTP_REDIRECT_FAILED);
+    }
+    let absolute = location
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|segment| segment.contains(':'));
+    if absolute {
+        let wide: Vec<u16> = location.encode_utf16().collect();
+        let parsed = url::parser::parse(&wide, true).map_err(|_| ERROR_WINHTTP_REDIRECT_FAILED)?;
         if parsed.scheme_id != 1 {
             // HTTPS targets need TLS, which the transport does not implement.
             return Err(ERROR_WINHTTP_REDIRECT_FAILED);
@@ -293,25 +301,20 @@ fn resolve_redirect(transport: &mut TransportState, location: &str) -> Result<()
                 .collect()
         };
         let host = text(&parsed.host);
-        if host.is_empty() {
+        if host.is_empty() || parsed.port == 0 {
             return Err(ERROR_WINHTTP_REDIRECT_FAILED);
         }
         let mut path = text(&parsed.path);
-        path.push_str(&text(&parsed.extra));
         if path.is_empty() {
-            path = "/".to_owned();
+            path.push('/');
         }
+        path.push_str(&text(&parsed.extra));
         transport.server = host;
-        transport.port = if parsed.port != 0 {
-            u32::from(parsed.port)
-        } else {
-            80
-        };
+        transport.port = u32::from(parsed.port);
         transport.object_name = path;
         return Ok(());
     }
-    let object = if let Some(rest) = location.strip_prefix('/') {
-        let _ = rest;
+    let object = if location.starts_with('/') {
         location.to_owned()
     } else {
         let current = &transport.object_name;
@@ -698,10 +701,15 @@ fn build_request_wire(
     let path = request_path(&snapshot.object_name)?;
     let port = effective_port(snapshot.port, snapshot.secure);
     let default_port = if snapshot.secure { 443 } else { 80 };
-    let host = if port == default_port {
-        snapshot.server.clone()
+    let host = if snapshot.server.parse::<Ipv6Addr>().is_ok() {
+        format!("[{}]", snapshot.server)
     } else {
-        format!("{}:{}", snapshot.server, port)
+        snapshot.server.clone()
+    };
+    let host = if port == default_port {
+        host
+    } else {
+        format!("{host}:{port}")
     };
     let mut request = format!(
         "{} {} {}\r\nHost: {}\r\n",
@@ -768,46 +776,37 @@ fn request_transport(
     }
 }
 
-fn resolve_addresses(server: &str, port: u16, timeout: u32) -> Result<Vec<SocketAddr>, u32> {
-    let Some(duration) = timeout_duration(timeout) else {
-        return (server, port)
-            .to_socket_addrs()
-            .map(|addresses| addresses.collect())
-            .map_err(|_| ERROR_WINHTTP_NAME_NOT_RESOLVED);
-    };
-
-    // Rust's blocking resolver cannot be cancelled once entered. A finite
-    // WinHTTP resolution timeout therefore gets the documented helper-thread
-    // shape: the caller is bounded, while a late resolver thread is detached
-    // and cannot mutate the request after timeout.
-    let (sender, receiver) = mpsc::channel();
-    let host = server.to_owned();
-    if thread::Builder::new()
-        .name("xenora-winhttp-resolve".to_owned())
-        .spawn(move || {
-            let result = (host.as_str(), port)
-                .to_socket_addrs()
-                .map(|addresses| addresses.collect::<Vec<_>>());
-            let _ = sender.send(result);
-        })
-        .is_err()
+/// Maps the supported names and numeric literals without consulting DNS or
+/// the host's name service. Both initial sends and redirects pass through
+/// this policy immediately before opening a socket. IPv4-mapped IPv6
+/// addresses are outside the supported literal forms, including mapped IPv4
+/// loopback addresses.
+fn loopback_addresses(server: &str, port: u16) -> Result<Vec<SocketAddr>, u32> {
+    if server.eq_ignore_ascii_case("localhost") {
+        return Ok(vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        ]);
+    }
+    let address = if let Some(literal) = server
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
     {
-        return Err(ERROR_OUTOFMEMORY);
+        literal.parse::<Ipv6Addr>().map(IpAddr::V6)
+    } else {
+        server.parse::<IpAddr>()
     }
-    match receiver.recv_timeout(duration) {
-        Ok(Ok(addresses)) => Ok(addresses),
-        Ok(Err(_)) => Err(ERROR_WINHTTP_NAME_NOT_RESOLVED),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(ERROR_WINHTTP_TIMEOUT),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ERROR_WINHTTP_CONNECTION_ERROR),
+    .map_err(|_| ERROR_WINHTTP_CANNOT_CONNECT)?;
+    if !address.is_loopback() {
+        return Err(ERROR_WINHTTP_CANNOT_CONNECT);
     }
+    Ok(vec![SocketAddr::new(address, port)])
 }
 
 fn connect_tcp(server: &str, port: u16, timeouts: TimeoutSettings) -> Result<TcpStream, u32> {
-    let addresses = resolve_addresses(server, port, timeouts.resolve)?;
+    let addresses = loopback_addresses(server, port)?;
     let mut saw_timeout = false;
-    let mut saw_address = false;
     for address in addresses {
-        saw_address = true;
         let result = match timeout_duration(timeouts.connect) {
             Some(duration) => TcpStream::connect_timeout(&address, duration),
             None => TcpStream::connect(address),
@@ -830,9 +829,7 @@ fn connect_tcp(server: &str, port: u16, timeouts: TimeoutSettings) -> Result<Tcp
             }
         }
     }
-    if !saw_address {
-        Err(ERROR_WINHTTP_NAME_NOT_RESOLVED)
-    } else if saw_timeout {
+    if saw_timeout {
         Err(ERROR_WINHTTP_TIMEOUT)
     } else {
         Err(ERROR_WINHTTP_CANNOT_CONNECT)
@@ -1757,7 +1754,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 match handles.kind(args.rcx) {
                     Some(HandleKind::Request { secure: false, .. }) => {}
                     Some(HandleKind::Request { secure: true, .. }) => {
-                        return send.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+                        return send.fail(cpu.gs_base, ERROR_WINHTTP_CANNOT_CONNECT, 0);
                     }
                     Some(_) => {
                         return send.fail(cpu.gs_base, ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, 0);
@@ -3306,6 +3303,153 @@ mod tests {
     }
 
     #[test]
+    fn loopback_address_mapping_never_requires_name_resolution() {
+        let port = 12345;
+        for name in ["localhost", "LOCALHOST", "LocalHost"] {
+            assert_eq!(
+                loopback_addresses(name, port).unwrap(),
+                [
+                    SocketAddr::from(([127, 0, 0, 1], port)),
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+                ]
+            );
+        }
+        assert_eq!(
+            loopback_addresses("127.42.1.2", port).unwrap(),
+            [SocketAddr::from(([127, 42, 1, 2], port))]
+        );
+        for literal in ["::1", "[::1]", "0:0:0:0:0:0:0:1"] {
+            assert_eq!(
+                loopback_addresses(literal, port).unwrap(),
+                [SocketAddr::from((Ipv6Addr::LOCALHOST, port))]
+            );
+        }
+        for denied in [
+            "example.invalid",
+            "localhost.",
+            "localhost.example.invalid",
+            "127.1",
+            "2130706433",
+            "0.0.0.0",
+            "192.0.2.1",
+            "10.0.0.1",
+            "169.254.1.1",
+            "192.168.1.1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "[2001:db8::1]",
+            "::ffff:127.0.0.1",
+            "::ffff:192.0.2.1",
+            "[127.0.0.1]",
+            "[::1",
+            "::1]",
+            "[::1]:80",
+        ] {
+            assert_eq!(
+                loopback_addresses(denied, port),
+                Err(ERROR_WINHTTP_CANNOT_CONNECT),
+                "{denied}"
+            );
+        }
+    }
+
+    #[test]
+    fn localhost_request_uses_the_deterministic_loopback_mapping() {
+        let (port, captured, server) =
+            serve_once(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        let mut fixture = Fixture::new();
+        write_wide(&mut fixture.memory, 0x2100, "LoCaLhOsT");
+        let session = fixture.open_session();
+        let connection = fixture.call("WinHttpConnect", &[session, 0x2100, port as u64, 0]);
+        assert_ne!(connection, 0);
+        let request = fixture.call("WinHttpOpenRequest", &[connection, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(request, 0);
+        assert_eq!(
+            fixture.call("WinHttpSendRequest", &[request, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(fixture.call("WinHttpReceiveResponse", &[request, 0]), 1);
+        server.join().unwrap();
+        let wire = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(wire.contains(&format!("Host: LoCaLhOsT:{port}\r\n")));
+    }
+
+    #[test]
+    fn ipv6_loopback_request_and_absolute_redirect_use_bracketed_authorities() {
+        let listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let first: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 301 Moved\r\nContent-Length: 0\r\nLocation: http://[::1]:{port}/final\r\n\r\n"
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let responses: &'static [&'static [u8]] = Box::leak(Box::new([
+            first,
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n" as &[u8],
+        ]));
+        let (captured, server) = serve_chain_on(listener, responses);
+        let mut fixture = Fixture::new();
+        write_wide(&mut fixture.memory, 0x2100, "::1");
+        let session = fixture.open_session();
+        let connection = fixture.call("WinHttpConnect", &[session, 0x2100, port as u64, 0]);
+        assert_ne!(connection, 0);
+        let request = fixture.call("WinHttpOpenRequest", &[connection, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(request, 0);
+        assert_eq!(
+            fixture.call("WinHttpSendRequest", &[request, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(fixture.call("WinHttpReceiveResponse", &[request, 0]), 1);
+        server.join().unwrap();
+        let wires = captured.lock().unwrap();
+        assert_eq!(wires.len(), 2);
+        assert!(wires[1].starts_with(b"GET /final HTTP/1.1\r\n"));
+        for wire in wires.iter() {
+            assert!(String::from_utf8_lossy(wire).contains(&format!("Host: [::1]:{port}\r\n")));
+        }
+    }
+
+    #[test]
+    fn external_targets_allow_offline_handles_but_fail_transport() {
+        for host in ["example.invalid", "192.0.2.1", "[2001:db8::1]"] {
+            let mut fixture = Fixture::new();
+            write_wide(&mut fixture.memory, 0x2100, host);
+            let (session, connection) = fixture.open_connection();
+            assert_ne!(connection, 0);
+            let request = fixture.call("WinHttpOpenRequest", &[connection, 0, 0, 0, 0, 0, 0]);
+            assert_ne!(request, 0);
+            assert_eq!(
+                fixture.call("WinHttpSetTimeouts", &[request, 50, 50, 50, 50]),
+                1
+            );
+            assert_eq!(
+                fixture.call("WinHttpSendRequest", &[request, 0, 0, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(fixture.state.last_error(0), ERROR_WINHTTP_CANNOT_CONNECT);
+            assert_eq!(fixture.call("WinHttpReceiveResponse", &[request, 0]), 0);
+            assert_eq!(
+                fixture.state.last_error(0),
+                ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+            );
+            assert_eq!(
+                fixture.call("WinHttpSendRequest", &[request, 0, 0, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(
+                fixture.state.last_error(0),
+                ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+            );
+            for handle in [request, connection, session] {
+                assert_eq!(fixture.call("WinHttpCloseHandle", &[handle]), 1);
+            }
+        }
+    }
+
+    #[test]
     fn configured_headers_are_copied_merged_and_sent_on_the_wire() {
         let (port, captured, server) =
             serve_once(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
@@ -4238,6 +4382,207 @@ mod tests {
     }
 
     #[test]
+    fn redirect_references_reject_malformed_authorities_and_unsupported_schemes() {
+        let mut transport = TransportState::new(None, None, Vec::new());
+        transport.server = "localhost".to_owned();
+        transport.port = 12345;
+        transport.object_name = "/dir/page".to_owned();
+        for location in [
+            "http:example.invalid",
+            "http:/example.invalid/path",
+            "http://",
+            "http://[::1/path",
+            "http://localhost:65536/",
+            "http://localhost:0/",
+            "http://user@localhost/",
+            "http://user:password@localhost/",
+            "https://localhost/",
+            "ftp://localhost/",
+            "//localhost/path",
+            "\\example.invalid\\path",
+            "/dir\\path",
+            "sibling\\path",
+        ] {
+            assert_eq!(
+                resolve_redirect(&mut transport, location),
+                Err(ERROR_WINHTTP_REDIRECT_FAILED),
+                "{location}"
+            );
+            assert_eq!(transport.server, "localhost");
+            assert_eq!(transport.port, 12345);
+            assert_eq!(transport.object_name, "/dir/page");
+        }
+        for (location, expected) in [
+            ("sibling?key=a:b", "/dir/sibling?key=a:b"),
+            ("segment/a:b", "/dir/segment/a:b"),
+            ("/root/a:b", "/root/a:b"),
+        ] {
+            transport.object_name = "/dir/page".to_owned();
+            assert_eq!(resolve_redirect(&mut transport, location), Ok(()));
+            assert_eq!(transport.server, "localhost");
+            assert_eq!(transport.port, 12345);
+            assert_eq!(transport.object_name, expected);
+        }
+        assert_eq!(
+            resolve_redirect(&mut transport, "http://127.0.0.1?x=1"),
+            Ok(())
+        );
+        assert_eq!(transport.server, "127.0.0.1");
+        assert_eq!(transport.port, 80);
+        assert_eq!(transport.object_name, "/?x=1");
+    }
+
+    #[test]
+    fn disabled_external_redirect_exposes_the_original_response() {
+        const LOCATION: &str = "http://192.0.2.1/";
+        let (port, captured, server) = serve_once(
+            b"HTTP/1.1 302 Found\r\nContent-Length: 3\r\nLocation: http://192.0.2.1/\r\n\r\nold",
+        );
+        let mut fixture = Fixture::new();
+        let request = open_loopback_request(&mut fixture, port);
+        fixture
+            .memory
+            .write_u32(0x2910, WINHTTP_DISABLE_REDIRECTS)
+            .unwrap();
+        assert_eq!(
+            fixture.call(
+                "WinHttpSetOption",
+                &[
+                    request,
+                    u64::from(WINHTTP_OPTION_DISABLE_FEATURE),
+                    0x2910,
+                    4
+                ]
+            ),
+            1
+        );
+        assert_eq!(
+            fixture.call("WinHttpSendRequest", &[request, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(fixture.call("WinHttpReceiveResponse", &[request, 0]), 1);
+        fixture.memory.write_u32(0x2908, 4).unwrap();
+        assert_eq!(
+            fixture.call(
+                "WinHttpQueryHeaders",
+                &[
+                    request,
+                    u64::from(WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER),
+                    0,
+                    0x2900,
+                    0x2908,
+                    0
+                ]
+            ),
+            1
+        );
+        assert_eq!(fixture.memory.read_u32(0x2900).unwrap(), 302);
+        write_wide(&mut fixture.memory, 0x2700, "Location");
+        fixture.memory.write_u32(0x2908, 64).unwrap();
+        assert_eq!(
+            fixture.call(
+                "WinHttpQueryHeaders",
+                &[
+                    request,
+                    u64::from(WINHTTP_QUERY_CUSTOM),
+                    0x2700,
+                    0x2a00,
+                    0x2908,
+                    0
+                ]
+            ),
+            1
+        );
+        assert_eq!(
+            read_test_wide(
+                &fixture.memory,
+                0x2a00,
+                fixture.memory.read_u32(0x2908).unwrap()
+            ),
+            LOCATION
+        );
+        let mut read = 0;
+        while read < 3 {
+            assert_eq!(
+                fixture.call(
+                    "WinHttpReadData",
+                    &[request, 0x2a00 + read, 3 - read, 0x2914]
+                ),
+                1
+            );
+            let count = u64::from(fixture.memory.read_u32(0x2914).unwrap());
+            assert!((1..=3 - read).contains(&count));
+            read += count;
+        }
+        let mut body = [0; 3];
+        fixture.memory.read_bytes(0x2a00, &mut body).unwrap();
+        assert_eq!(&body, b"old");
+        server.join().unwrap();
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .starts_with(b"GET /fixture HTTP/1.1\r\n")
+        );
+    }
+
+    #[test]
+    fn external_redirect_is_refused_without_exposing_a_response() {
+        let (port, captured, server) = serve_chain(&[
+            b"HTTP/1.1 302 Redirect\r\nContent-Length: 0\r\nLocation: http://192.0.2.1/\r\n\r\n",
+        ]);
+        let mut fixture = Fixture::new();
+        let request = open_loopback_request(&mut fixture, port);
+        assert_eq!(
+            fixture.call("WinHttpSetTimeouts", &[request, 50, 50, 1000, 1000]),
+            1
+        );
+        assert_eq!(
+            fixture.call("WinHttpSendRequest", &[request, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(fixture.call("WinHttpReceiveResponse", &[request, 0]), 0);
+        assert_eq!(fixture.state.last_error(0), ERROR_WINHTTP_CANNOT_CONNECT);
+        assert_eq!(fixture.call("WinHttpReceiveResponse", &[request, 0]), 0);
+        assert_eq!(
+            fixture.state.last_error(0),
+            ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+        );
+        assert_eq!(
+            fixture.call("WinHttpQueryDataAvailable", &[request, 0x2900]),
+            0
+        );
+        assert_eq!(
+            fixture.state.last_error(0),
+            ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+        );
+        server.join().unwrap();
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn network_path_redirect_is_refused() {
+        let (port, captured, server) = serve_once(
+            b"HTTP/1.1 302 Redirect\r\nContent-Length: 0\r\nLocation: //example.invalid/\r\n\r\n",
+        );
+        let mut fixture = Fixture::new();
+        let request = open_loopback_request(&mut fixture, port);
+        assert_eq!(
+            fixture.call("WinHttpSendRequest", &[request, 0, 0, 0, 0, 0, 0]),
+            1
+        );
+        assert_eq!(fixture.call("WinHttpReceiveResponse", &[request, 0]), 0);
+        assert_eq!(fixture.state.last_error(0), ERROR_WINHTTP_REDIRECT_FAILED);
+        server.join().unwrap();
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .starts_with(b"GET /fixture HTTP/1.1\r\n")
+        );
+    }
+
+    #[test]
     fn parent_relative_redirects_resolve_against_the_current_path() {
         let (port, captured, server) = serve_chain(&[
             b"HTTP/1.1 302 Redirect\r\nContent-Length: 0\r\nLocation: sibling?q=2\r\n\r\n",
@@ -4846,16 +5191,34 @@ mod tests {
 
     #[test]
     fn plaintext_secure_requests_are_refused_before_transport() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
         let mut fixture = Fixture::new();
         write_loopback_host(&mut fixture);
         let session = fixture.open_session();
-        let connection = fixture.call("WinHttpConnect", &[session, 0x2100, 443, 0]);
+        let connection = fixture.call("WinHttpConnect", &[session, 0x2100, port as u64, 0]);
         let request = fixture.call(
             "WinHttpOpenRequest",
             &[connection, 0, 0, 0, 0, 0, WINHTTP_FLAG_SECURE as u64],
         );
+        assert_ne!(request, 0);
+        assert_eq!(
+            fixture.call("WinHttpSendRequest", &[request, 0, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(fixture.state.last_error(0), ERROR_WINHTTP_CANNOT_CONNECT);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fixture.call("WinHttpReceiveResponse", &[request, 0]), 0);
+        assert_eq!(
+            fixture.state.last_error(0),
+            ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+        );
         for (handle, expected) in [
-            (request, ERROR_NOT_SUPPORTED),
+            (request, ERROR_WINHTTP_CANNOT_CONNECT),
             (session, ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
             (0, ERROR_INVALID_HANDLE),
         ] {

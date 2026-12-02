@@ -9155,6 +9155,20 @@ service iphlpapi.dll GetIpAddrTable(table: ptr, size: ptr, sorted: u32) -> u32
     ref iphlpapi.h GetIpAddrTable
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service ntdll.dll RtlIpv4AddressToStringA(address: ptr, output: ptr) -> ptr
+    handler rtl_ipv4_address_to_string_a
+    status implemented
+    fails null for null input or output
+    ref ip2string.h RtlIpv4AddressToStringA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv4AddressToStringExA(address: ptr, port: u32, output: ptr, length: ptr) -> u32
+    handler rtl_ipv4_address_to_string_ex_a
+    status implemented
+    fails STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required byte count including the terminator
+    ref ip2string.h RtlIpv4AddressToStringExA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service ntdll.dll RtlIpv4AddressToStringW(address: ptr, output: ptr) -> ptr
     handler rtl_ipv4_address_to_string_w
     status implemented
@@ -9169,6 +9183,13 @@ service ntdll.dll RtlIpv4AddressToStringExW(address: ptr, port: u32, output: ptr
     ref ip2string.h RtlIpv4AddressToStringExW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service ntdll.dll RtlIpv4StringToAddressA(text: ptr, strict: u32, terminator: ptr, address: ptr) -> u32
+    handler rtl_ipv4_string_to_address_a
+    status implemented
+    fails STATUS_INVALID_PARAMETER for malformed or out-of-range input; strict mode requires four decimal parts without octal or hexadecimal reinterpretation, while non-strict mode accepts the documented one-to-four-part legacy forms; success reports the first unconverted byte
+    ref ip2string.h RtlIpv4StringToAddressA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service ntdll.dll RtlIpv4StringToAddressW(text: ptr, strict: u32, terminator: ptr, address: ptr) -> u32
     handler rtl_ipv4_string_to_address_w
     status implemented
@@ -9176,11 +9197,46 @@ service ntdll.dll RtlIpv4StringToAddressW(text: ptr, strict: u32, terminator: pt
     ref ip2string.h RtlIpv4StringToAddressW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service ntdll.dll RtlIpv4StringToAddressExA(text: ptr, strict: u32, address: ptr, port: ptr) -> u32
+    handler rtl_ipv4_string_to_address_ex_a
+    status implemented
+    fails STATUS_INVALID_PARAMETER for malformed or out-of-range input, trailing non-port text or null pointers
+    ref ip2string.h RtlIpv4StringToAddressExA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service ntdll.dll RtlIpv4StringToAddressExW(text: ptr, strict: u32, address: ptr, port: ptr) -> u32
     handler rtl_ipv4_string_to_address_ex_w
     status implemented
     fails STATUS_INVALID_PARAMETER for malformed input
     ref ip2string.h RtlIpv4StringToAddressExW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv6AddressToStringA(address: ptr, output: ptr) -> ptr
+    handler rtl_ipv6_address_to_string_a
+    status implemented
+    fails null input or output as an explicit memory fault
+    ref ip2string.h RtlIpv6AddressToStringA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv6AddressToStringExA(address: ptr, scope: u32, port: u32, output: ptr, length: ptr) -> u32
+    handler rtl_ipv6_address_to_string_ex_a
+    status implemented
+    fails STATUS_INVALID_PARAMETER for null pointers or insufficient output capacity; insufficient capacity writes the required byte count including the terminator
+    ref ip2string.h RtlIpv6AddressToStringExA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv6StringToAddressA(text: ptr, terminator: ptr, address: ptr) -> u32
+    handler rtl_ipv6_string_to_address_a
+    status partial
+    fails STATUS_INVALID_PARAMETER for malformed input; only a complete numeric IPv6 string is accepted and prefix terminator behavior is not yet modelled
+    ref ip2string.h RtlIpv6StringToAddressA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv6StringToAddressExA(text: ptr, address: ptr, scope: ptr, port: ptr) -> u32
+    handler rtl_ipv6_string_to_address_ex_a
+    status partial
+    fails STATUS_INVALID_PARAMETER for malformed input; numeric scope identifiers and bracketed numeric ports are supported, but interface-name scopes are not resolved
+    ref ip2string.h RtlIpv6StringToAddressExA
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
 service ntdll.dll RtlIpv6AddressToStringW(address: ptr, output: ptr) -> ptr

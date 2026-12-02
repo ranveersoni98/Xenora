@@ -38,7 +38,7 @@ struct FrameJournalDocument: FileDocument {
 
 @MainActor
 struct FrameJournalExportView: View {
-    @ObservedObject var model: FrameLoopModel
+    let model: FrameLoopModel
     @State private var exportingJournal = false
     @State private var exportDocument: FrameJournalDocument?
     @State private var exportError: String?

@@ -6,7 +6,7 @@ runtime supports local activation of `MMDeviceEnumerator` for the bounded
 [WASAPI render client](xaudio2.md#wasapi-shared-render-client). An opt-in
 fixture registry supplies two original synthetic classes with class-specific
 interfaces and factories. The same opt-in extension supplies bounded Windows
-Runtime and OLE Automation services. General guest class registration, system
+Runtime and OLE Automation fixtures in private import namespaces. General guest class registration, system
 class discovery, proxy marshaling and remote activation remain unsupported.
 See the [COM extension contract](../../fixtures/pe/com-extensions/README.md)
 for the explicit session registration and supported limits. No Xbox or Windows
@@ -53,11 +53,11 @@ owned task allocation and zeros the Win64 descriptor. Xenora rejects a
 descriptor that overlaps its own allocation with `E_INVALIDARG`, before
 changing either. Arrays, vectors, by-reference values, BSTRs and interface
 references remain unsupported.
-The ordinary registry does not yet expose the opt-in `oleaut32.dll` Automation
-exports or WinRT activation and HSTRING APIs. The extension registration supplies
-those APIs independently of `PropVariantClear`, including owned BSTR, VARIANT
-and one-dimensional SAFEARRAY operations. Standard registration and general
-COM cross-apartment dispatch remain tracked in #2385.
+The ordinary registry supplies bounded WinRT activation, HSTRING, BSTR and
+scalar VARIANT operations as described in [Windows platform infrastructure](windows-platform-infrastructure.md).
+The explicit fixture registration supplies independent synthetic implementations
+including one-dimensional SAFEARRAY operations. General COM cross-apartment
+dispatch remains tracked in #2385.
 
 Original C fixtures exercise the partial services, thread retirement and the
 opt-in host factory through translated guest code. The synthetic factory

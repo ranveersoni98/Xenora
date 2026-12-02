@@ -93,6 +93,8 @@ exact revision and known limitations.
 
 - Centralize the guest CPUID baseline in a capability model that also derives hypothetical XCR0, XGETBV and processor-feature results. Guest CPUID values remain unchanged; the production system-information service and XGETBV instruction still require coordinated integration (#2425).
 
+- Add isolated x87 FXAM examination for all seven documented operand classes, raw sign including empty registers, and exact x87 condition bits without generated operand exceptions. Guest dispatch remains pending (#2607).
+
 - Extend the correctness-gated guest DBT benchmark with explicit native branch-publication and alternating indirect/native modes, additive JSON mode and publication counters, and comparison of equivalent original guest workloads. The experimental mode remains opt-in.
 
 - Add an isolated exact binary80 x87 comparison model for ordered and quiet comparisons, including denormal and invalid-operand exception priority and status/integer flag encodings. It follows the documented AMD denormal policy for integer-flag comparisons; guest decoding and exception delivery remain pending (#2560).

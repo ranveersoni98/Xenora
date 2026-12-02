@@ -496,6 +496,31 @@ exception priority, and all four flag mappings. These are class A local
 synthetic results on Apple Silicon; independent guest integration and x86
 hardware validation are pending.
 
+### FXAM operand examination
+
+The comparison module also models FXAM. It examines the raw ST(0) payload
+and its empty tag, returning the seven documented C3/C2/C0 encodings for
+unsupported, NaN, normal, infinity, zero, empty and denormal. C1 is the raw
+sign bit, including when the tag indicates empty. Empty overrides the
+payload class; nonempty zero/normal/infinity and signaling or quiet NaNs
+follow the binary80 integer-bit and exponent rules. The general encoding
+rules classify pseudo-denormals as denormals. This is specification-derived
+and does not establish hardware behavior for every restored encoding.
+FXAM generates no operand or stack exception. The caller checks a previous
+pending exception and replaces only the four condition bits.
+
+Native ARM64 tests on 2026-12-02 at `320dd2ed1` passed 43 focused cases
+with zero failures or ignored cases, including two new independent FXAM
+groups for all seven classes, both signs, empty precedence and every
+biased exponent with representative integer-bit patterns. Workspace
+format and strict loader Clippy passed. Two independent primary-source
+reviews checked the class and flag contracts. This is class A evidence for
+the local model, while guest execution and hardware behavior remain unverified.
+
+FXAM-specific public sources (class B): [Intel SDM Vol. 2A table 3-42](https://cdrdv2-public.intel.com/812383/253666-sdm-vol-2a.pdf#page=565),
+[Intel Vol. 1 §8.2.2 and table 8-3](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=216),
+and [AMD APM Vol. 1 table 6-15](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=358).
+
 Comparison-specific public sources (class B):
 
 - [AMD64 APM Vol. 1, §§6.3.3.3 and 6.8.3](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=368), comparison priority and exception handling.

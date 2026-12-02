@@ -52,7 +52,7 @@ before creating the object.
 | `XenoraCreateCommandList` | `device`, `allocator`, `listType`, `ppList` | Creates a recording command list. `listType` must be `0`. |
 | `XenoraCreateBuffer` | `device`, `guestAddr`, `byteLength`, `ppResource` | Creates a buffer whose contents are the `byteLength` guest bytes at `guestAddr`. |
 | `XenoraCreateRenderTarget` | `device`, `width`, `height`, `ppResource` | Creates an `R8G8B8A8_UNORM` two-dimensional render target. |
-| `XenoraCreateTexture2D` | `device`, `width`, `height`, `format`, `guestAddr`, `ppResource` | Creates an `R8G8B8A8_UNORM` two-dimensional texture whose pixels are the guest bytes at `guestAddr`. `guestAddr` may be `0` for a texture with no guest backing. |
+| `XenoraCreateTexture2D` | `device`, `width`, `height`, `format`, `guestAddr`, `ppResource` | Creates a single-level 2D texture from tightly packed `R8G8B8A8_UNORM` texels (28) or `BC1_UNORM` blocks (71) at `guestAddr`. `guestAddr` may be `0` for a texture with no guest backing. |
 | `XenoraSetVertexBuffer` | `list`, `slot`, `resource`, `offset`, `stride` | Binds a vertex buffer at `slot`, which must be `0`. `stride` is the size of one vertex record in bytes and must be at least 16. |
 | `XenoraSetIndexBuffer` | `list`, `resource`, `offset`, `dxgiFormat` | Binds an index buffer. `dxgiFormat` is `57` (`R16_UINT`) or `42` (`R32_UINT`). |
 | `XenoraSetRenderTarget` | `list`, `resource`, `clearColor` | Binds the colour target and the clear colour. `resource` may be `0` for no target. `clearColor` is packed `R | G<<8 | B<<16 | A<<24`. |
@@ -169,7 +169,7 @@ reference rasteriser remains the default on hosts without a GPU.
   instance of a triangle list, discarding a trailing partial triangle.
 - Vertex records are a `float4` position, plus a `float4` texture coordinate
   for a textured draw.
-- Render targets and textures are `R8G8B8A8_UNORM`, at most 64 by 64.
+- Render targets remain `R8G8B8A8_UNORM`. Sampled textures can also use `BC1_UNORM`, with both dimensions divisible by four. Both targets and textures are limited to 64 by 64 texels.
 - The sampler is point filtering with clamp addressing; that is the only
   supported state.
 - Descriptor heaps, shader resource views, samplers and root signatures are

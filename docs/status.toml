@@ -6110,7 +6110,7 @@ llvm = "three-way passed"
 
 [[instruction]]
 form = "exp"
-encoding = "EXP, Wave32 graphics stages; full uncompressed EN 0xf exports only: POS0 with DONE, PARAM0-7 without DONE/VM, or contiguous MRT0-3 with VM and DONE only on the final pixel export in program order; compressed exports, MRT4-7, depth/mask and other targets refused"
+encoding = "EXP, Wave32 graphics stages; full uncompressed EN 0xf exports only: POS0 with DONE, PARAM0-7 without DONE/VM, contiguous MRT0-3 with VM, or MRTZ depth with VM and depth in X; DONE only on the final pixel export in program order; compressed exports, MRT4-7, stencil/sample-mask and other targets refused"
 representation = "8 B"
 lowering = "MSL vertex position, center-perspective user varying and contiguous color attachment output fields"
 reference = "not implemented for graphics stages"

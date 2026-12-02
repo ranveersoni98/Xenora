@@ -503,6 +503,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     index: target_index,
                     done,
                 }),
+                8 if valid_mask => Some(ExportTarget::Depth { done }),
                 12 if done && !valid_mask => Some(ExportTarget::Position0),
                 32..=39 if !done && !valid_mask => Some(ExportTarget::Parameter(target_index - 32)),
                 _ => None,
@@ -511,7 +512,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let Some(target) = target else {
             return Err(unsupported(
                 "exp",
-                "expected full uncompressed POS0 done, PARAM0-7, or MRT0-3 vm with DONE on the final export",
+                "expected full uncompressed POS0 done, PARAM0-7, MRT0-3 vm, or MRTZ vm with DONE on the final export",
             ));
         };
         return Ok((Instruction::Export { target, sources }, len));

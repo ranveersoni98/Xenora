@@ -2281,12 +2281,12 @@ impl StandardStreams {
             Err(errno) => return Ok(Err(Failed(0, errno))),
         };
 
-        if flags & ATE != 0 {
-            if let Err(errno) = self.opened.seek(drive, file, 0, 2) {
-                // Attempt cleanup while preserving the original seek error.
-                let _ = self.close(memory, drive, file)?;
-                return Ok(Err(Failed(0, errno)));
-            }
+        if flags & ATE != 0
+            && let Err(errno) = self.opened.seek(drive, file, 0, 2)
+        {
+            // Attempt cleanup while preserving the original seek error.
+            let _ = self.close(memory, drive, file)?;
+            return Ok(Err(Failed(0, errno)));
         }
 
         Ok(Ok(file))

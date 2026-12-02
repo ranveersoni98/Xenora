@@ -8,6 +8,11 @@ exact revision and known limitations.
 
 ### Added
 
+- Add Wave32 Local Data Share reads and writes of two separately addressed
+  64-bit words. Both offset scales and equal-offset behavior passed synthetic
+  tests against the CPU references and native Metal readback on an Apple M1
+  Max. Independent acceptance is pending.
+
 - Add Wave32 Local Data Share reads and writes of 64, 96 and 128 bits. The
   compiler checks the complete memory span and returns consecutive registers
   together at the LGKM wait. Three synthetic shaders matched both CPU

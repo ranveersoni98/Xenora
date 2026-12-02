@@ -40,6 +40,7 @@ fixtures='add bitwise-branch float-exact or shifts ashr
     ds-read2st64-b32-copy ds-read2st64-b32-alias ds-write2st64-b32-copy ds-write2st64-b32-alias
     ds-wrxchg2-rtn-b32-copy ds-wrxchg2st64-rtn-b32-copy
     ds-wide-b64-copy ds-wide-b96-copy ds-wide-b128-copy
+    ds-read2-b64-copy ds-read2st64-b64-copy ds-write2-b64-copy ds-write2st64-b64-copy
 
     image-sample-lz-dmask1 image-sample-lz-dmask8 image-sample-lz-dmask5
     image-sample-lz-dmaskf image-sample-l-lod0 image-sample-l-lod1

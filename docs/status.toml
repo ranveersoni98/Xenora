@@ -427,6 +427,54 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "ds_read2_b64"
+encoding = "DS in LDS mode with two offsets scaled by 8 bytes, four consecutive destination VGPRs and full Wave32 EXEC. With reads, equal offsets duplicate the first 64-bit word"
+representation = "8 B"
+lowering = "MSL relaxed atomic word loads followed by an LGKM wait for all four destinations"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write2_b64"
+encoding = "DS in LDS mode with two offsets scaled by 8 bytes, two pairs of consecutive source VGPRs and full Wave32 EXEC. With writes, equal offsets use the first source pair"
+representation = "8 B"
+lowering = "MSL relaxed atomic word stores for each addressed 64-bit word, with duplicate offsets coalesced"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read2st64_b64"
+encoding = "DS in LDS mode with two offsets scaled by 512 bytes, four consecutive destination VGPRs and full Wave32 EXEC. With reads, equal offsets duplicate the first 64-bit word"
+representation = "8 B"
+lowering = "MSL relaxed atomic word loads followed by an LGKM wait for all four destinations"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write2st64_b64"
+encoding = "DS in LDS mode with two offsets scaled by 512 bytes, two pairs of consecutive source VGPRs and full Wave32 EXEC. With writes, equal offsets use the first source pair"
+representation = "8 B"
+lowering = "MSL relaxed atomic word stores for each addressed 64-bit word, with duplicate offsets coalesced"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "ds_add_u32"
 encoding = "DS, LDS mode, VGPR byte address and one VGPR addend, no return; compiler accepts only translation-time-proven aligned in-range addresses and full Wave32 EXEC"
 representation = "8 B"

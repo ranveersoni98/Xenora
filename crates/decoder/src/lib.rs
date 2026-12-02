@@ -576,6 +576,54 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     width,
                 }
             }
+            DataShareOp::Write2B64 | DataShareOp::Write2St64B64 => {
+                if vdst != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused DS destination field to be zero",
+                    ));
+                }
+                if data0 == u8::MAX || (offset0 != offset1 && data1 == u8::MAX) {
+                    return Err(unsupported(op.mnemonic(), "VGPR source pair exceeds v255"));
+                }
+                Instruction::DataShareWrite2Wide {
+                    addr,
+                    data0,
+                    data1,
+                    offset0,
+                    offset1,
+                    stride: if op == DataShareOp::Write2St64B64 {
+                        DataSharePairStride::St64
+                    } else {
+                        DataSharePairStride::Dword
+                    },
+                }
+            }
+            DataShareOp::Read2B64 | DataShareOp::Read2St64B64 => {
+                if data0 != 0 || data1 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused DS data fields to be zero",
+                    ));
+                }
+                if vdst > 252 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "VGPR destination span exceeds v255",
+                    ));
+                }
+                Instruction::DataShareRead2Wide {
+                    dst: vdst,
+                    addr,
+                    offset0,
+                    offset1,
+                    stride: if op == DataShareOp::Read2St64B64 {
+                        DataSharePairStride::St64
+                    } else {
+                        DataSharePairStride::Dword
+                    },
+                }
+            }
             DataShareOp::Wrxchg2RtnB32 | DataShareOp::Wrxchg2St64RtnB32 => {
                 if vdst == u8::MAX {
                     return Err(unsupported(

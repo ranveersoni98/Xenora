@@ -73,6 +73,19 @@ src = [{ field = "ADDR", class = "vgpr" }, { field = "DATA0", class = "vgpr" }]
 max_literals = 0
 unsupported = []
 
+[operand_rules.ds_write2_b64]
+family = "DS"
+src = [{ field = "ADDR", class = "vgpr" }, { field = "DATA0", class = "vgpr" }, { field = "DATA1", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
+[operand_rules.ds_read2_b64]
+family = "DS"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 252 }
+src = [{ field = "ADDR", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
 [operand_rules.ds_atomic_pair_return]
 family = "DS"
 dst = { field = "VDST", class = "vgpr", min = 0, max = 254 }
@@ -981,4 +994,72 @@ width = 128
 operation = "ds_write"
 operands = "ds_write_b128"
 spec = [{ document = "guide", section = "12.13", page = 206 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_WRITE2_B64"
+family = "DS"
+opcode = 78
+variant = "Write2B64"
+operation = "ds_write2"
+operands = "ds_write2_b64"
+signedness = "bitwise"
+carry_in = "none"
+width = 64
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "10.4.3", page = 96 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_WRITE2ST64_B64"
+family = "DS"
+opcode = 79
+variant = "Write2St64B64"
+operation = "ds_write2"
+operands = "ds_write2_b64"
+signedness = "bitwise"
+carry_in = "none"
+width = 64
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "10.4.3", page = 96 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ2_B64"
+family = "DS"
+opcode = 119
+variant = "Read2B64"
+operation = "ds_read2"
+operands = "ds_read2_b64"
+signedness = "bitwise"
+carry_in = "none"
+width = 64
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "10.4.3", page = 96 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ2ST64_B64"
+family = "DS"
+opcode = 120
+variant = "Read2St64B64"
+operation = "ds_read2"
+operands = "ds_read2_b64"
+signedness = "bitwise"
+carry_in = "none"
+width = 64
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "10.4.3", page = 96 }]
 verify = ["reference", "independent", "metal", "llvm_encoding"]

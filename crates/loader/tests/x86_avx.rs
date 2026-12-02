@@ -443,6 +443,7 @@ fn needs_alignment(name: &str) -> bool {
 #[test]
 fn every_form_matches_the_reference_in_both_engines() {
     let mut random = Random(0xA5A5_5A5A_1234_5678);
+    let mut native_forms = 0;
     for case in cases() {
         let text = case.text;
         // VMASKMOVDQU stores through the implicit RDI address rather than the
@@ -452,7 +453,10 @@ fn every_form_matches_the_reference_in_both_engines() {
             continue;
         }
         let insn = at(&case.code).unwrap_or_else(|error| panic!("{text}: {error:?}"));
-        assert!(!is_native(&insn), "{text}");
+        // The moves and the lane-wise integer operations lower to NEON; every
+        // other VEX form runs on the shared semantics.
+        let native = is_native(&insn);
+        native_forms += usize::from(native);
         assert_eq!(insn.name().split('_').next(), Some(&*insn.name()), "{text}");
         assert!(insn.name().starts_with('v'), "{text}: {}", insn.name());
         let mut engine = DbtEngine::new(64 * 1024).unwrap();
@@ -474,8 +478,10 @@ fn every_form_matches_the_reference_in_both_engines() {
                 assert_eq!(data(&memory), bytes, "{text}");
             }
         }
-        assert!(engine.metrics.interpreter_fallbacks > 0, "{text}");
+        assert_eq!(engine.metrics.interpreter_fallbacks == 0, native, "{text}");
     }
+    assert!(native_forms > 0, "no VEX form is lowered natively");
+    eprintln!("{native_forms} VEX fixture forms lower to NEON");
 }
 
 /// SDM Vol. 1, 14.1: legacy SSE instructions leave bits 255:128 alone.
@@ -706,7 +712,6 @@ fn a_vector_length_without_a_form_is_invalid() {
         "vmovhpd",
         "vmovhlps",
         "vmovlhps",
-        "vmovntdqa",
         "vldmxcsr",
         "vstmxcsr",
         "vinsertps",
@@ -820,7 +825,7 @@ fn undeclared_vex_encodings_are_rejected() {
         &[0xC5, 0xFC, 0xAE, 0x11],             // vldmxcsr with VEX.L
         &[0xC5, 0xF9, 0x77],                   // 66 0F 77
         &[0xC4, 0xE2, 0x7D, 0x1A, 0xC1],       // vbroadcastf128 from a register
-        &[0xC4, 0xE2, 0x7D, 0x2A, 0x01],       // vmovntdqa ymm (AVX2)
+        &[0xC4, 0xE2, 0x7D, 0x2A, 0xC1],       // vmovntdqa ymm with a register
         &[0xC4, 0xE2, 0x37, 0xF5, 0xD9],       // reserved VEX.L=1 pdep
         &[0x62, 0xF1, 0x7C, 0x48, 0x28, 0xC1], // EVEX
         &[0x8F, 0xE8, 0x78, 0xC2, 0xC1, 0x00], // XOP
@@ -1363,4 +1368,100 @@ fn movmskb_at_256_bits_concatenates_both_halves() {
             "native={native}"
         );
     }
+}
+
+/// A 256-bit integer loop runs entirely as native ARM64: each iteration loads,
+/// adds, multiplies, XORs and stores eight u32 lanes and accumulates them. The
+/// expected words are computed lane by lane with wrapping u32 arithmetic.
+#[test]
+fn a_256_bit_integer_loop_runs_natively_and_matches_lane_arithmetic() {
+    const A: u64 = 0x10_0000;
+    const B: u64 = 0x11_0000;
+    const OUT: u64 = 0x12_0000;
+    const ITERATIONS: usize = 64;
+    const MULTIPLIER: u32 = 0x9E37_79B9;
+    // vmovdqu ymm0, [rsi]; vpaddd ymm0, ymm0, [rdi]; vpmulld ymm0, ymm0, ymm1;
+    // vpxor ymm0, ymm0, ymm1; vmovdqu [rdx], ymm0; vpaddd ymm2, ymm2, ymm0;
+    // add rsi, 32; add rdi, 32; add rdx, 32; sub rcx, 1; jne loop; hlt
+    let code: &[u8] = &[
+        0xC5, 0xFE, 0x6F, 0x06, 0xC5, 0xFD, 0xFE, 0x07, 0xC4, 0xE2, 0x7D, 0x40, 0xC1, 0xC5, 0xFD,
+        0xEF, 0xC1, 0xC5, 0xFE, 0x7F, 0x02, 0xC5, 0xED, 0xFE, 0xD0, 0x48, 0x83, 0xC6, 0x20, 0x48,
+        0x83, 0xC7, 0x20, 0x48, 0x83, 0xC2, 0x20, 0x48, 0x83, 0xE9, 0x01, 0x75, 0xD5, 0xF4,
+    ];
+    let lanes = ITERATIONS * 8;
+    let a: Vec<u32> = (0..lanes as u32)
+        .map(|i| i.wrapping_mul(7).wrapping_add(1))
+        .collect();
+    let b: Vec<u32> = (0..lanes as u32)
+        .map(|i| i.wrapping_mul(0x01F3_5A3B) ^ 0xA5A5)
+        .collect();
+    let words = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let out: Vec<u32> = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| x.wrapping_add(*y).wrapping_mul(MULTIPLIER) ^ MULTIPLIER)
+        .collect();
+    let mut sums = [0u32; 8];
+    for (index, value) in out.iter().enumerate() {
+        sums[index % 8] = sums[index % 8].wrapping_add(*value);
+    }
+
+    let setup = || {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, code)
+            .unwrap();
+        memory
+            .map_region_with_data(A, lanes * 4, READ_WRITE, &words(&a))
+            .unwrap();
+        memory
+            .map_region_with_data(B, lanes * 4, READ_WRITE, &words(&b))
+            .unwrap();
+        memory.map_region(OUT, lanes * 4, READ_WRITE).unwrap();
+        let mut cpu = CpuState::new(ENTRY, 0);
+        cpu.gpr[6] = A; // RSI
+        cpu.gpr[7] = B; // RDI
+        cpu.gpr[2] = OUT; // RDX
+        cpu.gpr[1] = ITERATIONS as u64; // RCX
+        let multiplier = u128::from(MULTIPLIER) * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+        cpu.xmm[1] = multiplier;
+        cpu.ymm_high[1] = multiplier;
+        (cpu, memory)
+    };
+    let check = |result: &ExecutionResult, memory: &GuestMemory, path: &str| {
+        assert_eq!(result.exit_reason, ExitReason::Halt, "{path}");
+        assert_eq!(result.instructions_executed, ITERATIONS * 11 + 1, "{path}");
+        let state = &result.final_state;
+        let lane = |half: u128, index: usize| (half >> (32 * index)) as u32;
+        let got: Vec<u32> = (0..8)
+            .map(|i| {
+                lane(
+                    if i < 4 {
+                        state.xmm[2]
+                    } else {
+                        state.ymm_high[2]
+                    },
+                    i % 4,
+                )
+            })
+            .collect();
+        assert_eq!(got, sums, "{path}: YMM2 lane sums");
+        let mut stored = vec![0; lanes * 4];
+        memory.read_bytes(OUT, &mut stored).unwrap();
+        assert_eq!(stored, words(&out), "{path}: stored vectors");
+    };
+
+    let (cpu, mut memory) = setup();
+    let interpreted = Interpreter::new(cpu.clone(), &mut memory, 10_000).run();
+    check(&interpreted, &memory, "interpreter");
+
+    let (mut dbt_cpu, mut dbt_memory) = setup();
+    let mut engine = DbtEngine::new(256 * 1024).unwrap();
+    let translated = engine.run(&mut dbt_cpu, &mut dbt_memory, 10_000);
+    check(&translated, &dbt_memory, "dbt");
+    assert_eq!(translated.final_state, interpreted.final_state);
+    assert_eq!(
+        engine.metrics.interpreter_fallbacks, 0,
+        "every instruction is native"
+    );
 }

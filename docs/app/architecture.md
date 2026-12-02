@@ -28,7 +28,7 @@ Otherwise it calls `XenoraApp.main()`.
 | --- | --- | --- |
 | Xenora (main window) | `WindowGroup` | `ContentView`: a persistent application library sidebar, application details, inspection, program runs, authored PE sessions, fixtures, the persistent frame loop and the runtime check. |
 | Guest Presentation (Shift-Command-G) | `Window` | `LiveGuestDisplayView`: frames from an authored PE guest in a Metal view. See [Live guest presentation](../runtime/live-guest-presentation.md). |
-| MetalFX Temporal Fixture | `Window` | `TemporalFixtureView`: Xenora's own animated test scene, rendered at a reduced resolution and enlarged with bilinear, MetalFX spatial or MetalFX temporal scaling. See [MetalFX temporal upscaling](metalfx-temporal.md). |
+| MetalFX Temporal Fixture | `Window` | `TemporalFixtureView`: Xenora's own animated test scene, rendered at a reduced resolution and enlarged with bilinear, MetalFX spatial or MetalFX temporal scaling, optionally with MetalFX frame interpolation. See [MetalFX temporal upscaling](metalfx-temporal.md) and [MetalFX frame interpolation](frame-interpolation.md). |
 
 The File menu adds Open Executable… (Command-O), Add Executables to Library…, Add Library Folder…, Scan Library, Open Guest Presentation and Open MetalFX Temporal Fixture.
 The View menu adds Show Metal HUD (Shift-Command-H).
@@ -53,9 +53,9 @@ its models from there; the app has no singletons for these models.
 | `AudioVfsPlaybackModel` | `AppModel` | The audio and virtual file system fixture. | No |
 | `AuthoredPESessionModel` | each main window | The authored PE session panel. Closing the window cancels its session. | No |
 | `LiveGuestSessionModel` | the Guest Presentation window | The live session. Closing the window cancels it. | No |
-| `TemporalFixtureModel` | the MetalFX Temporal Fixture window | Scaling mode, quality, pause and camera cut, and the latest report. | No |
+| `TemporalFixtureModel` | the MetalFX Temporal Fixture window | Scaling mode, quality, pause, frame interpolation and camera cut, and the latest report. | No |
 | `GuestSurfaceRenderer` | the Metal view in the Guest Presentation window | Metal device objects, upload textures and the MetalFX stage. | No |
-| `TemporalFixturePresenter` | the Metal view in the MetalFX Temporal Fixture window | The fixture renderer, its render targets and the MetalFX stages. | No |
+| `TemporalFixturePresenter` | the Metal view in the MetalFX Temporal Fixture window | The fixture renderer, its render targets, the MetalFX stages, the output-resolution frame history and the frame pacing. | No |
 
 Rules for app state:
 
@@ -174,6 +174,37 @@ Not covered yet (phase A1.3):
 - Runtime capabilities, graphics settings and performance metrics do not cross
   the process boundary. The app measures its own presentation and reports it
   as such.
+
+## Program Run diagnostic export
+
+The noninteractive Program Run panel offers **Save diagnostic report…** after a
+run. The native save dialog captures an immutable JSON document when opened,
+so a later run cannot change the selected report. The version 1
+`program_run_diagnostic` record includes observed host and guest exit statuses,
+launch failure and output-truncation indicators, finite nonnegative host
+elapsed milliseconds, and the availability of the runtime report. When a
+validated CLI report is available, the document includes the outcome kind,
+known failure phase, message-truncation flag, and ordered compatibility stage
+categories and states. Unsupported capabilities must agree with the stage list.
+
+The app requires the immediately adjacent startup and session records to agree
+on the CLI source, terminal outcome, exit status, phase and stage observations.
+A rejected session record stays in the local diagnostic text. Local on-screen
+summaries may contain free-form startup messages, including path details. The
+shareable export excludes those messages, paths, names, arguments, environment
+values, guest output and arbitrary stage details. It is a local file chosen by
+the user. A missing or incomplete supervisor record produces
+`session_report_available: false`, even when the process exit status is known.
+A validated worker-reported deadline can carry the observed `partial` status.
+Neither status implies that an unsupported stage executed.
+
+Local verification on Apple M1 Max used the native CLI and the original
+`fixtures/pe/delay-imports.exe` fixture. The worker returned status 125 at
+import binding, with relocation observed completed. The app retained the
+local failure message and exported the fixed stage and outcome data without
+the fixture path or raw message. The serial Swift suite passed on the same
+source baseline, with optional hardware tests reported separately. Independent
+maintainer acceptance remains pending.
 
 ## Concurrency
 

@@ -13331,6 +13331,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "GetAdapterIndex"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "GetAdaptersAddresses"
     },
     {
@@ -13369,6 +13379,16 @@
       "kind": "name",
       "library": "iphlpapi.dll",
       "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "GetFriendlyIfIndex"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetIfEntry"
@@ -13392,6 +13412,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "GetIpAddrTable"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "GetNumberOfInterfaces"
     },
     {
       "data_import": false,
@@ -27887,19 +27917,19 @@
   "summary": {
     "aliases": 1194,
     "api_set_aliases": 977,
-    "canonical_services": 1575,
+    "canonical_services": 1578,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 364,
+    "implemented": 366,
     "implicit_status_services": 19,
     "libraries": 39,
     "manual_services": 446,
     "ordinal_aliases": 35,
-    "partial": 1204,
+    "partial": 1205,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1129,
-    "typed_services": 1129,
+    "typed_registry_entries": 1132,
+    "typed_services": 1132,
     "wanted_imports": null,
     "wanted_missing": null
   },

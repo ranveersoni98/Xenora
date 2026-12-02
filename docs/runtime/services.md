@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1129 |
+| Services with a declared ABI | 1132 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1114 |
-| Unique handler implementations | 1038 |
-| Implemented | 287 |
-| Partial | 835 |
+| Generated adapters | 1117 |
+| Unique handler implementations | 1041 |
+| Implemented | 289 |
+| Partial | 836 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1129 |
+| Conformance-tested through guest dispatch | 1132 |
 | API-set aliases (not services) | 953 |
 | Independently accepted | 0 |
 
@@ -1106,6 +1106,9 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `iphlpapi.dll!GetExtendedUdpTable` | `(table: ptr, size: ptr, order: u32, family: u32, table_class: u32, reserved: u32) -> u32` | partial | ERROR_INVALID_PARAMETER outside IPv4 UDP_TABLE_OWNER_PID input or ERROR_NOT_SUPPORTED on allocation failure; rows expose loopback sockets owned by this process |
 | `iphlpapi.dll!FreeMibTable` | `(table: ptr) -> void` | implemented | never for Xenora MIB allocations; foreign non-null memory faults because ownership cannot be honored |
 | `iphlpapi.dll!GetIpAddrTable` | `(table: ptr, size: ptr, sorted: u32) -> u32` | implemented | ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized loopback row size |
+| `iphlpapi.dll!GetAdapterIndex` | `(name: ptr, index: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for malformed names or null pointers and ERROR_DEV_NOT_EXIST for a well-formed device GUID unknown to Xenora; only the canonical synthetic loopback device name is resolved |
+| `iphlpapi.dll!GetFriendlyIfIndex` | `(index: u32) -> u32` | implemented | never; returns the documented lower 24 interface-index bits |
+| `iphlpapi.dll!GetNumberOfInterfaces` | `(count: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null output |
 | `iphlpapi.dll!GetBestInterface` | `(destination: u32, index: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for null output or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1 |
 | `iphlpapi.dll!GetBestInterfaceEx` | `(destination: ptr, index: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for null pointers or unsupported address families or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1 or ::1 |
 | `iphlpapi.dll!GetIfTable` | `(table: ptr, size: ptr, sorted: u32) -> u32` | partial | ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized one-row table size; statistics and link speed are zero because Xenora does not track hardware counters |

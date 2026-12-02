@@ -16,6 +16,7 @@ mod bink_allocator;
 mod bink_container;
 mod bink_playback_fixture;
 mod bink_workers;
+mod bvh_fixture_bridge;
 mod chad_dsp;
 mod codepages;
 mod com;
@@ -42,6 +43,8 @@ mod crt_wformat;
 mod crt_wide;
 mod cxx;
 mod cxx_abi;
+mod d3d12_xs_fixture;
+mod d3d_root_blob;
 mod datetime;
 mod dstorage_identity;
 mod environment;
@@ -50,6 +53,7 @@ mod events;
 mod ffx_loader_public;
 mod file_mapping;
 mod files;
+mod gameinput_v0;
 pub mod gaming_runtime;
 mod gdk_queue;
 mod graphics;
@@ -97,6 +101,7 @@ mod threadpool;
 pub(crate) mod threads;
 mod user32;
 mod xapu_queue;
+mod xg_linear_computer;
 pub mod wasapi;
 mod winhttp;
 mod winsock;
@@ -1345,6 +1350,21 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     chad_dsp::register(registry);
     xapu_queue::register(registry);
     audio_hal_fixture::register(registry);
+    gameinput_v0::register(registry, &state);
+    d3d12_xs_fixture::register(registry, &state);
+    d3d_root_blob::register(registry);
+    xg_linear_computer::register(registry);
+    bvh_fixture_bridge::register(registry);
+    if registry
+        .service_index("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature")
+        .is_none()
+    {
+        registry.alias(
+            "d3d12_xs.dll",
+            "d3d12.dll",
+            "D3D12SerializeVersionedRootSignature",
+        );
+    }
     registry.hooks = Some(Arc::clone(&state.hooks));
     threads::register(registry, &state);
     static_cxx::register(registry);

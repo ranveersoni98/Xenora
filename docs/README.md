@@ -69,6 +69,7 @@ retired prototype's fixture and coverage record is in
 - [MetalFX upscaling in the Guest Presentation window](app/metalfx-presentation.md) — Capability detection, the scaling decision and its visible fallbacks, scaler reuse, quality presets, versioned graphics settings, tests and preliminary GPU timings.
 - [MetalFX temporal upscaling](app/metalfx-temporal.md) — The versioned temporal input contract, history resets, the authored scene with real depth and motion vectors, and measured reconstruction results.
 - [Xenora.app architecture](app/architecture.md) — Who owns the macOS app's state, where the app meets the Rust runtime and its helper processes, main-thread costs found in an audit, and why building the app needs Xcode.
+- [Performance telemetry](app/performance.md) — Measured session metrics, bounded history, export and Instruments signposts.
 - [Packaged scene fixture](../fixtures/pe/package-scene/README.md) — Relocate a guest DLL, render two reference frames and export the guest file through the CLI.
 - [GDeflate tiled streams](runtime/gdeflate.md) — Bounded clean-room tiled-stream decoding, validation limits, vector provenance and non-goals.
 - [Guest audio runtime](runtime/xaudio2.md) — XAudio2 voices and deferred commands, PCM and ADPCM decoding, audio routing, guest callback scheduling, the native CoreAudio sink and the WASAPI render boundary.

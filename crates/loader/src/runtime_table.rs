@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1079] = [
+pub static SERVICES: [ServiceMetadata; 1081] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11593,6 +11593,17 @@ pub static SERVICES: [ServiceMetadata; 1079] = [
     },
     ServiceMetadata {
         library: "oleaut32.dll",
+        symbol: "SysAllocStringByteLen",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "length", kind: "u32" }],
+        result: "ptr",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "null for zero length, oversized input, unreadable non-null input, or allocation failure; null input allocates an uninitialized payload of the requested byte length",
+        reference: "oleauto.h SysAllocStringByteLen",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
         symbol: "SysFreeString",
         parameters: &[Parameter { name: "text", kind: "ptr" }],
         result: "void",
@@ -11634,6 +11645,17 @@ pub static SERVICES: [ServiceMetadata; 1079] = [
         failure: "E_INVALIDARG for a null BSTR handle pointer or MEM_E_INVALID_SIZE when replacement allocation fails; foreign owned memory faults",
         reference: "oleauto.h SysReAllocStringLen",
         tests: &["runtime_winrt_activation::restricted_error_objects_round_trip_details_and_thread_state"],
+    },
+    ServiceMetadata {
+        library: "oleaut32.dll",
+        symbol: "VariantCopyInd",
+        parameters: &[Parameter { name: "output", kind: "ptr" }, Parameter { name: "input", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_INVALIDARG for null or invalid by-reference input, DISP_E_BADVARTYPE for unsupported arrays/interface values, or E_OUTOFMEMORY; scalar and BSTR indirection is dereferenced recursively",
+        reference: "oleauto.h VariantCopyInd",
+        tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
     },
     ServiceMetadata {
         library: "ws2_32.dll",
@@ -21297,6 +21319,15 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "SysAllocStringByteLen", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::sys_alloc_string_byte_len(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
     registry.register_with_status("oleaut32.dll", "SysFreeString", ServiceStatus::Implemented, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
@@ -21328,6 +21359,15 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::sys_realloc_string_len(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("oleaut32.dll", "VariantCopyInd", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::variant_copy_ind(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

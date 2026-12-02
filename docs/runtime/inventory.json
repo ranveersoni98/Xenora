@@ -20271,6 +20271,16 @@
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "SysAllocStringByteLen"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "SysAllocStringLen"
     },
     {
@@ -20352,6 +20362,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "VariantCopy"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "VariantCopyInd"
     },
     {
       "data_import": false,
@@ -27287,19 +27307,19 @@
   "summary": {
     "aliases": 1186,
     "api_set_aliases": 969,
-    "canonical_services": 1523,
+    "canonical_services": 1525,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 337,
+    "implemented": 338,
     "implicit_status_services": 19,
     "libraries": 39,
     "manual_services": 444,
     "ordinal_aliases": 35,
-    "partial": 1179,
+    "partial": 1180,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1079,
-    "typed_services": 1079,
+    "typed_registry_entries": 1081,
+    "typed_services": 1081,
     "wanted_imports": null,
     "wanted_missing": null
   },

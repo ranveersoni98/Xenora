@@ -89,9 +89,11 @@ Thread activity-ID get/set/create operations are implemented. `UuidCreate`
 writes locally generated RFC-compatible version/variant identifiers.
 
 OLE Automation BSTRs are guest allocations with byte-count prefixes, exact
-length semantics, embedded-NUL storage, reallocation and deterministic free.
-`VariantInit`, `VariantClear` and `VariantCopy` support scalar layouts and
-deep-copy BSTR payloads. Interface-valued, array, vector and by-reference
+length semantics, embedded-NUL storage, byte-oriented binary allocation,
+reallocation and deterministic free.
+`VariantInit`, `VariantClear`, `VariantCopy` and `VariantCopyInd` support scalar
+layouts and deep-copy BSTR payloads; `VariantCopyInd` recursively removes
+supported VT_BYREF indirection. Interface-valued, array, vector and by-reference
 variants return explicit bad-type failures because Xenora cannot prove their
 ownership.
 

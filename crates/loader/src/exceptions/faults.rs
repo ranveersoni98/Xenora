@@ -13,6 +13,9 @@
 //!   parameters: 0 for a read, 1 for a write, 8 for an instruction fetch, then
 //!   the address. 8 is the documented DEP value; that Windows also reports it
 //!   for a fetch from unmapped memory is not documented on the pages read.
+//! - A verified single-byte INT3 decode stop is `STATUS_BREAKPOINT`.
+//!   The dispatcher preserves the exception address and guest context.
+//!   It does not silently skip the instruction.
 //! - `IllegalInstruction` is `STATUS_ILLEGAL_INSTRUCTION` only for UD2, the
 //!   one encoding defined to be invalid. Any other opcode Xenora refuses may
 //!   be a valid instruction it does not implement, and a guest handler must
@@ -34,6 +37,7 @@ use super::{
 use crate::cpu::{CpuState, ExitReason, Register};
 use crate::memory::{GuestMemory, MemoryError};
 
+const STATUS_BREAKPOINT: u32 = 0x8000_0003;
 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
 const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
@@ -70,6 +74,11 @@ fn record_for(
                 _ => READ,
             };
             Some((STATUS_ACCESS_VIOLATION, vec![kind, address]))
+        }
+        ExitReason::IllegalInstruction(0xCC)
+            if fetch && matches!(memory.fetch_instruction_byte(cpu.rip), Ok(0xCC)) =>
+        {
+            Some((STATUS_BREAKPOINT, Vec::new()))
         }
         ExitReason::IllegalInstruction(op) if op != 0xFE && is_ud2(cpu.rip, memory) => {
             Some((STATUS_ILLEGAL_INSTRUCTION, Vec::new()))
@@ -191,6 +200,63 @@ mod tests {
             record_for(unmapped, false, &cpu, &mut memory),
             Some((0xC000_0005, vec![0, 0x40]))
         );
+    }
+
+    #[test]
+    fn wave65_verified_int3_is_a_breakpoint() {
+        let cpu = CpuState::new(0x1000, 0);
+        let mut memory = memory_with(&[0xCC, 0x90]);
+
+        assert_eq!(
+            record_for(
+                ExitReason::IllegalInstruction(0xCC),
+                true,
+                &cpu,
+                &mut memory,
+            ),
+            Some((STATUS_BREAKPOINT, vec![])),
+        );
+
+        // Service/execution errors are not decode breakpoints.
+        assert_eq!(
+            record_for(
+                ExitReason::IllegalInstruction(0xCC),
+                false,
+                &cpu,
+                &mut memory,
+            ),
+            None,
+        );
+
+        let next = CpuState::new(0x1001, 0);
+
+        assert_eq!(
+            record_for(
+                ExitReason::IllegalInstruction(0xCC),
+                true,
+                &next,
+                &mut memory,
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn wave65_no_exception_directory_preserves_stop() {
+        let mut cpu = CpuState::new(0x1000, 0x2000);
+        let before = cpu.clone();
+        let mut memory = memory_with(&[0xCC]);
+
+        assert_eq!(
+            dispatch_fault(
+                ExitReason::IllegalInstruction(0xCC),
+                true,
+                &mut cpu,
+                &mut memory,
+            ),
+            Err(ExitReason::IllegalInstruction(0xCC)),
+        );
+        assert_eq!(cpu, before);
     }
 
     #[test]

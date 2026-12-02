@@ -116,6 +116,7 @@ enum AllocationKind {
     /// Memory returned by `xmem.dll!XMemAlloc`; it shares the virtual-memory
     /// budget but has a distinct ownership domain from `VirtualAlloc`.
     Xmem,
+    Wave49Committed,
     Heap(u64),
     /// Stack, guard or TEB of a guest thread; only the scheduler frees it.
     Thread,
@@ -123,10 +124,234 @@ enum AllocationKind {
     ModuleData,
 }
 
+// Demand-backed software pages. Ordinary mappings retain their original Vec.
+// The logical span participates in the existing overlap and permission checks;
+// absent backing pages read as zero. Clone owns independent page copies.
+const W49_PAGE: usize = 4096;
+const W49_ALIGN: u64 = 2 * 1024 * 1024;
+const W49_MAX_COMMITTED: u64 = 16 * 1024 * 1024 * 1024;
+const W50_MIB: u64 = 1024 * 1024;
+
+/// Logical guest commitment is independent of host physical memory. Only
+/// materialized private software page payloads count toward the resident cap.
+#[derive(Clone, Copy)]
+struct Wave50Budget {
+    logical: u64,
+    resident: u64,
+}
+
+fn wave50_env_mib(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|v| (min..=max).contains(v))
+        .map(|v| v * W50_MIB)
+        .unwrap_or(default)
+}
+
+#[cfg(target_os = "macos")]
+fn wave50_host_ram() -> Option<u64> {
+    let mut bytes = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: the name is NUL terminated; output and length point to live
+    // writable values. No input buffer is provided for this read-only query.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<u64>() && bytes != 0).then_some(bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wave50_host_ram() -> Option<u64> {
+    None
+}
+
+impl Wave50Budget {
+    fn from_host() -> Self {
+        let logical = wave50_env_mib("XENORA_XMEM_LOGICAL_MIB", W49_MAX_COMMITTED, 64, 65536);
+        let default_resident = wave50_host_ram()
+            .map(|ram| (ram / 4).clamp(256 * W50_MIB, 8 * 1024 * W50_MIB))
+            .unwrap_or(1024 * W50_MIB);
+        let resident =
+            wave50_env_mib("XENORA_XMEM_RESIDENT_MIB", default_resident, 16, 32768).min(logical);
+        Self { logical, resident }
+    }
+}
+const W49_MAX_REGIONS: usize = 16;
+
+#[derive(Clone)]
+enum RegionData {
+    Dense(Vec<u8>),
+    Wave49 {
+        len: usize,
+        pages: std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>>,
+    },
+}
+
+impl RegionData {
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense(bytes) => bytes.len(),
+            Self::Wave49 { len, .. } => *len,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn read(&self, offset: usize, dst: &mut [u8]) {
+        debug_assert!(offset <= self.len() && dst.len() <= self.len() - offset);
+        match self {
+            Self::Dense(bytes) => {
+                let len = dst.len();
+                dst.copy_from_slice(&bytes[offset..offset + len]);
+            }
+            Self::Wave49 { pages, .. } => {
+                let mut done = 0;
+                while done < dst.len() {
+                    let pos = offset + done;
+                    let within = pos % W49_PAGE;
+                    let take = (W49_PAGE - within).min(dst.len() - done);
+                    let out = &mut dst[done..done + take];
+                    if let Some(page) = pages.get(&(pos / W49_PAGE)) {
+                        out.copy_from_slice(&page[within..within + take]);
+                    } else {
+                        out.fill(0);
+                    }
+                    done += take;
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, offset: usize, src: &[u8]) {
+        debug_assert!(offset <= self.len() && src.len() <= self.len() - offset);
+        match self {
+            Self::Dense(bytes) => bytes[offset..offset + src.len()].copy_from_slice(src),
+            Self::Wave49 { pages, .. } => {
+                let mut done = 0;
+                while done < src.len() {
+                    let pos = offset + done;
+                    let within = pos % W49_PAGE;
+                    let take = (W49_PAGE - within).min(src.len() - done);
+                    let key = pos / W49_PAGE;
+                    let input = &src[done..done + take];
+                    // Do not instantiate untouched all-zero pages. Full-page
+                    // zeroing also releases already materialized backing.
+                    if input.iter().all(|&b| b == 0) {
+                        if within == 0 && take == W49_PAGE {
+                            pages.remove(&key);
+                        } else if let Some(page) = pages.get_mut(&key) {
+                            page[within..within + take].fill(0);
+                        }
+                    } else {
+                        let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
+                        page[within..within + take].copy_from_slice(input);
+                    }
+                    done += take;
+                }
+            }
+        }
+    }
+
+    /// Count backing pages that would need allocation. Zero writes to absent
+    /// pages are free. Conservatively do not credit pages reclaimed by this
+    /// same write until the write completes.
+    fn wave50_new_pages(&self, offset: usize, src: &[u8]) -> u64 {
+        let Self::Wave49 { pages, .. } = self else {
+            return 0;
+        };
+        let mut done = 0;
+        let mut new_pages = 0u64;
+        while done < src.len() {
+            let pos = offset + done;
+            let take = (W49_PAGE - pos % W49_PAGE).min(src.len() - done);
+            if !pages.contains_key(&(pos / W49_PAGE))
+                && src[done..done + take].iter().any(|&b| b != 0)
+            {
+                new_pages += 1;
+            }
+            done += take;
+        }
+        new_pages
+    }
+
+    /// Count additional page payloads for a constant fill without building a buffer.
+    fn wave51_fill_new_pages(&self, offset: usize, len: usize, byte: u8) -> u64 {
+        if len == 0 || byte == 0 {
+            return 0;
+        }
+        match self {
+            Self::Dense(_) => 0,
+            Self::Wave49 { pages, .. } => {
+                let first = offset / W49_PAGE;
+                let last = (offset + len - 1) / W49_PAGE;
+                (last - first + 1 - pages.range(first..=last).count()) as u64
+            }
+        }
+    }
+
+    /// Called only after complete address, permission and backing-budget checks.
+    fn wave51_fill(&mut self, offset: usize, len: usize, byte: u8) {
+        debug_assert!(offset <= self.len() && len <= self.len() - offset);
+        if len == 0 {
+            return;
+        }
+        let end = offset + len;
+        match self {
+            Self::Dense(bytes) => bytes[offset..end].fill(byte),
+            Self::Wave49 { pages, .. } if byte == 0 => {
+                // Inspect existing pages only. An untouched gigabyte of zeros
+                // needs neither a temporary buffer nor new backing pages.
+                let first = offset / W49_PAGE;
+                let last = (end - 1) / W49_PAGE;
+                pages.retain(|&key, page| {
+                    if key < first || key > last {
+                        return true;
+                    }
+                    let start = key * W49_PAGE;
+                    let lo = offset.saturating_sub(start);
+                    let hi = (end - start).min(W49_PAGE);
+                    if lo == 0 && hi == W49_PAGE {
+                        return false;
+                    }
+                    page[lo..hi].fill(0);
+                    page.iter().any(|&b| b != 0)
+                });
+            }
+            Self::Wave49 { pages, .. } => {
+                let first = offset / W49_PAGE;
+                let last = (end - 1) / W49_PAGE;
+                for key in first..=last {
+                    let start = key * W49_PAGE;
+                    let lo = offset.saturating_sub(start);
+                    let hi = (end - start).min(W49_PAGE);
+                    let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
+                    page[lo..hi].fill(byte);
+                }
+            }
+        }
+    }
+
+    fn dense_mut(&mut self) -> &mut Vec<u8> {
+        match self {
+            Self::Dense(bytes) => bytes,
+            Self::Wave49 { .. } => unreachable!("only ordinary heap allocations can resize"),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct MappedRegion {
     base: u64,
-    data: Vec<u8>,
+    data: RegionData,
     permissions: MemoryPermissions,
     allocation: AllocationKind,
     /// Base of the initial allocation this region came from. Splitting a
@@ -200,6 +425,9 @@ pub struct GuestMemory {
     /// spans; the records themselves cost no per-byte backing and exist so
     /// later allocations cannot reuse the uncommitted holes.
     module_reservations: Vec<(u64, u64)>,
+    wave48_sparse: Vec<(u64, u64)>,
+    wave48_gpu_count: Option<u32>,
+    wave50_limits: Option<Wave50Budget>,
     runtime_tls_slots: Vec<RuntimeTlsSlot>,
     initial_tls_indexes: std::collections::BTreeSet<u32>,
     private_heaps: std::collections::BTreeSet<u64>,
@@ -318,6 +546,7 @@ impl GuestMemory {
             && self
                 .module_reservations
                 .iter()
+                .chain(self.wave48_sparse.iter())
                 .any(|&(reservation_base, reservation_end)| {
                     reservation_base <= base && base < reservation_end
                 });
@@ -328,12 +557,24 @@ impl GuestMemory {
             });
         }
 
-        let mut data = Vec::new();
-        data.try_reserve_exact(size)
-            .map_err(|_| MemoryError::AllocationFailed)?;
-        data.resize(size, 0);
-        let copy_len = size.min(initial_data.len());
-        data[..copy_len].copy_from_slice(&initial_data[..copy_len]);
+        let data = if allocation == AllocationKind::Wave49Committed {
+            if !initial_data.is_empty() {
+                return Err(MemoryError::AllocationFailed);
+            }
+            RegionData::Wave49 {
+                len: size,
+                pages: std::collections::BTreeMap::new(),
+            }
+        } else {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|_| MemoryError::AllocationFailed)?;
+            bytes.resize(size, 0);
+            let copy_len = size.min(initial_data.len());
+            bytes[..copy_len].copy_from_slice(&initial_data[..copy_len]);
+            RegionData::Dense(bytes)
+        };
 
         // The table is already sorted. Insert at the sorted position instead
         // of pushing and sorting the whole table again; use the end of any
@@ -368,6 +609,7 @@ impl GuestMemory {
     fn reservation_overlaps(&self, base: u64, end: u64) -> bool {
         self.module_reservations
             .iter()
+            .chain(self.wave48_sparse.iter())
             .any(|&(reservation_base, reservation_end)| {
                 base < reservation_end && reservation_base < end
             })
@@ -428,6 +670,178 @@ impl GuestMemory {
         self.function_tables
             .retain(|table| table.image_base() != base);
         true
+    }
+
+    /// Configure a synthetic, guest-only GPU VA aperture. No host pointer,
+    /// Metal resource, physical page or CPU/GPU alias is created here.
+    pub(crate) fn wave48_configure_gpu_va(&mut self, count: u32) -> Result<(u64, u64), u32> {
+        if !matches!(count, 3 | 4) {
+            return Err(0x80004001);
+        }
+        if self.wave48_gpu_count.is_some_and(|old| old != count) {
+            return Err(0x800700aa);
+        }
+        self.wave48_gpu_count = Some(count);
+        // A deliberately bounded software address domain below 40 bits.
+        // These are guest VAs, not Metal GPU addresses or host allocations.
+        Ok((0x10_0000_0000, 0x20_0000_0000 - 1))
+    }
+
+    /// Reserve a half-open span without committing any backing bytes.
+    /// Uses the same collision authority as module and heap placement.
+    pub(crate) fn wave48_reserve_gpu_va(
+        &mut self,
+        requested: u64,
+        size: u64,
+    ) -> Result<u64, MemoryError> {
+        const LOW: u64 = 0x10_0000_0000;
+        const END: u64 = 0x20_0000_0000;
+        const ALIGN: u64 = 0x1_0000;
+        let max = match self.wave48_gpu_count {
+            Some(3) => 16u64 << 30,
+            Some(4) => 24u64 << 30,
+            _ => return Err(MemoryError::AllocationFailed),
+        };
+        if size == 0 || size % ALIGN != 0 || size > max || self.wave48_sparse.len() >= 32 {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let intervals = self.occupied_intervals();
+        let base = if requested != 0 {
+            if requested % ALIGN != 0 || requested < LOW {
+                return Err(MemoryError::AllocationFailed);
+            }
+            requested
+        } else {
+            let mut candidate = LOW;
+            for (lo, hi) in intervals.iter().copied() {
+                let stop = candidate.checked_add(size).ok_or(MemoryError::Overflow)?;
+                if stop <= lo {
+                    break;
+                }
+                if candidate < hi {
+                    candidate = hi
+                        .checked_next_multiple_of(ALIGN)
+                        .ok_or(MemoryError::Overflow)?;
+                }
+            }
+            candidate
+        };
+        let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
+        if base < LOW
+            || end > END
+            || self.first_region_overlap(base, end).is_some()
+            || self.reservation_overlaps(base, end)
+        {
+            return Err(MemoryError::OverlappingRegion { base, size });
+        }
+        self.wave48_sparse.push((base, end));
+        self.wave48_sparse.sort_unstable();
+        Ok(base)
+    }
+
+    /// Explicit fixture-only teardown of an uncommitted reservation. Do not
+    /// conflate the as-yet-unverified native free contract with this operation.
+    pub(crate) fn wave48_release_gpu_va(&mut self, base: u64) -> bool {
+        let Some(i) = self.wave48_sparse.iter().position(|&(lo, _)| lo == base) else {
+            return false;
+        };
+        self.wave48_sparse.remove(i);
+        true
+    }
+
+    /// Experimental reserve+commit subset. Guest-visible bytes are demand-backed
+    /// by private 4 KiB software pages, not physical Xbox pages or Metal storage.
+    /// Limits are sampled once per address space and are independent of guest VA size.
+    fn wave50_budget(&mut self) -> Wave50Budget {
+        *self
+            .wave50_limits
+            .get_or_insert_with(Wave50Budget::from_host)
+    }
+
+    /// Logical bytes and materialized page payload bytes, not total process RSS.
+    pub(crate) fn wave50_xmem_usage(&self) -> (u64, u64) {
+        let mut logical = 0u64;
+        let mut resident = 0u64;
+        for region in &self.regions {
+            if let RegionData::Wave49 { len, pages } = &region.data {
+                logical += *len as u64;
+                resident += pages.len() as u64 * W49_PAGE as u64;
+            }
+        }
+        (logical, resident)
+    }
+
+    /// Preflight the entire write before any guest bytes change. A write
+    /// needing new pages over budget must fail atomically. This is a per-address
+    /// space payload cap; dense regions and cloned address spaces cost extra.
+    fn wave50_check_new_pages(&mut self, new_pages: u64) -> Result<(), MemoryError> {
+        if new_pages == 0 {
+            return Ok(());
+        }
+        let cap = self.wave50_budget().resident;
+        let (_, used) = self.wave50_xmem_usage();
+        let added = new_pages
+            .checked_mul(W49_PAGE as u64)
+            .ok_or(MemoryError::Overflow)?;
+        if added > cap.saturating_sub(used) {
+            return Err(MemoryError::AllocationFailed);
+        }
+        Ok(())
+    }
+
+    /// Reserve and commit a bounded guest-only span.
+    pub(crate) fn wave49_commit_gpu_va(&mut self, size: u64) -> Result<u64, MemoryError> {
+        const LOW: u64 = 0x10_0000_0000;
+        const END: u64 = 0x20_0000_0000;
+        if self.wave48_gpu_count.is_none() || size == 0 || size % ALLOCATION_GRANULARITY != 0 {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let mut used = 0u64;
+        let mut count = 0;
+        for region in &self.regions {
+            if region.allocation == AllocationKind::Wave49Committed {
+                used = used
+                    .checked_add(region.data.len() as u64)
+                    .ok_or(MemoryError::Overflow)?;
+                count += 1;
+            }
+        }
+        let cap = self.wave50_budget().logical;
+        if count >= W49_MAX_REGIONS || size > cap.saturating_sub(used) {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let mut base = LOW;
+        for (lo, hi) in self.occupied_intervals() {
+            if base.checked_add(size).ok_or(MemoryError::Overflow)? <= lo {
+                break;
+            }
+            if base < hi {
+                base = hi
+                    .checked_next_multiple_of(W49_ALIGN)
+                    .ok_or(MemoryError::Overflow)?;
+            }
+        }
+        let end = base.checked_add(size).ok_or(MemoryError::Overflow)?;
+        if end > END
+            || self.first_region_overlap(base, end).is_some()
+            || self.reservation_overlaps(base, end)
+        {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let len = usize::try_from(size).map_err(|_| MemoryError::AllocationFailed)?;
+        self.insert_region(
+            base,
+            len,
+            MemoryPermissions::READ_WRITE,
+            &[],
+            AllocationKind::Wave49Committed,
+        )?;
+        Ok(base)
+    }
+
+    /// Explicit fixture release only; native Xbox release flags remain unknown.
+    pub(crate) fn wave49_release_gpu_va(&mut self, base: u64) -> bool {
+        self.release_dynamic_allocation(base, AllocationKind::Wave49Committed)
     }
 
     pub(crate) fn map_module_data(&mut self, bytes: &[u8]) -> Result<u64, MemoryError> {
@@ -629,12 +1043,24 @@ impl GuestMemory {
             .ok_or(MemoryError::Overflow)?;
         let mut region_index = 0;
         let mut reservation_index = 0;
+        let combined;
+        let reservations = if self.wave48_sparse.is_empty() {
+            self.module_reservations.as_slice()
+        } else {
+            combined = {
+                let mut all = self.module_reservations.clone();
+                all.extend_from_slice(&self.wave48_sparse);
+                all.sort_unstable();
+                all
+            };
+            combined.as_slice()
+        };
         loop {
             let region = self
                 .regions
                 .get(region_index)
                 .map(|region| (region.base, region.base + region.data.len() as u64));
-            let reservation = self.module_reservations.get(reservation_index).copied();
+            let reservation = reservations.get(reservation_index).copied();
             let Some((interval_base, interval_end)) = (match (region, reservation) {
                 (Some(region), Some(reservation)) => Some(if region.0 <= reservation.0 {
                     region
@@ -704,6 +1130,7 @@ impl GuestMemory {
         let reservation_boundary = self
             .module_reservations
             .iter()
+            .chain(self.wave48_sparse.iter())
             .filter_map(|&(reservation_base, reservation_end)| {
                 if reservation_base <= base && base < reservation_end {
                     Some(base)
@@ -723,13 +1150,12 @@ impl GuestMemory {
         };
 
         let region = &mut self.regions[index];
-        region
-            .data
-            .try_reserve_exact(commit.saturating_sub(previous))
+        let data = region.data.dense_mut();
+        data.try_reserve_exact(commit.saturating_sub(previous))
             .map_err(|_| MemoryError::AllocationFailed)?;
-        region.data.resize(commit, 0);
+        data.resize(commit, 0);
         if commit < previous {
-            region.data.shrink_to_fit();
+            data.shrink_to_fit();
         }
         if destination != base {
             region.base = destination;
@@ -941,12 +1367,14 @@ impl GuestMemory {
             let allocation = region.allocation;
             let allocation_base = region.allocation_base;
             let old_permissions = region.permissions;
-            let data = region.data;
+            let RegionData::Dense(data) = region.data else {
+                unreachable!("protection validation refuses committed XMem allocations");
+            };
             let mut push_piece = |piece_base: u64, offset: usize, len: usize, piece_permissions| {
                 if len != 0 {
                     rebuilt.push(MappedRegion {
                         base: piece_base,
-                        data: data[offset..offset + len].to_vec(),
+                        data: RegionData::Dense(data[offset..offset + len].to_vec()),
                         permissions: piece_permissions,
                         allocation,
                         allocation_base,
@@ -1147,8 +1575,9 @@ impl GuestMemory {
     ) -> Result<(), MemoryError> {
         let mut done = 0;
         for (index, offset, take) in self.resolve(address, dst.len(), required)? {
-            dst[done..done + take]
-                .copy_from_slice(&self.regions[index].data[offset..offset + take]);
+            self.regions[index]
+                .data
+                .read(offset, &mut dst[done..done + take]);
             done += take;
         }
         Ok(())
@@ -1160,11 +1589,65 @@ impl GuestMemory {
         src: &[u8],
         required: Option<&'static str>,
     ) -> Result<(), MemoryError> {
+        let pieces = self.resolve(address, src.len(), required)?;
         let mut done = 0;
-        for (index, offset, take) in self.resolve(address, src.len(), required)? {
-            self.regions[index].data[offset..offset + take]
-                .copy_from_slice(&src[done..done + take]);
+        let mut new_pages = 0u64;
+        for &(index, offset, take) in &pieces {
+            new_pages = new_pages
+                .checked_add(
+                    self.regions[index]
+                        .data
+                        .wave50_new_pages(offset, &src[done..done + take]),
+                )
+                .ok_or(MemoryError::Overflow)?;
             done += take;
+        }
+        self.wave50_check_new_pages(new_pages)?;
+        done = 0;
+        for (index, offset, take) in pieces {
+            self.regions[index]
+                .data
+                .write(offset, &src[done..done + take]);
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// Fill guest memory without allocating a temporary buffer of guest-selected size.
+    /// Validate every destination byte and preflight new sparse backing before
+    /// modifying anything, including when the fill crosses region boundaries.
+    pub(crate) fn wave51_fill_bytes(
+        &mut self,
+        address: u64,
+        len: u64,
+        byte: u8,
+    ) -> Result<(), MemoryError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let len = usize::try_from(len).map_err(|_| MemoryError::Overflow)?;
+        let pieces = match self.resolve(address, len, Some("write")) {
+            Ok(pieces) => pieces,
+            Err(error) => {
+                if let MemoryError::UnmappedAddress(at) = error {
+                    self.write_fault = Some(at);
+                }
+                return Err(error);
+            }
+        };
+        let mut needed = 0u64;
+        for &(index, offset, take) in &pieces {
+            needed = needed
+                .checked_add(
+                    self.regions[index]
+                        .data
+                        .wave51_fill_new_pages(offset, take, byte),
+                )
+                .ok_or(MemoryError::Overflow)?;
+        }
+        self.wave50_check_new_pages(needed)?;
+        for (index, offset, take) in pieces {
+            self.regions[index].data.wave51_fill(offset, take, byte);
         }
         Ok(())
     }
@@ -1174,7 +1657,9 @@ impl GuestMemory {
         if let Some((index, range)) = self.contiguous_region(address, src.len())
             && self.regions[index].permissions.write
         {
-            self.regions[index].data[range].copy_from_slice(src);
+            let new_pages = self.regions[index].data.wave50_new_pages(range.start, src);
+            self.wave50_check_new_pages(new_pages)?;
+            self.regions[index].data.write(range.start, src);
             return Ok(());
         }
         let result = self.write_checked(address, src, Some("write"));
@@ -1210,7 +1695,7 @@ impl GuestMemory {
         if let Some((index, range)) = self.contiguous_region(address, dst.len())
             && self.regions[index].permissions.read
         {
-            dst.copy_from_slice(&self.regions[index].data[range]);
+            self.regions[index].data.read(range.start, dst);
             return Ok(());
         }
         self.read_checked(address, dst, Some("read"))
@@ -1244,7 +1729,11 @@ impl GuestMemory {
                 required: "execute",
             });
         }
-        Ok(region.data[(address - region.base) as usize])
+        let mut byte = [0u8; 1];
+        region
+            .data
+            .read((address - region.base) as usize, &mut byte);
+        Ok(byte[0])
     }
 
     /// Read a 64-bit integer (little endian) from guest memory.
@@ -1553,6 +2042,228 @@ mod tests {
             Ok(moved)
         );
         assert_eq!(memory.heap_allocation_size(PROCESS_HEAP, moved), Some(1));
+    }
+
+    #[test]
+    fn wave49_demand_backing_zero_cross_page_clone_release() {
+        let mut m = GuestMemory::new();
+        let large = 0x4940_0000u64;
+        assert!(m.wave49_commit_gpu_va(large).is_err());
+        m.wave48_configure_gpu_va(4).unwrap();
+        let a = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let b = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let c = m.wave49_commit_gpu_va(large).unwrap();
+        assert_eq!(c, b + (24u64 << 30));
+        assert_eq!(c % W49_ALIGN, 0);
+        assert!(m.read_u8(a).is_err());
+        assert_eq!(m.read_u64(c), Ok(0));
+        assert_eq!(m.read_u64(c + large - 8), Ok(0));
+        assert!(m.fetch_instruction_byte(c).is_err());
+        let at = c + W49_PAGE as u64 - 3;
+        m.write_u64(at, 0x1234_5678_9abc_def0).unwrap();
+        assert_eq!(m.read_u64(at), Ok(0x1234_5678_9abc_def0));
+        let r = m.regions.iter().find(|r| r.base == c).unwrap();
+        match &r.data {
+            RegionData::Wave49 { pages, .. } => assert_eq!(pages.len(), 2),
+            _ => panic!("expected demand-backed region"),
+        }
+        let mut clone = m.clone();
+        clone.write_u64(at, 42).unwrap();
+        assert_eq!(m.read_u64(at), Ok(0x1234_5678_9abc_def0));
+        assert_eq!(clone.read_u64(at), Ok(42));
+        assert!(m.write_u64(c + large - 4, 1).is_err());
+        assert_eq!(m.read_u64(c + large - 8), Ok(0));
+        assert!(!m.wave49_release_gpu_va(c + W49_ALIGN));
+        assert!(!m.wave48_release_gpu_va(c));
+        assert!(m.wave49_release_gpu_va(c));
+        assert!(m.read_u8(c).is_err());
+        assert_eq!(m.wave49_commit_gpu_va(large), Ok(c));
+        assert_eq!(m.read_u64(at), Ok(0));
+    }
+
+    #[test]
+    fn wave49_alignment_budget_and_zero_reclaim() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: W49_MAX_COMMITTED,
+            resident: W49_PAGE as u64,
+        });
+        let (lo, _) = m.wave48_configure_gpu_va(4).unwrap();
+        m.map_region(lo, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(m.wave49_commit_gpu_va(1).is_err());
+        assert!(m.wave49_commit_gpu_va(0).is_err());
+        let c = m.wave49_commit_gpu_va(W49_MAX_COMMITTED).unwrap();
+        assert_eq!(c, lo + W49_ALIGN);
+        assert!(m.wave49_commit_gpu_va(W49_ALIGN).is_err());
+        m.write_u8(c, 7).unwrap();
+        m.write_bytes(c, &[0; W49_PAGE]).unwrap();
+        match &m.regions.iter().find(|r| r.base == c).unwrap().data {
+            RegionData::Wave49 { pages, .. } => assert!(pages.is_empty()),
+            _ => panic!("expected demand-backed region"),
+        }
+        assert_eq!(m.read_u8(c), Ok(0));
+        assert!(
+            m.map_region(c + W49_ALIGN, 4096, MemoryPermissions::READ_WRITE)
+                .is_err()
+        );
+        assert!(m.wave49_release_gpu_va(c));
+        assert_eq!(m.wave49_commit_gpu_va(W49_ALIGN), Ok(c));
+    }
+
+    #[test]
+    fn wave51_large_zero_fill_reclaims_pages_and_preserves_edges() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 4u64 << 30,
+            resident: 4 * W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let size = 2u64 << 30;
+        let p = m.wave49_commit_gpu_va(size).unwrap();
+        m.write_u8(p, 1).unwrap();
+        m.write_u8(p + 10, 2).unwrap();
+        m.write_u8(p + 65536, 3).unwrap();
+        m.write_u8(p + size - 1, 4).unwrap();
+        m.wave51_fill_bytes(p + 1, size - 2, 0).unwrap();
+        assert_eq!(m.read_u8(p), Ok(1));
+        assert_eq!(m.read_u8(p + 10), Ok(0));
+        assert_eq!(m.read_u8(p + 65536), Ok(0));
+        assert_eq!(m.read_u8(p + size - 1), Ok(4));
+        assert_eq!(m.wave50_xmem_usage(), (size, 2 * W49_PAGE as u64));
+        m.wave51_fill_bytes(p, size, 0).unwrap();
+        assert_eq!(m.wave50_xmem_usage(), (size, 0));
+    }
+
+    #[test]
+    fn wave51_fill_preflights_permissions_and_resident_budget() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 2 * W49_ALIGN,
+            resident: W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let p = m.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        m.wave51_fill_bytes(p + 3, 10, 0xab).unwrap();
+        assert_eq!(m.read_u8(p + 2), Ok(0));
+        assert_eq!(m.read_u8(p + 3), Ok(0xab));
+        assert_eq!(m.read_u8(p + 12), Ok(0xab));
+        assert_eq!(m.read_u8(p + 13), Ok(0));
+        assert_eq!(
+            m.wave51_fill_bytes(p, 2 * W49_PAGE as u64, 0xcd),
+            Err(MemoryError::AllocationFailed)
+        );
+        assert_eq!(m.read_u8(p + 3), Ok(0xab));
+        assert_eq!(m.read_u8(p + W49_PAGE as u64), Ok(0));
+        assert!(m.wave51_fill_bytes(p, W49_ALIGN + 1, 0).is_err());
+        assert_eq!(m.read_u8(p + 3), Ok(0xab));
+        assert!(m.wave51_fill_bytes(u64::MAX, 2, 0).is_err());
+        assert_eq!(m.wave51_fill_bytes(0, 0, 0xff), Ok(()));
+        m.map_region(0x10000, 16, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.map_region(0x10010, 16, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        m.write_u8(0x10000, 9).unwrap();
+        assert!(m.wave51_fill_bytes(0x10000, 32, 1).is_err());
+        assert_eq!(m.read_u8(0x10000), Ok(9));
+        m.wave51_fill_bytes(0x10000, 16, 5).unwrap();
+        assert_eq!(m.read_u8(0x1000f), Ok(5));
+    }
+
+    #[test]
+    fn wave50_large_commits_and_resident_budget() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 16u64 << 30,
+            resident: W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        let a = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let b = m.wave48_reserve_gpu_va(0, 24u64 << 30).unwrap();
+        let c = m.wave49_commit_gpu_va(0x4940_0000).unwrap();
+        let d = m.wave49_commit_gpu_va(0x8970_0000).unwrap();
+        assert_eq!(a + (24u64 << 30), b);
+        assert_eq!(b + (24u64 << 30), c);
+        assert_eq!(d, c + 0x4940_0000);
+        assert_eq!(d % W49_ALIGN, 0);
+        assert_eq!(m.wave50_xmem_usage(), (0xd2b0_0000, 0));
+        assert_eq!(m.read_u64(d + 0x8970_0000 - 8), Ok(0));
+        m.write_u8(c, 7).unwrap();
+        assert_eq!(m.wave50_xmem_usage().1, W49_PAGE as u64);
+        assert_eq!(m.write_u8(d, 1), Err(MemoryError::AllocationFailed));
+        assert_eq!(m.read_u8(d), Ok(0));
+        // A failing cross-page write may not modify its already-backed prefix.
+        assert_eq!(
+            m.write_u64(c + W49_PAGE as u64 - 4, u64::MAX),
+            Err(MemoryError::AllocationFailed)
+        );
+        assert_eq!(m.read_u64(c + W49_PAGE as u64 - 4), Ok(0));
+        m.write_bytes(c, &[0; W49_PAGE]).unwrap();
+        m.write_u8(d, 9).unwrap();
+        assert_eq!(m.read_u8(d), Ok(9));
+        assert!(m.wave49_release_gpu_va(d));
+        assert_eq!(m.wave50_xmem_usage(), (0x4940_0000, 0));
+    }
+
+    #[test]
+    fn wave50_configured_logical_budget_and_length_granularity() {
+        let mut m = GuestMemory::new();
+        m.wave50_limits = Some(Wave50Budget {
+            logical: 4 * W49_ALIGN,
+            resident: W49_PAGE as u64,
+        });
+        m.wave48_configure_gpu_va(4).unwrap();
+        assert!(m.wave49_commit_gpu_va(65535).is_err());
+        let p = m.wave49_commit_gpu_va(65536).unwrap();
+        let q = m.wave49_commit_gpu_va(3 * W49_ALIGN).unwrap();
+        assert_eq!(q, p + W49_ALIGN);
+        assert!(m.wave49_commit_gpu_va(W49_ALIGN).is_err());
+        assert!(m.wave49_release_gpu_va(q));
+        assert_eq!(m.wave49_commit_gpu_va(3 * W49_ALIGN), Ok(q));
+    }
+
+    #[test]
+    fn wave48_sparse_reservations_are_uncommitted_and_exclusive() {
+        let mut m = GuestMemory::new();
+        let size = 24u64 << 30;
+        assert!(m.wave48_reserve_gpu_va(0, size).is_err());
+        let (low, high) = m.wave48_configure_gpu_va(4).unwrap();
+        let before = m.usage();
+        let a = m.wave48_reserve_gpu_va(0, size).unwrap();
+        let b = m.wave48_reserve_gpu_va(0, size).unwrap();
+        assert_eq!(a, low);
+        assert_eq!(b, a + size);
+        assert!(b + size - 1 <= high);
+        assert_eq!(m.usage(), before);
+        assert!(m.read_u8(a).is_err());
+        assert!(
+            m.map_region(a, 65536, MemoryPermissions::READ_WRITE)
+                .is_err()
+        );
+        assert!(m.reserve_module_image_span(a, a + 65536).is_err());
+        assert!(m.wave48_reserve_gpu_va(a, 65536).is_err());
+        assert!(m.wave48_reserve_gpu_va(0, size).is_err());
+        assert!(m.wave48_configure_gpu_va(3).is_err());
+        assert!(!m.wave48_release_gpu_va(a + 65536));
+        assert!(m.wave48_release_gpu_va(a));
+        assert!(!m.wave48_release_gpu_va(a));
+        assert_eq!(m.wave48_reserve_gpu_va(0, size), Ok(a));
+        assert_eq!(m.usage(), before);
+    }
+    #[test]
+    fn wave48_sparse_validation_and_static_collision() {
+        let mut m = GuestMemory::new();
+        assert!(m.wave48_configure_gpu_va(2).is_err());
+        let (low, _) = m.wave48_configure_gpu_va(3).unwrap();
+        m.map_region(low, 65536, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert!(m.wave48_reserve_gpu_va(0, 0).is_err());
+        assert!(m.wave48_reserve_gpu_va(0, 1).is_err());
+        assert!(m.wave48_reserve_gpu_va(0, 24u64 << 30).is_err());
+        assert!(m.wave48_reserve_gpu_va(low, 65536).is_err());
+        assert_eq!(m.wave48_reserve_gpu_va(0, 65536), Ok(low + 65536));
+        assert_eq!(m.wave48_configure_gpu_va(3).unwrap().0, low);
+        assert!(m.wave48_reserve_gpu_va(u64::MAX - 65535, 65536).is_err());
     }
 
     #[test]
@@ -3121,6 +3832,7 @@ impl GuestMemory {
             .map(|region| (region.base, region.base + region.data.len() as u64))
             .collect();
         intervals.extend_from_slice(&self.module_reservations);
+        intervals.extend_from_slice(&self.wave48_sparse);
         intervals.sort_unstable();
         // Coalesce overlapping and adjacent intervals into their union.
         // Committed module headers and sections lie inside their retained

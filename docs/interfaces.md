@@ -3167,6 +3167,28 @@ Run the CPU suite with `cargo test --locked -p xenora-streaming`. On a native
 Metal device, the feature suite is
 `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-streaming --features gpu-tests -- --test-threads=1`.
 
+### Host save containers
+
+The independent `xenora-save` crate implements a local provider/container/blob
+persistence model informed by public XGameSave documentation. It validates the
+documented container-name grammar, publishes containers after their first
+submitted update, supports multi-blob writes and deletes in one atomic update,
+and enforces a 16 MiB per-blob and per-update payload bound plus a default
+256 MiB provider quota. Committed containers use an original integrity-checked
+snapshot file replaced atomically. Its checksum covers the structural header
+fields as well as blob entries; failures leave the prior committed snapshot
+unchanged and corrupt snapshots fail closed. Concurrent commits for one
+provider are serialized.
+
+The host API additionally caps one serialized container at 64 MiB, each
+container at 1024 blobs and one provider at 1024 committed containers. Blob
+names are bounded to printable ASCII because the reviewed public pages do not
+define a complete blob character set. Container deletion is refused while a
+handle or update is open. There is no guest `XGameSave` registration,
+Connected Storage ABI, Xbox Live identity, cloud synchronization, console save
+format or commercial-title compatibility. See `docs/runtime/save.md`; run the
+suite with `cargo test --locked -p xenora-save`.
+
 ### Chunked streaming acceptance guest
 
 `tests/compat_fixtures/stream_archive.c` is an original freestanding witness

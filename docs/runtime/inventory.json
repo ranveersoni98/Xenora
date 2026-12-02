@@ -3994,6 +3994,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlCaptureContext",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "RtlCaptureContext"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "RtlCaptureStackBackTrace",
       "kind": "name",
       "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
@@ -4004,11 +4014,31 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlLookupFunctionEntry",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "RtlLookupFunctionEntry"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "RtlPcToFileHeader",
       "kind": "name",
       "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
       "status": "partial",
       "symbol": "RtlPcToFileHeader"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlVirtualUnwind",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RtlVirtualUnwind"
     },
     {
       "api_set": true,
@@ -25985,8 +26015,8 @@
     }
   ],
   "summary": {
-    "aliases": 1144,
-    "api_set_aliases": 927,
+    "aliases": 1147,
+    "api_set_aliases": 930,
     "canonical_services": 1435,
     "data_import_services": 20,
     "duplicate_registrations": 0,

@@ -1677,6 +1677,13 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
             Ok(handler)
         },
     );
+    for symbol in [
+        "RtlCaptureContext",
+        "RtlLookupFunctionEntry",
+        "RtlVirtualUnwind",
+    ] {
+        registry.alias("api-ms-win-core-rtlsupport-l1-1-0.dll", KERNEL32, symbol);
+    }
 }
 
 #[cfg(test)]

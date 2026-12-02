@@ -36,6 +36,7 @@ mod crt_wide;
 mod cxx;
 mod cxx_abi;
 mod datetime;
+mod dstorage_identity;
 mod environment;
 mod errors;
 mod events;
@@ -1477,6 +1478,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     synch::register(registry, &state);
     graphics::register(registry, &state);
     ffx_loader_public::register(registry);
+    dstorage_identity::register(registry);
     xg_linear::register(registry);
     texture_layout_fixture::register(registry);
     msvc_stl::register_vcruntime_memory(registry);

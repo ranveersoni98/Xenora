@@ -30,8 +30,8 @@ fn input(len: usize) -> Vec<u32> {
 /// word `lane`; the output starts zeroed.
 fn load_x2_expected(data: &[u32]) -> Vec<u32> {
     let mut out = vec![0u32; data.len()];
-    for lane in 0..32usize {
-        out[lane] = data
+    for (lane, slot) in out.iter_mut().take(32).enumerate() {
+        *slot = data
             .get(2 * lane)
             .copied()
             .unwrap_or(0)
@@ -44,8 +44,8 @@ fn load_x2_expected(data: &[u32]) -> Vec<u32> {
 /// word `lane`.
 fn load_x4_expected(data: &[u32]) -> Vec<u32> {
     let mut out = vec![0u32; data.len()];
-    for lane in 0..32usize {
-        out[lane] = (0..4).fold(0u32, |sum, component| {
+    for (lane, slot) in out.iter_mut().take(32).enumerate() {
+        *slot = (0..4).fold(0u32, |sum, component| {
             sum.wrapping_add(data.get(4 * lane + component).copied().unwrap_or(0))
         });
     }

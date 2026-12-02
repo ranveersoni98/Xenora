@@ -175,6 +175,37 @@ Not covered yet (phase A1.3):
   the process boundary. The app measures its own presentation and reports it
   as such.
 
+## Program Run diagnostic export
+
+The noninteractive Program Run panel offers **Save diagnostic report…** after a
+run. The native save dialog captures an immutable JSON document when opened,
+so a later run cannot change the selected report. The version 1
+`program_run_diagnostic` record includes observed host and guest exit statuses,
+launch failure and output-truncation indicators, finite nonnegative host
+elapsed milliseconds, and the availability of the runtime report. When a
+validated CLI report is available, the document includes the outcome kind,
+known failure phase, message-truncation flag, and ordered compatibility stage
+categories and states. Unsupported capabilities must agree with the stage list.
+
+The app requires the immediately adjacent startup and session records to agree
+on the CLI source, terminal outcome, exit status, phase and stage observations.
+A rejected session record stays in the local diagnostic text. Local on-screen
+summaries may contain free-form startup messages, including path details. The
+shareable export excludes those messages, paths, names, arguments, environment
+values, guest output and arbitrary stage details. It is a local file chosen by
+the user. A missing or incomplete supervisor record produces
+`session_report_available: false`, even when the process exit status is known.
+A validated worker-reported deadline can carry the observed `partial` status.
+Neither status implies that an unsupported stage executed.
+
+Local verification on Apple M1 Max used the native CLI and the original
+`fixtures/pe/delay-imports.exe` fixture. The worker returned status 125 at
+import binding, with relocation observed completed. The app retained the
+local failure message and exported the fixed stage and outcome data without
+the fixture path or raw message. The serial Swift suite passed on the same
+source baseline, with optional hardware tests reported separately. Independent
+maintainer acceptance remains pending.
+
 ## Concurrency
 
 All models are main-actor isolated. Process and decoder state that callbacks

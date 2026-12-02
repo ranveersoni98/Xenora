@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1083 |
+| Services with a declared ABI | 1084 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1068 |
-| Unique handler implementations | 992 |
+| Generated adapters | 1069 |
+| Unique handler implementations | 993 |
 | Implemented | 262 |
-| Partial | 814 |
+| Partial | 815 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1083 |
+| Conformance-tested through guest dispatch | 1084 |
 | API-set aliases (not services) | 945 |
 | Independently accepted | 0 |
 
@@ -1092,7 +1092,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ntdll.dll!RtlIpv4StringToAddressExW` | `(text: ptr, strict: u32, address: ptr, port: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed input |
 | `advapi32.dll!EventRegister` | `(provider_id: ptr, callback: ptr, context_value: ptr, output: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for null or zero provider identity; ETW controller callbacks and sessions are not modelled |
 | `advapi32.dll!EventUnregister` | `(handle: u64) -> u32` | implemented | ERROR_INVALID_HANDLE for foreign or already-unregistered providers |
-| `advapi32.dll!EventWriteTransfer` | `(handle: u64, descriptor: ptr, activity: ptr, related: ptr, count: u32, data: ptr) -> u32` | partial | ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validated events are discarded because Xenora has no ETW session/listener model |
+| `advapi32.dll!EventWrite` | `(handle: u64, descriptor: ptr, count: u32, data: ptr) -> u32` | partial | ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model |
+| `advapi32.dll!EventWriteTransfer` | `(handle: u64, descriptor: ptr, activity: ptr, related: ptr, count: u32, data: ptr) -> u32` | partial | ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model |
 | `advapi32.dll!EventActivityIdControl` | `(control: u32, activity: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null output or an unknown documented control code |
 | `advapi32.dll!EventSetInformation` | `(handle: u64, information_class: u32, information: ptr, length: u32) -> u32` | partial | ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, or ERROR_NOT_SUPPORTED because session information mutation is not modelled |
 | `rpcrt4.dll!UuidCreate` | `(output: ptr) -> u32` | implemented | never for writable output; the UUID is locally generated and has RFC-compatible version/variant bits |

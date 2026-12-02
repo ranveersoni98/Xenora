@@ -12171,6 +12171,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "EventWrite"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "EventWriteTransfer"
     },
     {
@@ -27327,7 +27337,7 @@
   "summary": {
     "aliases": 1186,
     "api_set_aliases": 969,
-    "canonical_services": 1527,
+    "canonical_services": 1528,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 339,
@@ -27335,11 +27345,11 @@
     "libraries": 39,
     "manual_services": 444,
     "ordinal_aliases": 35,
-    "partial": 1181,
+    "partial": 1182,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1083,
-    "typed_services": 1083,
+    "typed_registry_entries": 1084,
+    "typed_services": 1084,
     "wanted_imports": null,
     "wanted_missing": null
   },

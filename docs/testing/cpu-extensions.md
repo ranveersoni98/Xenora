@@ -564,8 +564,8 @@ Public architectural sources (class B specification evidence):
 
 Intel SDM Vol. 1 Table 9-2 lists 47 original MMX mnemonic names. MOVD,
 MOVQ and EMMS are the move and state-control forms; the remaining 44 are
-packed integer operations. The `x86_mmx::MmxPackedOp` core admits these
-44 compute operations only, covering wrapping and saturating addition and
+packed integer operations. The `x86_mmx::MmxPackedOp::from_op` entry admits these
+44 original compute operations only, covering wrapping and saturating addition and
 subtraction, signed multiply and multiply-add, comparisons, bitwise logic,
 packing, low/high unpacking and uniform shifts. Eight shift names also
 have an unsigned immediate-count form. The memory-source metadata is four
@@ -597,9 +597,54 @@ produces the expected result.
 
 Actual MMX instruction decoding remains absent. The baseline move forms,
 pending #MF and memory dispatch require coordinated CPU/decoder integration.
-The later SSE and SSE2 MMX-register and mixed conversion forms and all
-sixteen SSSE3 MMX forms remain separate work, as do AMD-specific extensions.
-No guest capability bit has been promoted.
+The later packed additions are modeled below. Mixed GPR/XMM moves,
+conversions and AMD-specific extensions remain separate work. No guest
+capability bit has been promoted.
+
+## SSE through SSSE3 packed MMX register extensions
+
+The extension model represents the 28 later packed compute mnemonics with
+MMX register or 64-bit memory sources. Their introducing feature families
+are explicit metadata for future admission. The original MMX-only `from_op`
+contract is unchanged. `MmxPackedOp::from_extension_op` covers the 26
+operations without an immediate control; `MmxImmediateOp` covers the other
+two. All 28 read an eight-byte memory source when the encoding uses memory.
+The feature labels follow Intel. AMD also documents the extended MMX bit
+in extended CPUID leaf `80000001h` EDX bit 22; that alternative discovery
+path is outside the current guest policy.
+
+| Feature | Packed MMX additions |
+| --- | --- |
+| SSE | PAVGB/W, PMAXUB/SW, PMINUB/SW, PMULHUW, PSADBW, PSHUFW |
+| SSE2 | PADDQ, PSUBQ, PMULUDQ |
+| SSSE3 | PABSB/W/D, PALIGNR, PHADDW/D/SW, PHSUBW/D/SW, PMADDUBSW, PMULHRSW, PSHUFB, PSIGNB/W/D |
+
+The implementation reuses the existing integer lane primitives for the
+64-bit results. Horizontal instructions combine adjacent elements of the
+original destination in the low result half and those of the source in the
+high half. PSHUFB uses each mask byte's low three bits as an index and its
+high bit to zero the result, ignoring bits 3–6. PSHUFW uses four independent
+two-bit word selectors from its immediate. PALIGNR joins the old destination
+as the high 64 bits and the source as the low 64 bits, shifts by the unsigned
+byte count and takes the low result; counts of sixteen or more return zero.
+The register adapters use the physical x87 aliases and their checked index
+and tag transitions. No guest decoder, pending exception, guest-memory
+access, mixed-register move/conversion or reported capability is changed.
+
+On 2026-12-02, native ARM64 tests at base `32a086c0a` passed 58 focused
+cases across the extension, baseline MMX, existing vector and extended-state
+suites, with zero failures or ignored. Fourteen new independent tests cover
+all 28 mnemonics, all 256 controls for both immediate instructions and every
+PSHUFB byte control value, arithmetic edge cases, physical MMX alias effects,
+feature classification, memory widths and invalid-index preservation. Native
+workspace formatting and strict loader Clippy also passed. Two independent
+public-spec reviews checked the semantic scope. These are class A
+local synthetic model results; independent guest instruction acceptance and
+native x86 hardware verification remain pending.
+
+Public specifications (class B): [Intel SDM Vol. 1, §§10.4.4, 11.4.2,
+12.6](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf)
+and [Vol. 2B individual packed instruction entries](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-2b-manual.pdf), plus [AMD APM Vol. 5](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26569.pdf#page=15).
 
 ## Reproduce and local evidence
 

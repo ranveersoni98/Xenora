@@ -35,8 +35,8 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | VOP3 | 416 | 150 | 150 | 150 | 150 | 150 | 21 | 21 | 21 |
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 0 | 0 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
-| VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 0 | 0 | 10 |
-| **Total** | 1465 | 500 | 475 | 519 | 519 | 519 | 102 | 102 | 116 |
+| VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 60 | 60 | 10 |
+| **Total** | 1465 | 500 | 475 | 519 | 519 | 519 | 162 | 162 | 116 |
 
 ## Unsupported operand variants
 

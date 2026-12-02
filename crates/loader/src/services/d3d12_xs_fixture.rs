@@ -484,3 +484,111 @@ mod tests {
         assert_eq!(s.reserve(), Ok(ALIGN));
     }
 }
+
+
+// Historical software-model regression evidence. Not a console ABI claim.
+// No guest imports expose these helpers and they are absent from release builds.
+#[cfg(test)]
+mod wave111_historical_software_model {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    fn configure(m: &mut GuestMemory, p: u64) -> Result<u64, ExitReason> {
+        let Some(out) = p.checked_add(16) else { return Ok(INVALID); };
+        if !readable(m, p, 32) || !writable(m, out, 16) {
+            return Ok(INVALID);
+        }
+        let mut b = [0u8; 32];
+        m.read_bytes(p, &mut b).map_err(fault)?;
+        if word(&b, 0) != 0 || word(&b, 8) != 0 {
+            return Ok(UNSUPPORTED);
+        }
+        let count = word(&b, 4);
+        let (low, high) = match m.wave107_sparse_bounds_preflight(count) {
+            Ok(bounds) => bounds,
+            Err(hr) => return Ok(u64::from(hr)),
+        };
+        let mut bounds = [0u8; 16];
+        bounds[..8].copy_from_slice(&low.to_le_bytes());
+        bounds[8..].copy_from_slice(&high.to_le_bytes());
+        m.write_bytes(out, &bounds).map_err(fault)?;
+        Ok(match m.wave48_configure_gpu_va(count) {
+            Ok(_) => 0,
+            Err(hr) => u64::from(hr),
+        })
+    }
+
+    // These modes describe the old software model, not native memory flags.
+    #[derive(Clone, Copy)]
+    enum Mode { Reserve, Commit }
+    fn allocate(m: &mut GuestMemory, mode: Mode, size: u64) -> u64 {
+        match mode {
+            Mode::Reserve => m.wave48_reserve_gpu_va(0, size).unwrap_or(0),
+            Mode::Commit => m.wave49_commit_gpu_va(size).unwrap_or(0),
+        }
+    }
+
+    const P: u64 = 0x10000;
+    const SLOT: u64 = 65536;
+    fn guest() -> GuestMemory {
+        let mut m = GuestMemory::new();
+        m.map_region(P, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m
+    }
+    fn descriptor(m: &mut GuestMemory, count: u32) {
+        let mut b = [0u8; 40];
+        b[4..8].copy_from_slice(&count.to_le_bytes());
+        b[16..].fill(0x5a);
+        m.write_bytes(P, &b).unwrap();
+    }
+
+    #[test]
+    fn wave111_old_descriptor_transaction() {
+        let mut m = guest();
+        descriptor(&mut m, 5);
+        assert_eq!(configure(&mut m, P).unwrap(), UNSUPPORTED);
+        assert_eq!(m.read_u64(P + 16).unwrap(), 0x5a5a5a5a5a5a5a5a);
+        assert_eq!(allocate(&mut m, Mode::Reserve, SLOT), 0);
+        assert_eq!(configure(&mut m, u64::MAX - 7).unwrap(), INVALID);
+        descriptor(&mut m, 4);
+        assert_eq!(configure(&mut m, P).unwrap(), 0);
+        let low = m.read_u64(P + 16).unwrap();
+        let high = m.read_u64(P + 24).unwrap();
+        assert_eq!((low, high), (0x10_0000_0000, 0x20_0000_0000 - 1));
+        assert_eq!(m.read_u64(P + 32).unwrap(), 0x5a5a5a5a5a5a5a5a);
+        m.write_u32(P + 4, 3).unwrap();
+        assert_eq!(configure(&mut m, P).unwrap(), BUSY);
+        assert_eq!(m.read_u64(P + 16).unwrap(), low);
+        assert_eq!(m.read_u64(P + 24).unwrap(), high);
+    }
+
+    #[test]
+    fn wave111_old_reservation_and_commit_lifecycle() {
+        let mut m = guest();
+        assert_eq!(allocate(&mut m, Mode::Commit, SLOT), 0);
+        descriptor(&mut m, 4);
+        assert_eq!(configure(&mut m, P).unwrap(), 0);
+        let a = allocate(&mut m, Mode::Reserve, SLOT);
+        let b = allocate(&mut m, Mode::Reserve, SLOT);
+        let c = allocate(&mut m, Mode::Commit, SLOT);
+        let d = allocate(&mut m, Mode::Commit, SLOT);
+        assert_ne!(a, 0); assert_ne!(b, 0); assert_ne!(c, 0); assert_ne!(d, 0);
+        let mut unique = [a,b,c,d]; unique.sort_unstable();
+        assert!(unique.windows(2).all(|w| w[1] - w[0] >= SLOT));
+        assert!(m.read_u8(a).is_err()); assert!(m.read_u8(b).is_err());
+        assert_eq!(m.read_u64(c).unwrap(), 0);
+        m.write_u64(c + 4093, 0x123456789abcdef0).unwrap();
+        assert_eq!(m.read_u64(c + 4093).unwrap(), 0x123456789abcdef0);
+        assert_eq!(m.read_u64(d + 4093).unwrap(), 0);
+        m.wave51_fill_bytes(c, SLOT, 0).unwrap();
+        assert_eq!(m.read_u64(c + 4093).unwrap(), 0);
+        assert!(!m.wave49_release_gpu_va(c+1));
+        assert!(m.wave49_release_gpu_va(c));
+        assert!(m.read_u8(c).is_err());
+        assert!(!m.wave49_release_gpu_va(c));
+        assert!(m.wave49_release_gpu_va(d));
+        assert!(m.wave48_release_gpu_va(a));
+        assert!(m.wave48_release_gpu_va(b));
+        assert_eq!(m.wave50_xmem_usage(), (0, 0));
+    }
+}

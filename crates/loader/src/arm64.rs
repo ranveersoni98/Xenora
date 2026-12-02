@@ -937,6 +937,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_integer_float_encodings_match_llvm_mc() {
+        // LLVM 23.1.6 -triple=aarch64-apple-darwin -show-encoding.
+        let mut asm = Arm64Assembler::new();
+        asm.neon3(0x1e22_0000, 2, X9, 0); // scvtf s2,w9
+        asm.neon3(0x9e22_0000, 2, X9, 0); // scvtf s2,x9
+        asm.neon3(0x1e62_0000, 2, X9, 0); // scvtf d2,w9
+        asm.neon3(0x9e62_0000, 2, X9, 0); // scvtf d2,x9
+        asm.neon3(0x4e21_d800, 2, 1, 0); // scvtf v2.4s,v1.4s
+        asm.neon3(0x0f20_a400, 2, 1, 0); // sshll v2.2d,v1.2s,#0
+        asm.neon3(0x4e61_d800, 2, 2, 0); // scvtf v2.2d,v2.2d
+        assert_eq!(
+            asm.instructions(),
+            &[
+                0x1e22_0122,
+                0x9e22_0122,
+                0x1e62_0122,
+                0x9e62_0122,
+                0x4e21_d822,
+                0x0f20_a422,
+                0x4e61_d842
+            ]
+        );
+    }
+
+    #[test]
     fn floating_point_guard_encodings_match_llvm_mc() {
         // LLVM 23.1.6, -triple=aarch64-apple-darwin -show-encoding.
         let mut asm = Arm64Assembler::new();

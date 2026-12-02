@@ -3962,6 +3962,11 @@ fn guarded_fp_uses_helper(insn: &Insn, cpu: &CpuState, memory: &GuestMemory) -> 
         }
     }
     let name = insn.op.name();
+    // All signed 32/64-bit integers are finite in either destination format.
+    // With masked round-to-nearest the only possible FP exception is precision.
+    if matches!(name, "cvtsi2ss" | "cvtsi2sd" | "cvtdq2ps" | "cvtdq2pd") {
+        return false;
+    }
     let (stem, suffix) = name.split_at(name.len() - 2);
     let conversion = match name {
         "cvtss2sd" => Some((SINGLE, DOUBLE, 1)),

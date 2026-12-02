@@ -75,8 +75,8 @@ returns owned words after command completion or a stage-specific error.
 ## Guarded ARM64 floating-point translation
 
 Legacy SSE and SSE2 scalar and 128-bit packed arithmetic, square root,
-minimum/maximum, comparison and binary32/binary64 conversion forms have a
-native-eligible path. `dbt::is_native` indicates eligibility and
+minimum/maximum, comparison, binary32/binary64 conversion and signed
+integer-to-float forms have a native-eligible path. `dbt::is_native` indicates eligibility and
 `dbt::is_guarded_native` identifies forms whose runtime operands determine
 whether the shared semantics is needed. Native execution is bounded to masked
 round-to-nearest-even MXCSR, default host FPCR and finite normal or signed-zero

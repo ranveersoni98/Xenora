@@ -312,35 +312,40 @@ fn guarded_scalar_routes_match_independent_vectors() {
             if !is_guarded_native(&insn) {
                 continue;
             }
-            let (bits, result_bits) = match kind {
-                Kind::Scalar { source, result } => (source, result),
-                Kind::Flags { source } => (source, source),
-                _ => unreachable!("the guarded slice uses FP inputs"),
-            };
-            let regular = |value: u64| {
-                if bits == 32 {
-                    let value = f32::from_bits(value as u32);
-                    value == 0.0 || value.is_normal()
-                } else {
-                    let value = f64::from_bits(value);
-                    value == 0.0 || value.is_normal()
-                }
-            };
-            let magnitude = vector.result
-                & if result_bits == 32 {
-                    0x7fff_ffff
-                } else {
-                    0x7fff_ffff_ffff_ffff
+            let eligible = if matches!(kind, Kind::FromGeneral { .. }) {
+                // Signed integers have no NaN, infinity or denormal classes.
+                vector.mxcsr & !0x3f == Mxcsr::RESET && vector.flags & !0x20 == 0
+            } else {
+                let (bits, result_bits) = match kind {
+                    Kind::Scalar { source, result } => (source, result),
+                    Kind::Flags { source } => (source, source),
+                    _ => unreachable!("the guarded slice uses FP inputs"),
                 };
-            let near_tiny =
-                magnitude != 0 && magnitude <= if result_bits == 32 { 1 << 23 } else { 1 << 52 };
-            let eligible = vector.mxcsr & !0x3f == Mxcsr::RESET
-                && regular(vector.b)
-                && (vector.name.starts_with("sqrt")
-                    || vector.name.starts_with("cvt")
-                    || regular(vector.a))
-                && vector.flags & !0x20 == 0
-                && !(vector.flags & 0x20 != 0 && near_tiny);
+                let regular = |value: u64| {
+                    if bits == 32 {
+                        let value = f32::from_bits(value as u32);
+                        value == 0.0 || value.is_normal()
+                    } else {
+                        let value = f64::from_bits(value);
+                        value == 0.0 || value.is_normal()
+                    }
+                };
+                let magnitude = vector.result
+                    & if result_bits == 32 {
+                        0x7fff_ffff
+                    } else {
+                        0x7fff_ffff_ffff_ffff
+                    };
+                let near_tiny = magnitude != 0
+                    && magnitude <= if result_bits == 32 { 1 << 23 } else { 1 << 52 };
+                vector.mxcsr & !0x3f == Mxcsr::RESET
+                    && regular(vector.b)
+                    && (vector.name.starts_with("sqrt")
+                        || vector.name.starts_with("cvt")
+                        || regular(vector.a))
+                    && vector.flags & !0x20 == 0
+                    && !(vector.flags & 0x20 != 0 && near_tiny)
+            };
             let (mut cpu, mut memory) = load(code, vector.mxcsr, a, b, r9);
             let mut engine = DbtEngine::new(64 * 1024).unwrap();
             let expected = expect(&cpu, &vector, kind, code.len());
@@ -360,6 +365,83 @@ fn guarded_scalar_routes_match_independent_vectors() {
         "native={native}, shared={shared}"
     );
     eprintln!("guarded scalar fixture executions: {native} native, {shared} shared");
+}
+
+#[test]
+fn guarded_packed_integer_conversions_preserve_exact_precision_and_width() {
+    let fixture = fixture();
+    let pack = |words: [u32; 4]| {
+        words
+            .into_iter()
+            .enumerate()
+            .fold(0_u128, |value, (lane, word)| {
+                value | (u128::from(word) << (lane * 32))
+            })
+    };
+    let source = pack([0x8000_0000, 0x0100_0001, 0xfeff_ffff, 0x7fff_ffff]);
+    // -2^31, 2^24+1, -(2^24+1), 2^31-1. Binary32's 24 significant
+    // bits force nearest-even rounding for three lanes; binary64's 53
+    // significant bits represent either of the first two dwords exactly.
+    let nearest = pack([0xcf00_0000, 0x4b80_0000, 0xcb80_0000, 0x4f00_0000]);
+    let downward = pack([0xcf00_0000, 0x4b80_0000, 0xcb80_0001, 0x4eff_ffff]);
+    let exact = 0x4170_0000_1000_0000_c1e0_0000_0000_0000_u128;
+    for (text, result, flags, control, fallbacks) in [
+        ("cvtdq2ps xmm3, xmm9", nearest, 0x20, Mxcsr::RESET, 0),
+        (
+            "cvtdq2ps xmm3, xmmword ptr [rsi + 4*rdi + 16]",
+            nearest,
+            0x20,
+            Mxcsr::RESET,
+            0,
+        ),
+        ("cvtdq2ps xmm3, xmm9", downward, 0x20, 0x3f80, 1),
+        ("cvtdq2pd xmm3, xmm9", exact, 0, Mxcsr::RESET, 0),
+        (
+            "cvtdq2pd xmm3, qword ptr [rsi + 4*rdi + 16]",
+            exact,
+            0,
+            Mxcsr::RESET,
+            0,
+        ),
+    ] {
+        let (mut cpu, mut memory) = load(&fixture[text], control | 1, FILLER, source, 0);
+        cpu.ymm_high[3] = FILLER;
+        let mut expected = cpu.clone();
+        expected.rip += fixture[text].len() as u64;
+        expected.xmm[3] = result;
+        expected.mxcsr.0 |= flags;
+        let mut dbt = DbtEngine::new(64 * 1024).unwrap();
+        let actual = dbt.run(&mut cpu, &mut memory, 1);
+        assert_eq!(actual.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(actual.instructions_executed, 1);
+        assert_eq!(actual.final_state, expected, "{text} control {control:#x}");
+        assert_eq!(dbt.metrics.interpreter_fallbacks, fallbacks);
+    }
+}
+
+#[test]
+fn guarded_signed_integer_memory_conversion_fault_preserves_destination() {
+    let fixture = fixture();
+    for (text, width) in [
+        ("cvtsi2ss xmm3, dword ptr [rsi + 4*rdi + 16]", 4),
+        ("cvtsi2sd xmm3, qword ptr [rsi + 4*rdi + 16]", 8),
+        ("cvtdq2pd xmm3, qword ptr [rsi + 4*rdi + 16]", 8),
+    ] {
+        let (mut cpu, mut memory) = load(&fixture[text], Mxcsr::RESET, FILLER, 0, 0);
+        cpu.gpr[6] = DATA + 0x100 - 32 - width / 2;
+        cpu.ymm_high[3] = FILLER;
+        let expected = cpu.clone();
+        let mut dbt = DbtEngine::new(64 * 1024).unwrap();
+        let actual = dbt.run(&mut cpu, &mut memory, 1);
+        assert_eq!(
+            actual.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(DATA + 0x100)),
+            "{text}"
+        );
+        assert_eq!(actual.instructions_executed, 0);
+        assert_eq!(actual.final_state, expected);
+        assert_eq!(dbt.metrics.interpreter_fallbacks, 0);
+    }
 }
 
 #[test]

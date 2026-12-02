@@ -1881,6 +1881,7 @@ enum FpKind {
     CompareMask,
     CompareFlags,
     Convert,
+    FromInteger,
 }
 
 #[derive(Clone, Copy)]
@@ -1908,9 +1909,10 @@ fn fp_form(insn: &Insn) -> Option<FpForm> {
         Op::Cmpps | Op::Cmppd | Op::Cmpss | Op::Cmpsd => CompareMask,
         Op::Comiss | Op::Comisd | Op::Ucomiss | Op::Ucomisd => CompareFlags,
         Op::Cvtss2sd | Op::Cvtsd2ss | Op::Cvtps2pd | Op::Cvtpd2ps => Convert,
+        Op::Cvtsi2ss | Op::Cvtsi2sd | Op::Cvtdq2ps | Op::Cvtdq2pd => FromInteger,
         _ => return None,
     };
-    let scalar = insn.rm_size < 16 && insn.op != Op::Cvtps2pd;
+    let scalar = insn.rm_size < 16 && !matches!(insn.op, Op::Cvtps2pd | Op::Cvtdq2pd);
     let double = matches!(
         insn.op,
         Op::Addpd
@@ -1933,6 +1935,8 @@ fn fp_form(insn: &Insn) -> Option<FpForm> {
             | Op::Ucomisd
             | Op::Cvtss2sd
             | Op::Cvtps2pd
+            | Op::Cvtsi2sd
+            | Op::Cvtdq2pd
     );
     Some(FpForm {
         kind,
@@ -2852,27 +2856,37 @@ impl Emitter<'_> {
         fallback.push(asm.current_offset());
         asm.cbnz_64(X9, 0);
 
-        self.load_vector_source(insn, completed);
-        let asm = &mut *self.asm;
         let destination = xmm_offset(insn.reg.index);
-        asm.ldr_q_uoff(0, X19, destination);
-        let source_double = if form.kind == FpKind::Convert {
-            !form.double
+        let integer = form.kind == FpKind::FromInteger;
+        if integer && form.scalar {
+            self.load_rm(X9, insn, completed);
         } else {
-            form.double
-        };
-        let (exponent, magnitude) = if source_double {
-            (0x7ff0_0000_0000_0000, 0x7fff_ffff_ffff_ffff)
-        } else {
-            (0x7f80_0000, 0x7fff_ffff)
-        };
-        asm.load_imm_64(X9, exponent);
-        asm.dup_fp_bits(3, X9, source_double);
-        asm.load_imm_64(X9, magnitude);
-        asm.dup_fp_bits(4, X9, source_double);
-        self.fp_guard_operand(1, source_double, form.source_bytes, &mut fallback);
-        if !matches!(form.kind, FpKind::Sqrt | FpKind::Convert) {
-            self.fp_guard_operand(0, source_double, form.source_bytes, &mut fallback);
+            self.load_vector_source(insn, completed);
+        }
+        // Every integer bit pattern is a valid source, and only the source
+        // participates in integer-to-float conversion. FP inputs still need
+        // the finite/normal/zero guard before execution.
+        if !integer {
+            let asm = &mut *self.asm;
+            asm.ldr_q_uoff(0, X19, destination);
+            let source_double = if form.kind == FpKind::Convert {
+                !form.double
+            } else {
+                form.double
+            };
+            let (exponent, magnitude) = if source_double {
+                (0x7ff0_0000_0000_0000, 0x7fff_ffff_ffff_ffff)
+            } else {
+                (0x7f80_0000, 0x7fff_ffff)
+            };
+            asm.load_imm_64(X9, exponent);
+            asm.dup_fp_bits(3, X9, source_double);
+            asm.load_imm_64(X9, magnitude);
+            asm.dup_fp_bits(4, X9, source_double);
+            self.fp_guard_operand(1, source_double, form.source_bytes, &mut fallback);
+            if !matches!(form.kind, FpKind::Sqrt | FpKind::Convert) {
+                self.fp_guard_operand(0, source_double, form.source_bytes, &mut fallback);
+            }
         }
 
         let asm = &mut *self.asm;
@@ -2929,12 +2943,26 @@ impl Emitter<'_> {
                     asm.neon3(0x6e20_5800, 2, 2, 0);
                 }
             },
-            Add | Sub | Mul | Div | Sqrt | Convert => {
+            Add | Sub | Mul | Div | Sqrt | Convert | FromInteger => {
                 // Preserve host cumulative FP status independently of the guest.
                 // With FPCR=0 only exact and precision-only results are committed.
                 asm.mrs_fpsr(X12);
                 asm.msr_fpsr(XZR);
-                if form.kind == Convert {
+                if integer {
+                    if form.scalar {
+                        // SCVTF interprets Wn or Xn as signed, then rounds
+                        // to the requested S/D precision according to FPCR.
+                        let wide = if insn.size == 8 { 1 << 31 } else { 0 };
+                        asm.neon3(0x1e22_0000 | size | wide, 2, X9, 0);
+                    } else if form.double {
+                        // CVTDQ2PD consumes two signed dwords. Sign-extend
+                        // them before converting to double without loss.
+                        asm.neon3(NEON_SXTL | 32 << 16, 2, 1, 0);
+                        asm.neon3(0x4e61_d800, 2, 2, 0);
+                    } else {
+                        asm.neon3(0x4e21_d800, 2, 1, 0);
+                    }
+                } else if form.kind == Convert {
                     let base = match (form.scalar, form.double) {
                         (true, true) => 0x1e22_c000,   // FCVT Dd, Sn
                         (true, false) => 0x1e62_4000,  // FCVT Sd, Dn
@@ -2971,31 +2999,35 @@ impl Emitter<'_> {
                 // the x86-specific exception model when any lane is there.
                 let exact = asm.current_offset();
                 asm.cbz_64(X13, 0);
-                asm.load_imm_64(X9, if form.double { 1 << 52 } else { 1 << 23 });
-                asm.dup_fp_bits(3, X9, form.double);
-                if form.kind == Convert {
-                    // The destination has a different floating-point lane width.
-                    asm.load_imm_64(
-                        X9,
-                        if form.double {
-                            0x7fff_ffff_ffff_ffff
-                        } else {
-                            0x7fff_ffff
-                        },
-                    );
-                    asm.dup_fp_bits(4, X9, form.double);
+                // Nonzero integer conversions are at least one in
+                // magnitude, so no tiny result is possible in this slice.
+                if !integer {
+                    asm.load_imm_64(X9, if form.double { 1 << 52 } else { 1 << 23 });
+                    asm.dup_fp_bits(3, X9, form.double);
+                    if form.kind == Convert {
+                        // The destination has a different floating-point lane width.
+                        asm.load_imm_64(
+                            X9,
+                            if form.double {
+                                0x7fff_ffff_ffff_ffff
+                            } else {
+                                0x7fff_ffff
+                            },
+                        );
+                        asm.dup_fp_bits(4, X9, form.double);
+                    }
+                    asm.neon3(0x4e20_1c00, 5, 2, 4); // AND result magnitude
+                    asm.neon3(0x6ea0_3c00 | size, 6, 3, 5); // CMHS min normal >= magnitude
+                    asm.neon3(0x4ea0_8c00 | size, 7, 5, 5); // CMTST nonzero
+                    asm.neon3(0x4e20_1c00, 6, 6, 7);
+                    asm.umov_fp_bits(X9, 6, !form.scalar || form.double, 0);
+                    if !form.scalar {
+                        asm.umov_fp_bits(X10, 6, true, 1);
+                        asm.orr_reg_64(X9, X9, X10);
+                    }
+                    fallback.push(asm.current_offset());
+                    asm.cbnz_64(X9, 0);
                 }
-                asm.neon3(0x4e20_1c00, 5, 2, 4); // AND result magnitude
-                asm.neon3(0x6ea0_3c00 | size, 6, 3, 5); // CMHS min normal >= magnitude
-                asm.neon3(0x4ea0_8c00 | size, 7, 5, 5); // CMTST nonzero
-                asm.neon3(0x4e20_1c00, 6, 6, 7);
-                asm.umov_fp_bits(X9, 6, !form.scalar || form.double, 0);
-                if !form.scalar {
-                    asm.umov_fp_bits(X10, 6, true, 1);
-                    asm.orr_reg_64(X9, X9, X10);
-                }
-                fallback.push(asm.current_offset());
-                asm.cbnz_64(X9, 0);
                 // ARM's IXC bit 4 corresponds to x86's precision bit 5.
                 asm.add_reg_64(X13, X13, X13);
                 asm.ldr_uoff_32(X9, X19, mxcsr);

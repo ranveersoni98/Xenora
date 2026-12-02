@@ -49,7 +49,7 @@ fn cvt_input() -> Vec<u32> {
 
 fn cvt_one(x: u32) -> u32 {
     let v2 = (x as i32) as f32;
-    let v3 = (x as u32) as f32;
+    let v3 = x as f32;
     let v4 = (x & 0xff) as f32;
     let v5 = ((x >> 8) & 0xff) as f32;
     let v6 = ((x >> 16) & 0xff) as f32;

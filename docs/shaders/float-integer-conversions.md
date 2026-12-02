@@ -99,3 +99,5 @@ Wave32 only. SDWA, DPP, Wave64, the 64-bit and normalized conversions and the
 exception-flag behavior of the CLAMP bit remain outside the bounded model.
 The translator does not model floating-point exception flags. No Xbox hardware,
 commercial game or independent-acceptance claim is made.
+
+`tests/acceptance/tests/v9_convert_fixtures.rs` runs both conversion fixtures as one headless acceptance case: it replays truncation with saturation and the NaN-to-zero rule, the signed 4-bit offset table, integer-to-float round-to-nearest-even and the byte-3 partial-EXEC replacement, executes the fixtures on the production reference without a GPU, and reproduces the same images on native Metal with API and shader validation enabled (Apple M1 Max). That evidence promoted nine VOP1 conversion forms to `fixture verified`; independent review remains pending (#2578).

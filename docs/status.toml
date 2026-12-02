@@ -3953,6 +3953,18 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "image_sample_b"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, bounded LOD-bias sample with address tuple (bias,u,v), DMASK 1-15, statically wave-uniform coordinates, integral in-range bias, point filter and clamp-to-last-texel addressing"
+representation = "8 B"
+lowering = "MSL texture sample at the instruction-bias level after a compile-time wave-uniformity proof"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "image_sample_lz"
 encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, explicit LOD 0, DMASK 1-15, point filter and clamp-to-last-texel addressing"
 representation = "8 B"

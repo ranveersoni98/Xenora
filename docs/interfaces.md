@@ -2651,6 +2651,17 @@ or termination; the compiler emits a texture-memory barrier at that point.
 Other image formats, dimensions, NSA and cache/modifier bits remain
 unsupported.
 
+### Translated bounded LOD-bias samples
+
+`NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D
+`IMAGE_SAMPLE_B` form. Its address tuple is `(bias, u, v)`. The compiler accepts
+it only for statically wave-uniform coordinates, where the derivative LOD is
+zero in Xenora's bounded compute contract and the instruction bias becomes the
+explicit Metal mip level. The bias must be finite, integral and in the validated
+mip range; the sampler remains the existing point-filtered clamp sampler with
+zero sampler LOD bias. Non-uniform coordinates, fractional bias and general
+implicit derivative LOD computation are unsupported rather than emulated.
+
 ### Translated resource-information queries
 
 `NativeCompute::run_words_typed_image` also executes a compiled gfx1030

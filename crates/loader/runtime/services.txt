@@ -8963,6 +8963,34 @@ service iphlpapi.dll ConvertInterfaceGuidToLuid(guid: ptr, luid: ptr) -> u32
     ref iphlpapi.h ConvertInterfaceGuidToLuid
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll ConvertInterfaceLuidToNameW(luid: ptr, name: ptr, length: u64) -> u32
+    handler convert_interface_luid_to_name_w
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer
+    ref iphlpapi.h ConvertInterfaceLuidToNameW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceLuidToNameA(luid: ptr, name: ptr, length: u64) -> u32
+    handler convert_interface_luid_to_name_a
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer
+    ref iphlpapi.h ConvertInterfaceLuidToNameA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceNameToLuidW(name: ptr, luid: ptr) -> u32
+    handler convert_interface_name_to_luid_w
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or ERROR_INVALID_NAME outside Xenora's exact loopback interface name
+    ref iphlpapi.h ConvertInterfaceNameToLuidW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll ConvertInterfaceNameToLuidA(name: ptr, luid: ptr) -> u32
+    handler convert_interface_name_to_luid_a
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output or ERROR_INVALID_NAME outside Xenora's exact loopback interface name
+    ref iphlpapi.h ConvertInterfaceNameToLuidA
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll ConvertLengthToIpv4Mask(length: u32, mask: ptr) -> u32
     handler convert_length_to_ipv4_mask
     status implemented

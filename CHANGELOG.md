@@ -317,6 +317,10 @@ exact revision and known limitations.
 
 - An original freestanding streaming-archive guest now exercises multi-megabyte chunked I/O end to end: explicit-offset overlapped writes and reads, FIFO completion packets, a paging-backed shared memory view, four cooperative guest threads decompressing disjoint chunks, and independently derived RFC 9923 64-bit FNV-1a checksum validation at scheduler quanta 1 and 64. The reader validates the archive header before using its chunk lengths and checks for extra completion packets after each transfer batch. Both quanta passed locally on Apple Silicon, along with the file, completion-port, mapping and thread regressions. The current overlapped service completes transfers immediately before queueing packets, so this is API/completion integration evidence rather than deferred device-I/O or host-parallel proof (#2331).
 
+### Security
+
+- Restricted WinHTTP's existing cleartext HTTP/1.1 transport to explicit IPv4/IPv6 loopback literals and exact case-insensitive `localhost` (#2620). Initial sends and followed redirects use typed loopback socket addresses without DNS. Nonlocal destinations and direct TLS requests return `ERROR_WINHTTP_CANNOT_CONNECT`; unsupported or malformed redirect targets fail explicitly, and disabled redirects still expose the original response. IPv4-mapped IPv6 and trailing-dot aliases are refused. Resolution timeout options remain queryable but require no resolver. All 60 focused WinHTTP tests passed locally on ARM64, including real local IPv4 and IPv6 responders; independent source review completed.
+
 ### Fixed
 
 - The app tests compile again with the macOS 26 SDK that CI uses. The GPU capability test named `MTLGPUFamily.apple11`, which exists only in newer SDKs, so the "Native app build and smoke" job failed to build its tests on every pull request after #2460. The test now spells out that family's raw value from Apple's header. Locally, the old and new lists were type-checked against the macOS 26.5 and 27.2 SDKs: the old list fails on 26.5 with the CI error, and the new one compiles on both. The 6 capability tests passed on an Apple M1 Max with none skipped.

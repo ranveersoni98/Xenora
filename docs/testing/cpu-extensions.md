@@ -79,7 +79,15 @@ without merging. On `098efeb4` the reciprocal rows are present through
 subsequent upstream changes, and [PR #2471](https://github.com/ranveersoni98/Xenora/pull/2471)
 added a positive dual-engine witness for six register forms and negative
 checks for reserved VEX.vvvv encodings. Those tests passed locally on that
-base. Broader approximation and memory operand acceptance remain pending.
+base. A replay of the four original independent probes from the former
+#2069 review on untouched `098efeb4` also passed all four, with no failures
+or ignored tests. The probes cover packed and scalar special values, exact
+memory widths, the specified relative approximation bound on normal
+inputs, ignored W/L as applicable, scalar merge and upper-half clearing,
+and MXCSR and flag preservation. The combined command also ran the
+separate VEX address-size baseline target, which had six expected failures;
+only the reciprocal target passed. Full-family independent acceptance
+remains pending.
 The other AVX and AVX2 instruction families are represented in the registry,
 but operand/prefix coverage and correct execution require separate verification.
 Reserved encodings are not evidence that legal instructions are missing.
@@ -371,5 +379,13 @@ witness passed. Scoped formatting passed. Strict workspace Clippy reported
 identified differences in unchanged files. These upstream gates are being
 addressed in PR #2475. A scoped Clippy run reported no finding in the new
 models or their tests, but retained the existing loader warnings. The
-full workspace run is pending at this checkpoint. No feature advertising
-or guest x87 instruction execution has changed.
+first sandboxed workspace run stopped at 27 WinHTTP loopback tests denied
+by host sandbox permissions (1,354 passed, 27 failed, 52 ignored). An
+unrestricted native rerun reached the existing reciprocal test
+`unsupported_and_misencoded_forms_are_refused`, which expects the now
+supported VEX.256 RCPPS bytes to be rejected. It reported 3,211 passed, one
+failed and 73 ignored up to that stopping point. The three model targets
+all passed (15 arithmetic, 13 conversion, 11 capabilities). PR #2475 is
+addressing the stale reciprocal expectation as well as the format and lint
+failures. No feature advertising or guest x87 instruction execution has
+changed.

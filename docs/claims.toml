@@ -312,3 +312,23 @@ retrieved = "2026-12-01"
 architecture = "Apple M1 Max, macOS 27.2.1, native ARM64"
 test = "cargo test --locked -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored (actual device access)"
 uncertainty = "One local default output device and a silent PCM test waveform. Ring consumption and successful owner cleanup were observed; physical waveform and other device behavior were not measured."
+
+[[claim]]
+id = "CLAIM-GDEFLATE-PUBLIC-FORMAT"
+class = "B"
+claim = "The implemented container and bitstream semantics are derived only from RFC 1951, expired public IETF draft draft-uralsky-gdeflate-00, and Microsoft's public DirectStorage/GDeflate documentation."
+sources = ["https://www.ietf.org/archive/id/draft-uralsky-gdeflate-00.txt", "https://www.ietf.org/rfc/rfc1951.txt", "https://github.com/microsoft/DirectStorage/tree/main/GDeflate"]
+retrieved = "2026-12-02"
+architecture = "format documentation; no host dependency"
+test = "manual source inspection against crates/streaming/src/gdeflate.rs"
+uncertainty = "The public draft is expired and not a standards-track RFC. Container details are sample-container behavior rather than a complete console ABI specification."
+
+[[claim]]
+id = "CLAIM-GDEFLATE-M1-VECTORS"
+class = "A"
+claim = "Original bounded scalar Rust decoding exactly reproduced independently authored plaintext for stored, static-Huffman, dynamic-Huffman, multi-tile and 4 MiB vectors compressed with the public reference compressor."
+sources = ["crates/streaming/src/gdeflate.rs", "crates/streaming/tests/gdeflate.rs", "crates/streaming/tests/gdeflate-vectors"]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS 27.2.1, native ARM64, Rust 1.100.0"
+test = "cargo test --locked -p xenora-streaming --test gdeflate"
+uncertainty = "Reference vectors used microsoft/DirectStorage commit 1a68f632f0c88cb69d393b02343d0f5bddc932a7 with NVIDIA libdeflate commit 8ba9502fb30d2bf728592d121f0d402e40c8cb05, generated out-of-tree. No Xbox hardware, commercial asset, GPU decoder or independent reviewer acceptance is claimed."

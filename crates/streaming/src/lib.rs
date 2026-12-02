@@ -21,6 +21,7 @@ compile_error!("Xenora streaming requires native ARM64 macOS");
 mod decode;
 
 pub mod asset_file;
+pub mod gdeflate;
 pub mod queue;
 pub mod signal;
 

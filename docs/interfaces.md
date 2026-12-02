@@ -3023,6 +3023,8 @@ FIFO order within a queue. Fence and event markers follow earlier requests,
 including failures. Errors retain the first failure and a count until retrieval.
 Host signal waits have a 60-second maximum.
 
+The crate also decodes the public tiled GDeflate container on the CPU. The original scalar implementation validates the container and tile table, independent 64 KiB pages, 32-lane packet scheduling, stored/static/dynamic Huffman blocks and DEFLATE64 length and distance extensions. Input is limited to 128 MiB and output to 64 MiB. Test vectors are independently authored plaintext compressed out-of-tree by the public Microsoft/NVIDIA reference compressor. This is not guest registration, GPU decompression, an authentic Xbox ABI or commercial-title compatibility; DirectStorage host-queue integration is deferred while that separate branch is reviewed.
+
 The optional `metal-staging` feature publishes an `UmaSharedBuffer` only upon
 successful CPU decode. The separate `metal-codecs` feature runs exact archive
 decoding on Metal compute with 16 MiB aggregate input/output limits and bounded

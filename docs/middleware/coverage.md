@@ -45,7 +45,7 @@ Xbox hardware agreement or game compatibility.
 
 | Area | Current status | Evidence and limits |
 | --- | --- | --- |
-| Read-only multi-package VFS mounts | Implemented, partial | `xenora-package-vfs` provides original safe-Rust immutable host mounts, Windows-style drive parsing, case-insensitive in-root lookup, traversal/symlink refusal, bounded regular-file handles, lifecycle expiry, a pending-read memory budget and race-free concurrent reads. Six integration tests pass locally on Apple Silicon. |
+| Read-only multi-package VFS mounts | Implemented, partial | `xenora-package-vfs` provides original safe-Rust immutable host mounts, Windows-style drive parsing, case-insensitive in-root lookup, traversal/symlink refusal, bounded regular-file handles, lifecycle expiry, a pending-read memory budget and race-free concurrent reads. Seven integration tests pass locally on Apple Silicon. |
 | Guest package file ABI or writable package VFS | Unsupported | No Win32 loader/file-service registration, write operations, authentic Xbox package format, compression, encryption, signature validation or cross-process mutation protection exists. |
 
 ## Licensing and clean-room boundaries

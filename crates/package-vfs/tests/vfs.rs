@@ -205,3 +205,16 @@ fn concurrent_reads_and_opens_are_race_free() {
         thread.join().unwrap();
     }
 }
+
+#[test]
+fn ten_thousand_open_close_cycles_leave_handle_table_reusable() {
+    let temp = TempRoot::new();
+    let root = temp.package("game");
+    write(&root.join("ok.txt"), b"ok");
+    let vfs = PackageVfs::new(vec![mount('D', root)]).unwrap();
+    for _ in 0..10_000 {
+        let file = vfs.open_file(r"D:\ok.txt").unwrap();
+        assert_eq!(file.size().unwrap(), 2);
+    }
+    assert_eq!(vfs.read_file(r"D:\ok.txt").unwrap(), b"ok");
+}

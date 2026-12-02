@@ -156,6 +156,28 @@ withhold AVX/AVX2. The system-information adapter
 currently returns fixed answers for three reported features. Future promotion
 must derive those answers from the guest's actual capability policy.
 
+## AVX2 operand-width correction (#2500)
+
+On `098efeb4`, six original regression tests were run before changing the
+registry. Two passed and four failed. The first valid 256-bit VMOVNTDQA
+was refused, and VINSERTI128 with a mapped 16-byte source faulted at the
+first byte beyond it. The VEX.W=1 encoding of VMOVNTDQA.256 was also refused.
+The correction declares VMOVNTDQA at both vector widths and VINSERTI128
+with an invariant 16-byte source. The generated table changes two rows.
+
+On the corrected candidate, all six original tests passed on the interpreter
+and ARM64 DBT. They verify 16- and 32-byte VMOVNTDQA loads, corresponding
+alignment and exact first-fault addresses, reserved register and VEX.vvvv
+encodings, both VEX.W values, and both VINSERTI128 lanes with an exact
+16-byte memory or XMM source. Whole architectural state and memory are
+compared against independent Intel SDM-derived expected bytes. The existing
+CPU feature, compiled SIMD, AVX/AVX2 and AVX-form regression run reported
+51 passed, two failed and zero ignored. Both failures are old tests that
+explicitly expect the previously missing legal VMOVNTDQA.256 form to be
+rejected. Updating those two expectations is coordinated with the owner
+of #2477. The candidate remains incomplete until that test transition and
+workspace gates are resolved. No feature bit has been promoted.
+
 ## Isolated extended-state model
 
 The `xenora_loader::cpu::xstate::ExtendedState` model is an independently

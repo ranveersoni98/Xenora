@@ -172,6 +172,21 @@ floating-point exceptions. Integration ownership is being coordinated
 in #2377. The review code and run logs are retained locally under ignored
 `artifacts/cpu-extensions/review/`.
 
+The already-admitted legacy MASKMOVDQU address-size form was tested
+separately in #2543. On untouched `098efeb4`, all three new tests failed
+because the shared operation used full RDI even with the 67H prefix.
+The corrected shared operation selects zero-extended EDI under 67H and
+preserves default RDI. Independent expected bytes exercise distinct high
+and low pages with EDI bit 31 set, mixed mask signs, an unaligned
+noncrossing destination and exact selected-byte memory faults. The final
+native ARM64 run passed 61 tests (three new tests plus the existing
+address-size, legacy SIMD and AVX suites), without failures or ignored
+tests. Masked-off data accesses remain suppressed under Xenora's synthetic
+memory policy; Intel documents implementation-dependent addressing/page
+faults even on an all-zero mask. FS/GS implicit segment metadata and VEX
+67H admission still require the shared decoder follow-up. The behavior of
+an implicit operand crossing 4 GiB is not independently established.
+
 The CPUID instruction is executed in both engines. The test compares
 Microsoft `IsProcessorFeaturePresent` answers with the returned leaf 1 and 7
 feature bits, checks OSXSAVE and AVX dependencies, and attempts XGETBV on both

@@ -243,6 +243,8 @@ exact revision and known limitations.
 
 - Restore runtime-support API-set aliases for context capture, function lookup, and virtual unwind.
 
+- Correct the legacy MASKMOVDQU 67H address-size override to use zero-extended EDI instead of full RDI. Three independent dual-engine memory tests and the existing SIMD/AVX/address-size regressions passed. VEX admission and implicit segment overrides remain pending (#2543).
+
 - A runtime DLL that refuses process attachment receives the documented process-detach notification before unload. The failure status remains `ERROR_DLL_INIT_FAILED` after unwind callbacks.
 
 - Temporary heap readback buffers no longer claim a synthetic guest address. A caller may use that address without breaking texture readback; temporary placements still consume the heap’s byte and resource limits (#2423).

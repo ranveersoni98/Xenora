@@ -17,6 +17,7 @@ pub(crate) const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 pub(crate) const E_POINTER: i32 = 0x8000_4003u32 as i32;
 pub(crate) const E_OUTOFMEMORY: i32 = 0x8007_000eu32 as i32;
 pub(crate) const MEM_E_INVALID_SIZE: i32 = 0x8000_000cu32 as i32;
+pub(crate) const E_BOUNDS: i32 = 0x8000_000bu32 as i32;
 const HEADER_BYTES: usize = 16;
 const HSTRING_HEADER_BYTES: usize = 24;
 const FASTPASS_MAGIC: u64 = 0x4653_5450_5354_5247;
@@ -453,6 +454,123 @@ pub(crate) fn windows_concat_string(
     let handle = hresult_arg!(allocate_owned(context.state, context.memory, &units));
     write_hresult_output(context.memory, output, handle)?;
     Ok(S_OK)
+}
+
+fn write_allocated_string(
+    context: &mut ServiceContext<'_>,
+    units: &[u16],
+    output: u64,
+) -> Outcome<i32> {
+    if units.is_empty() {
+        return Ok(S_OK);
+    }
+    if units.len() as u64 > MAX_STRING_UNITS {
+        return Ok(MEM_E_INVALID_SIZE);
+    }
+    let handle = hresult_arg!(allocate_owned(context.state, context.memory, units));
+    write_hresult_output(context.memory, output, handle)?;
+    Ok(S_OK)
+}
+
+/// WindowsSubstring: copy the UTF-16 suffix beginning at a code-unit index.
+pub(crate) fn windows_substring(
+    context: &mut ServiceContext<'_>,
+    string: u64,
+    start_index: u32,
+    output: u64,
+) -> Outcome<i32> {
+    if output == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    write_hresult_output(context.memory, output, 0)?;
+    let units = hresult_arg!(units_of(context.state, context.memory, string));
+    if start_index as usize > units.len() {
+        return Ok(E_BOUNDS);
+    }
+    write_allocated_string(context, &units[start_index as usize..], output)
+}
+
+/// WindowsSubstringWithSpecifiedLength: copy a bounded UTF-16 code-unit range.
+pub(crate) fn windows_substring_with_specified_length(
+    context: &mut ServiceContext<'_>,
+    string: u64,
+    start_index: u32,
+    length: u32,
+    output: u64,
+) -> Outcome<i32> {
+    if output == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    write_hresult_output(context.memory, output, 0)?;
+    if u64::from(start_index) + u64::from(length) > u64::from(u32::MAX) {
+        return Ok(E_INVALIDARG);
+    }
+    let units = hresult_arg!(units_of(context.state, context.memory, string));
+    let start = start_index as usize;
+    let length = length as usize;
+    if start > units.len() || length > units.len().saturating_sub(start) {
+        return Ok(E_BOUNDS);
+    }
+    write_allocated_string(context, &units[start..start + length], output)
+}
+
+/// WindowsReplaceString: replace non-overlapping occurrences of one exact UTF-16 sequence.
+pub(crate) fn windows_replace_string(
+    context: &mut ServiceContext<'_>,
+    string: u64,
+    string_replaced: u64,
+    string_replace_with: u64,
+    output: u64,
+) -> Outcome<i32> {
+    if output == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    write_hresult_output(context.memory, output, 0)?;
+    let source = hresult_arg!(units_of(context.state, context.memory, string));
+    let needle = hresult_arg!(units_of(context.state, context.memory, string_replaced));
+    if needle.is_empty() {
+        return Ok(E_INVALIDARG);
+    }
+    let replacement = hresult_arg!(units_of(context.state, context.memory, string_replace_with));
+
+    // First count non-overlapping matches so the required result length is
+    // known before allocating attacker-controlled growth.
+    let mut matches = 0usize;
+    let mut position = 0usize;
+    while position <= source.len().saturating_sub(needle.len()) {
+        if source[position..position + needle.len()] == needle[..] {
+            matches += 1;
+            position += needle.len();
+        } else {
+            position += 1;
+        }
+    }
+    let result_len = (source.len() as u64)
+        .saturating_sub(matches as u64 * needle.len() as u64)
+        .saturating_add(matches as u64 * replacement.len() as u64);
+    if result_len > u64::from(u32::MAX) {
+        return Ok(E_INVALIDARG);
+    }
+    if result_len > MAX_STRING_UNITS {
+        return Ok(MEM_E_INVALID_SIZE);
+    }
+    if result_len == 0 {
+        return Ok(S_OK);
+    }
+
+    let mut result = Vec::with_capacity(result_len as usize);
+    position = 0;
+    while position <= source.len().saturating_sub(needle.len()) {
+        if source[position..position + needle.len()] == needle[..] {
+            result.extend_from_slice(&replacement);
+            position += needle.len();
+        } else {
+            result.push(source[position]);
+            position += 1;
+        }
+    }
+    result.extend_from_slice(&source[position..]);
+    write_allocated_string(context, &result, output)
 }
 
 /// WindowsPreallocateStringBuffer: create mutable zeroed UTF-16 storage plus terminator.

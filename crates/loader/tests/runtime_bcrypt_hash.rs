@@ -12,6 +12,8 @@ const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (BCRYPT, "BCryptOpenAlgorithmProvider"),
     (BCRYPT, "BCryptCreateHash"),
+    (BCRYPT, "BCryptHash"),
+    (BCRYPT, "BCryptDuplicateHash"),
     (BCRYPT, "BCryptHashData"),
     (BCRYPT, "BCryptFinishHash"),
     (BCRYPT, "BCryptDestroyHash"),
@@ -27,6 +29,7 @@ const STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
 const STATUS_BUFFER_TOO_SMALL: u64 = 0xC000_0023;
 const STATUS_NOT_SUPPORTED: u64 = 0xC000_00BB;
 const BCRYPT_HASH_REUSABLE_FLAG: u64 = 0x20;
+const BCRYPT_ALG_HANDLE_HMAC_FLAG: u64 = 0x8;
 
 const ALG_NAME: u64 = SCRATCH + 0x20;
 const PROPERTY: u64 = SCRATCH + 0x60;
@@ -211,6 +214,221 @@ fn bcrypt_md5_sha1_and_reusable_sha256_known_answers() {
         "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
     );
     assert_eq!(guest.call("BCryptDestroyHash", &[hash]), STATUS_SUCCESS);
+    assert_eq!(
+        guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
+        STATUS_SUCCESS
+    );
+}
+
+#[test]
+fn bcrypt_hash_one_shot_matches_known_answers_and_validates_output() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    guest.memory.write_bytes(INPUT, b"abc").unwrap();
+
+    let provider = open(&mut guest, "SHA256", 0);
+    assert_eq!(
+        guest.call("BCryptHash", &[provider, 0, 0, INPUT, 3, OUTPUT, 32]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        guest.call("BCryptHash", &[provider, 0, 0, INPUT, 3, OUTPUT, 31]),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(
+        guest.call("BCryptHash", &[provider, INPUT, 1, INPUT, 3, OUTPUT, 32]),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(
+        guest.call("BCryptHash", &[provider, 0, 0, 0, 1, OUTPUT, 32]),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(
+        guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
+        STATUS_SUCCESS
+    );
+
+    guest.memory.write_bytes(INPUT, &[0x0b; 20]).unwrap();
+    guest.memory.write_bytes(INPUT + 0x20, b"Hi There").unwrap();
+    let provider = open(&mut guest, "SHA256", BCRYPT_ALG_HANDLE_HMAC_FLAG);
+    assert_eq!(
+        guest.call(
+            "BCryptHash",
+            &[provider, INPUT, 20, INPUT + 0x20, 8, OUTPUT, 32]
+        ),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
+    assert_eq!(
+        guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
+        STATUS_SUCCESS
+    );
+}
+
+#[test]
+fn bcrypt_hmac_sha256_sha1_and_reuse_match_rfc4231() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    guest.memory.write_bytes(INPUT, &[0x0b; 20]).unwrap();
+
+    for (algorithm, length, expected) in [
+        (
+            "SHA256",
+            32u64,
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        ),
+        ("SHA1", 20u64, "b617318655057264e28bc0b6fb378c8ef146be00"),
+    ] {
+        guest.memory.write_bytes(INPUT + 0x40, b"Hi There").unwrap();
+        let provider = open(&mut guest, algorithm, BCRYPT_ALG_HANDLE_HMAC_FLAG);
+        assert_eq!(
+            guest.call(
+                "BCryptCreateHash",
+                &[provider, HASH_OUT, 0, 0, INPUT, 20, 0]
+            ),
+            STATUS_SUCCESS
+        );
+        let hash = guest.u64_at(HASH_OUT);
+        assert_eq!(
+            guest.call("BCryptHashData", &[hash, INPUT + 0x40, 8, 0]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            guest.call("BCryptFinishHash", &[hash, OUTPUT, length, 0]),
+            STATUS_SUCCESS
+        );
+        assert_eq!(hex(&read(&guest, OUTPUT, length as usize)), expected);
+        assert_eq!(guest.call("BCryptDestroyHash", &[hash]), STATUS_SUCCESS);
+        assert_eq!(
+            guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
+            STATUS_SUCCESS
+        );
+    }
+
+    // A reusable HMAC object resets to the original keyed state rather than
+    // degrading into an unkeyed digest after completion.
+    let provider = open(
+        &mut guest,
+        "SHA256",
+        BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_HASH_REUSABLE_FLAG,
+    );
+    assert_eq!(
+        guest.call(
+            "BCryptCreateHash",
+            &[provider, HASH_OUT, 0, 0, INPUT, 20, 0]
+        ),
+        STATUS_SUCCESS
+    );
+    let hash = guest.u64_at(HASH_OUT);
+    guest.memory.write_bytes(INPUT + 0x40, b"Hi There").unwrap();
+    assert_eq!(
+        guest.call("BCryptHashData", &[hash, INPUT + 0x40, 8, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        guest.call("BCryptFinishHash", &[hash, OUTPUT, 32, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
+    assert_eq!(
+        guest.call("BCryptFinishHash", &[hash, OUTPUT, 32, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "999a901219f032cd497cadb5e6051e97b6a29ab297bd6ae722bd6062a2f59542"
+    );
+    assert_eq!(guest.call("BCryptDestroyHash", &[hash]), STATUS_SUCCESS);
+    assert_eq!(
+        guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
+        STATUS_SUCCESS
+    );
+
+    // Keys remain invalid for unkeyed hash providers.
+    let provider = open(&mut guest, "SHA256", 0);
+    assert_eq!(
+        guest.call(
+            "BCryptCreateHash",
+            &[provider, HASH_OUT, 0, 0, INPUT, 20, 0]
+        ),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(
+        guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
+        STATUS_SUCCESS
+    );
+}
+
+#[test]
+fn bcrypt_duplicate_hash_diverges_independently() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let provider = open(&mut guest, "SHA256", 0);
+    assert_eq!(
+        guest.call("BCryptCreateHash", &[provider, HASH_OUT, 0, 0, 0, 0, 0]),
+        STATUS_SUCCESS
+    );
+    let original = guest.u64_at(HASH_OUT);
+    guest.memory.write_bytes(INPUT, b"abc").unwrap();
+    assert_eq!(
+        guest.call("BCryptHashData", &[original, INPUT, 3, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        guest.call("BCryptDuplicateHash", &[original, HASH_OUT, OBJECT, 128, 0]),
+        STATUS_SUCCESS
+    );
+    let duplicate = guest.u64_at(HASH_OUT);
+    assert_ne!(duplicate, original);
+    assert_ne!(read(&guest, OBJECT, 8), [0; 8].to_vec());
+
+    guest.memory.write_bytes(INPUT + 8, b"d").unwrap();
+    guest.memory.write_bytes(INPUT + 16, b"e").unwrap();
+    assert_eq!(
+        guest.call("BCryptHashData", &[original, INPUT + 8, 1, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        guest.call("BCryptHashData", &[duplicate, INPUT + 16, 1, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        guest.call("BCryptFinishHash", &[original, OUTPUT, 32, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589"
+    );
+    assert_eq!(
+        guest.call("BCryptFinishHash", &[duplicate, OUTPUT, 32, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "84e73dc50f2be9000ab2a87f8026c1f45e1fec954af502e9904031645b190d4f"
+    );
+    assert_eq!(
+        guest.call("BCryptDuplicateHash", &[0xdead, HASH_OUT, 0, 0, 0]),
+        STATUS_INVALID_HANDLE
+    );
+    assert_eq!(
+        guest.call("BCryptDuplicateHash", &[original, HASH_OUT, 0, 0, 1]),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(guest.call("BCryptDestroyHash", &[original]), STATUS_SUCCESS);
+    assert_eq!(
+        guest.call("BCryptDestroyHash", &[duplicate]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read(&guest, OBJECT, 16), [0; 16].to_vec());
     assert_eq!(
         guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
         STATUS_SUCCESS

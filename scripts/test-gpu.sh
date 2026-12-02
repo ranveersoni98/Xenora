@@ -62,20 +62,57 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_sopc_fixtures -- 
     --ignored --nocapture --test-threads=1
 # Checked-in VOP3 integer and multiply fixtures against the hand-derived fold (#2518).
 cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures --no-run
+cargo test --locked -p xenora-acceptance --test v9_vop3_arithmetic_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop3_integer_fixtures -- \
     --ignored --nocapture --test-threads=1
 # Checked-in data-share fixtures against collision-free lane inputs (#2521).
 cargo test --locked -p xenora-acceptance --test v9_ds_fixtures --no-run
+cargo test --locked -p xenora-acceptance --test v9_ds_st64_cvt_fixtures --no-run
+cargo test --locked -p xenora-acceptance --test v9_vop3_carry_fixtures --no-run
+cargo test --locked -p xenora-acceptance --test v9_vop3_unary_float_fixtures --no-run
+cargo test --locked -p xenora-acceptance --test v9_vop3_compare_more_fixtures --no-run
+cargo test --locked -p xenora-acceptance --test v9_ds_wide_fixtures --no-run
+cargo test --locked -p xenora-acceptance --test v9_vop3_compare_fixtures --no-run
+cargo test --locked -p xenora-acceptance --test v9_ds_atomic_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_ds_fixtures -- \
     --ignored --nocapture --test-threads=1
 # Checked-in scalar-memory fixture for the three SMEM loads (#2522).
 cargo test --locked -p xenora-acceptance --test v9_smem_fixture --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_smem_fixture -- \
     --ignored --nocapture --test-threads=1
+# Checked-in VOPC fixtures against hand-derived compare masks (#2613).
+cargo test --locked -p xenora-acceptance --test v9_vopc_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_vopc_fixtures -- \
+    --ignored --nocapture --test-threads=1
+# Checked-in SOP2 scalar-ALU fixtures against the documented hand-derived masks (#2566).
+cargo test --locked -p xenora-acceptance --test v9_sop2_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_sop2_fixtures -- \
+    --ignored --nocapture --test-threads=1
+# Checked-in SOPK immediate and SOP1 unary fixtures against the documented masks (#2569).
+cargo test --locked -p xenora-acceptance --test v9_scalar_immediate_unary_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_scalar_immediate_unary_fixtures -- \
+    --ignored --nocapture --test-threads=1
 
 
 
 
+
+# Checked-in binary32 rounding fixture against the directed IEEE replay (#2583).
+cargo test --locked -p xenora-acceptance --test v9_rounding_fixture --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_rounding_fixture -- \
+    --ignored --nocapture --test-threads=1
+
+# Checked-in VOP1 conversion fixtures against the documented conversion rules (#2578).
+cargo test --locked -p xenora-acceptance --test v9_convert_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_convert_fixtures -- \
+    --ignored --nocapture --test-threads=1
+
+
+
+# Checked-in VOP3P integer and dot-product fixtures against the documented replay (#2574).
+cargo test --locked -p xenora-acceptance --test v9_vop3p_integer_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop3p_integer_fixtures -- \
+    --ignored --nocapture --test-threads=1
 
 cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload --no-run
 timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload -- \

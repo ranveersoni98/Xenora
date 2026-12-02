@@ -1,0 +1,4 @@
+0f ae 06 | fxsave [rsi]
+48 0f ae 06 | fxsave64 [rsi]
+0f ae 0e | fxrstor [rsi]
+48 0f ae 0e | fxrstor64 [rsi]

@@ -121,6 +121,28 @@ struct ProgramRunnerTests {
     }()
 
     @Test(.enabled(if: ProgramRunnerTests.packageTestWorker != nil))
+    func theNativeRunnerFailureExportsObservedStages() throws {
+        let worker = try #require(Self.packageTestWorker)
+        let fixture = Self.repository.appendingPathComponent("fixtures/pe/delay-imports.exe")
+        let run = ProgramRunner.run(fixture, trace: true, worker: worker, reportStartup: true)
+        #expect(run.exitStatus == 125)
+        #expect(run.guestExitStatus == nil)
+        #expect(run.standardError.contains("fixture-ordinary.dll"))
+        let observed = try #require(run.sessionCompatibility)
+        #expect(observed.status == "failed")
+        #expect(observed.outcome.kind == "known_failure")
+        #expect(observed.outcome.phase == "startup")
+        #expect(observed.stages.first { $0.category == "relocation" }?.state == "observed_completed")
+        #expect(observed.stages.first { $0.category == "import_binding" }?.state == "not_observed")
+        let document = try ProgramRunDiagnosticExport(result: run)
+        let object = try #require(JSONSerialization.jsonObject(with: document.data) as? [String: Any])
+        #expect(object["session_report_available"] as? Bool == true)
+        let text = String(decoding: document.data, as: UTF8.self)
+        #expect(!text.contains("fixture-ordinary.dll"))
+        #expect(!text.contains(fixture.path))
+    }
+
+    @Test(.enabled(if: ProgramRunnerTests.packageTestWorker != nil))
     func theNativeRunnerLoadsBothOriginalCompanionDLLs() throws {
         let worker = try #require(Self.packageTestWorker)
         let source = Self.repository.appendingPathComponent("fixtures/pe/multidll", isDirectory: true)
@@ -265,10 +287,14 @@ struct ProgramRunnerTests {
         #expect(!FileManager.default.fileExists(atPath: unpublished.path))
     }
 
-    private static func guestReport(_ guest: UInt64, code: Int32, protocolState: String = "complete") -> String {
-        let events = ["parsed", "mapped", "relocated", "imports_bound"]
-            .map { #"{"stage":"\#($0)","completed":true}"# }.joined(separator: ",")
-        return #"xenora-startup {"schema_version":1,"events":[\#(events)],"last_completed_stage":"imports_bound","protocol":"\#(protocolState)","outcome":{"kind":"guest_exit","guest_status":\#(guest),"worker_code":\#(code)}}"#
+    private static func guestReport(_ guest: UInt64, code: Int32, protocolState: String = "complete",
+                                    entryReturned: Bool = false) -> String {
+        var stages = ["parsed", "mapped", "relocated", "imports_bound"]
+        if entryReturned { stages += ["tls_completed", "entry_started", "entry_returned"] }
+        let events = stages.map {
+            #"{"stage":"\#($0)","completed":\#($0 != "entry_started")}"#
+        }.joined(separator: ",")
+        return #"xenora-startup {"schema_version":1,"events":[\#(events)],"last_completed_stage":"\#(entryReturned ? "entry_returned" : "imports_bound")","protocol":"\#(protocolState)","outcome":{"kind":"guest_exit","guest_status":\#(guest),"worker_code":\#(code)}}"#
     }
 
     @Test func showsExactGuestStatusRegardlessOfTheHostCode() throws {
@@ -399,15 +425,16 @@ struct ProgramRunnerTests {
         }
     }
 
-    private static func sessionReport(guest: UInt64, code: Int32) -> String {
+    private static func sessionReport(guest: UInt64, code: Int32, entryReturned: Bool = false) -> String {
         let categories = [
             "runtime_initialization", "image_admission", "image_mapping", "relocation",
             "import_binding", "cpu_execution", "graphics_submission", "frame_presentation",
             "session_shutdown",
         ]
         let states = [
-            "observed_completed", "observed_completed", "observed_completed", "observed_completed",
-            "observed_completed", "observed_completed", "unsupported", "unsupported", "not_observed",
+            entryReturned ? "observed_completed" : "not_observed", "observed_completed", "observed_completed",
+            "observed_completed", "observed_completed", entryReturned ? "observed_completed" : "not_observed",
+            "unsupported", "unsupported", "not_observed",
         ]
         let stages = zip(categories, states).map { category, state in
             #"{"category":"\#(category)","state":"\#(state)","detail":null}"#
@@ -416,8 +443,8 @@ struct ProgramRunnerTests {
     }
 
     @Test func aValidSessionReportIsConsumedAfterTheStartupReport() throws {
-        let session = Self.sessionReport(guest: 256, code: 1)
-        let startup = Self.guestReport(256, code: 1)
+        let session = Self.sessionReport(guest: 256, code: 1, entryReturned: true)
+        let startup = Self.guestReport(256, code: 1, entryReturned: true)
         try Self.withWorker(script: """
             printf 'diagnostic\\n' >&2
             printf '%s\\n' '\(session)' >&2
@@ -436,6 +463,23 @@ struct ProgramRunnerTests {
         }
     }
 
+    @Test func aGuestExitDuringInitializationDoesNotClaimEntryExecution() throws {
+        let session = Self.sessionReport(guest: 256, code: 1)
+        let startup = Self.guestReport(256, code: 1)
+        try Self.withWorker(script: """
+            printf '%s\\n' '\(session)' >&2
+            printf '\\n%s\\n' '\(startup)' >&2
+            exit 1
+            """) { _, worker, program, _ in
+            let result = ProgramRunner.run(program, trace: false, worker: worker)
+            #expect(result.guestExitStatus == 256)
+            #expect(result.standardError.isEmpty)
+            let report = try #require(result.sessionCompatibility)
+            #expect(report.stages.first { $0.category == "runtime_initialization" }?.state == "not_observed")
+            #expect(report.stages.first { $0.category == "cpu_execution" }?.state == "not_observed")
+        }
+    }
+
     @Test func anInvalidSessionReportStaysVisibleAndIsNotDisplayed() throws {
         let valid = Self.sessionReport(guest: 256, code: 1)
         let startup = Self.guestReport(256, code: 1)
@@ -445,6 +489,9 @@ struct ProgramRunnerTests {
             valid.replacingOccurrences(of: "\"worker_code\":1", with: "\"worker_code\":125"),
             valid.replacingOccurrences(of: "\"guest_status\":256", with: "\"guest_status\":257"),
             valid.replacingOccurrences(of: "\"image_admission\"", with: "\"bogus_stage\""),
+            valid.replacingOccurrences(of: "\"state\":\"not_observed\"", with: "\"state\":\"unknown_state\""),
+            valid.replacingOccurrences(of: "\"category\":\"cpu_execution\",\"state\":\"not_observed\"",
+                                       with: "\"category\":\"cpu_execution\",\"state\":\"observed_completed\""),
             valid.replacingOccurrences(of: "\"status\":\"completed\"", with: "\"status\":\"failed\""),
         ]
         for session in invalid {
@@ -460,6 +507,66 @@ struct ProgramRunnerTests {
                 #expect(result.standardError == "\(session)\n")
             }
         }
+    }
+
+    @Test func aValidFailurePairRetainsTheObservedFailureAndRawDiagnostics() throws {
+        let session = Self.failureSessionReport()
+        let startup = Self.failureStartupReport
+        try Self.withWorker(script: """
+            printf '%s\\n' 'run failed: unresolved import' >&2
+            printf '%s\\n' '\(session)' >&2
+            printf '\\n%s\\n' '\(startup)' >&2
+            exit 125
+            """) { _, worker, program, _ in
+            let result = ProgramRunner.run(program, trace: false, worker: worker)
+            #expect(result.exitStatus == 125)
+            #expect(result.guestExitStatus == nil)
+            #expect(result.standardError == "run failed: unresolved import\n")
+            let report = try #require(result.sessionCompatibility)
+            #expect(report.status == "failed")
+            #expect(report.outcome.kind == "known_failure")
+            #expect(report.outcome.phase == "startup")
+            #expect(report.stages.first(where: { $0.category == "import_binding" })?.state == "not_observed")
+        }
+    }
+
+    @Test func failureSessionRequiresAnAdjacentMatchingStartupRecord() throws {
+        let session = Self.failureSessionReport()
+        let startup = Self.failureStartupReport
+        let cases: [(String, String)] = [
+            (session + "\n", session + "\n"),
+            (session + "\n\nxenora-startup {\n", session + "\n\nxenora-startup {\n"),
+            (session + "\nseparate diagnostic\n\n" + startup + "\n", session + "\nseparate diagnostic\n"),
+            (Self.failureSessionReport(source: "xtre") + "\n\n" + startup + "\n", Self.failureSessionReport(source: "xtre") + "\n"),
+            (Self.failureSessionReport(phase: "execution") + "\n\n" + startup + "\n", Self.failureSessionReport(phase: "execution") + "\n"),
+        ]
+        for (wire, expected) in cases {
+            try Self.withWorker(script: """
+                printf '%s' '\(wire)' >&2
+                exit 125
+                """) { _, worker, program, _ in
+                let result = ProgramRunner.run(program, trace: false, worker: worker)
+                #expect(result.exitStatus == 125)
+                #expect(result.guestExitStatus == nil)
+                #expect(result.sessionCompatibility == nil)
+                #expect(result.standardError == expected)
+            }
+        }
+    }
+
+    private static let failureStartupReport = #"xenora-startup {"schema_version":1,"events":[{"stage":"parsed","completed":true},{"stage":"mapped","completed":true},{"stage":"relocated","completed":true}],"last_completed_stage":"relocated","protocol":"complete","outcome":{"kind":"known_failure","phase":"startup","message":"unresolved import","message_truncated":false,"worker_code":125}}"#
+
+    private static func failureSessionReport(source: String = "cli", phase: String = "startup") -> String {
+        let stages = [
+            ("runtime_initialization", "not_observed"), ("image_admission", "observed_completed"),
+            ("image_mapping", "observed_completed"), ("relocation", "observed_completed"),
+            ("import_binding", "not_observed"), ("cpu_execution", "not_observed"),
+            ("graphics_submission", "unsupported"), ("frame_presentation", "unsupported"),
+            ("session_shutdown", "not_observed"),
+        ].map { category, state in
+            #"{"category":"\#(category)","state":"\#(state)","detail":null}"#
+        }.joined(separator: ",")
+        return #"xenora-session-compat {"schema_version":1,"kind":"session_compatibility_report","status":"failed","scope":"runtime_observed","source":"\#(source)","protocol":"complete","application":null,"graphics_backend":null,"stages":[\#(stages)],"unsupported_capabilities":["graphics_submission","frame_presentation"],"outcome":{"kind":"known_failure","guest_status":null,"phase":"\#(phase)","message":"unresolved import","message_truncated":false,"worker_code":125,"worker_signal":null,"exit_reason":null,"exit_status":null},"resources":{"open_handles":null},"interpretation":"Stages are runtime observations; absence is not success."}"#
     }
 
     @Test func environmentOverrideUsesTheLegacyCommandLine() throws {

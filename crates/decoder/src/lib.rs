@@ -4,15 +4,16 @@ use std::fmt;
 
 pub use xenora_isa::{
     Architecture, BufferLoadWidth, BufferStoreWidth, CompareRelation, DataShareArithmeticOp,
-    DataShareBitwiseOp, DataShareExchangeOp, DataShareMinMaxOp, DataShareOp, DataSharePairStride,
-    DataShareReadWidth, DataShareWideWidth, DataShareWriteWidth, Dpp16Control, DppKind, DppSource,
-    ExportTarget, ImageSampleOp, Instruction, InterpolationPhase, PackedSelect, ScalarAluOp,
-    ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp, ScalarSource,
-    ScalarUnaryOp, SoppControlOp, VectorAluOp, VectorAluVop3Op, VectorBinaryVop3Op,
-    VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp, VectorCompareVop3Op,
-    VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorFloatAluVop3Op,
-    VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op, VectorPackedOp,
-    VectorSource, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp, VectorUnaryVop3Op,
+    DataShareBitwiseOp, DataShareD16ReadWidth, DataShareExchangeOp, DataShareMinMaxOp, DataShareOp,
+    DataSharePairStride, DataShareReadWidth, DataShareWideWidth, DataShareWriteWidth, Dpp16Control,
+    DppKind, DppSource, ExportTarget, ImageSampleOp, Instruction, InterpolationPhase, PackedSelect,
+    ScalarAluOp, ScalarBitTestOp, ScalarCompareOp, ScalarImmediateCompareOp, ScalarImmediateOp,
+    ScalarSource, ScalarUnaryOp, SoppControlOp, TypedBufferFormat, TypedBufferWidth, VectorAluOp,
+    VectorAluVop3Op, VectorBinaryVop3Op, VectorCarryVop3Op, VectorCndmaskVop3Op, VectorCompareOp,
+    VectorCompareVop3Op, VectorCompareVop3PairOp, VectorF16TernaryVop3Op, VectorF16Vop3Op,
+    VectorFloatAluVop3Op, VectorIntegerTernaryVop3Op, VectorLdexpF16Vop3Op, VectorPackF16Vop3Op,
+    VectorPackedOp, VectorSource, VectorSwapOp, VectorTernaryVop3Op, VectorUnaryOp,
+    VectorUnaryVop3Op,
 };
 use xenora_isa::{
     BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORDX2, BUFFER_LOAD_DWORDX4,
@@ -229,6 +230,11 @@ fn unsupported(mnemonic: &'static str, detail: &'static str) -> DecodeErrorKind 
 fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), DecodeErrorKind> {
     let first = word(bytes, 4)?;
 
+    if first & 0xfc00_0000 == 0xe800_0000 {
+        let second = word(bytes, 8)?;
+        return typed_buffer_operands(first, second);
+    }
+
     const MUBUF_OPCODE_MASK: u32 = 0xfffc_0000;
     let load_width = [
         (0xe020_0000, BufferLoadWidth::U8, "buffer_load_ubyte"),
@@ -417,12 +423,12 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 2 => "scratch_load_ushort",
                 _ => "scratch_load_sshort",
             };
-            let (data, addr) = scratch_operands(first, second, mnemonic, true, 1)?;
+            let (data, addr, imm) = scratch_operands(first, second, mnemonic, true, 1)?;
             let instruction = match kind {
-                0 => Instruction::ScratchLoadUbyte { data, addr },
-                1 => Instruction::ScratchLoadSbyte { data, addr },
-                2 => Instruction::ScratchLoadUshort { data, addr },
-                _ => Instruction::ScratchLoadSshort { data, addr },
+                0 => Instruction::ScratchLoadUbyte { data, addr, imm },
+                1 => Instruction::ScratchLoadSbyte { data, addr, imm },
+                2 => Instruction::ScratchLoadUshort { data, addr, imm },
+                _ => Instruction::ScratchLoadSshort { data, addr, imm },
             };
             return Ok((instruction, len));
         }
@@ -436,11 +442,11 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             } else {
                 "scratch_store_byte"
             };
-            let (data, addr) = scratch_operands(first, second, mnemonic, false, 1)?;
+            let (data, addr, imm) = scratch_operands(first, second, mnemonic, false, 1)?;
             let instruction = if short {
-                Instruction::ScratchStoreShort { data, addr }
+                Instruction::ScratchStoreShort { data, addr, imm }
             } else {
-                Instruction::ScratchStoreByte { data, addr }
+                Instruction::ScratchStoreByte { data, addr, imm }
             };
             return Ok((instruction, len));
         }
@@ -468,16 +474,16 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 (false, 3) => "scratch_store_dwordx3",
                 (false, _) => "scratch_store_dwordx4",
             };
-            let (data, addr) = scratch_operands(first, second, mnemonic, load, dwords)?;
+            let (data, addr, imm) = scratch_operands(first, second, mnemonic, load, dwords)?;
             let instruction = match (load, dwords) {
-                (true, 1) => Instruction::ScratchLoadDword { data, addr },
-                (true, 2) => Instruction::ScratchLoadDwordx2 { data, addr },
-                (true, 3) => Instruction::ScratchLoadDwordx3 { data, addr },
-                (true, _) => Instruction::ScratchLoadDwordx4 { data, addr },
-                (false, 1) => Instruction::ScratchStoreDword { data, addr },
-                (false, 2) => Instruction::ScratchStoreDwordx2 { data, addr },
-                (false, 3) => Instruction::ScratchStoreDwordx3 { data, addr },
-                (false, _) => Instruction::ScratchStoreDwordx4 { data, addr },
+                (true, 1) => Instruction::ScratchLoadDword { data, addr, imm },
+                (true, 2) => Instruction::ScratchLoadDwordx2 { data, addr, imm },
+                (true, 3) => Instruction::ScratchLoadDwordx3 { data, addr, imm },
+                (true, _) => Instruction::ScratchLoadDwordx4 { data, addr, imm },
+                (false, 1) => Instruction::ScratchStoreDword { data, addr, imm },
+                (false, 2) => Instruction::ScratchStoreDwordx2 { data, addr, imm },
+                (false, 3) => Instruction::ScratchStoreDwordx3 { data, addr, imm },
+                (false, _) => Instruction::ScratchStoreDwordx4 { data, addr, imm },
             };
             return Ok((instruction, len));
         }
@@ -503,6 +509,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     index: target_index,
                     done,
                 }),
+                8 if valid_mask => Some(ExportTarget::Depth { done }),
                 12 if done && !valid_mask => Some(ExportTarget::Position0),
                 32..=39 if !done && !valid_mask => Some(ExportTarget::Parameter(target_index - 32)),
                 _ => None,
@@ -511,7 +518,7 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let Some(target) = target else {
             return Err(unsupported(
                 "exp",
-                "expected full uncompressed POS0 done, PARAM0-7, or MRT0-3 vm with DONE on the final export",
+                "expected full uncompressed POS0 done, PARAM0-7, MRT0-3 vm, or MRTZ vm with DONE on the final export",
             ));
         };
         return Ok((Instruction::Export { target, sources }, len));
@@ -538,6 +545,66 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 data0,
                 offset: combined,
             },
+            DataShareOp::SwizzleB32 => {
+                if data0 != 0 || data1 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused DS DATA0 and DATA1 to be zero",
+                    ));
+                }
+                // Guide section 12.13.1: the example and pseudocode do not
+                // agree on the source-lane mapping of nonzero rotate masks.
+                if (0xc000..0xe000).contains(&combined) && combined & 31 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "masked DS_SWIZZLE rotate is outside the verified domain",
+                    ));
+                }
+                Instruction::DataShareSwizzle {
+                    dst: vdst,
+                    data: addr,
+                    pattern: combined,
+                }
+            }
+            DataShareOp::PermuteB32 | DataShareOp::BpermuteB32 => {
+                if data1 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused DS DATA1 to be zero",
+                    ));
+                }
+                Instruction::DataSharePermute {
+                    dst: vdst,
+                    addr,
+                    data0,
+                    offset: combined,
+                    scatter: op == DataShareOp::PermuteB32,
+                }
+            }
+            DataShareOp::WriteAddTidB32 => {
+                if addr != 0 || data1 != 0 || vdst != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS fields to be zero",
+                    ));
+                }
+                Instruction::DataShareWriteAddTid {
+                    data0,
+                    offset: combined,
+                }
+            }
+            DataShareOp::ReadAddTidB32 => {
+                if addr != 0 || data0 != 0 || data1 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS fields to be zero",
+                    ));
+                }
+                Instruction::DataShareReadAddTid {
+                    dst: vdst,
+                    offset: combined,
+                }
+            }
             DataShareOp::WriteB8 | DataShareOp::WriteB16 => {
                 if data1 != 0 || vdst != 0 {
                     return Err(unsupported(
@@ -555,6 +622,24 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     data0,
                     offset: combined,
                     width,
+                }
+            }
+            DataShareOp::WriteB8D16Hi | DataShareOp::WriteB16D16Hi => {
+                if data1 != 0 || vdst != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS data and destination fields to be zero",
+                    ));
+                }
+                Instruction::DataShareWriteD16High {
+                    addr,
+                    data0,
+                    offset: combined,
+                    width: if op == DataShareOp::WriteB8D16Hi {
+                        DataShareWriteWidth::Byte
+                    } else {
+                        DataShareWriteWidth::Halfword
+                    },
                 }
             }
             DataShareOp::Write2B32 | DataShareOp::Write2St64B32 => {
@@ -604,6 +689,35 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     addr,
                     offset: combined,
                     width,
+                }
+            }
+            DataShareOp::ReadU8D16
+            | DataShareOp::ReadU8D16Hi
+            | DataShareOp::ReadI8D16
+            | DataShareOp::ReadI8D16Hi
+            | DataShareOp::ReadU16D16
+            | DataShareOp::ReadU16D16Hi => {
+                if data0 != 0 || data1 != 0 {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS data fields to be zero",
+                    ));
+                }
+                let (width, high) = match op {
+                    DataShareOp::ReadU8D16 => (DataShareD16ReadWidth::U8, false),
+                    DataShareOp::ReadU8D16Hi => (DataShareD16ReadWidth::U8, true),
+                    DataShareOp::ReadI8D16 => (DataShareD16ReadWidth::I8, false),
+                    DataShareOp::ReadI8D16Hi => (DataShareD16ReadWidth::I8, true),
+                    DataShareOp::ReadU16D16 => (DataShareD16ReadWidth::U16, false),
+                    DataShareOp::ReadU16D16Hi => (DataShareD16ReadWidth::U16, true),
+                    _ => unreachable!("only D16 reads reach this branch"),
+                };
+                Instruction::DataShareReadD16 {
+                    dst: vdst,
+                    addr,
+                    offset: combined,
+                    width,
+                    high,
                 }
             }
             DataShareOp::Read2B32 | DataShareOp::Read2St64B32 => {
@@ -755,6 +869,21 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                 data0,
                 offset: combined,
             },
+            DataShareOp::AddF32 | DataShareOp::AddRtnF32 => {
+                let returns = op == DataShareOp::AddRtnF32;
+                if data1 != 0 || (!returns && vdst != 0) {
+                    return Err(unsupported(
+                        op.mnemonic(),
+                        "expected unused LDS fields to be zero",
+                    ));
+                }
+                Instruction::DataShareAtomicAddF32 {
+                    dst: returns.then_some(vdst),
+                    addr,
+                    data0,
+                    offset: combined,
+                }
+            }
             DataShareOp::AndB32
             | DataShareOp::OrB32
             | DataShareOp::XorB32
@@ -854,12 +983,16 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             | DataShareOp::MskorRtnB32
             | DataShareOp::CmpstB32
             | DataShareOp::CmpstRtnB32
+            | DataShareOp::CmpstF32
+            | DataShareOp::CmpstRtnF32
             | DataShareOp::WrxchgRtnB32 => {
                 let (kind, dst) = match op {
                     DataShareOp::MskorB32 => (DataShareExchangeOp::MaskedOr, None),
                     DataShareOp::MskorRtnB32 => (DataShareExchangeOp::MaskedOr, Some(vdst)),
                     DataShareOp::CmpstB32 => (DataShareExchangeOp::CompareStore, None),
                     DataShareOp::CmpstRtnB32 => (DataShareExchangeOp::CompareStore, Some(vdst)),
+                    DataShareOp::CmpstF32 => (DataShareExchangeOp::CompareStoreF32, None),
+                    DataShareOp::CmpstRtnF32 => (DataShareExchangeOp::CompareStoreF32, Some(vdst)),
                     DataShareOp::WrxchgRtnB32 => (DataShareExchangeOp::Exchange, Some(vdst)),
                     _ => unreachable!(
                         "only DS exchange and conditional operations reach this branch"
@@ -1142,10 +1275,10 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
         let mnemonic = op.mnemonic();
         let dst = ((first >> 16) & 0x7f) as u8;
         match op.semantics().operands {
-            OperandRule::Sop1Move if !matches!(dst, 0..=107 | 126..=127) => {
+            OperandRule::Sop1Move if !matches!(dst, 0..=107 | 124 | 126..=127) => {
                 return Err(unsupported(
                     mnemonic,
-                    "expected a normal SGPR or EXEC/VCC destination",
+                    "expected a normal SGPR, M0, or EXEC/VCC destination",
                 ));
             }
             OperandRule::Sop1Sgpr if dst > 105 => {
@@ -1599,6 +1732,98 @@ fn scalar_buffer_load(first: u32, second: u32, dwords: u8) -> Result<Instruction
     })
 }
 
+fn typed_buffer_operands(first: u32, second: u32) -> Result<(Instruction, u8), DecodeErrorKind> {
+    // MTBUF encoding 111010. The bounded form has a zero immediate offset,
+    // IDXEN alone, OFFEN/GLC/DLC clear, no SLC/TFE, inline-zero SOFFSET and a
+    // four-SGPR resource. OP bit 3 is bit 53 (bit 21 of the second word), so
+    // D16 opcodes 8-15 are distinguished here rather than from the first word.
+    if first & 0xfc00_0000 != 0xe800_0000 {
+        return Err(unsupported("mtbuf", "not a typed-buffer encoding"));
+    }
+    let op = ((first >> 16) & 7) | (((second >> 21) & 1) << 3);
+    let mnemonic = match op {
+        0 => "tbuffer_load_format_x",
+        1 => "tbuffer_load_format_xy",
+        2 => "tbuffer_load_format_xyz",
+        3 => "tbuffer_load_format_xyzw",
+        4 => "tbuffer_store_format_x",
+        5 => "tbuffer_store_format_xy",
+        6 => "tbuffer_store_format_xyz",
+        7 => "tbuffer_store_format_xyzw",
+        _ => "tbuffer_format_d16",
+    };
+    if op >= 8 {
+        return Err(unsupported(
+            mnemonic,
+            "D16 typed-buffer forms are outside this batch",
+        ));
+    }
+    if first & 0xffff != 1 << 13 || second & 0xffe0_0000 != 0x8000_0000 {
+        return Err(unsupported(
+            mnemonic,
+            "expected idxen alone with zero offsets and cache/control bits clear",
+        ));
+    }
+    if matches!(op, 2 | 6) {
+        return Err(unsupported(
+            mnemonic,
+            "the three-component XYZ form is outside this batch",
+        ));
+    }
+    let width = match op & 3 {
+        0 => TypedBufferWidth::X,
+        1 => TypedBufferWidth::XY,
+        _ => TypedBufferWidth::XYZW,
+    };
+    let format_field = ((first >> 19) & 0x7f) as u8;
+    let Some(format) = TypedBufferFormat::from_field(format_field) else {
+        return Err(unsupported(
+            mnemonic,
+            "expected a supported 32-bit UINT, SINT or FLOAT buffer format",
+        ));
+    };
+    if format.components() != width.components() {
+        return Err(unsupported(
+            mnemonic,
+            "format component count must match the instruction component count",
+        ));
+    }
+    let index = second as u8;
+    let data = (second >> 8) as u8;
+    let resource = ((second >> 16) & 0x1f) as u8 * 4;
+    if resource > 102 {
+        return Err(unsupported(
+            mnemonic,
+            "resource descriptor must fit in normal SGPRs",
+        ));
+    }
+    let components = width.components();
+    if !data.is_multiple_of(components) || data.checked_add(components - 1).is_none() {
+        return Err(unsupported(
+            mnemonic,
+            "expected an aligned consecutive VGPR range",
+        ));
+    }
+    let instruction = if op < 4 {
+        Instruction::TypedBufferLoad {
+            data,
+            index,
+            resource,
+            width,
+            format,
+        }
+    } else {
+        Instruction::TypedBufferStore {
+            data,
+            index,
+            resource,
+            width,
+            format,
+        }
+    };
+    Ok((instruction, 8))
+}
+
 fn buffer_operands(
     first: u32,
     second: u32,
@@ -1692,7 +1917,7 @@ fn flat_operands(
     Ok((data, addr))
 }
 
-/// SCRATCH operand validation for the bounded synthetic subset: zero immediate
+/// SCRATCH operand validation for the bounded synthetic subset: signed immediate
 /// offset, null SADDR (so the VGPR supplies the private-memory offset), no
 /// cache-control bits and no LDS aperture.
 fn scratch_operands(
@@ -1701,11 +1926,11 @@ fn scratch_operands(
     mnemonic: &'static str,
     load: bool,
     dwords: u8,
-) -> Result<(u8, u8), DecodeErrorKind> {
-    if first & 0x0003_3fff != 0 {
+) -> Result<(u8, u8, i16), DecodeErrorKind> {
+    if first & 0x0003_3000 != 0 {
         return Err(unsupported(
             mnemonic,
-            "expected zero offset with cache-control and LDS bits clear",
+            "expected cache-control and LDS bits clear",
         ));
     }
     let bytes = second.to_le_bytes();
@@ -1736,7 +1961,13 @@ fn scratch_operands(
             "consecutive VGPR range exceeds the register file",
         ));
     }
-    Ok((data, addr))
+    let raw = first & 0xfff;
+    let imm = if raw & 0x800 != 0 {
+        (raw | 0xf000) as u16 as i16
+    } else {
+        raw as i16
+    };
+    Ok((data, addr, imm))
 }
 
 /// VOPC: SRC0 in bits 0-8, VSRC1 in bits 9-16 (RDNA 2 ISA section 12.9). The
@@ -2457,7 +2688,7 @@ fn vop3_ldexp_f16(
     ))
 }
 
-const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 44] = [
+const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 50] = [
     ("BUFFER_LOAD_UBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_SBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_USHORT", EncodingFamily::Mubuf),
@@ -2488,6 +2719,12 @@ const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 44] = [
     ("SCRATCH_STORE_DWORDX2", EncodingFamily::Scratch),
     ("SCRATCH_STORE_DWORDX3", EncodingFamily::Scratch),
     ("SCRATCH_STORE_DWORDX4", EncodingFamily::Scratch),
+    ("TBUFFER_LOAD_FORMAT_X", EncodingFamily::Mtbuf),
+    ("TBUFFER_LOAD_FORMAT_XY", EncodingFamily::Mtbuf),
+    ("TBUFFER_LOAD_FORMAT_XYZW", EncodingFamily::Mtbuf),
+    ("TBUFFER_STORE_FORMAT_X", EncodingFamily::Mtbuf),
+    ("TBUFFER_STORE_FORMAT_XY", EncodingFamily::Mtbuf),
+    ("TBUFFER_STORE_FORMAT_XYZW", EncodingFamily::Mtbuf),
     ("EXP", EncodingFamily::Exp),
     ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),
     ("S_BUFFER_LOAD_DWORDX2", EncodingFamily::Smem),

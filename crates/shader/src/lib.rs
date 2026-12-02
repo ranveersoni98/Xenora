@@ -24,6 +24,8 @@ use xenora_decoder::{
 const VCC_LO: usize = 106;
 /// SGPR index of `vcc_hi`.
 const VCC_HI: usize = 107;
+/// Scalar selector for the LDS base register M0.
+const M0: usize = 124;
 /// SGPR index of `exec_lo`.
 const EXEC_LO: usize = 126;
 
@@ -300,6 +302,7 @@ impl ScratchStoreKind {
 #[derive(Clone, Copy)]
 enum DsAtomicKind {
     Add,
+    AddF32,
     Bitwise(DataShareBitwiseOp),
     MinMax(DataShareMinMaxOp),
     Arithmetic(DataShareArithmeticOp),
@@ -307,10 +310,22 @@ enum DsAtomicKind {
 }
 
 #[derive(Clone, Copy)]
+enum DsLaneSelection {
+    Indexed {
+        address: Value,
+        byte_offset: u16,
+        scatter: bool,
+    },
+    Swizzle(u16),
+}
+
+#[derive(Clone, Copy)]
 enum Op {
     Load(BufferLoadWidth),
     /// The immutable dispatch index initially present in v0.
     LaneIndex,
+    /// Byte offset of this lane within its Wave32 LDS span.
+    DsLaneAddress,
     /// One component of an indexed input-buffer read.
     BufferLoad {
         address: Value,
@@ -321,6 +336,22 @@ enum Op {
         address: Value,
         value: Value,
         component: u8,
+    },
+    /// One component of an MTBUF typed-buffer read. `address` is already the
+    /// record index scaled to dwords. Unlike component-wise MUBUF accesses,
+    /// formatted typed-buffer accesses are all-or-nothing.
+    TypedBufferLoad {
+        address: Value,
+        component: u8,
+        components: u8,
+    },
+    /// One component of an MTBUF typed-buffer write under the same
+    /// all-or-nothing bounds rule as [`Op::TypedBufferLoad`].
+    TypedBufferStore {
+        address: Value,
+        value: Value,
+        component: u8,
+        components: u8,
     },
     /// Indexed wrapping unsigned add in the output buffer.
     BufferAtomicAdd {
@@ -356,6 +387,7 @@ enum Op {
         component: u8,
         width_bytes: u8,
         kind: ScratchLoadKind,
+        imm: i16,
     },
     /// One component of a scratch private-memory write under the same
     /// whole-access bounds rule as [`Op::ScratchLoad`].
@@ -365,6 +397,7 @@ enum Op {
         component: u8,
         width_bytes: u8,
         kind: ScratchStoreKind,
+        imm: i16,
     },
     /// One word of a scalar buffer load: `input[word]`, or the register's old
     /// value where the dispatch has no such word. Wave-uniform.
@@ -547,6 +580,13 @@ enum Op {
         returns: bool,
     },
     /// `s_barrier`: synchronize the synthetic workgroup's threadgroup memory.
+    /// A wave-local LDS-hardware permutation with its issue-time EXEC mask.
+    DsPermute {
+        selection: DsLaneSelection,
+        data: Value,
+        previous: Option<Value>,
+        exec: u32,
+    },
     DsBarrier,
     /// MIMG 2D typed texel load: the selected channel of `tex0.read` as float bits.
     /// Coordinates and the mip are integer bit patterns. Out-of-range lanes read zero
@@ -626,11 +666,14 @@ impl Op {
         match self {
             Self::Load(_)
             | Self::LaneIndex
+            | Self::DsLaneAddress
             | Self::Constant(_)
             | Self::ScalarBranch { .. }
             | Self::ImageStoreBarrier => Vec::new(),
             Self::BufferLoad { address, .. } => vec![address],
             Self::BufferStore { address, value, .. } => vec![address, value],
+            Self::TypedBufferLoad { address, .. } => vec![address],
+            Self::TypedBufferStore { address, value, .. } => vec![address, value],
             Self::BufferAtomicAdd { address, value } => vec![address, value],
             Self::BufferAtomicCmpSwap {
                 address,
@@ -677,6 +720,22 @@ impl Op {
                 ..
             } => vec![address, first, second],
             Self::DsRead { address, .. } => vec![address],
+            Self::DsPermute {
+                selection,
+                data,
+                previous,
+                ..
+            } => {
+                let address = match selection {
+                    DsLaneSelection::Indexed { address, .. } => Some(address),
+                    DsLaneSelection::Swizzle(_) => None,
+                };
+                std::iter::once(data)
+                    .chain(address)
+                    .chain(previous)
+                    .collect()
+            }
+
             Self::DsAtomic {
                 kind,
                 address,
@@ -796,11 +855,22 @@ impl Op {
                 }
             }
             Self::LaneIndex => index.to_string(),
+            Self::DsLaneAddress => format!("(({index} & 31u) << 2u)"),
             Self::BufferLoad { address, component } => {
                 let word = format!("(ulong({}) + {component}ul)", name(address));
                 format!("{word} < grid ? input[{word}] : 0u")
             }
-            Self::BufferStore { .. }
+            Self::TypedBufferLoad {
+                address,
+                component,
+                components,
+            } => {
+                let base = format!("ulong({})", name(address));
+                let word = format!("({base} + {component}ul)");
+                format!("{base} + {components}ul <= ulong(grid) ? input[{word}] : 0u")
+            }
+            Self::TypedBufferStore { .. }
+            | Self::BufferStore { .. }
             | Self::BufferAtomicAdd { .. }
             | Self::BufferAtomicCmpSwap { .. } => {
                 unreachable!("output memory writes have no pure expression")
@@ -817,13 +887,14 @@ impl Op {
                 component,
                 width_bytes,
                 kind,
+                imm,
             } => {
-                let base = format!("ulong({})", name(offset));
-                let in_range = format!("({base} + {width_bytes}ul <= 64ul)");
+                let base = format!("(long({}) + long({imm}))", name(offset));
+                let in_range = format!("(long(0) <= {base} && {base} + {width_bytes} <= long(64))");
                 let mut bytes = Vec::new();
                 for byte in 0..kind.bytes() {
                     let index = format!(
-                        "uint({base} + {}ul)",
+                        "uint({base} + {})",
                         u32::from(component) * 4 + u32::from(byte)
                     );
                     bytes.push(format!("(uint(xenora_scratch[{index}]) << {}u)", byte * 8));
@@ -1145,6 +1216,7 @@ impl Op {
             | Self::DsWrite { .. }
             | Self::DsWrite2 { .. }
             | Self::DsRead { .. }
+            | Self::DsPermute { .. }
             | Self::DsAtomic { .. }
             | Self::DsBarrier
             | Self::ScalarBranch { .. }
@@ -1785,6 +1857,8 @@ fn wave_uniform_values(operations: &[(usize, Op)]) -> Vec<bool> {
             | Op::LaneIndex
             | Op::BufferLoad { .. }
             | Op::BufferStore { .. }
+            | Op::TypedBufferLoad { .. }
+            | Op::TypedBufferStore { .. }
             | Op::BufferAtomicAdd { .. }
             | Op::BufferAtomicCmpSwap { .. }
             | Op::FlatLoad { .. }
@@ -1867,9 +1941,12 @@ pub fn compile_with(
             operation,
             Op::LaneMask { .. }
                 | Op::CarryMask { .. }
+                | Op::DsPermute { .. }
                 | Op::ScalarLoad { .. }
                 | Op::BufferLoad { .. }
                 | Op::BufferStore { .. }
+                | Op::TypedBufferLoad { .. }
+                | Op::TypedBufferStore { .. }
                 | Op::BufferAtomicAdd { .. }
                 | Op::BufferAtomicCmpSwap { .. }
                 | Op::FlatLoad { .. }
@@ -1909,6 +1986,19 @@ pub fn compile_with(
                 | Op::DsRead { .. }
                 | Op::DsAtomic { .. }
                 | Op::DsBarrier
+        )
+    });
+    let last_permute = operations
+        .iter()
+        .rposition(|(_, op)| matches!(op, Op::DsPermute { .. }));
+    let uses_permute = last_permute.is_some();
+    let uses_scatter = operations.iter().any(|(_, op)| {
+        matches!(
+            op,
+            Op::DsPermute {
+                selection: DsLaneSelection::Indexed { scatter: true, .. },
+                ..
+            }
         )
     });
     // A texture and sampler pair must precede the grid attribute, so the
@@ -1956,6 +2046,17 @@ pub fn compile_with(
         )
     });
     let mut helpers = String::new();
+    if operations.iter().any(|(_, op)| {
+        matches!(
+            op,
+            Op::DsAtomic {
+                kind: DsAtomicKind::AddF32,
+                ..
+            }
+        )
+    }) {
+        helpers.push_str(include_str!("lds_f32_add.metal"));
+    }
     if ternaries {
         helpers.push_str(MED3_F32_HELPERS);
     }
@@ -2098,7 +2199,7 @@ pub fn compile_with(
     } else {
         "device uint* output"
     };
-    let (thread_index, threadgroup_limit) = if uses_ds {
+    let (thread_index, threadgroup_limit) = if uses_ds || uses_permute {
         (
             ",\n    uint thread_index [[thread_index_in_threadgroup]]",
             "[[max_total_threads_per_threadgroup(512)]]\n",
@@ -2128,6 +2229,12 @@ pub fn compile_with(
     }
 ",
         );
+    }
+    if uses_permute {
+        msl.push_str("    threadgroup uint xenora_permute_data[512];\n    const uint xenora_permute_lane = thread_index & 31u;\n    const uint xenora_permute_local_base = thread_index - xenora_permute_lane;\n    const uint xenora_permute_grid_base = index - xenora_permute_lane;\n");
+    }
+    if uses_scatter {
+        msl.push_str("    threadgroup atomic_uint xenora_permute_owner[512];\n");
     }
     if operations.iter().any(|(_, operation)| {
         matches!(
@@ -2163,6 +2270,7 @@ pub fn compile_with(
             Op::Constant(_) | Op::LaneMask { .. } | Op::CarryMask { .. } => true,
             Op::Load(_)
             | Op::LaneIndex
+            | Op::DsLaneAddress
             | Op::BufferLoad { .. }
             | Op::BufferStore { .. }
             | Op::BufferAtomicAdd { .. }
@@ -2173,6 +2281,7 @@ pub fn compile_with(
             | Op::MergeRuntime { .. }
             | Op::VccArithmetic { .. }
             | Op::DsRead { .. }
+            | Op::DsPermute { .. }
             | Op::DsAtomic { returns: true, .. } => false,
             _ => operation.operands().iter().all(|value| uniform[value.0]),
         });
@@ -2584,19 +2693,22 @@ pub fn compile_with(
                 component,
                 width_bytes,
                 kind,
+                imm,
             } => {
-                let base = format!("ulong({offset})");
+                let base = format!("(long({offset}) + long({imm}))");
                 let mut stores = String::new();
                 for byte in 0..kind.bytes() {
                     let shift = byte * 8;
                     let index = u32::from(component) * 4 + u32::from(byte);
                     stores.push_str(&format!(
-                        " xenora_scratch[uint({base} + {index}ul)] = uchar(({value} >> {shift}u) & 0xffu);"
+                        " xenora_scratch[uint({base} + {index})] = uchar(({value} >> {shift}u) & 0xffu);"
                     ));
                 }
                 (
                     format!("scratch.store.{} private, {value}", kind.mnemonic()),
-                    format!("if ({base} + {width_bytes}ul <= 64ul) {{{stores} }}"),
+                    format!(
+                        "if (long(0) <= {base} && {base} + {width_bytes} <= long(64)) {{{stores} }}"
+                    ),
                 )
             }
             Op::Store { value, width } => {
@@ -2644,6 +2756,13 @@ pub fn compile_with(
                 format!("{dest} = lane.index"),
                 format!("uint {dest} = index;"),
             ),
+            Op::DsLaneAddress => (
+                format!("{dest} = ds.lane_byte_address"),
+                format!(
+                    "uint {dest} = {};",
+                    operation.expression(&thread, "index", "")
+                ),
+            ),
             Op::BufferLoad { address, component } => (
                 format!("{dest} = buffer.load.u32 input[{address} + {component}]"),
                 format!("uint {dest} = {};", operation.expression(&thread, "", "")),
@@ -2664,6 +2783,32 @@ pub fn compile_with(
                 (
                     format!("buffer.store.u32 output[{address} + {component}], {value}"),
                     format!("if ({word} < grid) {{ {store} }}"),
+                )
+            }
+            Op::TypedBufferLoad {
+                address, component, ..
+            } => (
+                format!("{dest} = tbuffer.load.u32 input[{address} + {component}]"),
+                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            ),
+            Op::TypedBufferStore {
+                address,
+                value,
+                component,
+                components,
+            } => {
+                let base = format!("ulong({address})");
+                let word = format!("({base} + {component}ul)");
+                let store = if atomics {
+                    format!(
+                        "atomic_store_explicit(&output[{word}], {value}, memory_order_relaxed);"
+                    )
+                } else {
+                    format!("output[{word}] = {value};")
+                };
+                (
+                    format!("tbuffer.store.u32 output[{address} + {component}], {value}"),
+                    format!("if ({base} + {components}ul <= ulong(grid)) {{ {store} }}"),
                 )
             }
             Op::BufferAtomicAdd { address, value } => (
@@ -2780,6 +2925,18 @@ pub fn compile_with(
                         };
                         (ir, statement)
                     }
+                    DsAtomicKind::AddF32 => {
+                        let out = returns.then(|| dest.to_string());
+                        (
+                            format!("ds.atomic_add{suffix}.f32 {address}, {value} offset={offset}"),
+                            emit_ds_cas(
+                                &index,
+                                &value.to_string(),
+                                "xenora_lds_f32_add(expected, operand)",
+                                out.as_deref(),
+                            ),
+                        )
+                    }
                     DsAtomicKind::Bitwise(bitwise) => {
                         let name = match bitwise {
                             DataShareBitwiseOp::And => "and",
@@ -2829,6 +2986,7 @@ pub fn compile_with(
                         let name = match op {
                             DataShareExchangeOp::MaskedOr => "mskor",
                             DataShareExchangeOp::CompareStore => "cmpst",
+                            DataShareExchangeOp::CompareStoreF32 => "cmpst.f32",
                             DataShareExchangeOp::Exchange => "wrxchg",
                         };
                         let out = returns.then(|| dest.to_string());
@@ -2851,6 +3009,67 @@ pub fn compile_with(
                         )
                     }
                 }
+            }
+            Op::DsPermute {
+                selection,
+                data,
+                previous,
+                exec,
+            } => {
+                let (ir, selected, scatter) = match selection {
+                    DsLaneSelection::Indexed {
+                        address,
+                        byte_offset,
+                        scatter,
+                    } => {
+                        let name = if scatter { "ds.permute" } else { "ds.bpermute" };
+                        (
+                            format!(
+                                "{dest} = {name}.b32 {address}, {data} offset={byte_offset} exec={exec:#x}"
+                            ),
+                            format!("(({address} + {byte_offset}u) >> 2u) & 31u"),
+                            scatter,
+                        )
+                    }
+                    DsLaneSelection::Swizzle(pattern) => (
+                        format!(
+                            "{dest} = ds.swizzle.b32 {data} pattern={pattern:#06x} exec={exec:#x}"
+                        ),
+                        swizzle_target_msl(pattern),
+                        false,
+                    ),
+                };
+                let previous = previous.map_or_else(|| "0u".to_owned(), |value| value.to_string());
+                let mut body = format!(
+                    "uint {dest} = {previous}; {{\n\
+                     const bool enabled = (({exec}u >> xenora_permute_lane) & 1u) != 0u;\n\
+                     const uint target = {selected};\n\
+                     const uint slot = xenora_permute_local_base + target;\n\
+                     const bool present = xenora_permute_grid_base + target < grid;\n\
+                     xenora_permute_data[thread_index] = enabled ? {data} : 0u;\n"
+                );
+                if scatter {
+                    body.push_str("atomic_store_explicit(&xenora_permute_owner[thread_index], 0u, memory_order_relaxed);\n");
+                }
+                body.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+                if scatter {
+                    body.push_str("if (enabled && present) { atomic_fetch_max_explicit(&xenora_permute_owner[slot], xenora_permute_lane + 1u, memory_order_relaxed); }\nthreadgroup_barrier(mem_flags::mem_threadgroup);\nconst uint owner = atomic_load_explicit(&xenora_permute_owner[thread_index], memory_order_relaxed);\n");
+                    let _ = writeln!(
+                        body,
+                        "if (enabled) {{ {dest} = owner == 0u ? 0u : xenora_permute_data[xenora_permute_local_base + owner - 1u]; }}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "if (enabled) {{ {dest} = present ? xenora_permute_data[slot] : 0u; }}"
+                    );
+                }
+                // Preserve the staged values until every lane has read them.
+                if Some(index) != last_permute {
+                    body.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+                }
+                body.push('}');
+                (ir, body)
             }
             Op::DsBarrier => (
                 "barrier.threadgroup".to_string(),
@@ -3038,6 +3257,37 @@ pub fn compile_with(
         msl,
         compute_output: Some(output_memory),
     })
+}
+
+/// Wave32 source lane selected by the immediate in AMD guide section 12.13.1.
+fn swizzle_target_msl(pattern: u16) -> String {
+    let lane = "xenora_permute_lane";
+    match pattern {
+        0..=0x7fff => {
+            let and_mask = pattern & 31;
+            let or_mask = (pattern >> 5) & 31;
+            let xor_mask = (pattern >> 10) & 31;
+            format!("((({lane} & {and_mask}u) | {or_mask}u) ^ {xor_mask}u)")
+        }
+        0x8000..=0xbfff => {
+            let fields = pattern & 255;
+            format!("(({lane} & 28u) | (({fields}u >> (2u * ({lane} & 3u))) & 3u))")
+        }
+        0xc000..=0xdfff => {
+            let count = (pattern >> 5) & 31;
+            let delta = if pattern & 0x400 == 0 {
+                count
+            } else {
+                (32 - count) & 31
+            };
+            format!("(({lane} + {delta}u) & 31u)")
+        }
+        _ => {
+            let mask = pattern & 31;
+            let shift = mask.count_ones();
+            format!("(((reverse_bits({lane}) >> 27u) >> {shift}u) | ({lane} & {mask}u))")
+        }
+    }
 }
 
 /// Threadgroup-memory dword index of an effective byte address in the wave's
@@ -4044,6 +4294,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
     let mut pending_load: Option<Vec<(usize, Value)>> = None;
     let mut pending_ds_return: PendingDsReturn = None;
     let mut ds_seen = false;
+    let mut addtid_address = None;
     let mut stored = false;
     let mut store_pending = false;
     let mut image_store_pending = false;
@@ -4084,6 +4335,8 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             instruction.instruction,
             Instruction::BufferLoad { .. }
                 | Instruction::BufferStore { .. }
+                | Instruction::TypedBufferLoad { .. }
+                | Instruction::TypedBufferStore { .. }
                 | Instruction::BufferAtomicAdd { .. }
                 | Instruction::BufferAtomicCmpSwap { .. }
         )
@@ -4152,6 +4405,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 Instruction::BufferAtomicAdd { .. } | Instruction::BufferAtomicCmpSwap { .. } => {
                     true
                 }
+                Instruction::TypedBufferLoad { .. } | Instruction::TypedBufferStore { .. } => true,
                 _ => false,
             })
     {
@@ -4217,6 +4471,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             } =>
             {
                 "unsupported resource or buffer index"
+            }
+            Instruction::TypedBufferLoad { resource, .. } if resource != 0 => {
+                "unsupported typed-buffer resource"
+            }
+            Instruction::TypedBufferStore { resource, .. } if resource != 4 => {
+                "unsupported typed-buffer resource"
             }
             Instruction::BufferAtomicAdd { resource, .. }
             | Instruction::BufferAtomicCmpSwap { resource, .. }
@@ -4471,7 +4731,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 | Instruction::VectorTernaryVop3 { .. }
                 | Instruction::VectorAlu { .. }
                 | Instruction::VectorUnary { .. }
-                | Instruction::VectorSwap { .. } => continue,
+                | Instruction::VectorSwap { .. }
+                | Instruction::DataSharePermute { .. }
+                | Instruction::DataShareSwizzle { .. } => continue,
                 _ => {}
             }
         }
@@ -4480,20 +4742,27 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 instruction.instruction,
                 Instruction::BufferLoad { .. }
                     | Instruction::BufferStore { .. }
+                    | Instruction::TypedBufferLoad { .. }
+                    | Instruction::TypedBufferStore { .. }
                     | Instruction::BufferAtomicAdd { .. }
                     | Instruction::BufferAtomicCmpSwap { .. }
                     | Instruction::DataShareWrite { .. }
+                    | Instruction::DataShareWriteAddTid { .. }
+                    | Instruction::DataShareReadAddTid { .. }
                     | Instruction::DataShareWriteNarrow { .. }
+                    | Instruction::DataShareWriteD16High { .. }
                     | Instruction::DataShareWriteWide { .. }
                     | Instruction::DataShareWrite2Wide { .. }
                     | Instruction::DataShareWrite2 { .. }
                     | Instruction::DataShareRead { .. }
                     | Instruction::DataShareReadNarrow { .. }
+                    | Instruction::DataShareReadD16 { .. }
                     | Instruction::DataShareReadWide { .. }
                     | Instruction::DataShareRead2Wide { .. }
                     | Instruction::DataShareRead2 { .. }
                     | Instruction::DataShareAtomicAdd { .. }
                     | Instruction::DataShareAtomicAddReturn { .. }
+                    | Instruction::DataShareAtomicAddF32 { .. }
                     | Instruction::DataShareAtomicBitwise { .. }
                     | Instruction::DataShareAtomicMinMax { .. }
                     | Instruction::DataShareAtomicArithmetic { .. }
@@ -4583,6 +4852,8 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         }
         if let Instruction::BufferLoad { resource, .. }
         | Instruction::BufferStore { resource, .. }
+        | Instruction::TypedBufferLoad { resource, .. }
+        | Instruction::TypedBufferStore { resource, .. }
         | Instruction::BufferAtomicAdd { resource, .. }
         | Instruction::BufferAtomicCmpSwap { resource, .. } = instruction.instruction
         {
@@ -4716,14 +4987,14 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 store_pending = true;
                 continue;
             }
-            Instruction::ScratchLoadUbyte { data, addr }
-            | Instruction::ScratchLoadSbyte { data, addr }
-            | Instruction::ScratchLoadUshort { data, addr }
-            | Instruction::ScratchLoadSshort { data, addr }
-            | Instruction::ScratchLoadDword { data, addr }
-            | Instruction::ScratchLoadDwordx2 { data, addr }
-            | Instruction::ScratchLoadDwordx3 { data, addr }
-            | Instruction::ScratchLoadDwordx4 { data, addr } => {
+            Instruction::ScratchLoadUbyte { data, addr, imm }
+            | Instruction::ScratchLoadSbyte { data, addr, imm }
+            | Instruction::ScratchLoadUshort { data, addr, imm }
+            | Instruction::ScratchLoadSshort { data, addr, imm }
+            | Instruction::ScratchLoadDword { data, addr, imm }
+            | Instruction::ScratchLoadDwordx2 { data, addr, imm }
+            | Instruction::ScratchLoadDwordx3 { data, addr, imm }
+            | Instruction::ScratchLoadDwordx4 { data, addr, imm } => {
                 let (components, kind) = match instruction.instruction {
                     Instruction::ScratchLoadUbyte { .. } => (1_u8, ScratchLoadKind::U8),
                     Instruction::ScratchLoadSbyte { .. } => (1, ScratchLoadKind::S8),
@@ -4762,6 +5033,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             component,
                             width_bytes,
                             kind,
+                            imm,
                         },
                     ));
                     facts.push(KnownBits::UNKNOWN);
@@ -4773,12 +5045,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 pending_load = Some(writes);
                 continue;
             }
-            Instruction::ScratchStoreByte { data, addr }
-            | Instruction::ScratchStoreShort { data, addr }
-            | Instruction::ScratchStoreDword { data, addr }
-            | Instruction::ScratchStoreDwordx2 { data, addr }
-            | Instruction::ScratchStoreDwordx3 { data, addr }
-            | Instruction::ScratchStoreDwordx4 { data, addr } => {
+            Instruction::ScratchStoreByte { data, addr, imm }
+            | Instruction::ScratchStoreShort { data, addr, imm }
+            | Instruction::ScratchStoreDword { data, addr, imm }
+            | Instruction::ScratchStoreDwordx2 { data, addr, imm }
+            | Instruction::ScratchStoreDwordx3 { data, addr, imm }
+            | Instruction::ScratchStoreDwordx4 { data, addr, imm } => {
                 let (components, kind) = match instruction.instruction {
                     Instruction::ScratchStoreByte { .. } => (1_u8, ScratchStoreKind::Byte),
                     Instruction::ScratchStoreShort { .. } => (1, ScratchStoreKind::Short),
@@ -4807,10 +5079,135 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                             component: component as u8,
                             width_bytes,
                             kind,
+                            imm,
                         },
                     ));
                     facts.push(KnownBits::UNKNOWN);
                 }
+                store_pending = true;
+                continue;
+            }
+            Instruction::TypedBufferLoad {
+                data, index, width, ..
+            } => {
+                let components = width.components();
+                if data == 0 || pending_load.is_some() {
+                    return Err(error(
+                        "load writes the index register or another vector-memory read is outstanding",
+                    ));
+                }
+                let raw_index = read(index)?;
+                let mut address = raw_index;
+                if components != 1 {
+                    let factor = Value(operations.len());
+                    operations.push((offset, Op::Constant(u32::from(components))));
+                    facts.push(KnownBits::constant(u32::from(components)));
+                    address = Value(operations.len());
+                    operations.push((
+                        offset,
+                        Op::Binary(Binary::Vector(VectorBinary::MulUnsigned), raw_index, factor),
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                }
+                let mut writes = Vec::new();
+                for component in 0..components {
+                    let slot = usize::from(data) + usize::from(component);
+                    if slot == 0
+                        || pending_ds_contains(pending_ds_return, slot)
+                        || pending_load
+                            .as_ref()
+                            .is_some_and(|pending: &Vec<(usize, Value)>| {
+                                pending.iter().any(|(register, _)| *register == slot)
+                            })
+                    {
+                        return Err(error(
+                            "load writes the index register or replaces a pending load",
+                        ));
+                    }
+                    let value = Value(operations.len());
+                    operations.push((
+                        offset,
+                        Op::TypedBufferLoad {
+                            address,
+                            component,
+                            components,
+                        },
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                    writes.push((slot, value));
+                }
+                for (slot, _) in &writes {
+                    registers[*slot] = None;
+                }
+                pending_load = Some(writes);
+                continue;
+            }
+            Instruction::TypedBufferStore {
+                data, index, width, ..
+            } => {
+                let components = width.components();
+                if stored {
+                    return Err(error("only one output store is supported"));
+                }
+                let raw_index = read(index)?;
+                let raw_affine = if index == 0 {
+                    AffineIndex::lane()
+                } else {
+                    affine.get(&raw_index.0).copied().ok_or_else(|| {
+                        error("output store index is not a provably affine lane expression")
+                    })?
+                };
+                let shift = components.trailing_zeros();
+                let base = raw_affine
+                    .scale(shift)
+                    .ok_or_else(|| error("typed output store index overflows affine proof"))?;
+                if !self_disjoint(base, components) {
+                    return Err(error(
+                        "typed output store lanes are not statically disjoint",
+                    ));
+                }
+                let footprint = MemoryFootprint {
+                    base,
+                    width: components,
+                };
+                if atomic_footprints
+                    .iter()
+                    .any(|atomic| footprints_overlap(footprint, *atomic))
+                {
+                    return Err(error(
+                        "output store overlaps an atomic output-memory access",
+                    ));
+                }
+                normal_footprints.push(footprint);
+                let mut address = raw_index;
+                if components != 1 {
+                    let factor = Value(operations.len());
+                    operations.push((offset, Op::Constant(u32::from(components))));
+                    facts.push(KnownBits::constant(u32::from(components)));
+                    address = Value(operations.len());
+                    operations.push((
+                        offset,
+                        Op::Binary(Binary::Vector(VectorBinary::MulUnsigned), raw_index, factor),
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                }
+                let mut values = Vec::new();
+                for component in 0..components {
+                    values.push(read(data + component)?);
+                }
+                for (component, value) in values.into_iter().enumerate() {
+                    operations.push((
+                        offset,
+                        Op::TypedBufferStore {
+                            address,
+                            value,
+                            component: component as u8,
+                            components,
+                        },
+                    ));
+                    facts.push(KnownBits::UNKNOWN);
+                }
+                stored = true;
                 store_pending = true;
                 continue;
             }
@@ -6719,11 +7116,28 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 data0,
                 offset: immediate,
                 ..
+            }
+            | Instruction::DataShareWriteD16High {
+                addr,
+                data0,
+                offset: immediate,
+                ..
             } => {
                 let address = read(addr)?;
-                let value = read(data0)?;
+                let mut value = read(data0)?;
                 let width = match instruction.instruction {
                     Instruction::DataShareWriteNarrow { width, .. } => Some(width),
+                    Instruction::DataShareWriteD16High { width, .. } => {
+                        let shift = constant(&mut operations, &mut facts, offset, 16);
+                        let shifted = Value(operations.len());
+                        operations.push((
+                            offset,
+                            Op::Binary(Binary::Vector(VectorBinary::ShiftRight), value, shift),
+                        ));
+                        facts.push(KnownBits::UNKNOWN);
+                        value = shifted;
+                        Some(width)
+                    }
                     _ => None,
                 };
                 match width {
@@ -6748,6 +7162,26 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         value,
                         offset: immediate,
                         width,
+                    },
+                )
+            }
+            Instruction::DataShareWriteAddTid {
+                data0,
+                offset: immediate,
+            } => {
+                let base = ds_addtid_offset(scalars[M0], immediate).map_err(error)?;
+                let value = read(data0)?;
+                let address = *addtid_address.get_or_insert_with(|| {
+                    ds_addtid_lane_address(&mut operations, &mut facts, offset)
+                });
+                ds_seen = true;
+                (
+                    None,
+                    Op::DsWrite {
+                        address,
+                        value,
+                        offset: base,
+                        width: None,
                     },
                 )
             }
@@ -6835,6 +7269,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 offset: immediate,
                 ..
             }
+            | Instruction::DataShareAtomicAddF32 {
+                addr,
+                data0,
+                offset: immediate,
+                ..
+            }
             | Instruction::DataShareAtomicBitwise {
                 addr,
                 data0,
@@ -6863,6 +7303,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     Instruction::DataShareAtomicAddReturn { dst, .. } => {
                         (DsAtomicKind::Add, Some(dst))
                     }
+                    Instruction::DataShareAtomicAddF32 { dst, .. } => (DsAtomicKind::AddF32, dst),
                     Instruction::DataShareAtomicBitwise { op, dst, .. } => {
                         (DsAtomicKind::Bitwise(op), dst)
                     }
@@ -6915,14 +7356,78 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 ds_seen = true;
                 (None, Op::DsBarrier)
             }
+            Instruction::DataSharePermute { dst, .. }
+            | Instruction::DataShareSwizzle { dst, .. } => {
+                if exec_runtime.is_some() {
+                    return Err(error(
+                        "DS lane permutation requires a static Wave32 EXEC mask",
+                    ));
+                }
+                let slot = usize::from(dst);
+                if dst == 0
+                    || pending_ds_return.is_some()
+                    || pending_load
+                        .as_ref()
+                        .is_some_and(|writes| writes.iter().any(|(register, _)| *register == slot))
+                {
+                    return Err(error(
+                        "data-share permutation writes the index register or overlaps an outstanding return",
+                    ));
+                }
+                let (selection, source) = match instruction.instruction {
+                    Instruction::DataSharePermute {
+                        addr,
+                        data0,
+                        offset: byte_offset,
+                        scatter,
+                        ..
+                    } => (
+                        DsLaneSelection::Indexed {
+                            address: read(addr)?,
+                            byte_offset,
+                            scatter,
+                        },
+                        data0,
+                    ),
+                    Instruction::DataShareSwizzle { data, pattern, .. } => {
+                        (DsLaneSelection::Swizzle(pattern), data)
+                    }
+                    _ => unreachable!(),
+                };
+                let data = read(source)?;
+                let previous = (exec != u32::MAX).then(|| read(dst)).transpose()?;
+                let value = Value(operations.len());
+                operations.push((
+                    offset,
+                    Op::DsPermute {
+                        selection,
+                        data,
+                        previous,
+                        exec,
+                    },
+                ));
+                facts.push(KnownBits::UNKNOWN);
+                registers[slot] = None;
+                pending_ds_return = Some((slot, [Some(value), None, None, None]));
+                ds_seen = true;
+                continue;
+            }
             Instruction::DataShareRead {
                 dst,
-                addr,
                 offset: immediate,
+                ..
             }
             | Instruction::DataShareReadNarrow {
                 dst,
-                addr,
+                offset: immediate,
+                ..
+            }
+            | Instruction::DataShareReadAddTid {
+                dst,
+                offset: immediate,
+            }
+            | Instruction::DataShareReadD16 {
+                dst,
                 offset: immediate,
                 ..
             } => {
@@ -6937,16 +7442,35 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                         "data-share read writes the index register or overlaps an outstanding return",
                     ));
                 }
-                let address = read(addr)?;
-                let read_width: Option<DataShareReadWidth> = match instruction.instruction {
-                    Instruction::DataShareReadNarrow { width, .. } => Some(width),
-                    _ => None,
+                let (address, immediate, read_width) = match instruction.instruction {
+                    Instruction::DataShareReadAddTid { .. } => {
+                        let base = ds_addtid_offset(scalars[M0], immediate).map_err(error)?;
+                        let address = *addtid_address.get_or_insert_with(|| {
+                            ds_addtid_lane_address(&mut operations, &mut facts, offset)
+                        });
+                        (address, base, None)
+                    }
+                    Instruction::DataShareReadNarrow { addr, width, .. } => {
+                        let address = read(addr)?;
+                        verify_ds_narrow_address(facts[address.0], immediate, width)
+                            .map_err(error)?;
+                        (address, immediate, Some(width))
+                    }
+                    Instruction::DataShareReadD16 { addr, width, .. } => {
+                        let address = read(addr)?;
+                        let width = width.into();
+                        verify_ds_narrow_address(facts[address.0], immediate, width)
+                            .map_err(error)?;
+                        (address, immediate, Some(width))
+                    }
+                    Instruction::DataShareRead { addr, .. } => {
+                        let address = read(addr)?;
+                        verify_ds_address(&facts, address, &[u32::from(immediate)])
+                            .map_err(error)?;
+                        (address, immediate, None)
+                    }
+                    _ => unreachable!(),
                 };
-                if let Some(width) = read_width {
-                    verify_ds_narrow_address(facts[address.0], immediate, width).map_err(error)?;
-                } else {
-                    verify_ds_address(&facts, address, &[u32::from(immediate)]).map_err(error)?;
-                }
                 let value = Value(operations.len());
                 operations.push((
                     offset,
@@ -6958,6 +7482,15 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     },
                 ));
                 facts.push(KnownBits::UNKNOWN);
+                let value = if let Instruction::DataShareReadD16 { high, .. } =
+                    instruction.instruction
+                {
+                    // Read the previous VDST before retiring it, also when VDST aliases ADDR.
+                    let previous = read(dst)?;
+                    merge_ds_halfword(&mut operations, &mut facts, offset, previous, value, high)
+                } else {
+                    value
+                };
                 registers[slot] = None;
                 pending_ds_return = Some((slot, [Some(value), None, None, None]));
                 ds_seen = true;
@@ -7274,7 +7807,11 @@ fn equivalent_value(
 
 fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
     match operation {
-        Op::Load(_) | Op::LaneIndex | Op::Constant(_) | Op::ScalarBranch { .. } => operation,
+        Op::Load(_)
+        | Op::LaneIndex
+        | Op::DsLaneAddress
+        | Op::Constant(_)
+        | Op::ScalarBranch { .. } => operation,
         Op::BufferLoad { address, component } => Op::BufferLoad {
             address: map(address),
             component,
@@ -7287,6 +7824,26 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             address: map(address),
             value: map(value),
             component,
+        },
+        Op::TypedBufferLoad {
+            address,
+            component,
+            components,
+        } => Op::TypedBufferLoad {
+            address: map(address),
+            component,
+            components,
+        },
+        Op::TypedBufferStore {
+            address,
+            value,
+            component,
+            components,
+        } => Op::TypedBufferStore {
+            address: map(address),
+            value: map(value),
+            component,
+            components,
         },
         Op::BufferAtomicAdd { address, value } => Op::BufferAtomicAdd {
             address: map(address),
@@ -7319,11 +7876,13 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             component,
             width_bytes,
             kind,
+            imm,
         } => Op::ScratchLoad {
             offset: map(offset),
             component,
             width_bytes,
             kind,
+            imm,
         },
         Op::ScratchStore {
             offset,
@@ -7331,12 +7890,14 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             component,
             width_bytes,
             kind,
+            imm,
         } => Op::ScratchStore {
             offset: map(offset),
             value: map(value),
             component,
             width_bytes,
             kind,
+            imm,
         },
         Op::ScalarLoad { word, old } => Op::ScalarLoad {
             word,
@@ -7526,6 +8087,28 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             taken: map(taken),
         },
         Op::Reuse(source) => Op::Reuse(map(source)),
+        Op::DsPermute {
+            selection,
+            data,
+            previous,
+            exec,
+        } => Op::DsPermute {
+            selection: match selection {
+                DsLaneSelection::Indexed {
+                    address,
+                    byte_offset,
+                    scatter,
+                } => DsLaneSelection::Indexed {
+                    address: map(address),
+                    byte_offset,
+                    scatter,
+                },
+                DsLaneSelection::Swizzle(_) => selection,
+            },
+            data: map(data),
+            previous: previous.map(map),
+            exec,
+        },
         Op::DsWrite {
             address,
             value,
@@ -7943,6 +8526,40 @@ fn pending_ds_contains(pending: PendingDsReturn, slot: usize) -> bool {
     })
 }
 
+/// The ADDTID byte base must leave room for every Wave32 lane's complete dword.
+fn ds_addtid_offset(m0: ScalarValue, immediate: u16) -> Result<u16, &'static str> {
+    let ScalarValue::Known(m0) = m0 else {
+        return Err("LDS ADDTID requires a statically known M0");
+    };
+    let m0_base = m0 & 0xffff;
+    if !m0_base.is_multiple_of(4) {
+        return Err("LDS ADDTID requires dword-aligned M0");
+    }
+    let base = m0_base + u32::from(immediate);
+    if !base.is_multiple_of(4) {
+        return Err("LDS ADDTID address is not dword-aligned");
+    }
+    if base + 32 * 4 > 1024 {
+        return Err("LDS ADDTID exceeds the 1024-byte Wave32 allocation");
+    }
+    Ok(base as u16)
+}
+
+fn ds_addtid_lane_address(
+    operations: &mut Vec<(usize, Op)>,
+    facts: &mut Vec<KnownBits>,
+    offset: usize,
+) -> Value {
+    // Internal lane arithmetic does not expose v0 or select indexed output.
+    let address = Value(operations.len());
+    operations.push((offset, Op::DsLaneAddress));
+    facts.push(KnownBits {
+        zero: !124,
+        ..KnownBits::UNKNOWN
+    });
+    address
+}
+
 /// Conservative static proof of the bounded LDS contract. `facts.zero` bits
 /// are certainly zero; setting every other bit gives a safe maximum. Every
 /// effective byte offset must keep the dword aligned and inside 1024 bytes.
@@ -8101,6 +8718,10 @@ fn emit_ds_arith(
             "(expected == 0u || expected > operand) ? operand : expected - 1u"
         }
     };
+    emit_ds_cas(index, value, desired, dest)
+}
+
+fn emit_ds_cas(index: &str, value: &str, desired: &str, dest: Option<&str>) -> String {
     let mut msl = String::new();
     if let Some(dest) = dest {
         writeln!(msl, "uint {dest};").unwrap();
@@ -8129,9 +8750,14 @@ fn emit_ds_exchange(
     data1: Option<&str>,
     dest: Option<&str>,
 ) -> String {
+    let float_condition;
     let (condition, desired) = match op {
         DataShareExchangeOp::MaskedOr => ("true", "(expected & ~first) | second"),
         DataShareExchangeOp::CompareStore => ("expected == first", "second"),
+        DataShareExchangeOp::CompareStoreF32 => {
+            float_condition = float_compare_expression(CompareRelation::Equal, "expected", "first");
+            (float_condition.as_str(), "second")
+        }
         DataShareExchangeOp::Exchange => {
             let fetch = format!(
                 "atomic_exchange_explicit(&xenora_lds[{index}], {data0}, memory_order_relaxed);"
@@ -8205,6 +8831,48 @@ fn constant(
     operations.push((offset, Op::Constant(bits)));
     facts.push(KnownBits::constant(bits));
     value
+}
+
+/// Assemble the returning word while the prior destination is still live.
+fn merge_ds_halfword(
+    operations: &mut Vec<(usize, Op)>,
+    facts: &mut Vec<KnownBits>,
+    offset: usize,
+    previous: Value,
+    loaded: Value,
+    high: bool,
+) -> Value {
+    let (preserve_bits, operation, operand) = if high {
+        (0x0000_ffff, VectorBinary::ShiftLeft, 16)
+    } else {
+        (0xffff_0000, VectorBinary::And, 0x0000_ffff)
+    };
+    let preserve = constant(operations, facts, offset, preserve_bits);
+    let preserved = Value(operations.len());
+    operations.push((
+        offset,
+        Op::Binary(Binary::Vector(VectorBinary::And), previous, preserve),
+    ));
+    facts.push(facts[previous.0].and(facts[preserve.0]));
+
+    let operand = constant(operations, facts, offset, operand);
+    let updated = Value(operations.len());
+    operations.push((
+        offset,
+        Op::Binary(Binary::Vector(operation), loaded, operand),
+    ));
+    facts.push(KnownBits {
+        zero: preserve_bits,
+        ..KnownBits::UNKNOWN
+    });
+
+    let merged = Value(operations.len());
+    operations.push((
+        offset,
+        Op::Binary(Binary::Vector(VectorBinary::Or), preserved, updated),
+    ));
+    facts.push(facts[preserved.0].or(facts[updated.0]));
+    merged
 }
 
 /// Applies the VOP3 ABS then NEG input modifier to one binary32 source. The

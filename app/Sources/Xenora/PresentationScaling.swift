@@ -101,6 +101,8 @@ struct PresentationScalingPlan: Equatable, Sendable {
     enum Path: Equatable, Sendable {
         case conventional
         case metalFXSpatial
+        /// Only for renderers that supply depth, motion vectors and jitter.
+        case metalFXTemporal
     }
 
     /// Whether scaling reduces any rendering work. The Guest Presentation
@@ -152,14 +154,15 @@ struct PresentationScalingPlan: Equatable, Sendable {
             return plan
         }
 
+        var wantsTemporal = false
         switch requested {
         case .off:
             return plan
         case .metalFXTemporal:
-            if !temporalInputs {
-                notes.append("Temporal scaling needs depth, motion vectors and jitter offsets, and this renderer supplies color only. Using spatial scaling instead.")
+            if temporalInputs {
+                wantsTemporal = true
             } else {
-                notes.append("Temporal scaling is not implemented in this view yet. Using spatial scaling instead.")
+                notes.append("Temporal scaling needs depth, motion vectors and jitter offsets, and this renderer supplies color only. Using spatial scaling instead.")
             }
         case .automatic, .metalFXSpatial:
             break
@@ -170,6 +173,21 @@ struct PresentationScalingPlan: Equatable, Sendable {
         }
         guard let capabilities else {
             return conventional("No Metal device is available.")
+        }
+        if wantsTemporal, !liveResize, output.width <= maxOutputDimension, output.height <= maxOutputDimension {
+            let ratio = Float(output.width) / Float(input.width)
+            if let reason = capabilities.temporalScaling.reason {
+                notes.append(reason + " Using spatial scaling instead.")
+            } else if output.width < input.width || output.height < input.height {
+                notes.append("MetalFX temporal scaling only enlarges. Using spatial scaling instead.")
+            } else if let range = capabilities.temporalInputScaleRange, !range.contains(ratio) {
+                notes.append(String(format: "The output is %.2f times the render size, outside the %.2f to %.2f range MetalFX reports for temporal scaling. Using spatial scaling instead.",
+                                    ratio, range.lowerBound, range.upperBound))
+            } else {
+                plan.path = .metalFXTemporal
+                plan.note = notes.isEmpty ? nil : notes.joined(separator: " ")
+                return plan
+            }
         }
         if let reason = capabilities.spatialScaling.reason {
             return conventional(reason + " Using conventional filtering.")
@@ -200,6 +218,7 @@ struct PresentationScalingPlan: Equatable, Sendable {
         switch path {
         case .conventional: "Conventional \(input) → \(output)"
         case .metalFXSpatial: "MetalFX spatial \(input) → \(output)"
+        case .metalFXTemporal: "MetalFX temporal \(input) → \(output)"
         }
     }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bounded offline libHttpClient request-object services. No network transport,
-//! asynchronous completion, response synthesis, ETW or authentication.
+//! Bounded offline libHttpClient request-object services and explicit synthetic
+//! loopback mocks. No network transport, ETW or authentication.
 //! Public contract: Microsoft libHttpClient httpClient/httpProvider/trace APIs.
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
@@ -16,6 +16,7 @@ const MAX_TEXT: usize = 16384;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_CALLS: usize = 64;
 const MAX_HEADERS: usize = 32;
+const MAX_MOCKS: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Settings {
@@ -53,6 +54,15 @@ impl Blob {
             ptr,
             len: bytes.len(),
         })
+    }
+    fn read(&self, memory: &GuestMemory) -> Result<Vec<u8>, ExitReason> {
+        let mut bytes = vec![0; self.len];
+        if !bytes.is_empty() {
+            memory
+                .read_bytes(self.ptr, &mut bytes)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        Ok(bytes)
     }
     fn release(&self, memory: &mut GuestMemory) {
         if self.ptr != 0 {
@@ -116,6 +126,144 @@ struct Client {
     next: u64,
     defaults: Settings,
     calls: BTreeMap<u64, Call>,
+    next_mock: u64,
+    mocks: BTreeMap<u64, MockCall>,
+    registrations: Vec<MockRegistration>,
+}
+
+#[derive(Default)]
+struct MockResponse {
+    body: Vec<u8>,
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    status: u32,
+    network_error: u32,
+    platform_error: u32,
+}
+impl MockResponse {
+    fn copy_to_guest(&self, memory: &mut GuestMemory) -> Result<Response, ExitReason> {
+        let mut response = Response {
+            body: Blob::create(memory, &self.body, true)?,
+            status: self.status,
+            network_error: self.network_error,
+            platform_error: self.platform_error,
+            ..Response::default()
+        };
+        for (name, value) in &self.headers {
+            let header = (|| {
+                let n = Blob::create(memory, name, true)?;
+                let v = match Blob::create(memory, value, true) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        n.release(memory);
+                        return Err(error);
+                    }
+                };
+                Ok(Header {
+                    key: name.to_ascii_lowercase(),
+                    name: n,
+                    value: v,
+                    _trace: false,
+                })
+            })();
+            match header {
+                Ok(header) => response.headers.push(header),
+                Err(error) => {
+                    response.release(memory);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(response)
+    }
+}
+
+struct MockCall {
+    refs: u32,
+    response: MockResponse,
+}
+
+struct MockRegistration {
+    handle: u64,
+    method: Option<Vec<u8>>,
+    url: Option<Vec<u8>>,
+    body: Option<Vec<u8>>,
+    consumed: bool,
+}
+impl MockRegistration {
+    fn matches(&self, method: &[u8], url: &[u8], body: &[u8]) -> bool {
+        self.method.as_deref().is_none_or(|v| v == method)
+            && self.url.as_deref().is_none_or(|v| v == url)
+            && self.body.as_deref().is_none_or(|v| v == body)
+    }
+}
+
+// Literal authorities only. No resolution, socket access or URL rewriting.
+fn loopback_target(url: &[u8]) -> bool {
+    let Ok(url) = std::str::from_utf8(url) else {
+        return false;
+    };
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    if rest
+        .bytes()
+        .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let valid_port = |port: &str| {
+        !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|n| n != 0)
+    };
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = bracketed.split_once(']') else {
+            return false;
+        };
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+            && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port));
+    }
+    let host = if let Some((host, port)) = authority.split_once(':') {
+        if !valid_port(port) {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn matching_mock(
+    client: &Client,
+    call: &Call,
+    memory: &GuestMemory,
+) -> Result<Option<usize>, ExitReason> {
+    if client.registrations.is_empty() {
+        return Ok(None);
+    }
+    let url = call.url.read(memory)?;
+    if !loopback_target(&url) {
+        return Ok(None);
+    }
+    let method = call.method.read(memory)?;
+    let body = call.body.read(memory)?;
+    let mut last_match = None;
+    for (index, registration) in client.registrations.iter().enumerate() {
+        if registration.matches(&method, &url, &body) {
+            if !registration.consumed {
+                return Ok(Some(index));
+            }
+            last_match = Some(index);
+        }
+    }
+    Ok(last_match)
 }
 
 fn string(memory: &GuestMemory, address: u64, limit: usize) -> Result<Option<Vec<u8>>, ExitReason> {
@@ -168,6 +316,7 @@ pub(super) fn register(registry: &mut ImportRegistry, runtime: &Arc<super::Servi
     let shared = Arc::new(Mutex::new(Client::default()));
     register_wave14_async(registry, &shared, runtime);
     register_response(registry, &shared);
+    register_mocks(registry, &shared);
     // Lifecycle plus the explicitly supported, pre-transport request surface.
     let state = Arc::clone(&shared);
     registry.register_with_status(
@@ -577,7 +726,7 @@ pub(super) fn register(registry: &mut ImportRegistry, runtime: &Arc<super::Servi
     register_wave13_trace(registry);
 }
 
-// Response values are supplied by a guest-side synthetic provider only.
+// Response values are supplied by a guest-side synthetic provider or mock.
 #[derive(Default)]
 struct Response {
     body: Blob,
@@ -911,6 +1060,265 @@ fn register_response(registry: &mut ImportRegistry, shared: &Arc<Mutex<Client>>)
     );
 }
 
+// Mock configuration and filters own their input bytes independently of guest
+// buffers. Explicit removal or clearing is required before the final close.
+fn register_mocks(registry: &mut ImportRegistry, shared: &Arc<Mutex<Client>>) {
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockCallCreate",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            if !output(memory, args.rcx, 8)? {
+                return Ok(INVALID);
+            }
+            let mut s = state.lock().expect("HTTP state");
+            if s.initialized == 0 {
+                return Ok(FAIL);
+            }
+            if s.mocks.len() >= MAX_MOCKS {
+                return Ok(OOM);
+            }
+            let Some(id) = s.next_mock.checked_add(1) else {
+                return Ok(OOM);
+            };
+            let Some(handle) = 0x484d_0000_0000u64.checked_add(id) else {
+                return Ok(OOM);
+            };
+            w64(memory, args.rcx, handle)?;
+            s.next_mock = id;
+            s.mocks.insert(
+                handle,
+                MockCall {
+                    refs: 1,
+                    response: MockResponse::default(),
+                },
+            );
+            Ok(0)
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockCallDuplicateHandle",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let mut s = state.lock().expect("HTTP state");
+            let Some(mock) = s.mocks.get_mut(&args.rcx) else {
+                return Ok(0);
+            };
+            let Some(refs) = mock.refs.checked_add(1) else {
+                return Ok(0);
+            };
+            mock.refs = refs;
+            Ok(args.rcx)
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockCallCloseHandle",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let mut s = state.lock().expect("HTTP state");
+            let Some(mock) = s.mocks.get(&args.rcx) else {
+                return Ok(INVALID);
+            };
+            if mock.refs == 1 {
+                if s.registrations.iter().any(|r| r.handle == args.rcx) {
+                    return Ok(FAIL);
+                }
+                s.mocks.remove(&args.rcx);
+            } else {
+                s.mocks.get_mut(&args.rcx).expect("live mock").refs -= 1;
+            }
+            Ok(0)
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockAddMock",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            let mut s = state.lock().expect("HTTP state");
+            if !s.mocks.contains_key(&args.rcx) {
+                return Ok(INVALID);
+            }
+            if s.registrations.iter().any(|r| r.handle == args.rcx) {
+                return Ok(FAIL);
+            }
+            let len = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32 as usize;
+            if len > MAX_BODY || (args.r9 == 0 && len != 0) {
+                return Ok(INVALID);
+            }
+            let method = string(memory, args.rdx, MAX_TEXT)?;
+            let url = string(memory, args.r8, MAX_TEXT)?;
+            if (args.rdx != 0 && method.as_deref().is_none_or(|m| !token(m)))
+                || (args.r8 != 0
+                    && url.as_ref().is_none_or(|u| {
+                        u.is_empty()
+                            || u.iter().any(|b| b.is_ascii_control() || *b == b' ')
+                            || std::str::from_utf8(u).is_err()
+                    }))
+            {
+                return Ok(INVALID);
+            }
+            let body = if args.r9 == 0 {
+                None
+            } else {
+                let mut bytes = vec![0; len];
+                memory
+                    .read_bytes(args.r9, &mut bytes)
+                    .map_err(ExitReason::MemoryFault)?;
+                Some(bytes)
+            };
+            s.registrations.push(MockRegistration {
+                handle: args.rcx,
+                method,
+                url,
+                body,
+                consumed: false,
+            });
+            Ok(0)
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockRemoveMock",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let mut s = state.lock().expect("HTTP state");
+            let Some(index) = s.registrations.iter().position(|r| r.handle == args.rcx) else {
+                return Ok(FAIL);
+            };
+            s.registrations.remove(index);
+            Ok(0)
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockClearMocks",
+        ServiceStatus::Partial,
+        move |_, _, _| {
+            let mut s = state.lock().expect("HTTP state");
+            if s.initialized == 0 {
+                return Ok(FAIL);
+            }
+            s.registrations.clear();
+            Ok(0)
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockSetMockMatchedCallback",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let s = state.lock().expect("HTTP state");
+            if !s.mocks.contains_key(&args.rcx) {
+                return Ok(INVALID);
+            }
+            if args.rdx == 0 {
+                return Ok(INVALID);
+            }
+            Ok(0x8000_4001) // E_NOTIMPL: no mock-match callback dispatch
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockResponseSetResponseBodyBytes",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            let mut s = state.lock().expect("HTTP state");
+            let Some(mock) = s.mocks.get_mut(&args.rcx) else {
+                return Ok(INVALID);
+            };
+            let len = args.r8 as u32 as usize;
+            if len > MAX_BODY || (args.rdx == 0 && len != 0) {
+                return Ok(INVALID);
+            }
+            let mut body = vec![0; len];
+            if len != 0 {
+                memory
+                    .read_bytes(args.rdx, &mut body)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+            mock.response.body = body;
+            Ok(0)
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockResponseSetStatusCode",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let mut s = state.lock().expect("HTTP state");
+            let Some(mock) = s.mocks.get_mut(&args.rcx) else {
+                return Ok(INVALID);
+            };
+            mock.response.status = args.rdx as u32;
+            Ok(0)
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockResponseSetNetworkErrorCode",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let mut s = state.lock().expect("HTTP state");
+            let Some(mock) = s.mocks.get_mut(&args.rcx) else {
+                return Ok(INVALID);
+            };
+            mock.response.network_error = args.rdx as u32;
+            mock.response.platform_error = args.r8 as u32;
+            Ok(0)
+        },
+    );
+    let state = Arc::clone(shared);
+    registry.register_with_status(
+        DLL,
+        "HCMockResponseSetHeader",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            let mut s = state.lock().expect("HTTP state");
+            let Some(mock) = s.mocks.get_mut(&args.rcx) else {
+                return Ok(INVALID);
+            };
+            let Some(name) = string(memory, args.rdx, MAX_TEXT)? else {
+                return Ok(INVALID);
+            };
+            let Some(value) = string(memory, args.r8, MAX_TEXT)? else {
+                return Ok(INVALID);
+            };
+            if !token(&name)
+                || std::str::from_utf8(&value).is_err()
+                || value.iter().any(|b| b.is_ascii_control() && *b != b'\t')
+            {
+                return Ok(INVALID);
+            }
+            if mock
+                .response
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(&name))
+            {
+                return Ok(FAIL);
+            }
+            if mock.response.headers.len() >= MAX_HEADERS {
+                return Ok(OOM);
+            }
+            mock.response.headers.push((name, value));
+            Ok(0)
+        },
+    );
+}
+
 // Public libHttpClient trace-level values (Off through Verbose). ETW has no
 // host equivalent here; local diagnostic output is a separate bounded sink.
 fn register_wave13_trace(registry: &mut ImportRegistry) {
@@ -1009,10 +1417,9 @@ fn register_wave13_trace(registry: &mut ImportRegistry) {
     );
 }
 
-// The synthetic HTTP client has no network transport. A request with a
-// configured URL can complete with ERROR_NETWORK_UNREACHABLE, never a
-// fabricated successful HTTP status. Cleanup is admitted only when no call
-// handles remain. Other lifecycle/racing operations remain unsupported.
+// The synthetic HTTP client has no network transport. Only explicit matching
+// loopback mock responses complete successfully. Every other configured request
+// completes with ERROR_NETWORK_UNREACHABLE. Cleanup requires closing handles.
 fn register_wave14_async(
     registry: &mut ImportRegistry,
     shared: &Arc<Mutex<Client>>,
@@ -1029,23 +1436,50 @@ fn register_wave14_async(
             if s.initialized == 0 {
                 return Ok(FAIL);
             }
-            let Some(c) = s.calls.get_mut(&args.rcx) else {
+            let Some(c) = s.calls.get(&args.rcx) else {
                 return Ok(INVALID);
             };
             if c.method.len == 0 || c.url.len == 0 || c.performed {
                 return Ok(INVALID);
             }
             const OFFLINE: u64 = 0x8007_04cf; // HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE)
-            let result =
-                super::xasync::complete_native_offline(&services, memory, args.rdx, OFFLINE)?;
-            if result == 0 {
-                c.response.release(memory);
-                c.response = Response::default();
-                c.response.network_error = OFFLINE as u32;
-                c.response.platform_error = 1231;
-                c.performed = true;
+            let matched = matching_mock(&s, c, memory)?;
+            let (response, status) = if let Some(index) = matched {
+                // Validate the full XAsyncBlock before staging guest allocations.
+                if !output(memory, args.rdx, 56)? {
+                    return Ok(INVALID);
+                }
+                let mock = s
+                    .mocks
+                    .get(&s.registrations[index].handle)
+                    .expect("registered mock");
+                (mock.response.copy_to_guest(memory)?, 0)
+            } else {
+                (
+                    Response {
+                        network_error: OFFLINE as u32,
+                        platform_error: 1231,
+                        ..Response::default()
+                    },
+                    OFFLINE,
+                )
+            };
+            match super::xasync::complete_native_offline(&services, memory, args.rdx, status) {
+                Ok(0) => {
+                    let c = s.calls.get_mut(&args.rcx).expect("live call");
+                    c.response.release(memory);
+                    c.response = response;
+                    c.performed = true;
+                    if let Some(index) = matched {
+                        s.registrations[index].consumed = true;
+                    }
+                    Ok(0)
+                }
+                result => {
+                    response.release(memory);
+                    result
+                }
             }
-            Ok(result)
         },
     );
     let state = Arc::clone(shared);
@@ -1056,7 +1490,7 @@ fn register_wave14_async(
         ServiceStatus::Partial,
         move |args, _, memory| {
             let mut s = state.lock().expect("HTTP state");
-            if s.initialized == 0 || !s.calls.is_empty() {
+            if s.initialized == 0 || !s.calls.is_empty() || !s.mocks.is_empty() {
                 return Ok(FAIL);
             }
             let result = super::xasync::complete_native_offline(&services, memory, args.rcx, 0)?;

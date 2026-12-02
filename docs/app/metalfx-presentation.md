@@ -18,7 +18,7 @@ not make a guest run faster.
 | Off (default) | Bilinear filtering, as before this feature. |
 | Automatic | MetalFX spatial scaling when the GPU supports it and the frame is enlarged; bilinear filtering otherwise. |
 | MetalFX Spatial | Same rules as Automatic. The window states the reason whenever it uses bilinear filtering. |
-| MetalFX Temporal | Not available in this window. Temporal scaling needs depth, motion vectors and jitter offsets, and the presentation stream carries color only. The window uses spatial scaling instead and says so. |
+| MetalFX Temporal | Not available in this window. Temporal scaling needs depth, motion vectors and jitter offsets, and the presentation stream carries color only. The window uses spatial scaling instead and says so. Xenora's own temporal path and test scene are described in [MetalFX temporal upscaling](metalfx-temporal.md). |
 
 The status bar under the frame shows the path that actually ran, for example
 `MetalFX spatial 256×256 → 1400×1400`, and the GPU time of the last
@@ -166,7 +166,7 @@ objectively with bilinear filtering or a native-resolution render.
 
 ## Limitations
 
-- Temporal scaling, frame interpolation and denoising are not used anywhere. The presentation stream supplies color only.
+- Temporal scaling is not used in this window, because the presentation stream supplies color only. It runs only in the authored fixture window described in [MetalFX temporal upscaling](metalfx-temporal.md). Frame interpolation and denoising are not used anywhere.
 - Scaling is presentation-only and does not reduce guest rendering work.
 - HDR presentation and wide-gamut color are not handled. Guest frames are treated as 8-bit display-encoded color.
 - No physical display, compositor or external-display behavior was measured.

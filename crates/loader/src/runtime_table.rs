@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1138] = [
+pub static SERVICES: [ServiceMetadata; 1140] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12099,6 +12099,28 @@ pub static SERVICES: [ServiceMetadata; 1138] = [
     },
     ServiceMetadata {
         library: "iphlpapi.dll",
+        symbol: "GetBestInterface",
+        parameters: &[Parameter { name: "destination", kind: "u32" }, Parameter { name: "index", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1",
+        reference: "iphlpapi.h GetBestInterface",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "GetBestInterfaceEx",
+        parameters: &[Parameter { name: "destination", kind: "ptr" }, Parameter { name: "index", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null pointers or unsupported address families or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1 or ::1",
+        reference: "netioapi.h GetBestInterfaceEx",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
         symbol: "GetIfTable",
         parameters: &[Parameter { name: "table", kind: "ptr" }, Parameter { name: "size", kind: "ptr" }, Parameter { name: "sorted", kind: "u32" }],
         result: "u32",
@@ -22449,6 +22471,24 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u32(2)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_ip_addr_table(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetBestInterface", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_best_interface(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "GetBestInterfaceEx", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::get_best_interface_ex(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

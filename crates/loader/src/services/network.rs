@@ -16,6 +16,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const WSAEINVAL: u32 = 10022;
@@ -1218,6 +1219,66 @@ fn loopback_if_row() -> Vec<u8> {
     put32(&mut row, 600, description.len() as u32);
     row[604..604 + description.len()].copy_from_slice(description);
     row
+}
+
+fn loopback_route_result(
+    out: u64,
+    matches: bool,
+    context: &mut ServiceContext<'_>,
+) -> Outcome<u32> {
+    if out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if !matches {
+        return Ok(ERROR_NOT_FOUND);
+    }
+    context
+        .memory
+        .write_u32(out, LOOPBACK_INDEX)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// GetBestInterface selects the only IPv4 route existing in Xenora: exact loopback.
+pub(crate) fn get_best_interface(
+    context: &mut ServiceContext<'_>,
+    destination: u32,
+    out: u64,
+) -> Outcome<u32> {
+    let loopback = destination == u32::from_le_bytes([127, 0, 0, 1]);
+    loopback_route_result(out, loopback, context)
+}
+
+/// GetBestInterfaceEx selects the loopback interface for exact IPv4/IPv6 loopback destinations.
+pub(crate) fn get_best_interface_ex(
+    context: &mut ServiceContext<'_>,
+    destination: u64,
+    out: u64,
+) -> Outcome<u32> {
+    if destination == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let family = context.memory.read_u16(destination).map_err(fault)?;
+    let matches = match family {
+        2 => {
+            let mut bytes = [0; 4];
+            context
+                .memory
+                .read_bytes(destination + 4, &mut bytes)
+                .map_err(fault)?;
+            bytes == [127, 0, 0, 1]
+        }
+        23 => {
+            let mut bytes = [0; 16];
+            context
+                .memory
+                .read_bytes(destination + 8, &mut bytes)
+                .map_err(fault)?;
+            bytes == Ipv6Addr::LOCALHOST.octets()
+        }
+        _ => return Ok(ERROR_INVALID_PARAMETER),
+    };
+    loopback_route_result(out, matches, context)
 }
 
 /// GetIfTable serializes the one-row MIB-II interface table.

@@ -9155,6 +9155,20 @@ service iphlpapi.dll GetIpAddrTable(table: ptr, size: ptr, sorted: u32) -> u32
     ref iphlpapi.h GetIpAddrTable
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll GetBestInterface(destination: u32, index: ptr) -> u32
+    handler get_best_interface
+    status partial
+    fails ERROR_INVALID_PARAMETER for null output or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1
+    ref iphlpapi.h GetBestInterface
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetBestInterfaceEx(destination: ptr, index: ptr) -> u32
+    handler get_best_interface_ex
+    status partial
+    fails ERROR_INVALID_PARAMETER for null pointers or unsupported address families or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1 or ::1
+    ref netioapi.h GetBestInterfaceEx
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll GetIfTable(table: ptr, size: ptr, sorted: u32) -> u32
     handler get_if_table
     status partial

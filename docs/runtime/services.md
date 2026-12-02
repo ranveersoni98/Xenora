@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1095 |
+| Services with a declared ABI | 1096 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1080 |
-| Unique handler implementations | 1004 |
+| Generated adapters | 1081 |
+| Unique handler implementations | 1005 |
 | Implemented | 266 |
-| Partial | 822 |
+| Partial | 823 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1095 |
+| Conformance-tested through guest dispatch | 1096 |
 | API-set aliases (not services) | 951 |
 | Independently accepted | 0 |
 
@@ -1097,6 +1097,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ntdll.dll!RtlIpv4StringToAddressExW` | `(text: ptr, strict: u32, address: ptr, port: ptr) -> u32` | implemented | STATUS_INVALID_PARAMETER for malformed input |
 | `ntdll.dll!RtlIpv6AddressToStringW` | `(address: ptr, output: ptr) -> ptr` | implemented | null for null input or output |
 | `ntdll.dll!RtlIpv6StringToAddressW` | `(text: ptr, terminator: ptr, address: ptr) -> u32` | partial | STATUS_INVALID_PARAMETER for malformed input; scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW |
+| `ntdll.dll!RtlIpv6StringToAddressExW` | `(text: ptr, address: ptr, scope: ptr, port: ptr) -> u32` | partial | STATUS_INVALID_PARAMETER for malformed input; numeric scope identifiers and bracketed numeric ports are supported, but interface-name scopes are not resolved |
 | `advapi32.dll!EventRegister` | `(provider_id: ptr, callback: ptr, context_value: ptr, output: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for null or zero provider identity; ETW controller callbacks and sessions are not modelled |
 | `advapi32.dll!EventUnregister` | `(handle: u64) -> u32` | implemented | ERROR_INVALID_HANDLE for foreign or already-unregistered providers |
 | `advapi32.dll!EventWrite` | `(handle: u64, descriptor: ptr, count: u32, data: ptr) -> u32` | partial | ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model |

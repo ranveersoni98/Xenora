@@ -163,6 +163,69 @@ pub(crate) fn rtl_ipv6_string_to_address_w(
     Ok(STATUS_SUCCESS)
 }
 
+fn parse_ipv6_ex(units: &[u16]) -> Option<([u8; 16], u32, u16)> {
+    let text = String::from_utf16(units).ok()?;
+    let (inner, port) = if let Some(rest) = text.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let inner = &rest[..close];
+        let tail = &rest[close + 1..];
+        let port = if tail.is_empty() {
+            0
+        } else if let Some(port) = tail.strip_prefix(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            port.parse().ok()?
+        } else {
+            return None;
+        };
+        (inner, port)
+    } else {
+        (text.as_str(), 0)
+    };
+    let (address_text, scope) = if let Some((address, scope)) = inner.split_once('%') {
+        if scope.is_empty() || !scope.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (address, scope.parse::<u32>().ok()?)
+    } else {
+        (inner, 0)
+    };
+    let address = address_text.parse::<Ipv6Addr>().ok()?.octets();
+    Some((address, scope, port))
+}
+
+/// RtlIpv6StringToAddressExW parses numeric IPv6 text with optional numeric
+/// scope and bracketed port suffix.
+pub(crate) fn rtl_ipv6_string_to_address_ex_w(
+    context: &mut ServiceContext<'_>,
+    input: u64,
+    address: u64,
+    scope: u64,
+    port: u64,
+) -> Outcome<u32> {
+    if input == 0 || address == 0 || scope == 0 || port == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let units = read_wide(context.memory, input, 74)?;
+    let Some((address_bytes, scope_value, port_value)) = parse_ipv6_ex(&units) else {
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    context
+        .memory
+        .write_bytes(address, &address_bytes)
+        .map_err(fault)?;
+    context
+        .memory
+        .write_u32(scope, scope_value)
+        .map_err(fault)?;
+    context
+        .memory
+        .write_u16(port, port_value.to_be())
+        .map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
 /// RtlIpv4AddressToStringW writes dotted decimal and answers the terminator address.
 pub(crate) fn rtl_ipv4_address_to_string_w(
     context: &mut ServiceContext<'_>,

@@ -3167,6 +3167,64 @@ Run the CPU suite with `cargo test --locked -p xenora-streaming`. On a native
 Metal device, the feature suite is
 `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-streaming --features gpu-tests -- --test-threads=1`.
 
+### Host save containers
+
+The independent `xenora-save` crate implements a local provider/container/blob
+persistence model informed by public XGameSave documentation. It validates the
+documented container-name grammar, publishes containers after their first
+submitted update, supports multi-blob writes and deletes in one atomic update,
+and enforces a 16 MiB per-blob and per-update payload bound plus a default
+256 MiB provider quota. Committed containers use an original integrity-checked
+snapshot file replaced atomically. Its checksum covers the structural header
+fields as well as blob entries; failures leave the prior committed snapshot
+unchanged and corrupt snapshots fail closed. Concurrent commits for one
+provider are serialized.
+
+The host API additionally caps one serialized container at 64 MiB, each
+container at 1024 blobs and one provider at 1024 committed containers. Blob
+names are bounded to printable ASCII because the reviewed public pages do not
+define a complete blob character set. Container deletion is refused while a
+handle or update is open. There is no guest `XGameSave` registration,
+Connected Storage ABI, Xbox Live identity, cloud synchronization, console save
+format or commercial-title compatibility. See `docs/runtime/save.md`; run the
+suite with `cargo test --locked -p xenora-save`.
+
+### Deterministic local user profiles
+
+The independent `xenora-profile` crate provides host-only local profile
+fixtures informed by public XUser documentation. A validated directory holds
+at most sixteen synthetic users, assigns session-local IDs, exposes bounded
+modern/classic gamertag components with exact UTF-8 buffer-size behavior, and
+reports fixture locale/region metadata. Handle duplication, user comparison,
+independent closure and directory-wide expiry are race-free, with at most 256
+live handles.
+
+The crate does not implement guest `XUser` registration, Xbox Live network
+authentication, account UI, real Microsoft account identity, tokens or any
+privilege elevation. Those operations fail explicitly. Fixture keys are not
+XUIDs and the built-in `XenoraLocal`/`en-US`/`US` values are deterministic
+synthetic defaults, not host-account facts. See `docs/runtime/profiles.md`;
+run the suite with `cargo test --locked -p xenora-profile`.
+
+### Read-only package VFS
+
+The independent `xenora-package-vfs` crate maps bounded Windows-style drive
+paths onto explicitly mounted host package directories. An immutable table holds
+up to sixteen ASCII drive mounts, rejects duplicate drives, resolves components
+case-insensitively, accepts both slash forms as separators, and refuses
+drive-relative paths, host absolute paths, `.`/`..` traversal, control
+characters, symlinks and escapes outside a mount. Only regular files up to
+64 MiB open; one table supports 256 live handles and a 128 MiB concurrent-read
+memory budget. Handles close independently and expire when the VFS closes.
+Tests include deterministic adversarial path inputs and 10,000-cycle open/close
+churn.
+
+This is not guest Win32 file-service registration, writable storage, package
+compression/encryption, or an authentic Xbox package format. Unicode lowercase
+matching is a documented host approximation rather than exact NTFS case-mapping
+evidence. See `docs/runtime/package-vfs.md`; run the suite with
+`cargo test --locked -p xenora-package-vfs`.
+
 ### Chunked streaming acceptance guest
 
 `tests/compat_fixtures/stream_archive.c` is an original freestanding witness

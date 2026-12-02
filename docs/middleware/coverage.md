@@ -51,6 +51,27 @@ Xbox hardware agreement or game compatibility.
 | Loader GameInput v0 surface | Implemented, very narrow empty-device boundary | The runtime service inventory describes the separate loader-side ordinal/factory and empty device set. Real devices, host interception and input readings remain unsupported there. |
 | XInput shaping, rumble and physical controller bridge | Unsupported in this slice | Existing input work is tracked separately. No deadzone, motor, impulse-trigger, macOS HID or commercial-title compatibility is claimed here. |
 
+## Save persistence
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Host save provider/container/blob model | Implemented, partial | `xenora-save` provides original safe-Rust local persistence, strict documented container-name validation, deferred container publication, atomic multi-blob update replacement, blob enumeration and reads, payload quota accounting, corruption fail-closed behavior, lifecycle expiry and serialized concurrent commits. Fourteen integration tests pass locally on Apple Silicon. |
+| Guest XGameSave or Connected Storage ABI | Unsupported | No runtime registration, guest COM/ABI adapters, Xbox Live identity, cloud synchronization or authentic console save format exists. The host implementation uses an original snapshot format and additional Xenora bounds. |
+
+## User profiles
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Deterministic local profile fixtures | Implemented, partial | `xenora-profile` provides original safe-Rust host fixtures, deterministic session-local IDs, bounded gamertag/locale/region metadata, exact UTF-8 buffer-size behavior, duplicate-handle comparison, lifecycle expiry, bounded handles and race-free concurrent queries. Nine integration tests pass locally on Apple Silicon. |
+| Guest XUser ABI and Xbox Live identity | Unsupported | No runtime registration, real account, network authentication, UI, token, privilege elevation or XUID exists. Fixture keys are synthetic and must not be represented as Xbox services identity. |
+
+## Package virtualization
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Read-only multi-package VFS mounts | Implemented, partial | `xenora-package-vfs` provides original safe-Rust immutable host mounts, Windows-style drive parsing, case-insensitive in-root lookup, traversal/symlink refusal, bounded regular-file handles, lifecycle expiry, a pending-read memory budget and race-free concurrent reads. Nine integration tests pass locally on Apple Silicon. |
+| Guest package file ABI or writable package VFS | Unsupported | No Win32 loader/file-service registration, write operations, authentic Xbox package format, compression, encryption, signature validation or cross-process mutation protection exists. |
+
 ## Licensing and clean-room boundaries
 
 - Use only public documentation, public SDK text with verified file-level licenses,

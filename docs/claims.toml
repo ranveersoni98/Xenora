@@ -389,3 +389,63 @@ retrieved = "2026-12-02"
 architecture = "Apple M1 Max, macOS 27.2.1, native ARM64, Rust 1.100.0"
 test = "cargo test --locked -p xenora-streaming --test gdeflate"
 uncertainty = "Reference vectors used microsoft/DirectStorage commit 1a68f632f0c88cb69d393b02343d0f5bddc932a7 with NVIDIA libdeflate commit 8ba9502fb30d2bf728592d121f0d402e40c8cb05, generated out-of-tree. No Xbox hardware, commercial asset, GPU decoder or independent reviewer acceptance is claimed."
+
+[[claim]]
+id = "CLAIM-XGAMESAVE-PUBLIC-BOUNDS"
+class = "B"
+claim = "Public Microsoft XGameSave documentation describes a provider/container/blob model, documented container-name validation, one atomic update per container, at most one modification per blob per update, a 16 MB update and individual-blob limit, and a default 256 MB per-user/per-title quota."
+sources = [
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/game-save/xgamesave?view=gdk-2610",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/game-save/game-saves-storage-systems?view=gdk-2604",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/game-save/game-saves-debugging?view=gdk-2604",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgamesave/functions/xgamesavecreatecontainer?view=gdk-2604",
+]
+retrieved = "2026-12-02"
+architecture = "Public Microsoft GDK XGameSave documentation"
+test = "Read the public overview, storage-limits, debugging and container-creation pages. No proprietary SDK headers, console files or implementation source were used."
+uncertainty = "The reviewed public pages do not establish the complete guest ABI, exact blob-name character rules, console storage layout, cloud conflict behavior or restricted console details. Numeric byte-valued constants in Xenora are host bounds derived from the documented decimal MB values."
+
+[[claim]]
+id = "CLAIM-SAVE-HOST-ATOMIC-M1"
+class = "A"
+claim = "The original xenora-save host implementation persisted exact blob payloads across provider reopening, rejected duplicate/oversized/quota-exceeding actions without changing the prior snapshot, failed closed on corrupted snapshots, enforced handle lifetimes and completed concurrent reads with serialized commits in its integration suite."
+sources = ["crates/save/src/lib.rs", "crates/save/tests/save.rs", "docs/runtime/save.md"]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
+test = "cargo test --locked -p xenora-save"
+uncertainty = "Fourteen original host-side tests use synthetic data and temporary local directories. No Windows reference comparison, Xbox hardware, guest ABI, cloud synchronization, commercial title or independent acceptance is claimed."
+
+[[claim]]
+id = "CLAIM-XUSER-PUBLIC-IDENTITY"
+class = "B"
+claim = "Public Microsoft XUser documentation distinguishes a session-local user ID from the Xbox services ID, warns that local IDs must not track users across gaming sessions, describes handles that can refer to the same user, and exposes separate modern, modern-suffix, unique-modern and classic gamertag components."
+sources = [
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/user/player-identity-xuser?view=gdk-2610",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xuser/functions/xusergetlocalid?view=gdk-2510",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xuser/functions/xusergetgamertag?view=gdk-2604",
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/services/fundamentals/identity/user-profile/gamertags/live-gamertags-overview?view=gdk-2510",
+]
+retrieved = "2026-12-02"
+architecture = "Public Microsoft GDK XUser documentation"
+test = "Read the public identity, local-ID, gamertag-query and gamertag-overview pages. No proprietary SDK headers, console files or implementation source were used."
+uncertainty = "The reviewed pages do not establish a complete guest ABI, exact gamertag validation policy, local-ID numeric generation, console account behavior or restricted implementation details. Xenora uses explicit synthetic fixture bounds rather than claiming those rules."
+
+[[claim]]
+id = "CLAIM-PROFILE-HOST-FIXTURES-M1"
+class = "A"
+claim = "The original xenora-profile host implementation produced deterministic local fixture IDs and metadata, exact gamertag component bytes and required sizes, rejected malformed fixtures and short buffers without partial writes, enforced independent and directory-wide handle expiry and a 256-handle bound, and completed concurrent duplicate/query tests."
+sources = ["crates/profile/src/lib.rs", "crates/profile/tests/profile.rs", "docs/runtime/profiles.md"]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
+test = "cargo test --locked -p xenora-profile"
+uncertainty = "Nine original host-side tests use synthetic fixture data only. No Windows reference comparison, Xbox hardware, guest ABI, Xbox Live network, real account, commercial title or independent acceptance is claimed."
+
+[[claim]]
+id = "CLAIM-PACKAGE-VFS-HOST-M1"
+class = "A"
+claim = "The original xenora-package-vfs host implementation resolved case-insensitive Windows-style drive paths across multiple read-only mounts, rejected traversal/host-absolute paths and symlinked components, bounded regular files and live handles, enforced lifecycle expiry, and completed concurrent open/read tests."
+sources = ["crates/package-vfs/src/lib.rs", "crates/package-vfs/tests/vfs.rs", "docs/runtime/package-vfs.md"]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
+test = "cargo test --locked -p xenora-package-vfs"
+uncertainty = "Seven original host-side tests use temporary synthetic files. Unicode lowercase lookup is a host approximation, not NTFS evidence. No Windows reference comparison, Xbox hardware, guest ABI, authentic package format, commercial title or independent acceptance is claimed."

@@ -75,6 +75,10 @@ pub enum SamplingError {
     SamplerUnsupportedBits { mask: u128 },
     /// Explicit level of detail is not a representable integer mip level.
     InvalidLod,
+    /// Typed image store data was NaN or infinite.
+    NonFiniteStoreData,
+    /// Typed image store coordinate or mip was outside the resource.
+    StoreOutOfBounds,
 }
 
 impl fmt::Display for SamplingError {
@@ -121,6 +125,8 @@ impl fmt::Display for SamplingError {
                 write!(f, "sampler sets unsupported bits 0x{mask:x}")
             }
             Self::InvalidLod => write!(f, "explicit LOD is not a representable integer mip level"),
+            Self::NonFiniteStoreData => write!(f, "typed image store data is non-finite"),
+            Self::StoreOutOfBounds => write!(f, "typed image store is outside the resource"),
         }
     }
 }
@@ -296,6 +302,111 @@ pub fn sample_rgba8_2d(
         .ok_or(SamplingError::BufferTooSmall)?;
 
     Ok([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Read one integer-addressed RGBA8 texel under Xenora's explicit typed-image
+/// zeroing contract.
+///
+/// Coordinates are the raw 32-bit address words. A mip outside the descriptor
+/// or an x/y coordinate outside that level's extent contributes no texel and
+/// yields `Ok(None)`, which the instruction interpreters write as zero. This
+/// bounded contract deliberately chooses zeroing rather than guessing at
+/// clamping behavior the public RDNA 2 guide does not specify for typed image
+/// loads. Texture backing-store shortfalls remain hard errors.
+pub fn load_rgba8_2d(
+    data: &[u8],
+    desc: &Rgba8TextureDesc,
+    mip: u32,
+    x_bits: u32,
+    y_bits: u32,
+) -> Result<Option<[u8; 4]>, SamplingError> {
+    let required = desc.required_size()?;
+    if data.len() < required {
+        return Err(SamplingError::BufferTooSmall);
+    }
+    let Some(layout) = desc.mip_layouts.get(mip as usize) else {
+        return Ok(None);
+    };
+    let x = x_bits as usize;
+    let y = y_bits as usize;
+    if x >= layout.width || y >= layout.height {
+        return Ok(None);
+    }
+    let row_start = layout
+        .offset
+        .checked_add(
+            y.checked_mul(layout.row_pitch)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let texel_offset = row_start
+        .checked_add(
+            x.checked_mul(RGBA8_TEXEL_BYTES)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let bytes = data
+        .get(texel_offset..texel_offset + RGBA8_TEXEL_BYTES)
+        .ok_or(SamplingError::BufferTooSmall)?;
+    Ok(Some([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Convert one binary32 normalized component to RGBA8 under Xenora's explicit
+/// typed-store contract: NaN and infinities are refused, finite values clamp
+/// to `[0, 1]`, scale by 255 and round to nearest, ties to even.
+pub fn store_unorm8_component(bits: u32) -> Result<u8, SamplingError> {
+    let value = f32::from_bits(bits);
+    if !value.is_finite() {
+        return Err(SamplingError::NonFiniteStoreData);
+    }
+    Ok((value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8)
+}
+
+/// Store one whole integer-addressed RGBA8 texel. DMASK-selected source lanes
+/// arrive in `components`; unselected components are zero before this helper is
+/// called, matching the public RDNA 2 whole-element write rule. Unlike the
+/// typed-load zeroing contract, an out-of-range store is a hard error: the
+/// public RDNA 2 text does not define the hardware result, and Xenora refuses
+/// it instead of silently dropping or clamping the write.
+#[allow(clippy::too_many_arguments)]
+pub fn store_rgba8_2d(
+    data: &mut [u8],
+    desc: &Rgba8TextureDesc,
+    mip: u32,
+    x_bits: u32,
+    y_bits: u32,
+    components: [u8; 4],
+) -> Result<(), SamplingError> {
+    let required = desc.required_size()?;
+    if data.len() < required {
+        return Err(SamplingError::BufferTooSmall);
+    }
+    let Some(layout) = desc.mip_layouts.get(mip as usize) else {
+        return Err(SamplingError::StoreOutOfBounds);
+    };
+    let x = x_bits as usize;
+    let y = y_bits as usize;
+    if x >= layout.width || y >= layout.height {
+        return Err(SamplingError::StoreOutOfBounds);
+    }
+    let row_start = layout
+        .offset
+        .checked_add(
+            y.checked_mul(layout.row_pitch)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let texel_offset = row_start
+        .checked_add(
+            x.checked_mul(RGBA8_TEXEL_BYTES)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let texel = data
+        .get_mut(texel_offset..texel_offset + RGBA8_TEXEL_BYTES)
+        .ok_or(SamplingError::BufferTooSmall)?;
+    texel.copy_from_slice(&components);
+    Ok(())
 }
 
 /// The RDNA 2 image resource descriptor (T#) type value for a 2D texture.

@@ -41,6 +41,13 @@ Xbox hardware agreement or game compatibility.
 | Bink or console video ABI | Unsupported | No Bink decoder, RAD Game Tools integration, console-specific video ABI, DRM handling or game video compatibility exists. |
 | Audio/video synchronization | Unsupported | No synchronized presentation pipeline exists. XAudio2 work is tracked separately and is not evidence of media playback. |
 
+## Package virtualization
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Read-only multi-package VFS mounts | Implemented, partial | `xenora-package-vfs` provides original safe-Rust immutable host mounts, Windows-style drive parsing, case-insensitive in-root lookup, traversal/symlink refusal, bounded regular-file handles, lifecycle expiry, a pending-read memory budget and race-free concurrent reads. Six integration tests pass locally on Apple Silicon. |
+| Guest package file ABI or writable package VFS | Unsupported | No Win32 loader/file-service registration, write operations, authentic Xbox package format, compression, encryption, signature validation or cross-process mutation protection exists. |
+
 ## Licensing and clean-room boundaries
 
 - Use only public documentation, public SDK text with verified file-level licenses,

@@ -312,3 +312,13 @@ retrieved = "2026-12-01"
 architecture = "Apple M1 Max, macOS 27.2.1, native ARM64"
 test = "cargo test --locked -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored (actual device access)"
 uncertainty = "One local default output device and a silent PCM test waveform. Ring consumption and successful owner cleanup were observed; physical waveform and other device behavior were not measured."
+
+[[claim]]
+id = "CLAIM-PACKAGE-VFS-HOST-M1"
+class = "A"
+claim = "The original xenora-package-vfs host implementation resolved case-insensitive Windows-style drive paths across multiple read-only mounts, rejected traversal/host-absolute paths and symlinked components, bounded regular files and live handles, enforced lifecycle expiry, and completed concurrent open/read tests."
+sources = ["crates/package-vfs/src/lib.rs", "crates/package-vfs/tests/vfs.rs", "docs/runtime/package-vfs.md"]
+retrieved = "2026-12-02"
+architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
+test = "cargo test --locked -p xenora-package-vfs"
+uncertainty = "Six original host-side tests use temporary synthetic files. Unicode lowercase lookup is a host approximation, not NTFS evidence. No Windows reference comparison, Xbox hardware, guest ABI, authentic package format, commercial title or independent acceptance is claimed."

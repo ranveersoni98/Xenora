@@ -309,6 +309,18 @@ private func audioOutputDevices() throws -> [AudioDeviceID] {
     }.sorted()
 }
 
+extension AudioVfsPlaybackModel {
+    /// The model the main window uses: Listen plays the fixture's PCM through
+    /// the default output device.
+    static func playingFixturePreview() -> AudioVfsPlaybackModel {
+        AudioVfsPlaybackModel { pcm in
+            try await Task.detached(priority: .userInitiated) {
+                _ = try playFixturePCM(pcm, mode: .preview)
+            }.value
+        }
+    }
+}
+
 private func playFixturePCM(
     _ pcm: [UInt8], requestedOutput: AudioDeviceID? = nil, mode: FixturePlaybackMode
 ) throws -> FixturePlayback {
@@ -469,17 +481,17 @@ private func playFixturePCM(
     )
 }
 
-/// Owns the latest fixture run. A class with @Published avoids SwiftUI macros,
-/// which the command-line toolchain does not ship.
+/// Owns the latest fixture run.
 @MainActor
-final class FrameModel: ObservableObject {
-    @Published var frame: GuestFrame?
-    @Published var running = false
-    @Published var texturedFrame: TexturedFrame?
-    @Published var runningTextured = false
+@Observable
+final class FrameModel {
+    var frame: GuestFrame?
+    var running = false
+    var texturedFrame: TexturedFrame?
+    var runningTextured = false
     /// Host wall time of the latest run of each fixture, measured here, for the HUD.
-    @Published var frameMs: Double?
-    @Published var texturedMs: Double?
+    var frameMs: Double?
+    var texturedMs: Double?
 
     private static func timed<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> (T, Double) {
         await Task.detached {
@@ -517,20 +529,20 @@ struct InspectionResult: Sendable {
 
 /// Read-only compatibility inspection of a user-chosen file. Nothing in it is executed.
 @MainActor
-final class InspectionModel: ObservableObject {
-    static let shared = InspectionModel()
-    @Published var fileName: String?
+@Observable
+final class InspectionModel {
+    var fileName: String?
     /// The inspected file, which the Run action runs.
-    @Published var url: URL?
-    @Published var report = ""
-    @Published var compatJSON = ""
-    @Published var compat: CompatibilityReport?
-    @Published var status: Int32 = Int32(XENORA_OK)
-    @Published var busy = false
-    @Published var importing = false
+    var url: URL?
+    var report = ""
+    var compatJSON = ""
+    var compat: CompatibilityReport?
+    var status: Int32 = Int32(XENORA_OK)
+    var busy = false
+    var importing = false
     /// Why the last file selection could not be used, shown until the next selection.
-    @Published var selectionError: String?
-    @Published private(set) var exportError: String?
+    var selectionError: String?
+    private(set) var exportError: String?
 
     /// Shows the read-only file importer, from the button or File > Open Executable….
     func requestImport() {
@@ -555,10 +567,17 @@ final class InspectionModel: ObservableObject {
     /// `--smoke-inspection-order` check.
     private let reader: @Sendable (URL) -> InspectionResult
     /// Number of the latest `inspect` call. Only that call may publish a result.
-    private var latestRequest: UInt64 = 0
+    @ObservationIgnored private var latestRequest: UInt64 = 0
+    /// Runs before a new file replaces the current selection. `AppModel` uses
+    /// it to clear the previous file's program run.
+    private let selectionWillChange: @MainActor () -> Void
 
-    init(reader: @escaping @Sendable (URL) -> InspectionResult = InspectionModel.run) {
+    init(
+        reader: @escaping @Sendable (URL) -> InspectionResult = InspectionModel.run,
+        selectionWillChange: @escaping @MainActor () -> Void = {}
+    ) {
         self.reader = reader
+        self.selectionWillChange = selectionWillChange
     }
 
     var failed: Bool { !busy && fileName != nil && status != Int32(XENORA_OK) }
@@ -570,7 +589,7 @@ final class InspectionModel: ObservableObject {
         exportError = nil
         fileName = url.lastPathComponent
         self.url = url
-        ProgramRunModel.shared.clear()
+        selectionWillChange()
         report = ""
         compatJSON = ""
         compat = nil
@@ -625,11 +644,11 @@ final class InspectionModel: ObservableObject {
             var text = [CChar](repeating: 0, count: Int(required))
             status = xenora_inspect_executable(bytes, UInt64(data.count), &text, required, &required)
             let compat = bytes.flatMap { compatJSON($0, count: data.count) }
-            return InspectionResult(status: status, report: String(cString: text), compatJSON: compat)
+            return InspectionResult(status: status, report: String(nulTerminated: text), compatJSON: compat)
         }
     }
 
-    private nonisolated static func compatJSON(_ bytes: UnsafePointer<UInt8>, count: Int) -> String? {
+    nonisolated static func compatJSON(_ bytes: UnsafePointer<UInt8>, count: Int) -> String? {
         var required: UInt64 = 0
         var probe: CChar = 0
         let probeStatus = xenora_compat_report_executable(bytes, UInt64(count), &probe, 1, &required)
@@ -637,7 +656,7 @@ final class InspectionModel: ObservableObject {
         var text = [CChar](repeating: 0, count: Int(required))
         let status = xenora_compat_report_executable(bytes, UInt64(count), &text, required, &required)
         guard status == Int32(XENORA_OK) || status == Int32(XENORA_INTERNAL_ERROR) else { return nil }
-        return String(cString: text)
+        return String(nulTerminated: text)
     }
 
     func copyCompatibilityJSON() {
@@ -669,16 +688,19 @@ final class InspectionModel: ObservableObject {
     }
 }
 
-/// Receives files opened from Finder (double-click or Open With).
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    func application(_ application: NSApplication, open urls: [URL]) {
-        guard let url = urls.first else { return }
-        MainActor.assumeIsolated { InspectionModel.shared.inspect(url) }
+extension String {
+    /// Decodes a C string buffer filled by the runtime library, replacing the
+    /// deprecated `String(cString:)` array overload. Decoding stops at the first
+    /// NUL, or at the end of the buffer when there is none. Invalid UTF-8 is
+    /// replaced with U+FFFD.
+    init(nulTerminated buffer: [CChar]) {
+        let end = buffer.firstIndex(of: 0) ?? buffer.endIndex
+        self = String(decoding: buffer[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 }
 
 struct InspectorView: View {
-    @ObservedObject var model: InspectionModel
+    let model: InspectionModel
 
     var body: some View {
         Section("Executable inspection (read-only)") {
@@ -727,184 +749,259 @@ struct InspectorView: View {
     }
 }
 
+/// The main window. Each section is its own view that reads only its own
+/// model, so a frame-loop or fixture update redraws that section and not the
+/// whole form. `ContentView`'s body reads only the inspection state it passes
+/// on; `AppModelTests` checks this.
 struct ContentView: View {
-    let probe = RuntimeProbe.run()
-    @ObservedObject var model: FrameModel
-    @ObservedObject var loop: FrameLoopModel
-    @ObservedObject var audio: AudioVfsPlaybackModel
-    @ObservedObject var inspection = InspectionModel.shared
-    @ObservedObject var programRun = ProgramRunModel.shared
-    @ObservedObject var hud = HudSettings.shared
-    @StateObject private var authoredSession = AuthoredPESessionModel()
-    private var frame: GuestFrame? { model.frame }
-
-    private func ms(_ value: Double?) -> String {
-        value.map { String(format: "host run %.1f ms", $0) } ?? "host run -"
-    }
-    private var running: Bool { model.running }
+    let app: AppModel
+    /// Each main window has its own authored PE session panel.
+    @State private var authoredSession = AuthoredPESessionModel()
 
     var body: some View {
-        Form {
-            InspectorView(model: inspection)
-            ProgramRunView(url: inspection.url, model: programRun, hud: hud)
-            AuthoredPESessionView(
-                inspectionURL: inspection.url,
-                inspectedExecutable: inspection.busy || inspection.failed ? nil : inspection.url,
-                model: authoredSession
-            )
-            Section("Display") {
-                Toggle("Show Metal HUD", isOn: $hud.enabled)
-                Text("Overlays the Metal device, frame size, frame counters and host-measured timings on guest frames. Program runs get startup stage traces instead, because they have no draw path yet.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        let inspection = app.inspection
+        NavigationSplitView {
+            LibrarySidebarView(model: app.library)
+                .navigationSplitViewColumnWidth(min: 230, ideal: 280, max: 380)
+        } detail: {
+            Form {
+                LibraryDetailSection(app: app)
+                InspectorView(model: inspection)
+                ProgramRunView(url: inspection.url, model: app.programRun, hud: app.hud)
+                AuthoredPESessionView(
+                    inspectionURL: inspection.url,
+                    inspectedExecutable: inspection.busy || inspection.failed ? nil : inspection.url,
+                    model: authoredSession
+                )
+                HudSettingsSection(hud: app.hud)
+                TrustedFixtureSection(model: app.fixtures, hud: app.hud, connected: app.runtime.connected)
+                AudioVfsFixtureView(model: app.audio, connected: app.runtime.connected, hud: app.hud)
+                FrameLoopSection(loop: app.frameLoop, hud: app.hud, connected: app.runtime.connected)
+                RuntimeProbeSection(probe: app.runtime)
             }
-            Section("Guest display") {
-                if let image = frame?.image {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .interpolation(.none)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 240)
-                        .metalHud(hud.enabled, ["\(frame!.width)x\(frame!.height) offscreen, 1 draw", ms(model.frameMs)])
-                        .accessibilityLabel("Guest frame, \(frame!.width) by \(frame!.height) pixels")
-                    Text("Guest code ran, its draw was rendered by native Metal, and all \(frame!.width * frame!.height) pixels matched the fixture shader's output.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                } else if let frame {
-                    Text("Run failed (status \(frame.status)). No frame is shown.")
-                        .foregroundStyle(.red)
-                }
-                if let tImage = model.texturedFrame?.image {
-                    Image(decorative: tImage, scale: 1)
-                        .resizable()
-                        .interpolation(.none)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, minHeight: 80, maxHeight: 160)
-                        .metalHud(hud.enabled, ["2x2 textured", ms(model.texturedMs)])
-                        .accessibilityLabel("Textured guest frame, 2 by 2 pixels")
-                    Text("Textured fixture ran: persistent texture created, dynamically updated, rendered on Metal, and retired.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Button(running ? "Running…" : "Run trusted fixture") { model.run() }
-                        .disabled(running || !probe.connected)
-                    Button(model.runningTextured ? "Running…" : "Run textured fixture") { model.runTextured() }
-                        .disabled(model.runningTextured || !probe.connected)
-                }
+            .formStyle(.grouped)
+            .dropDestination(for: URL.self) { urls, _ in
+                guard let url = urls.first, url.isFileURL else { return false }
+                inspection.inspect(url)
+                return true
             }
-            AudioVfsFixtureView(model: audio, connected: probe.connected, hudEnabled: hud.enabled)
-            Section("Persistent frame loop") {
-                if let image = loop.image {
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .interpolation(.none)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 240)
-                        .metalHud(hud.enabled, [
-                            "\(XENORA_FIXTURE_FRAME_WIDTH)x\(XENORA_FIXTURE_FRAME_HEIGHT) frame #\(loop.frameId), \(loop.completed) completed",
-                            loop.hostFps.map { String(format: "%.1f frames/s (host)", $0) } ?? "frames/s -",
-                        ])
-                        .accessibilityLabel("Guest frame #\(loop.frameId)")
-                    Text("Frame #\(loop.frameId) (\(loop.completed) completed) • \(loop.stateDescription)")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                } else if loop.state != UInt32(XENORA_LOOP_NONE) {
-                    Text("State: \(loop.stateDescription) • \(loop.completed) completed")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                if let error = loop.errorMessage {
-                    Text(error).foregroundStyle(.red)
-                }
-                HStack {
-                    Button("Start 300 frames") { loop.start(frameCount: 300) }
-                        .disabled(!loop.canStart || !probe.connected)
-                    Button("Interactive (300 frames)") { loop.startInteractive(frameCount: 300) }
-                        .disabled(!loop.canStart || !probe.connected)
-                    Button("Pause") { loop.pause() }
-                        .disabled(!loop.isRunning)
-                    Button("Resume") { loop.resume() }
-                        .disabled(!loop.isPaused)
-                    Button("Stop") { loop.stop() }
-                        .disabled(!loop.isRunning && !loop.isPaused)
-                }
-                FrameJournalExportView(model: loop)
-                if loop.isInteractive && (loop.isRunning || loop.isPaused) {
-                    if let controller = loop.controller {
-                        Text("Controller: \(controller.name)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let vibrationError = loop.controllerVibrationError {
-                        Text(vibrationError)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    HStack {
-                        Button("◀ Left") { loop.sendInput(buttons: UInt32(XENORA_INPUT_LEFT)) }
-                        Button("▶ Right") { loop.sendInput(buttons: UInt32(XENORA_INPUT_RIGHT)) }
-                        Button("Release") { loop.sendInput(buttons: UInt32(XENORA_INPUT_NONE)) }
-                    }
-                    Text("Interactive guest: steer the rendered strip across columns 0..3 with Left/Right.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            LabeledContent("Runtime", value: probe.connected ? "Connected" : "Unavailable (status \(probe.status))")
-            LabeledContent("Interface version", value: "\(probe.abiVersion)")
-            LabeledContent("Trusted fixture sections", value: "\(probe.sections)")
-            LabeledContent("Trusted fixture entry RVA", value: String(format: "0x%X", probe.entryRVA))
-            Text("Run Program shows executable output. Authored PE Session displays verified frames from guests that implement its session protocol.")
-                .foregroundStyle(.secondary)
         }
-        .formStyle(.grouped)
-        .fileImporter(isPresented: $inspection.importing, allowedContentTypes: [.item]) { result in
+        .fileImporter(isPresented: Bindable(inspection).importing, allowedContentTypes: [.item]) { result in
             inspection.importFinished(result)
         }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first, url.isFileURL else { return false }
-            inspection.inspect(url)
-            return true
+        .fileImporter(
+            isPresented: Bindable(app.library).addingExecutables,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls): app.library.addExecutables(urls)
+            case .failure(let error):
+                app.library.noteImportFailure("executable selection", error: error)
+            }
         }
-        .frame(minWidth: 520, minHeight: 680)
+        .fileImporter(isPresented: Bindable(app.library).addingFolder, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let url): _ = app.library.addFolder(url)
+            case .failure(let error): app.library.noteImportFailure("folder selection", error: error)
+            }
+        }
+        .fileImporter(isPresented: Bindable(app.library).choosingArtwork, allowedContentTypes: [.image]) { result in
+            app.library.importArtworkFinished(result)
+        }
+        .frame(minWidth: 760, minHeight: 680)
         .onDisappear { authoredSession.cancel() }
     }
 }
 
+private func hostRunMilliseconds(_ value: Double?) -> String {
+    value.map { String(format: "host run %.1f ms", $0) } ?? "host run -"
+}
+
+struct HudSettingsSection: View {
+    @Bindable var hud: HudSettings
+
+    var body: some View {
+        Section("Display") {
+            Toggle("Show Metal HUD", isOn: $hud.enabled)
+            Text("Overlays the Metal device, frame size, frame counters and host-measured timings on guest frames. Program runs get startup stage traces instead, because they have no draw path yet.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct TrustedFixtureSection: View {
+    let model: FrameModel
+    let hud: HudSettings
+    let connected: Bool
+
+    var body: some View {
+        Section("Guest display") {
+            if let frame = model.frame, let image = frame.image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 240)
+                    .metalHud(hud.enabled, ["\(frame.width)x\(frame.height) offscreen, 1 draw", hostRunMilliseconds(model.frameMs)])
+                    .accessibilityLabel("Guest frame, \(frame.width) by \(frame.height) pixels")
+                Text("Guest code ran, its draw was rendered by native Metal, and all \(frame.width * frame.height) pixels matched the fixture shader's output.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if let frame = model.frame {
+                Text("Run failed (status \(frame.status)). No frame is shown.")
+                    .foregroundStyle(.red)
+            }
+            if let tImage = model.texturedFrame?.image {
+                Image(decorative: tImage, scale: 1)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: 80, maxHeight: 160)
+                    .metalHud(hud.enabled, ["2x2 textured", hostRunMilliseconds(model.texturedMs)])
+                    .accessibilityLabel("Textured guest frame, 2 by 2 pixels")
+                Text("Textured fixture ran: persistent texture created, dynamically updated, rendered on Metal, and retired.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(model.running ? "Running…" : "Run trusted fixture") { model.run() }
+                    .disabled(model.running || !connected)
+                Button(model.runningTextured ? "Running…" : "Run textured fixture") { model.runTextured() }
+                    .disabled(model.runningTextured || !connected)
+            }
+        }
+    }
+}
+
+struct FrameLoopSection: View {
+    let loop: FrameLoopModel
+    let hud: HudSettings
+    let connected: Bool
+
+    var body: some View {
+        Section("Persistent frame loop") {
+            if let image = loop.image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.none)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 240)
+                    .metalHud(hud.enabled, [
+                        "\(XENORA_FIXTURE_FRAME_WIDTH)x\(XENORA_FIXTURE_FRAME_HEIGHT) frame #\(loop.frameId), \(loop.completed) completed",
+                        loop.hostFps.map { String(format: "%.1f frames/s (host)", $0) } ?? "frames/s -",
+                    ])
+                    .accessibilityLabel("Guest frame #\(loop.frameId)")
+                Text("Frame #\(loop.frameId) (\(loop.completed) completed) • \(loop.stateDescription)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if loop.state != UInt32(XENORA_LOOP_NONE) {
+                Text("State: \(loop.stateDescription) • \(loop.completed) completed")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if let error = loop.errorMessage {
+                Text(error).foregroundStyle(.red)
+            }
+            HStack {
+                Button("Start 300 frames") { loop.start(frameCount: 300) }
+                    .disabled(!loop.canStart || !connected)
+                Button("Interactive (300 frames)") { loop.startInteractive(frameCount: 300) }
+                    .disabled(!loop.canStart || !connected)
+                Button("Pause") { loop.pause() }
+                    .disabled(!loop.isRunning)
+                Button("Resume") { loop.resume() }
+                    .disabled(!loop.isPaused)
+                Button("Stop") { loop.stop() }
+                    .disabled(!loop.isRunning && !loop.isPaused)
+            }
+            FrameJournalExportView(model: loop)
+            if loop.isInteractive && (loop.isRunning || loop.isPaused) {
+                if let controller = loop.controller {
+                    Text("Controller: \(controller.name)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let vibrationError = loop.controllerVibrationError {
+                    Text(vibrationError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                HStack {
+                    Button("◀ Left") { loop.sendInput(buttons: UInt32(XENORA_INPUT_LEFT)) }
+                    Button("▶ Right") { loop.sendInput(buttons: UInt32(XENORA_INPUT_RIGHT)) }
+                    Button("Release") { loop.sendInput(buttons: UInt32(XENORA_INPUT_NONE)) }
+                }
+                Text("Interactive guest: steer the rendered strip across columns 0..3 with Left/Right.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct RuntimeProbeSection: View {
+    let probe: RuntimeProbe
+
+    var body: some View {
+        LabeledContent("Runtime", value: probe.connected ? "Connected" : "Unavailable (status \(probe.status))")
+        LabeledContent("Interface version", value: "\(probe.abiVersion)")
+        LabeledContent("Trusted fixture sections", value: "\(probe.sections)")
+        LabeledContent("Trusted fixture entry RVA", value: String(format: "0x%X", probe.entryRVA))
+        Text("Run Program shows executable output. Authored PE Session displays verified frames from guests that implement its session protocol.")
+            .foregroundStyle(.secondary)
+    }
+}
+
 struct XenoraApp: App {
+    /// Owns the `AppModel`; see AppModel.swift.
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @Environment(\.openWindow) private var openWindow
-    @ObservedObject var hud = HudSettings.shared
-    let model = FrameModel()
-    let loop = FrameLoopModel()
-    let audio = AudioVfsPlaybackModel { pcm in
-        try await Task.detached(priority: .userInitiated) {
-            _ = try playFixturePCM(pcm, mode: .preview)
-        }.value
-    }
 
     var body: some Scene {
-        WindowGroup("Xenora") { ContentView(model: model, loop: loop, audio: audio) }
+        let app = delegate.app
+        WindowGroup("Xenora") { ContentView(app: app) }
             .commands {
                 CommandGroup(after: .newItem) {
-                    Button("Open Executable…") { InspectionModel.shared.requestImport() }
+                    Button("Open Executable…") { app.inspection.requestImport() }
                         .keyboardShortcut("o")
+                    Button("Add Executables to Library…") { app.library.requestAddExecutables() }
+                        .keyboardShortcut("o", modifiers: [.command, .shift])
+                    Button("Add Library Folder…") { app.library.requestAddFolder() }
+                    Button("Scan Library") { app.library.scanNow() }
+                        .keyboardShortcut("r", modifiers: [.command, .shift])
                     Button("Open Guest Presentation") {
                         openWindow(id: LiveGuestDisplayView.windowID)
                     }
                     .keyboardShortcut("g", modifiers: [.command, .shift])
+                    Button("Open MetalFX Temporal Fixture") {
+                        openWindow(id: TemporalFixtureView.windowID)
+                    }
+                    Button("Open Native Media Player") {
+                        openWindow(id: VideoMediaWindow.windowID)
+                    }
                 }
                 CommandGroup(after: .toolbar) {
-                    Toggle("Show Metal HUD", isOn: $hud.enabled)
+                    Toggle("Show Metal HUD", isOn: Bindable(app.hud).enabled)
                         .keyboardShortcut("h", modifiers: [.command, .shift])
                 }
             }
 
         Window("Guest Presentation", id: LiveGuestDisplayView.windowID) {
-            LiveGuestDisplayView()
+            LiveGuestDisplayView(graphics: app.graphics, capabilities: app.capabilities)
         }
         .defaultSize(width: 900, height: 720)
+
+        Window("MetalFX Temporal Fixture", id: TemporalFixtureView.windowID) {
+            TemporalFixtureView(capabilities: app.capabilities)
+        }
+        .defaultSize(width: 960, height: 720)
+
+        Window("Native Media Player", id: VideoMediaWindow.windowID) {
+            VideoMediaWindow()
+        }
+        .defaultSize(width: 900, height: 640)
     }
 }
 

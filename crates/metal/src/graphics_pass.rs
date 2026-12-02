@@ -14,9 +14,10 @@ use std::ptr::{NonNull, copy_nonoverlapping};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
-    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLAutoreleasedRenderPipelineReflection, MTLBinding, MTLBindingType, MTLBuffer, MTLClearColor,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLLoadAction, MTLOrigin,
+    MTLPipelineOption, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
     MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage, MTLViewport,
@@ -412,15 +413,27 @@ impl NativeCompute {
         } else {
             MTLPixelFormat::Invalid
         });
+        let mut reflection: Option<Retained<MTLAutoreleasedRenderPipelineReflection>> = None;
         let pipeline = self
             .device
-            .newRenderPipelineStateWithDescriptor_error(&descriptor)
+            .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                &descriptor,
+                MTLPipelineOption::BindingInfo,
+                Some(&mut reflection),
+            )
             .map_err(|error| {
                 MetalError::new(
                     "newRenderPipelineStateWithDescriptor",
                     error.localizedDescription().to_string(),
                 )
             })?;
+        let reflection = reflection.ok_or_else(|| {
+            MetalError::new(
+                "newRenderPipelineStateWithDescriptor",
+                "pipeline reflection was unavailable",
+            )
+        })?;
+        validate_reflected_bindings(pass, &reflection)?;
         super::render::verify_render_validation(&pipeline)?;
         Ok(pipeline)
     }
@@ -483,6 +496,49 @@ impl NativeCompute {
         }
         .ok_or_else(|| MetalError::new("newBufferWithBytes", "constant buffer allocation failed"))
     }
+}
+
+fn validate_reflected_bindings(
+    pass: &GraphicsPass<'_>,
+    reflection: &MTLAutoreleasedRenderPipelineReflection,
+) -> Result<(), MetalError> {
+    validate_stage_bindings(&reflection.vertexBindings(), pass.vertex_constants, true)?;
+    validate_stage_bindings(
+        &reflection.fragmentBindings(),
+        pass.fragment_constants,
+        false,
+    )
+}
+
+fn validate_stage_bindings(
+    bindings: &objc2_foundation::NSArray<ProtocolObject<dyn MTLBinding>>,
+    constants: &[ConstantBufferBinding<'_>],
+    vertex: bool,
+) -> Result<(), MetalError> {
+    let stage = if vertex { "vertex" } else { "fragment" };
+    for index in 0..bindings.count() {
+        let binding = bindings.objectAtIndex(index);
+        if !binding.isUsed() {
+            continue;
+        }
+        if binding.r#type() != MTLBindingType::Buffer {
+            return Err(MetalError::new(
+                "validate pipeline reflection",
+                format!("{stage} binding {} is not a buffer", binding.index()),
+            ));
+        }
+        let slot = binding.index();
+        if vertex && slot == VERTEX_POSITION_SLOT {
+            continue;
+        }
+        if !constants.iter().any(|constant| constant.slot == slot) {
+            return Err(MetalError::new(
+                "validate pipeline reflection",
+                format!("{stage} constant buffer slot {slot} is used but unbound"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_graphics_pass(pass: &GraphicsPass<'_>) -> Result<(), MetalError> {

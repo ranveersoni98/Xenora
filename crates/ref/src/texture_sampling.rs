@@ -75,6 +75,10 @@ pub enum SamplingError {
     SamplerUnsupportedBits { mask: u128 },
     /// Explicit level of detail is not a representable integer mip level.
     InvalidLod,
+    /// Typed image store data was NaN or infinite.
+    NonFiniteStoreData,
+    /// Typed image store coordinate or mip was outside the resource.
+    StoreOutOfBounds,
 }
 
 impl fmt::Display for SamplingError {
@@ -121,6 +125,8 @@ impl fmt::Display for SamplingError {
                 write!(f, "sampler sets unsupported bits 0x{mask:x}")
             }
             Self::InvalidLod => write!(f, "explicit LOD is not a representable integer mip level"),
+            Self::NonFiniteStoreData => write!(f, "typed image store data is non-finite"),
+            Self::StoreOutOfBounds => write!(f, "typed image store is outside the resource"),
         }
     }
 }
@@ -296,6 +302,147 @@ pub fn sample_rgba8_2d(
         .ok_or(SamplingError::BufferTooSmall)?;
 
     Ok([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Gather the four texels contributing to a bilinear 2x2 footprint at mip
+/// level zero. The result order is the Apple Metal texture-gather order used
+/// by Xenora's lowering target: `(-,+)`, `(+,+)`, `(+,-)` and `(-,-)`, where
+/// each unnormalized coordinate delta is half a texel. This is also the order
+/// publicly associated with gather operations by the graphics API contract the
+/// hardware operation serves; the RDNA 2 ISA text itself only says "2x2", so
+/// this ordering remains an explicitly documented Xenora translation contract
+/// rather than independently verified AMD hardware evidence.
+pub fn gather4_rgba8_2d(
+    data: &[u8],
+    desc: &Rgba8TextureDesc,
+    u: f32,
+    v: f32,
+) -> Result<[[u8; 4]; 4], SamplingError> {
+    if !u.is_finite() || !v.is_finite() {
+        return Err(SamplingError::NonFiniteCoordinates);
+    }
+    let layout = desc
+        .mip_layouts
+        .first()
+        .ok_or(SamplingError::InvalidMipCount)?;
+    let du = 0.5 / layout.width as f32;
+    let dv = 0.5 / layout.height as f32;
+    let coordinates = [
+        (u - du, v + dv),
+        (u + du, v + dv),
+        (u + du, v - dv),
+        (u - du, v - dv),
+    ];
+    let mut texels = [[0; 4]; 4];
+    for (texel, &(x, y)) in texels.iter_mut().zip(&coordinates) {
+        *texel = sample_rgba8_2d(data, desc, 0, x, y)?;
+    }
+    Ok(texels)
+}
+
+/// Read one integer-addressed RGBA8 texel under Xenora's explicit typed-image
+/// zeroing contract.
+///
+/// Coordinates are the raw 32-bit address words. A mip outside the descriptor
+/// or an x/y coordinate outside that level's extent contributes no texel and
+/// yields `Ok(None)`, which the instruction interpreters write as zero. This
+/// bounded contract deliberately chooses zeroing rather than guessing at
+/// clamping behavior the public RDNA 2 guide does not specify for typed image
+/// loads. Texture backing-store shortfalls remain hard errors.
+pub fn load_rgba8_2d(
+    data: &[u8],
+    desc: &Rgba8TextureDesc,
+    mip: u32,
+    x_bits: u32,
+    y_bits: u32,
+) -> Result<Option<[u8; 4]>, SamplingError> {
+    let required = desc.required_size()?;
+    if data.len() < required {
+        return Err(SamplingError::BufferTooSmall);
+    }
+    let Some(layout) = desc.mip_layouts.get(mip as usize) else {
+        return Ok(None);
+    };
+    let x = x_bits as usize;
+    let y = y_bits as usize;
+    if x >= layout.width || y >= layout.height {
+        return Ok(None);
+    }
+    let row_start = layout
+        .offset
+        .checked_add(
+            y.checked_mul(layout.row_pitch)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let texel_offset = row_start
+        .checked_add(
+            x.checked_mul(RGBA8_TEXEL_BYTES)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let bytes = data
+        .get(texel_offset..texel_offset + RGBA8_TEXEL_BYTES)
+        .ok_or(SamplingError::BufferTooSmall)?;
+    Ok(Some([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Convert one binary32 normalized component to RGBA8 under Xenora's explicit
+/// typed-store contract: NaN and infinities are refused, finite values clamp
+/// to `[0, 1]`, scale by 255 and round to nearest, ties to even.
+pub fn store_unorm8_component(bits: u32) -> Result<u8, SamplingError> {
+    let value = f32::from_bits(bits);
+    if !value.is_finite() {
+        return Err(SamplingError::NonFiniteStoreData);
+    }
+    Ok((value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8)
+}
+
+/// Store one whole integer-addressed RGBA8 texel. DMASK-selected source lanes
+/// arrive in `components`; unselected components are zero before this helper is
+/// called, matching the public RDNA 2 whole-element write rule. Unlike the
+/// typed-load zeroing contract, an out-of-range store is a hard error: the
+/// public RDNA 2 text does not define the hardware result, and Xenora refuses
+/// it instead of silently dropping or clamping the write.
+#[allow(clippy::too_many_arguments)]
+pub fn store_rgba8_2d(
+    data: &mut [u8],
+    desc: &Rgba8TextureDesc,
+    mip: u32,
+    x_bits: u32,
+    y_bits: u32,
+    components: [u8; 4],
+) -> Result<(), SamplingError> {
+    let required = desc.required_size()?;
+    if data.len() < required {
+        return Err(SamplingError::BufferTooSmall);
+    }
+    let Some(layout) = desc.mip_layouts.get(mip as usize) else {
+        return Err(SamplingError::StoreOutOfBounds);
+    };
+    let x = x_bits as usize;
+    let y = y_bits as usize;
+    if x >= layout.width || y >= layout.height {
+        return Err(SamplingError::StoreOutOfBounds);
+    }
+    let row_start = layout
+        .offset
+        .checked_add(
+            y.checked_mul(layout.row_pitch)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let texel_offset = row_start
+        .checked_add(
+            x.checked_mul(RGBA8_TEXEL_BYTES)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let texel = data
+        .get_mut(texel_offset..texel_offset + RGBA8_TEXEL_BYTES)
+        .ok_or(SamplingError::BufferTooSmall)?;
+    texel.copy_from_slice(&components);
+    Ok(())
 }
 
 /// The RDNA 2 image resource descriptor (T#) type value for a 2D texture.
@@ -486,6 +633,48 @@ pub fn validate_sampler_descriptor(words: [u32; 4], last_level: u32) -> Result<(
     Ok(())
 }
 
+/// Convert the bounded `IMAGE_SAMPLE_D` derivative tuple to an integer mip.
+///
+/// The public RDNA 2 text specifies the derivative register order and says the
+/// derivatives are used in LOD computation, but not the exact hardware LOD
+/// arithmetic or rounding. Xenora therefore uses this explicit bounded contract:
+/// scale each derivative component by the corresponding base-level extent,
+/// take the largest absolute component, and require that maximum footprint to
+/// be a positive exact power of two. A negative power selects mip zero through
+/// magnification clamping; a nonnegative power must name an existing mip. All
+/// other inputs are outside the verified domain.
+pub fn derivative_mip(
+    derivative_bits: [u32; 4],
+    desc: &Rgba8TextureDesc,
+) -> Result<u32, SamplingError> {
+    let derivatives = derivative_bits.map(f32::from_bits);
+    if derivatives.iter().any(|value| !value.is_finite()) {
+        return Err(SamplingError::InvalidLod);
+    }
+    let width = desc.width as f32;
+    let height = desc.height as f32;
+    let first = (derivatives[0].abs() * width).max(derivatives[1].abs() * height);
+    let second = (derivatives[2].abs() * width).max(derivatives[3].abs() * height);
+    let footprint = first.max(second);
+    let bits = footprint.to_bits();
+    if bits & 0x8000_0000 != 0
+        || bits & 0x7f80_0000 == 0x7f80_0000
+        || bits & 0x7fff_ffff == 0
+        || bits & 0x007f_ffff != 0
+    {
+        return Err(SamplingError::InvalidLod);
+    }
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127;
+    if exponent < 0 {
+        return Ok(0);
+    }
+    let mip = exponent as u32;
+    if mip >= desc.mips {
+        return Err(SamplingError::InvalidLod);
+    }
+    Ok(mip)
+}
+
 /// Convert an explicit level of detail to the integer mip level it names.
 ///
 /// Point mip filtering selects a single mip level, so the LOD must be an exact
@@ -505,6 +694,29 @@ pub fn lod_to_mip(lod_bits: u32, desc: &Rgba8TextureDesc) -> Result<u32, Samplin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derivative_mip_accepts_exact_power_of_two_footprints() {
+        let desc = Rgba8TextureDesc::new_packed(8, 8, 4).unwrap();
+        // abs(dudx) * 8 = 2, so the bounded contract selects mip 1.
+        assert_eq!(derivative_mip([0.25f32.to_bits(), 0, 0, 0], &desc), Ok(1));
+        // Vertical screen derivatives use the same tuple positions and max.
+        assert_eq!(derivative_mip([0, 0, 0, 0.5f32.to_bits()], &desc), Ok(2));
+        // A footprint below one texel is magnification and clamps to mip zero.
+        assert_eq!(derivative_mip([0.0625f32.to_bits(), 0, 0, 0], &desc), Ok(0));
+    }
+
+    #[test]
+    fn derivative_mip_rejects_fractional_nonfinite_zero_and_out_of_range_levels() {
+        let desc = Rgba8TextureDesc::new_packed(8, 8, 4).unwrap();
+        for value in [0.0, f32::NAN, f32::INFINITY, 0.3, 2.0] {
+            assert_eq!(
+                derivative_mip([value.to_bits(), 0, 0, 0], &desc),
+                Err(SamplingError::InvalidLod),
+                "{value}"
+            );
+        }
+    }
 
     #[test]
     fn test_four_distinct_texels_in_2x2() {

@@ -313,6 +313,30 @@ architecture = "Apple M1 Max, macOS 27.2.1, native ARM64"
 test = "cargo test --locked -p xenora-audio --test output native_finish_drains_a_paused_queue_and_disposes_the_owner -- --ignored (actual device access)"
 uncertainty = "One local default output device and a silent PCM test waveform. Ring consumption and successful owner cleanup were observed; physical waveform and other device behavior were not measured."
 
+
+[[claim]]
+id = "CLAIM-GAMEINPUT-PUBLIC-CONCEPTS"
+class = "B"
+claim = "Public Microsoft GameInput documentation and sample code expose concepts including a GameInputCreate entry point, device objects, timestamped readings, reading navigation and callback registration, without establishing that Xenora's host-only Rust model is ABI-compatible."
+sources = [
+    "https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput",
+    "https://github.com/microsoft/Xbox-GDK-Samples/blob/main/Samples/System/GameInputInterfacing/Main.cpp",
+]
+retrieved = "2026-12-05"
+architecture = "Public Microsoft documentation and public sample source text"
+test = "Read the public documentation landing material and public GameInput interfacing sample concepts. No proprietary SDK headers, console files or implementation source were used."
+uncertainty = "The public material reviewed here does not establish complete ABI layout, exact object threading rules, physical-device behavior or console-specific compatibility. Xenora implements only explicit synthetic host-model semantics."
+
+[[claim]]
+id = "CLAIM-GAMEINPUT-HOST-MODEL-M1"
+class = "A"
+claim = "The original xenora-gameinput host implementation connected synthetic keyboard, mouse and gamepad devices, published exact timestamped immutable snapshots, answered current/next/previous/temporal queries, enforced payload/timestamp/device bounds, dispatched FIFO lifecycle callbacks outside the state lock, made callback backpressure atomic, preserved all concurrent per-device readings and completed 10,000 device/reading churn cycles."
+sources = ["crates/gameinput/src/lib.rs", "crates/gameinput/tests/gameinput.rs", "docs/runtime/gameinput-host.md"]
+retrieved = "2026-12-05"
+architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
+test = "cargo test --offline -j 4 -p xenora-gameinput"
+uncertainty = "Eight original host-side tests use synthetic devices and timestamps only. No COM ABI, Windows reference comparison, Xbox hardware, physical HID device, XInput behavior, guest registration or commercial-title compatibility is claimed."
+
 [[claim]]
 id = "CLAIM-DSTORAGE-PUBLIC-SEMANTICS"
 class = "B"

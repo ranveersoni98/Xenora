@@ -12,9 +12,9 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLDepthStencilDescriptor,
     MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType, MTLLoadAction, MTLOrigin,
     MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLShaderValidation, MTLSharedEvent,
-    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
-    MTLViewport,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet, MTLSamplerState,
+    MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 
 use xenora_texture::{Bc1Subresource, Bc1Upload};
@@ -254,7 +254,7 @@ impl NativeCompute {
         extent: [usize; 2],
         clear: [u8; 4],
     ) -> Result<(Vec<u8>, Option<f64>), MetalError> {
-        self.render_rgba8_internal(source, entries, vertices, colors, extent, clear, None)
+        self.render_rgba8_internal(source, entries, vertices, colors, extent, clear, None, None)
     }
 
     /// Draw one triangle with trusted MSL and optional bound sampled texture into a cleared RGBA8Unorm target.
@@ -288,6 +288,41 @@ impl NativeCompute {
             [width, height],
             clear,
             sampled.map(|(texture, sampler)| (texture.raw(), sampler)),
+            None,
+        )
+        .map(|(pixels, _)| pixels)
+    }
+
+    /// Draw using a live placement texture without a staging copy. The owning
+    /// heap's residency set is attached to this draw before encoding begins.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba8_sampled_heap(
+        &self,
+        source: &str,
+        entries: [&str; 2],
+        vertices: &[[f32; 4]; 3],
+        colors: &[[f32; 4]; 3],
+        extent: [usize; 2],
+        clear: [u8; 4],
+        texture: &crate::HeapTexture,
+        sampler: &crate::MetalSampler,
+    ) -> Result<Vec<u8>, MetalError> {
+        let binding = texture.sample_on(self.device())?;
+        if !std::ptr::eq(Retained::as_ptr(&sampler.raw().device()), self.device()) {
+            return Err(MetalError::new(
+                "device mismatch",
+                "sampler belongs to a different Metal device",
+            ));
+        }
+        self.render_rgba8_internal(
+            source,
+            entries,
+            vertices,
+            colors,
+            extent,
+            clear,
+            Some((binding.texture, sampler)),
+            Some(&binding.residency),
         )
         .map(|(pixels, _)| pixels)
     }
@@ -324,6 +359,7 @@ impl NativeCompute {
             extent,
             clear,
             Some((&bc1, sampler)),
+            None,
         )
         .map(|(pixels, _)| pixels)
     }
@@ -341,6 +377,7 @@ impl NativeCompute {
             &ProtocolObject<dyn MTLTexture>,
             &crate::sampler::MetalSampler,
         )>,
+        residency: Option<&ProtocolObject<dyn MTLResidencySet>>,
     ) -> Result<(Vec<u8>, Option<f64>), MetalError> {
         let pixels = width
             .checked_mul(height)
@@ -426,6 +463,15 @@ impl NativeCompute {
             let command = self.queue.commandBuffer().ok_or_else(|| {
                 MetalError::new("commandBuffer", "render command buffer creation failed")
             })?;
+            if let Some(set) = residency {
+                if !command.respondsToSelector(sel!(useResidencySet:)) {
+                    return Err(MetalError::new(
+                        MetalError::RESIDENCY_UNAVAILABLE,
+                        "MTLCommandBuffer lacks useResidencySet:",
+                    ));
+                }
+                command.useResidencySet(set);
+            }
             let encoder = command
                 .renderCommandEncoderWithDescriptor(&pass)
                 .ok_or_else(|| {

@@ -18,6 +18,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CreateStreamOnHGlobal"),
     (COM, "CoCreateFreeThreadedMarshaler"),
     (COM, "CoMarshalInterface"),
+    (COM, "CoReleaseMarshalData"),
     (COM, "CoMarshalInterThreadInterfaceInStream"),
     (COM, "CoUnmarshalInterface"),
     (COM, "CoGetInterfaceAndReleaseStream"),
@@ -241,6 +242,20 @@ fn inproc_marshaling_round_trips_host_objects_and_releases_streams() {
         E_INVALIDARG
     );
     assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 1);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
+
+    // Explicitly releasing normal marshal data consumes the serialized
+    // reference and invalidates the record against later unmarshaling.
+    let stream = create_stream(&mut guest);
+    assert_eq!(
+        guest.call("CoMarshalInterface", &[stream, IID, stream, 3, 0, 0]),
+        S_OK
+    );
+    assert_eq!(guest.call("CoReleaseMarshalData", &[stream]), S_OK);
+    assert_eq!(
+        guest.call("CoUnmarshalInterface", &[stream, IID, OUT]),
+        E_INVALIDARG
+    );
     assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
 
     let stream = create_stream(&mut guest);

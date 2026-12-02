@@ -2573,3 +2573,36 @@ fn recovered_exe_tls_callback_runs_before_normal_exit() {
     );
     assert_eq!(guest.memory.read_u32(out).unwrap(), 42);
 }
+
+
+#[test]
+fn wave12_normal_exit_runs_tls_and_quick_exit_does_not() {
+    const API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+    const REG: &str = "_register_thread_local_exe_atexit_callback";
+    const IMPORTS: &[(&str, &str)] = &[
+        (API, REG),
+        (API, "exit"),
+        (API, "_c_exit"),
+        ("vcruntime140.dll", "__std_terminate"),
+    ];
+    let out = SCRATCH + 0x100;
+    let mut code = vec![0x48, 0xb8];
+    code.extend(out.to_le_bytes());
+    code.extend([0xc7, 0x00, 1, 0, 0, 0, 0xc3]);
+    let mut g = Guest::new(IMPORTS, &[code.clone()]);
+    g.call(REG, &[support::routine(0)]);
+    g.call("_c_exit", &[]);
+    assert_eq!(g.u32_at(out), 0);
+    assert_eq!(
+        g.run("exit", &[17]).1,
+        xenora_loader::cpu::ExitReason::ProcessExit(17)
+    );
+    assert_eq!(g.u32_at(out), 1);
+    let mut g = Guest::new(IMPORTS, &[code]);
+    g.call(REG, &[support::routine(0)]);
+    assert_eq!(
+        g.run("__std_terminate", &[]).1,
+        xenora_loader::cpu::ExitReason::ProcessExit(3)
+    );
+    assert_eq!(g.u32_at(out), 0);
+}

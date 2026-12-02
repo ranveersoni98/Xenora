@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1663 |
+| Canonical services | 1664 |
 | Typed registry services | 1016 |
-| Manual code registrations | 647 |
+| Manual code registrations | 648 |
 | Canonical libraries | 39 |
 | Implemented | 298 |
-| Partial | 1285 |
+| Partial | 1286 |
 | Stub | 80 |
 | Data-import services | 23 |
 | Aliases of every kind | 1148 |
@@ -52,7 +52,7 @@ independent acceptance or compatibility claims.
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>ucrtbase.dll</code> | <code>c-runtime</code> | 357 | 331 | 26 | 0 | 116 | 241 | 0 | 2 |
 | <code>user32.dll</code> | <code>other</code> | 16 | 0 | 16 | 0 | 0 | 16 | 0 | 0 |
-| <code>vcruntime140.dll</code> | <code>other</code> | 14 | 1 | 13 | 0 | 0 | 14 | 0 | 0 |
+| <code>vcruntime140.dll</code> | <code>other</code> | 15 | 1 | 14 | 0 | 0 | 15 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 65 | 0 | 65 | 0 | 6 | 59 | 0 | 6 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |

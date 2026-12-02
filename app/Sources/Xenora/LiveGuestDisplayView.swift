@@ -23,6 +23,7 @@ struct LiveGuestDisplayView: View {
     @State private var rendererError: String?
     @State private var graphics = GraphicsSettingsStore.shared
     @State private var presentationReport: GuestPresentationReport?
+    @State private var sessionGeneration = 0
     private let capabilities = GraphicsCapabilities.systemDefault
 
     private var statusColor: Color {
@@ -111,6 +112,7 @@ struct LiveGuestDisplayView: View {
             MetalGuestSurface(
                 frame: model.frame,
                 scaling: graphics.settings.presentationUpscaling,
+                sessionGeneration: sessionGeneration,
                 onButton: { bit, pressed in model.setButton(bit, pressed: pressed) },
                 onPointer: { x, y in model.movePointer(toX: x, y: y) },
                 onRendererError: { message in
@@ -206,7 +208,10 @@ struct LiveGuestDisplayView: View {
             stat("Transferred", model.stats.totalBytes > 0
                 ? ByteCountFormatter.string(
                     fromByteCount: Int64(model.stats.totalBytes), countStyle: .memory) : "—")
-            stat("Scaling", presentationReport?.plan.summary ?? "—")
+            stat("Shown", presentationReport.map { "\($0.transport.shown)" } ?? "—")
+            stat("Display latency", presentationReport?.transport.displayLatency
+                .map { String(format: "%.1f ms (p95 %.1f)", $0.medianMilliseconds, $0.p95Milliseconds) } ?? "—")
+            stat("Scaling", presentationReport?.plan?.summary ?? "—")
             stat("Present GPU", presentationReport?.gpuMilliseconds
                 .map { String(format: "%.2f ms", $0) } ?? "—")
             Spacer()
@@ -217,9 +222,21 @@ struct LiveGuestDisplayView: View {
         }
     }
 
-    /// Why the scaling path differs from the request, and any settings problem.
+    /// Why the scaling path differs from the request, frames that were not
+    /// shown, and any settings problem.
     private var scalingNote: String? {
-        let notes = [graphics.loadResult.message, presentationReport?.plan.note].compactMap { $0 }
+        var notes = [graphics.loadResult.message, presentationReport?.plan?.note].compactMap { $0 }
+        if let transport = presentationReport?.transport {
+            if transport.superseded > 0 {
+                notes.append("\(transport.superseded) frame(s) were replaced by a newer frame before they could be drawn.")
+            }
+            if transport.rejected > 0 {
+                notes.append("\(transport.rejected) frame(s) were rejected. \(transport.lastRejection ?? "")")
+            }
+            if transport.presentationsNotDisplayed > 0 {
+                notes.append("macOS reported \(transport.presentationsNotDisplayed) presentation(s) as never shown.")
+            }
+        }
         return notes.isEmpty ? nil : notes.joined(separator: " ")
     }
 
@@ -253,6 +270,7 @@ struct LiveGuestDisplayView: View {
     private func start() {
         guard let executable, executable.isFileURL else { return }
         rendererError = nil
+        sessionGeneration += 1
         model.start(AuthoredPESessionConfiguration(
             executable: AuthoredPESessionImage(url: executable),
             companions: [],

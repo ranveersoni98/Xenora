@@ -47,7 +47,8 @@ flight, so no frame has to be dropped to stay in sync.
 | Process driver | `app/Sources/Xenora/LiveGuestSession.swift` | Launches the child, reads the stream and diagnostics, coordinates shutdown. |
 | Decoder and types | `app/Sources/Xenora/LiveGuestPresentation.swift` | Verifies magic, sequence, dimensions and SHA-256; input word; statistics; resource policy. |
 | Session model | `app/Sources/Xenora/LiveGuestDisplayModel.swift` | Phase machine, input pacing, pause/resume/stop, controller polling, diagnostics. |
-| Surface | `app/Sources/Xenora/MetalGuestSurface.swift` | Draws the current frame from one reused shared texture. |
+| Frame transport | `app/Sources/Xenora/GuestFrameTransport.swift` | Frame validation, the three-texture upload ring, frame counts and display timing. |
+| Surface | `app/Sources/Xenora/MetalGuestSurface.swift` | Uploads the newest frame, draws it and records when the system showed it. |
 | Window | `app/Sources/Xenora/LiveGuestDisplayView.swift`, `main.swift` | Controls, statistics, waiting state, fullscreen. |
 
 The line-protocol behavior of `xenora-pe-session` is unchanged. `--present`
@@ -134,14 +135,69 @@ The statistics bar reports:
 * **Last frame**, **Average** — intervals between accepted frames on the
   supervisor's clock.
 * **Transferred** — RGBA bytes received.
+* **Shown** — frames the window uploaded and drew at least once.
+* **Display latency** — median and 95th percentile over the last 120 frames,
+  from the window receiving a frame to the system reporting it on screen (see
+  [Frame transport and display timing](#frame-transport-and-display-timing)).
+  It does not include the guest's rendering time or the pipe transfer.
 
-The window keeps exactly one decoded frame and one Metal texture, so memory use
-is fixed for a given guest resolution regardless of how long the session runs.
-Resolution changes reallocate the texture once; the surface letterboxes or
+A line under the statistics appears when frames were replaced before they
+were drawn, when a frame was rejected, or when the system reported a drawable
+as never shown. Frame counts and latency restart with each session.
+
+The window keeps at most one frame waiting to be drawn and at most three upload
+textures, so memory use is bounded for a given guest resolution regardless of
+how long the session runs. A resolution change reallocates only the textures
+that frames at the new size are written into. The surface letterboxes or
 pillarboxes to preserve square guest pixels. When MetalFX upscaling is
 selected and in use, the window also holds one MetalFX scaler and one private
 output texture at the on-screen size. See
 [MetalFX upscaling in the Guest Presentation window](../app/metalfx-presentation.md).
+
+## Frame transport and display timing
+
+Guest frames arrive as bytes in app memory and are copied into a shared Metal
+texture with `MTLTexture.replace`. That copy happens on the CPU immediately.
+Metal does not order it against command buffers already submitted, so
+overwriting a texture that an earlier command buffer still samples can change
+what that command buffer draws. Before this change the window used a single
+texture and had that hazard.
+
+The window now uploads into a ring of three textures
+(`GuestFrameUploadRing`). Each texture records the command buffers that
+sample it. A frame is written only into a texture whose command buffers have
+all completed or failed, and never into the texture currently on screen. If
+no such texture exists, the frame waits and the window draws the previous
+frame again; the wait is counted. Nothing blocks the main thread.
+
+* **Newest frame wins.** When a frame arrives while another is still waiting,
+  the newer frame replaces it and the older one is counted as superseded. The
+  window never builds a queue. The guest itself still has at most one frame in
+  flight; supersession happens only when the window draws less often than
+  frames arrive.
+* **Repeated frames are ignored.** A frame with the same sequence number,
+  presentation time and SHA-256 digest as the last accepted one is not
+  uploaded again. Sequence numbers restart with each session, so the
+  presentation time keeps frames of different sessions distinct.
+* **Malformed frames are rejected.** The stream decoder already verifies each
+  frame, but the surface checks again that both sides are 1 to 16,384 pixels
+  and that the byte count is exactly width × height × 4 before copying. A
+  rejected frame is counted, its reason is shown, and the previous frame stays
+  on screen.
+* **Drawing is on demand.** The view draws when a new frame arrives, when the
+  window changes, or when a waiting frame can be uploaded after earlier GPU
+  work finishes. Frames come from a request/response session rather than a
+  continuous render loop, so the window does not use a display-link loop or a
+  frame-rate limit.
+
+Display latency is measured with `MTLDrawable.addPresentedHandler`. The
+window notes `CACurrentMediaTime()` when it accepts a frame, and the handler
+reports the drawable's `presentedTime` on the same host clock. A
+`presentedTime` of zero means the system never showed that drawable, for
+example because the window was hidden; those draws are counted, not timed.
+Negative or non-finite intervals are discarded instead of clamped. The window
+updates its statistics at most every 250 ms, with a final update once activity
+stops.
 
 ## Pause, resume, stop and shutdown
 
@@ -184,8 +240,8 @@ Errors keep their origin:
 
 Apple Silicon has unified memory, so the surface writes directly into a shared
 `rgba8Unorm` texture; the app does not copy through a discrete-memory staging
-buffer. The window retains one frame and one texture, plus the MetalFX output
-texture while MetalFX upscaling is in use. At launch it reads the
+buffer. The window retains at most one waiting frame and three upload
+textures, plus the MetalFX output texture while MetalFX upscaling is in use. At launch it reads the
 Metal device's recommended working-set size and refuses to start if the largest
 frame the ABI permits would not fit that budget, rather than failing mid-frame.
 
@@ -221,6 +277,14 @@ Local Apple Silicon checks as of this change:
   `done` and exit.
 * Swift session tests that the 64×64 fixture transfers a 16 KiB frame and that a
   guest violating the ABI fails with the launcher's diagnostics.
+* Swift Metal tests (`GuestFrameTransportTests`) that run on the GPU with Metal
+  API and shader validation. They encode one frame, deliver a second before
+  either command buffer runs, and check each target shows its own frame. They
+  also cover the wait when all three textures are in use, newest-frame
+  replacement, ignored repeats, rejected frames, texture reuse and
+  reallocation, and statistics reset. CPU tests cover frame validation and the
+  latency percentiles. With the ring reduced to one texture, the first test
+  fails because the earlier command buffer draws the later frame.
 * An opt-in Metal run (`XENORA_PE_SESSION_TEST_METAL=1`) that renders the same
   guest through both backends and compares the transported pixels byte for byte.
   It passed locally on Apple Silicon; it is not part of the default gate because

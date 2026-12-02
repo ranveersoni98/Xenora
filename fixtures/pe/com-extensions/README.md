@@ -14,8 +14,8 @@ The builder verifies host tool architecture with `file`, `lipo` and `otool`.
 The emitted PE32+ x86-64 files are guest inputs. They have no linked CRT or SDK
 and do not execute on the host. The loader test sets up fresh runtime state for
 each guest using `com_fixture::register_extensions` explicitly, runs scheduled
-startup and checks the guest exit status. The new WinRT and Automation imports
-also require opt-in. Nonzero statuses identify the failed check number in each
+startup and checks the guest exit status. The fixture WinRT and Automation imports use private namespaces
+and require opt-in. Standard runtime imports remain separate. Nonzero statuses identify the failed check number in each
 source file.
 
 ## Guest API contract
@@ -82,13 +82,12 @@ UTF-16 lengths. The zero handle denotes the empty string. The raw buffer is
 guest-readable with a trailing NUL and is immutable by contract. A nonempty
 string is freed at its final delete, and a released token is never reused.
 Borrowed string references and buffer-promotion APIs remain unsupported.
-The canonical module is `combase.dll` with the corresponding
-`api-ms-win-core-winrt-l1-1-0.dll` and
-`api-ms-win-core-winrt-string-l1-1-0.dll` aliases.
+The fixture module is `xenora_winrt_fixture.dll`. Standard WinRT and
+API-set imports resolve to their separate production runtime services.
 
 ### OLE Automation
 
-The `oleaut32.dll` registrations cover `SysAllocString`, `SysAllocStringLen`,
+The `xenora_automation_fixture.dll` registrations cover `SysAllocString`, `SysAllocStringLen`,
 `SysFreeString`, `SysStringLen`, `SysStringByteLen`, `VariantInit`,
 `VariantClear`, `VariantCopy`, `VariantChangeType`, `SafeArrayCreate`,
 `SafeArrayCreateVector`, `SafeArrayDestroy`, `SafeArrayAccessData`,

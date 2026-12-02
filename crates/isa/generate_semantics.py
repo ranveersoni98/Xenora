@@ -98,6 +98,9 @@ OPERATIONS = {
     # and MSL lowering implement.
     "image_sample_lz": "ImageSampleLz",
     "image_sample_l": "ImageSampleL",
+    "image_sample_b": "ImageSampleB",
+    "image_sample_d": "ImageSampleD",
+    "image_gather4": "ImageGather4",
     "image_load": "ImageLoad",
     "image_load_mip": "ImageLoadMip",
     "image_store": "ImageStore",
@@ -157,7 +160,8 @@ OPERATIONS = {
 # from the MIMG contract (docs/shaders/mimg.md), not from a primitive function.
 IMAGE_OPERATIONS = {
     "image_sample_lz", "image_sample_l", "image_load", "image_load_mip",
-    "image_store", "image_store_mip", "image_get_resinfo",
+    "image_store", "image_store_mip", "image_get_resinfo", "image_sample_b",
+        "image_gather4", "image_sample_d",
 }
 # Unary operations read one source; they need an operand rule of the unary kind.
 UNARY = {

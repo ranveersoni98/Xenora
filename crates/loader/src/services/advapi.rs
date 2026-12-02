@@ -12,8 +12,9 @@
 mod bcrypt;
 
 pub(crate) use bcrypt::{
-    bcrypt_close_algorithm_provider_typed, bcrypt_gen_random_typed,
-    bcrypt_open_algorithm_provider_typed,
+    CngState, bcrypt_close_algorithm_provider_typed, bcrypt_create_hash_typed,
+    bcrypt_destroy_hash_typed, bcrypt_finish_hash_typed, bcrypt_gen_random_typed,
+    bcrypt_get_property_typed, bcrypt_hash_data_typed, bcrypt_open_algorithm_provider_typed,
 };
 
 use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ServicesState};

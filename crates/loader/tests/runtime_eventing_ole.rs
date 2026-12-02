@@ -196,9 +196,15 @@ fn oleautomation_bstr_variant_copy_clear_lifecycle() {
     assert_eq!(g.u16_at(OUT + 0x60), 13);
     assert_eq!(g.u64_at(OUT + 0x68), stream);
     assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0);
-    assert!(g.memory.read_u64(stream).is_ok(), "copied interface retains object");
+    assert!(
+        g.memory.read_u64(stream).is_ok(),
+        "copied interface retains object"
+    );
     assert_eq!(g.call("VariantClear", &[OUT + 0x60]), 0);
-    assert!(g.memory.read_u64(stream).is_err(), "final interface release destroys object");
+    assert!(
+        g.memory.read_u64(stream).is_err(),
+        "final interface release destroys object"
+    );
     g.memory.write_u16(OUT + 0x40, 13).unwrap();
     g.memory.write_u64(OUT + 0x48, 0xdead_beef).unwrap();
     assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0x8002_0008);

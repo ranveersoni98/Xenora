@@ -14,6 +14,7 @@ const LZ_DMASKF: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample
 const L_LOD0: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-l-lod0.bin");
 const L_LOD1: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-l-lod1.bin");
 const SAMPLE_B: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-b.bin");
+const SAMPLE_D: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-sample-d.bin");
 const GATHER4: &[u8] = include_bytes!("../../../../fixtures/rdna2/image-gather4.bin");
 
 /// The 20 per-lane (u, v) cases, in the same order as the CPU-oracle test. Every
@@ -327,6 +328,34 @@ fn translated_image_sample_b_uniform_bias_one() {
     }
     println!(
         "device={} verified bounded IMAGE_SAMPLE_B bias 1",
+        context().device_name()
+    );
+}
+
+#[test]
+fn translated_image_sample_d_derivative_mip_one() {
+    let input = input();
+    let texture = bound_texture();
+    let sampler = bound_sampler();
+    for (destination, component) in [(8, 0), (9, 1), (10, 2), (11, 3)] {
+        let code = store_destination(SAMPLE_D, destination);
+        let compiled = compile(Architecture::Gfx1030, &code).expect("compile image_sample_d");
+        assert!(compiled.ir.contains("sample_d.2d.f32"), "{}", compiled.ir);
+        assert!(
+            compiled.msl.contains("sample_d_mip = xenora_power2_mip"),
+            "{}",
+            compiled.msl
+        );
+        let wanted = expected(&input, 1, component);
+        let oracle = xenora_ref::execute(&code, &input).expect("CPU reference");
+        assert_eq!(oracle, wanted, "CPU destination v{destination}");
+        let actual = context()
+            .run_words_sampled(&compiled.msl, ENTRY_POINT, &input, &texture, &sampler)
+            .expect("compiled and completed native Metal derivative-sample dispatch");
+        assert_eq!(actual, wanted, "GPU destination v{destination}");
+    }
+    println!(
+        "device={} verified bounded IMAGE_SAMPLE_D derivative mip 1",
         context().device_name()
     );
 }

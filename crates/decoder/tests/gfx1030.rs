@@ -1704,6 +1704,19 @@ fn reference_op(instruction: Instruction) -> Op {
             explicit_lod: true,
             biased: true,
         },
+        Instruction::ImageSampleD {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+        } => Op::ImageSampleD {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+        },
         Instruction::ImageGather4 {
             dst,
             coord,
@@ -2314,6 +2327,10 @@ fn displays_single_component_image_destination_like_llvm() {
             "image_sample_l v[5:8], v[2:4], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
         ),
         (
+            &include_bytes!("../../../fixtures/rdna2/image-sample-d.bin")[..],
+            "image_sample_d v[8:11], v[1:6], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+        ),
+        (
             &include_bytes!("../../../fixtures/rdna2/image-gather4.bin")[..],
             "image_gather4 v[5:8], v[2:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
         ),
@@ -2400,6 +2417,7 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod0.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod1.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-b.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-sample-d.bin"),
         include_bytes!("../../../fixtures/rdna2/image-gather4.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b32.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b64.bin"),
@@ -2412,8 +2430,8 @@ fn compares_fixture_instructions_against_llvm() {
     // Independently disassembling the 66 checked-in fixtures, high-register
     // probe and 758-row assembled matrix with LLVM gfx1030 yields these
     // totals. Each mnemonic is checked against LLVM before it enters forms.
-    assert_eq!(count, 2454, "instructions compared");
-    assert_eq!(forms.len(), 398, "forms compared: {forms:?}");
+    assert_eq!(count, 2488, "instructions compared");
+    assert_eq!(forms.len(), 399, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()
@@ -2447,13 +2465,14 @@ fn sopp_execnz_fixture_matches_llvm() {
 #[test]
 #[ignore = "requires LLVM with the gfx1030 AMDGPU target"]
 fn typed_mimg_fixtures_match_llvm() {
-    let fixtures: [&[u8]; 7] = [
+    let fixtures: [&[u8]; 8] = [
         include_bytes!("../../../fixtures/rdna2/image-load.bin"),
         include_bytes!("../../../fixtures/rdna2/image-load-mip.bin"),
         include_bytes!("../../../fixtures/rdna2/image-store.bin"),
         include_bytes!("../../../fixtures/rdna2/image-store-mip.bin"),
         include_bytes!("../../../fixtures/rdna2/image-store-dmask5.bin"),
         include_bytes!("../../../fixtures/rdna2/image-get-resinfo.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-sample-d.bin"),
         include_bytes!("../../../fixtures/rdna2/image-gather4.bin"),
     ];
     let mut forms = std::collections::BTreeSet::new();
@@ -2467,6 +2486,7 @@ fn typed_mimg_fixtures_match_llvm() {
         "image_store",
         "image_store_mip",
         "image_get_resinfo",
+        "image_sample_d",
         "image_gather4",
     ] {
         assert!(forms.contains(form), "missing {form}: {forms:?}");

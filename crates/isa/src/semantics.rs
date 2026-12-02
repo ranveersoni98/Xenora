@@ -201,6 +201,8 @@ pub enum Operation {
     /// MIMG `image_sample_b`: sample a 2D texture with an LOD bias read from
     /// the address tuple.
     ImageSampleB,
+    /// MIMG `image_sample_d`: sample a 2D texture using explicit derivatives.
+    ImageSampleD,
     /// MIMG `image_gather4`: gather one selected component from a 2x2 texel footprint.
     ImageGather4,
     /// DS indexed dword write.

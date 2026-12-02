@@ -223,6 +223,44 @@ all four channels of mip 1 texel (0, 1), and passes compiler,
 production-reference, second-interpreter, LLVM encoding and native Apple M1 Max
 Metal comparison.
 
+## Bounded explicit-derivative sampling
+
+`IMAGE_SAMPLE_D` is implemented for the same non-NSA linear RGBA8 unorm 2D
+T#/S# scope, with DMASK 1-15. AMD's public RDNA 2 address-composition rule
+gives six contiguous address VGPRs in the order `(dudx, dvdx, dudy, dvdy, u,
+v)`: the horizontal-screen derivatives of u and v, then the vertical-screen
+derivatives, then the normalized coordinate body. Unlike `IMAGE_SAMPLE_B`,
+the coordinates do not need to be wave-uniform because the derivatives are
+guest-supplied per lane.
+
+The public text says `_D` supplies derivatives for LOD computation but does
+not specify the exact hardware arithmetic or rounding. Xenora therefore does
+not claim general AMD hardware LOD behavior. Its bounded translation contract
+scales `dudx`/`dudy` by the base-level width and `dvdx`/`dvdy` by the
+base-level height with binary32 arithmetic, takes the largest absolute
+component, and requires that maximum footprint to be a positive exact power
+of two. A negative power selects mip zero as magnification clamping; a
+nonnegative power must be below the descriptor mip count. Zero, negative,
+non-finite, fractional-power and out-of-range footprints are outside the
+verified domain. Negative input derivatives are accepted through their
+absolute magnitude.
+
+The generated MSL independently checks finite coordinates and derivatives,
+computes the same maximum scaled footprint, extracts the power-of-two exponent
+from raw bits, and samples with `level(mip)`. A domain failure sets the same
+sample-fault word used by the other bounded samples; inactive EXEC lanes do
+not fault or write. The CPU production reference and second interpreter use
+separately written arithmetic for the same documented contract.
+
+The assembled fixture uses derivative constants whose scaled footprints are
+0.5, 1, 2 and 0.5 texels, so mip 1 is selected while each lane's packed
+coordinate body selects the texel. All four DMASK channels match across the
+compiler, both CPU interpreters, the LLVM encoding oracle and native Apple
+M1 Max Metal readback with API and shader validation. This validates Xenora's
+explicit bounded contract on Metal, not unbounded AMD/Xbox derivative behavior.
+NSA, other dimensions or formats, comparison variants, cache/modifier bits and
+packed forms remain unsupported and are refused.
+
 ## Bounded single-component gather
 
 `IMAGE_GATHER4` is implemented for the same non-NSA linear RGBA8 unorm 2D

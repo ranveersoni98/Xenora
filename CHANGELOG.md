@@ -204,7 +204,6 @@ exact revision and known limitations.
 - The ARM64 dynamic binary translator now lowers SSE4.2 CRC32 directly through AArch64 CRC32C instructions when runtime feature detection reports host support. Byte, word, dword and qword sources preserve x86 little-endian consumption, initial-CRC truncation, destination widths and fault-before-commit behavior; hosts without the extension keep the interpreter fallback (#2320).
 
 - The ARM64 dynamic binary translator now lowers legacy SSE4.1 PTEST directly for XMM register and checked memory operands. The scalar two-qword lowering preserves the unchanged destination, computes ZF from `destination AND source` and CF from `(NOT destination) AND source`, clears OF/SF/AF/PF, and commits no flags when the memory source faults. VEX and 256-bit forms remain outside this lowering; CPUID reporting is unchanged (#2353).
-
 - The ARM64 dynamic binary translator now lowers register-destination CMPXCHG directly for byte through qword widths. The lowering preserves exact comparison flags, high-byte access, partial-register rules, operand aliasing and the rule that equality does not write the accumulator; memory destinations and locked forms deliberately remain on the shared semantics pending a sound atomic guest-memory backing (#2324).
 
 - Microsoft x64 EH3 now supports distinct synchronous scalar exceptions nested inside active catches. Xenora distinguishes each catch invocation frame from the parent object frame used by compiler funclets, selects the innermost active scalar exception for operandless `throw;`, and releases canonical scalar storage both when a nested handler returns normally and when an escaping exception abandons a catch. Original compiled witnesses cover same-function and cross-function nesting, innermost rethrow selection, same-object nested rethrow returning to a live outer handler, and heap-object release. Nested non-scalar objects, inconsistent scalar destructor metadata, recursive funclet ambiguity and consolidation remain explicit refusals (#2070).
@@ -297,27 +296,16 @@ exact revision and known limitations.
 
 ### Added
 - Microsoft x64 EH3 now handles a bounded ordinary class exception object caught by const reference: simple non-inherited class metadata is accepted, the catch binds the original exception object, and its destructor runs after the catch funclet before execution continues. Catch-by-value, copy constructors, inherited/virtual-base shapes, rethrow and nested C++ exceptions remain explicit refusals (#2072).
-
 - Microsoft x64 EH3 now handles the same bounded simple class object caught by value when its metadata records trivial copying: the object bytes are copied into the catch frame before unwinding, the compiler catch funclet destroys that copy, and the original exception object is destroyed exactly once after the handler returns. Copy-constructor metadata remains an explicit refusal (#2298).
-
 - Paging-file-backed mappings now keep exact `FILE_MAP_COPY` view writes private across flush and unmap instead of writing them through to the shared backing. `PAGE_WRITECOPY` objects refuse write-access views in this model, and the snapshot approximation plus offset/placed-view refusals remain explicit (#2280).
-
 - Bounded manual I/O completion ports now implement `CreateIoCompletionPort` for unassociated ports, FIFO `PostQueuedCompletionStatus` packets, and `GetQueuedCompletionStatus` output validation, timeouts and scheduler-backed blocking. File-handle association and overlapped file completion remain explicit refusals (#2285). `GetQueuedCompletionStatusEx` now retrieves a bounded batch of queued manual packets FIFO with exact `OVERLAPPED_ENTRY` output validation; alertable blocking remains an explicit refusal because Xenora has no APC mechanism (#2328).
-
 - The ARM64 dynamic binary translator now lowers scalar BMI2 SHLX, SHRX, SARX and RORX directly instead of calling the interpreter for every VEX instruction. The lowering covers decoded 32- and 64-bit register and checked memory sources, preserves operand-width count masks, zero-extension and destination/source aliasing, and is pinned by native/interpreter differential tests that require zero interpreter fallbacks (#2293).
-
 - `RtlCaptureStackBackTrace` now advances through frames covered by PE32+ `.pdata` unwind metadata with the virtual-unwind engine, while preserving the leaf return-chain fallback for frames without unwind entries (#2322).
-
 - The ARM64 dynamic binary translator now lowers scalar BMI2 MULX directly. The lowering covers decoded 32- and 64-bit register and checked memory sources, implicit RDX multiplication, unsigned low/high product splitting, 32-bit zero-extension, memory-fault-before-write behavior and the high-half-wins destination alias rule, with zero-fallback native/interpreter differential tests (#2300).
-
 - The ARM64 dynamic binary translator now lowers scalar BMI2 PDEP and PEXT directly with bounded data-dependent bit loops over the runtime mask. The lowering covers 32- and 64-bit register and checked memory masks, width masking, destination aliasing and exact no-flag behavior, with native/interpreter differential tests requiring zero interpreter fallbacks; CPUID reporting remains unchanged (#2305).
-
 - The ARM64 dynamic binary translator now lowers TZCNT and LZCNT directly for 16-, 32- and 64-bit register and checked memory sources, preserving exact width clamping, partial destination writes, memory-fault atomicity and CF/ZF behavior. Native/interpreter differential tests require zero interpreter fallbacks; CPUID reporting is unchanged (#2307).
-
 - The ARM64 dynamic binary translator now lowers POPCNT directly for 16-, 32- and 64-bit register and checked memory sources with a fixed ARM64 SWAR reduction, preserving exact width masking, partial destination writes, memory-fault atomicity and the POPCNT flag result. Native/interpreter differential tests require zero interpreter fallbacks; CPUID reporting is unchanged (#2310).
-
 - Guest CPUID leaf 7 now reports BMI2 in addition to BMI1. Every defined BMI2 form already executes and is covered by the merged BMI guest and dual-engine fixtures; AVX2, FMA, F16C and SSE4.x remain unreported because their prerequisite or complete-family boundaries are still explicit. The independent CPUID fixture oracle also checks the documented leaf-7 bits (#2337).
-
 - The decoder now accepts ENDBR64 (`F3 0F 1E FA`) and ENDBR32 (`F3 0F 1E FB`) as no-operations in both CPU engines. The forms restrict the ModRM byte to `FA` or `FB`; existing prefix handling applies, and CET indirect-branch tracking and feature reporting remain unsupported (#2340).
 ### Fixed
 
@@ -327,27 +315,18 @@ exact revision and known limitations.
 - An original freestanding message-passing litmus guest now stress-tests ordinary payload accesses ordered by locked publication and acknowledgement flags across four threads and 64 rounds at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2278).
 
 - Add an original native-built C++ PE32+ workload distributing 65,536 items across 1, 2, 4 and 8 guest workers. It checks each worker and aggregate sum, thread identities, finite event handoffs, joins and handle cleanup; a correctness-gated optional timing test measures the existing cooperative scheduler. Native parallel performance is unmeasured (#2380).
-
 - An original freestanding single-producer/single-consumer ring-buffer litmus guest now stress-tests ordinary payload accesses ordered by locked head and tail publications across 1,024 messages at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2289).
-
 - An original freestanding bounded multi-producer/multi-consumer ring-buffer litmus guest now stress-tests ordinary payload accesses ordered by per-cell sequence publication and locked position claims across 1,024 messages at scheduler quanta 1, 64 and 1024. The evidence is limited to Xenora's deterministic one-host-thread interleaving model and is not host-parallel x86 TSO certification (#2291).
 
 - A freestanding AES-NI/PCLMULQDQ acceptance guest now executes exact AES round, final-round, inverse, inverse-final, inverse-mix and key-generation vectors plus representative carry-less qword-selector products through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance are unchanged (#2272).
-
 - A freestanding BMI acceptance guest now executes exact 32- and 64-bit vectors for ANDN, BEXTR, BZHI, BLSI, BLSMSK, BLSR, TZCNT, LZCNT, MULX, PDEP, PEXT, RORX, SARX, SHLX and SHRX through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance are unchanged (#2255).
-
 - `RtlVirtualUnwind` now has hand-derived regression coverage for near/far XMM saves and primary-before-chained unwind ordering, isolating two x64 metadata shapes that the compiled exception fixtures do not cover directly (#2264).
-
 - A freestanding compiled guest now exercises CRC32 byte/word/dword/qword forms, PCMPGTQ and representative SSE4.2 string compare index forms through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance remain unchanged (#2261).
-
 - A freestanding compiled guest now exercises exact 128-bit FMA3 addition/subtraction/sign variants and both F16C conversion directions through normal loader startup and the ARM64 DBT. CPUID reporting and independent acceptance remain unchanged (#2258).
 
 - Bounded RDNA 2 2D texture swizzle addressing and linear detiling in `xenora-texture::tiling` (#2154): `SwizzleMode` (`Linear`, `Micro256BS`, `Block4KBS`, `Block64KBS`, `Block64KBZ`), `ElementLayout` (`1`/`2`/`4`/`8`/`16` bytes, including BC formats), `TiledSurfaceLayout`, `detile_to_linear`, and `tile_from_linear`, with explicit refusal of non-zero `pipe_bank_xor`, zero/overflowing layouts, out-of-bounds element access, and mismatched byte lengths.
-
 - Bounded RDNA 2 tiled BC mip-chain/array composition and Metal compute detiling (#2180): `TiledBcTextureLayout` covers independently tiled BC1-BC7 subresources, while `NativeCompute::detile_tiled_bc` copies logical 8/16-byte blocks on the GPU without tile-padding leakage and `upload_tiled_bc` populates matching native compressed mip chains and texture arrays. The bounds, synthetic layout model and non-zero-copy upload path are documented in `docs/interfaces.md`.
-
 - A freestanding locked-read-modify-write guest fixture now stresses byte/word/dword/qword increments, locked OR/AND/XOR bit state, XCHG spin-lock exclusion and CMPXCHG retries through four contending scheduler threads at multiple deterministic quanta. The evidence remains limited to Xenora's one-host-thread interleaving model (#2253).
-
 - A freestanding XADD guest fixture now stresses byte/word/dword/qword locked fetch-add operations with variable addends and exact returned-value totals through four contending scheduler threads at multiple deterministic quanta. The evidence remains limited to Xenora's one-host-thread interleaving model (#2268).
 
 - Add an isolated checked shared-memory boundary for future native guest workers. One mutex orders guest accesses and interpreter steps, including locked integer read-modify-write operations. Native ARM64 contention tests cover exact atomic results, the conservative ordering contract, access faults and poisoned-state refusal. Production scheduler and DBT integration remain pending (#2378).

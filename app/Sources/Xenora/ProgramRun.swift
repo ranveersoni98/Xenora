@@ -340,11 +340,11 @@ enum ProgramRunner {
         let stdout = captured.stdout
         var stderr = captured.stderr
         let status = captured.status
-        let guestStatus = StartupReport.consumeFinalRecord(from: &stderr, exitStatus: status)
-        let session = reportStartup
-            ? SessionCompatibilityReport.consumeFinalRecord(from: &stderr, exitStatus: status,
-                                                             guestExitStatus: guestStatus)
-            : nil
+        let startup = StartupReport.consumeFinalRecord(from: &stderr, exitStatus: status)
+        let guestStatus = startup?.outcome.guestStatus
+        let session = reportStartup ? startup.flatMap {
+            SessionCompatibilityReport.consumeFinalRecord(from: &stderr, startup: $0)
+        } : nil
         return ProgramRunResult(
             exitStatus: status, guestExitStatus: guestStatus, standardOutput: stdout.text, standardError: stderr.text,
             truncated: stdout.truncated || stderr.truncated,
@@ -446,7 +446,7 @@ enum ProgramRunner {
     }
 }
 
-private struct StartupReport: Decodable {
+struct StartupReport: Decodable {
     // The runner bounds the diagnostic socket to 2 KiB before JSON encoding.
     // Allow room for JSON escaping as well as the fixed report fields.
     static let tailLimit = 16 * 1024
@@ -477,7 +477,7 @@ private struct StartupReport: Decodable {
     let `protocol`: String
     let outcome: Outcome
 
-    static func consumeFinalRecord(from output: inout CapturedOutput, exitStatus: Int32?) -> UInt32? {
+    static func consumeFinalRecord(from output: inout CapturedOutput, exitStatus: Int32?) -> StartupReport? {
         let tail = output.tail
         // The supervisor appends a leading LF and one final LF. Require both
         // so earlier messages and incomplete or overlong reports stay visible.
@@ -489,7 +489,7 @@ private struct StartupReport: Decodable {
         guard let report = try? decoder.decode(Self.self, from: Data(line.dropFirst(prefix.count))),
               let exitStatus, report.matches(exitStatus: exitStatus) else { return nil }
         output.removeSuffix(byteCount: tail.distance(from: separator, to: tail.endIndex))
-        return report.outcome.guestStatus
+        return report
     }
 
     private func matches(exitStatus: Int32) -> Bool {
@@ -788,6 +788,7 @@ struct ProgramRunView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            ProgramRunDiagnosticExportView(result: model.result)
             Text("Runs go through the bundled xenora runner with its own process, 15-second deadline and step limit. Most executables stop at an unresolved import or unsupported instruction; running one is not a claim that it is supported.")
                 .font(.callout)
                 .foregroundStyle(.secondary)

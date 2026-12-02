@@ -68,6 +68,7 @@ retired prototype's fixture and coverage record is in
 - [Live guest presentation](runtime/live-guest-presentation.md) — The `XPF1` Rust-to-Swift frame transport, pending-frame pacing, Metal surface and its three-texture upload ring, display latency, input forwarding, statistics and honest limits of showing an authored guest's frames as it renders them.
 - [MetalFX upscaling in the Guest Presentation window](app/metalfx-presentation.md) — Capability detection, the scaling decision and its visible fallbacks, scaler reuse, quality presets, versioned graphics settings, tests and preliminary GPU timings.
 - [MetalFX temporal upscaling](app/metalfx-temporal.md) — The versioned temporal input contract, history resets, the authored scene with real depth and motion vectors, and measured reconstruction results.
+- [MetalFX frame interpolation](app/frame-interpolation.md) — Generated frames between rendered frames in the fixture window, frame pacing, separate rendered, generated and presented counts, measured results, and why the MetalFX denoiser is not used.
 - [Xenora.app architecture](app/architecture.md) — Who owns the macOS app's state, where the app meets the Rust runtime and its helper processes, main-thread costs found in an audit, and why building the app needs Xcode.
 - [Performance telemetry](app/performance.md) — Measured session metrics, bounded history, export and Instruments signposts.
 - [Packaged scene fixture](../fixtures/pe/package-scene/README.md) — Relocate a guest DLL, render two reference frames and export the guest file through the CLI.

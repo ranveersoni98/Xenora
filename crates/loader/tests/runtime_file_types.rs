@@ -4477,3 +4477,16 @@ fn wave7_response_provider_roundtrip() {
         0x80070057
     );
 }
+
+#[test]
+fn wave98_unknown_native_vm_descriptor_is_unchanged() {
+    let mut g = Guest::new(&[("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX")], &[]);
+    let mut bytes = [0u8; 32];
+    bytes[4..8].copy_from_slice(&4u32.to_le_bytes());
+    bytes[16..].fill(0x5a);
+    g.memory.write_bytes(SCRATCH, &bytes).unwrap();
+    assert_eq!(g.call("D3D12ConfigureVirtualMemoryX", &[SCRATCH]), 0x80004001);
+    let mut after = [0u8; 32];
+    g.memory.read_bytes(SCRATCH, &mut after).unwrap();
+    assert_eq!(after, bytes);
+}

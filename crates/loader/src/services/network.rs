@@ -505,10 +505,15 @@ pub(crate) fn get_adapters_addresses(
     if flags & !0x7ff != 0 {
         return Ok(ERROR_INVALID_PARAMETER);
     }
-    let include_unicast = family != 23 && flags & 1 == 0;
+    let include_unicast = flags & 1 == 0;
     let include_prefix = family != 23 && flags & 0x10 != 0;
     let prefix_bytes = if include_prefix { 56 } else { 0 };
-    let unicast_bytes = if include_unicast { 80 } else { 0 };
+    let ipv6 = family == 23;
+    let unicast_bytes = if include_unicast {
+        if ipv6 { 96 } else { 80 }
+    } else {
+        0
+    };
     let required = ADAPTER_SIZE + prefix_bytes + unicast_bytes + 64;
     if output == 0 || context.memory.read_u32(size).map_err(fault)? < required as u32 {
         context
@@ -541,13 +546,17 @@ pub(crate) fn get_adapters_addresses(
         let u = ADAPTER_SIZE + prefix_bytes;
         packed[u..u + 4].copy_from_slice(&64u32.to_le_bytes());
         packed[u + 16..u + 24].copy_from_slice(&sockaddr.to_le_bytes());
-        packed[u + 24..u + 28].copy_from_slice(&16u32.to_le_bytes());
+        packed[u + 24..u + 28].copy_from_slice(&(if ipv6 { 28u32 } else { 16u32 }).to_le_bytes());
         packed[u + 40..u + 44].copy_from_slice(&5u32.to_le_bytes()); // NL_DAD_STATE Preferred
         packed[u + 44..u + 56].copy_from_slice(&u32::MAX.to_le_bytes().repeat(3));
-        packed[u + 56] = 8; // 127.0.0.0/8 loopback prefix
+        packed[u + 56] = if ipv6 { 128 } else { 8 };
         let sa = u + 64;
-        packed[sa..sa + 2].copy_from_slice(&2u16.to_le_bytes());
-        packed[sa + 4..sa + 8].copy_from_slice(&[127, 0, 0, 1]);
+        packed[sa..sa + 2].copy_from_slice(&(if ipv6 { 23u16 } else { 2u16 }).to_le_bytes());
+        if ipv6 {
+            packed[sa + 8..sa + 24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        } else {
+            packed[sa + 4..sa + 8].copy_from_slice(&[127, 0, 0, 1]);
+        }
     }
     packed[16..24].copy_from_slice(&strings.to_le_bytes());
     packed[64..72].copy_from_slice(&(strings + 24).to_le_bytes());

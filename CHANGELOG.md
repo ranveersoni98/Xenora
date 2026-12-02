@@ -233,6 +233,8 @@ exact revision and known limitations.
 
 - Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
 
+- Decode the 67H address-size override on ordinary VEX memory operands, including wrapped 32-bit base/index and EIP-relative addresses with FS/GS handling. Nine new dual-engine tests and the existing CPU regressions passed. VSIB gather, implicit VMASKMOVDQU and reserved nonmemory prefix use remain explicit refusals; feature bits are unchanged (#2509).
+
 - Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.
 
 - Restore runtime-support API-set aliases for context capture, function lookup, and virtual unwind.

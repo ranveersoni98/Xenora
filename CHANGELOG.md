@@ -193,6 +193,8 @@ exact revision and known limitations.
 
 - Add an isolated exact binary80 x87 comparison model for ordered and quiet comparisons, including denormal and invalid-operand exception priority and status/integer flag encodings. It follows the documented AMD denormal policy for integer-flag comparisons; guest decoding and exception delivery remain pending (#2560).
 
+- Added draft production import-table acceptance witnesses for the outstanding advanced Win32 memory lifecycle (#2502). They exercise reserve-only memory, partial commitment, guard consumption, VirtualAlloc2 address requirements, shared and placed views, mapped protection, and synthetic file reopen with 64-bit offsets. The combined-allocation/protection control passes on the reviewed base; the eight remaining ordinary witnesses and the separately executed large sparse-file witness expose missing production behavior. Runtime integration is pending.
+
 - Add isolated x87 FBLD and FBSTP packed decimal conversions with exact eighteen-digit layout, signed zero, RC rounding, range and exception handling, and explicit refusal of undefined malformed digits. Guest memory, stack and opcode dispatch remain pending (#2604).
 
 - Native fragment draws can sample a live heap-backed RGBA8 texture directly. The draw binds the owning heap’s residency set and rejects a texture or sampler from a different device; no texture re-upload is needed between draws (#2427).

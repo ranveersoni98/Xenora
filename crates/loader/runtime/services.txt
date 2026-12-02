@@ -8585,6 +8585,13 @@ service bcrypt.dll BCryptCreateHash(algorithm: handle, hash: ptr, object: ptr, o
     test runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory
     test runtime_bcrypt_hash::bcrypt_hmac_sha256_sha1_and_reuse_match_rfc4231
 
+service bcrypt.dll BCryptHash(algorithm: handle, secret: ptr, secret_length: u32, input: ptr, input_length: u32, output: ptr, output_length: u32) -> u64
+    handler bcrypt_hash
+    status partial
+    fails STATUS_INVALID_PARAMETER for null or inconsistent input/output storage, keys supplied to unkeyed providers or exact output-length mismatches; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY when bounded host state or input cannot be allocated, exactly as documented within Xenora's process-local resource bounds
+    ref bcrypt.h BCryptHash
+    test runtime_bcrypt_hash::bcrypt_hash_one_shot_matches_known_answers_and_validates_output
+
 service bcrypt.dll BCryptDuplicateHash(hash: handle, output: ptr, object: ptr, object_length: u32, flags: u64) -> u64
     handler bcrypt_duplicate_hash
     status implemented

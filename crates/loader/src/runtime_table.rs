@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1082] = [
+pub static SERVICES: [ServiceMetadata; 1083] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11274,6 +11274,17 @@ pub static SERVICES: [ServiceMetadata; 1082] = [
     },
     ServiceMetadata {
         library: "bcrypt.dll",
+        symbol: "BCryptHash",
+        parameters: &[Parameter { name: "algorithm", kind: "handle" }, Parameter { name: "secret", kind: "ptr" }, Parameter { name: "secret_length", kind: "u32" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "input_length", kind: "u32" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "output_length", kind: "u32" }],
+        result: "u64",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for null or inconsistent input/output storage, keys supplied to unkeyed providers or exact output-length mismatches; STATUS_INVALID_HANDLE for a foreign or non-hash provider; STATUS_NO_MEMORY when bounded host state or input cannot be allocated, exactly as documented within Xenora's process-local resource bounds",
+        reference: "bcrypt.h BCryptHash",
+        tests: &["runtime_bcrypt_hash::bcrypt_hash_one_shot_matches_known_answers_and_validates_output"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
         symbol: "BCryptDuplicateHash",
         parameters: &[Parameter { name: "hash", kind: "handle" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "object_length", kind: "u32" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
@@ -21057,6 +21068,20 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a6 = call.u64(6)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::bcrypt_create_hash(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptHash", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u32(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_hash(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

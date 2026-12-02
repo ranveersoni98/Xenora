@@ -364,6 +364,79 @@ pub(crate) fn bcrypt_gen_random_typed(
     status(result.err().unwrap_or(STATUS_SUCCESS))
 }
 
+#[allow(clippy::too_many_arguments)] // Shared implementation preserves the documented BCrypt ABI.
+fn create_hash_locked(
+    cng: &mut CngState,
+    memory: &mut GuestMemory,
+    algorithm_handle: u64,
+    object: u64,
+    object_length: u32,
+    secret: u64,
+    secret_length: u32,
+    flags: u64,
+) -> Result<(u64, HashObject), u32> {
+    if flags as u32 & !BCRYPT_HASH_REUSABLE_FLAG != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let (algorithm, provider_reusable, hmac_enabled) = {
+        let opened = provider(cng, algorithm_handle)?;
+        (opened.algorithm, opened.reusable, opened.hmac)
+    };
+    if secret == 0 && secret_length != 0
+        || secret_length as usize > MAX_SECRET_BYTES
+        || !hmac_enabled && (secret != 0 || secret_length != 0)
+    {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut key = vec![0u8; secret_length as usize];
+    if secret_length != 0 {
+        memory
+            .read_bytes(secret, &mut key)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    }
+    let Some(digest) = DigestState::new(algorithm, hmac_enabled, &key) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    if algorithm.digest_length() == 0 {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    if (object == 0) != (object_length == 0) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let object_memory = if object == 0 {
+        None
+    } else {
+        if object_length < OBJECT_LENGTH || !memory.can_write(object, object_length as usize) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        Some((object, object_length))
+    };
+    if cng.hashes.len() >= MAX_HASHES {
+        return Err(STATUS_NO_MEMORY);
+    }
+    let handle = next_token(&NEXT_HASH)?;
+    if let Some((object, _)) = object_memory {
+        let mut marker = [0u8; OBJECT_LENGTH as usize];
+        marker[..8].copy_from_slice(&handle.to_le_bytes());
+        marker[8] = algorithm as u8;
+        memory
+            .write_bytes(object, &marker)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    }
+    Ok((
+        handle,
+        HashObject {
+            algorithm,
+            hmac: hmac_enabled,
+            key,
+            digest,
+            reusable: provider_reusable || flags as u32 & BCRYPT_HASH_REUSABLE_FLAG != 0,
+            finished: false,
+            object_memory,
+        },
+    ))
+}
+
 /// BCryptCreateHash creates independent incremental hash state.
 #[allow(clippy::too_many_arguments)] // Preserves the documented BCrypt ABI.
 pub(crate) fn bcrypt_create_hash_typed(
@@ -388,70 +461,75 @@ pub(crate) fn bcrypt_create_hash_typed(
         memory
             .write_u64(output, 0)
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        if flags as u32 & !BCRYPT_HASH_REUSABLE_FLAG != 0 {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let (algorithm, provider_reusable, hmac_enabled) = {
-            let opened = provider(&cng, algorithm_handle)?;
-            (opened.algorithm, opened.reusable, opened.hmac)
-        };
-        if secret == 0 && secret_length != 0
-            || secret_length as usize > MAX_SECRET_BYTES
-            || !hmac_enabled && (secret != 0 || secret_length != 0)
-        {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let mut key = vec![0u8; secret_length as usize];
-        if secret_length != 0 {
-            memory
-                .read_bytes(secret, &mut key)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        }
-        let Some(digest) = DigestState::new(algorithm, hmac_enabled, &key) else {
-            return Err(STATUS_INVALID_PARAMETER);
-        };
-        if algorithm.digest_length() == 0 {
-            return Err(STATUS_INVALID_HANDLE);
-        }
-        if (object == 0) != (object_length == 0) {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let object_memory = if object == 0 {
-            None
-        } else {
-            if object_length < OBJECT_LENGTH || !memory.can_write(object, object_length as usize) {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            Some((object, object_length))
-        };
-        if cng.hashes.len() >= MAX_HASHES {
-            return Err(STATUS_NO_MEMORY);
-        }
-        let handle = next_token(&NEXT_HASH)?;
-        if let Some((object, _)) = object_memory {
-            let mut marker = [0u8; OBJECT_LENGTH as usize];
-            marker[..8].copy_from_slice(&handle.to_le_bytes());
-            marker[8] = algorithm as u8;
-            memory
-                .write_bytes(object, &marker)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        }
+        let (handle, object) = create_hash_locked(
+            &mut cng,
+            memory,
+            algorithm_handle,
+            object,
+            object_length,
+            secret,
+            secret_length,
+            flags,
+        )?;
         memory
             .write_u64(output, handle)
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        cng.hashes.insert(
-            handle,
-            HashObject {
-                algorithm,
-                hmac: hmac_enabled,
-                key,
-                digest,
-                reusable: provider_reusable || flags as u32 & BCRYPT_HASH_REUSABLE_FLAG != 0,
-                finished: false,
-                object_memory,
-            },
-        );
+        cng.hashes.insert(handle, object);
         Ok(())
+    })();
+    status(result.err().unwrap_or(STATUS_SUCCESS))
+}
+
+/// BCryptHash performs one complete hash or MAC operation and always destroys its temporary object.
+#[allow(clippy::too_many_arguments)] // Preserves the documented BCrypt ABI.
+pub(crate) fn bcrypt_hash_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    algorithm_handle: u64,
+    secret: u64,
+    secret_length: u32,
+    input: u64,
+    input_length: u32,
+    output: u64,
+    output_length: u32,
+) -> Result<u64, ExitReason> {
+    if exiting(state) {
+        return status(STATUS_PROCESS_IS_TERMINATING);
+    }
+    let mut cng = state.cng.lock().expect("CNG state");
+    let result = (|| {
+        if input == 0 && input_length != 0 || output == 0 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let (_handle, mut object) = create_hash_locked(
+            &mut cng,
+            memory,
+            algorithm_handle,
+            0,
+            0,
+            secret,
+            secret_length,
+            0,
+        )?;
+        if output_length != object.algorithm.digest_length()
+            || !memory.can_write(output, output_length as usize)
+        {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        if input_length != 0 {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(input_length as usize)
+                .map_err(|_| STATUS_NO_MEMORY)?;
+            bytes.resize(input_length as usize, 0);
+            memory
+                .read_bytes(input, &mut bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            object.digest.update(&bytes);
+        }
+        memory
+            .write_bytes(output, &object.digest.finish())
+            .map_err(|_| STATUS_INVALID_PARAMETER)
     })();
     status(result.err().unwrap_or(STATUS_SUCCESS))
 }

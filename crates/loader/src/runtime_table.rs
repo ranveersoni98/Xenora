@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1081] = [
+pub static SERVICES: [ServiceMetadata; 1082] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11274,6 +11274,17 @@ pub static SERVICES: [ServiceMetadata; 1081] = [
     },
     ServiceMetadata {
         library: "bcrypt.dll",
+        symbol: "BCryptDuplicateHash",
+        parameters: &[Parameter { name: "hash", kind: "handle" }, Parameter { name: "output", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "object_length", kind: "u32" }, Parameter { name: "flags", kind: "u64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "STATUS_INVALID_PARAMETER for malformed output/object storage or nonzero flags, STATUS_INVALID_HANDLE for an unknown hash, or STATUS_NO_MEMORY at the bounded object limit; digest state is cloned exactly at duplication time",
+        reference: "bcrypt.h BCryptDuplicateHash",
+        tests: &["runtime_bcrypt_hash::bcrypt_duplicate_hash_diverges_independently"],
+    },
+    ServiceMetadata {
+        library: "bcrypt.dll",
         symbol: "BCryptHashData",
         parameters: &[Parameter { name: "hash", kind: "handle" }, Parameter { name: "input", kind: "ptr" }, Parameter { name: "input_length", kind: "u32" }, Parameter { name: "flags", kind: "u64" }],
         result: "u64",
@@ -21046,6 +21057,18 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a6 = call.u64(6)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::bcrypt_create_hash(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("bcrypt.dll", "BCryptDuplicateHash", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::bcrypt_duplicate_hash(&mut context, a0, a1, a2, a3, a4)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

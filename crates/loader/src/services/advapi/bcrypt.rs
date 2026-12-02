@@ -395,6 +395,69 @@ pub(crate) fn bcrypt_create_hash_typed(
     status(result.err().unwrap_or(STATUS_SUCCESS))
 }
 
+/// BCryptDuplicateHash clones all state of an existing hash object at the point of duplication.
+pub(crate) fn bcrypt_duplicate_hash_typed(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    hash_handle: u64,
+    output: u64,
+    object: u64,
+    object_length: u32,
+    flags: u64,
+) -> Result<u64, ExitReason> {
+    if exiting(state) {
+        return status(STATUS_PROCESS_IS_TERMINATING);
+    }
+    let mut cng = state.cng.lock().expect("CNG state");
+    let result = (|| {
+        if output == 0 || !memory.can_write(output, 8) || flags as u32 != 0 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        memory
+            .write_u64(output, 0)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        if (object == 0) != (object_length == 0) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let object_memory = if object == 0 {
+            None
+        } else {
+            if object_length < OBJECT_LENGTH || !memory.can_write(object, object_length as usize) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Some((object, object_length))
+        };
+        let Some(source) = cng.hashes.get(&hash_handle) else {
+            return Err(STATUS_INVALID_HANDLE);
+        };
+        if cng.hashes.len() >= MAX_HASHES {
+            return Err(STATUS_NO_MEMORY);
+        }
+        let handle = next_token(&NEXT_HASH)?;
+        let duplicate = HashObject {
+            algorithm: source.algorithm,
+            digest: source.digest.clone(),
+            reusable: source.reusable,
+            finished: source.finished,
+            object_memory,
+        };
+        if let Some((object, _)) = object_memory {
+            let mut marker = [0u8; OBJECT_LENGTH as usize];
+            marker[..8].copy_from_slice(&handle.to_le_bytes());
+            marker[8] = duplicate.algorithm as u8;
+            memory
+                .write_bytes(object, &marker)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        }
+        memory
+            .write_u64(output, handle)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        cng.hashes.insert(handle, duplicate);
+        Ok(())
+    })();
+    status(result.err().unwrap_or(STATUS_SUCCESS))
+}
+
 /// BCryptHashData appends bytes to a live incremental hash.
 pub(crate) fn bcrypt_hash_data_typed(
     state: &ServicesState,

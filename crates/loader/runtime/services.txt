@@ -8584,6 +8584,13 @@ service bcrypt.dll BCryptCreateHash(algorithm: handle, hash: ptr, object: ptr, o
     test runtime_bcrypt_hash::bcrypt_sha256_incremental_hash_matches_known_answer_and_lifetime_rules
     test runtime_bcrypt_hash::bcrypt_hash_validates_arguments_and_scrubs_caller_object_memory
 
+service bcrypt.dll BCryptDuplicateHash(hash: handle, output: ptr, object: ptr, object_length: u32, flags: u64) -> u64
+    handler bcrypt_duplicate_hash
+    status implemented
+    fails STATUS_INVALID_PARAMETER for malformed output/object storage or nonzero flags, STATUS_INVALID_HANDLE for an unknown hash, or STATUS_NO_MEMORY at the bounded object limit; digest state is cloned exactly at duplication time
+    ref bcrypt.h BCryptDuplicateHash
+    test runtime_bcrypt_hash::bcrypt_duplicate_hash_diverges_independently
+
 service bcrypt.dll BCryptHashData(hash: handle, input: ptr, input_length: u32, flags: u64) -> u64
     handler bcrypt_hash_data
     status implemented

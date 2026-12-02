@@ -12,6 +12,7 @@ const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (BCRYPT, "BCryptOpenAlgorithmProvider"),
     (BCRYPT, "BCryptCreateHash"),
+    (BCRYPT, "BCryptDuplicateHash"),
     (BCRYPT, "BCryptHashData"),
     (BCRYPT, "BCryptFinishHash"),
     (BCRYPT, "BCryptDestroyHash"),
@@ -211,6 +212,74 @@ fn bcrypt_md5_sha1_and_reusable_sha256_known_answers() {
         "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
     );
     assert_eq!(guest.call("BCryptDestroyHash", &[hash]), STATUS_SUCCESS);
+    assert_eq!(
+        guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
+        STATUS_SUCCESS
+    );
+}
+
+#[test]
+fn bcrypt_duplicate_hash_diverges_independently() {
+    let mut guest = Guest::new(IMPORTS, &[]);
+    let provider = open(&mut guest, "SHA256", 0);
+    assert_eq!(
+        guest.call("BCryptCreateHash", &[provider, HASH_OUT, 0, 0, 0, 0, 0]),
+        STATUS_SUCCESS
+    );
+    let original = guest.u64_at(HASH_OUT);
+    guest.memory.write_bytes(INPUT, b"abc").unwrap();
+    assert_eq!(
+        guest.call("BCryptHashData", &[original, INPUT, 3, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        guest.call("BCryptDuplicateHash", &[original, HASH_OUT, OBJECT, 128, 0]),
+        STATUS_SUCCESS
+    );
+    let duplicate = guest.u64_at(HASH_OUT);
+    assert_ne!(duplicate, original);
+    assert_ne!(read(&guest, OBJECT, 8), [0; 8].to_vec());
+
+    guest.memory.write_bytes(INPUT + 8, b"d").unwrap();
+    guest.memory.write_bytes(INPUT + 16, b"e").unwrap();
+    assert_eq!(
+        guest.call("BCryptHashData", &[original, INPUT + 8, 1, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        guest.call("BCryptHashData", &[duplicate, INPUT + 16, 1, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        guest.call("BCryptFinishHash", &[original, OUTPUT, 32, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589"
+    );
+    assert_eq!(
+        guest.call("BCryptFinishHash", &[duplicate, OUTPUT, 32, 0]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        hex(&read(&guest, OUTPUT, 32)),
+        "84e73dc50f2be9000ab2a87f8026c1f45e1fec954af502e9904031645b190d4f"
+    );
+    assert_eq!(
+        guest.call("BCryptDuplicateHash", &[0xdead, HASH_OUT, 0, 0, 0]),
+        STATUS_INVALID_HANDLE
+    );
+    assert_eq!(
+        guest.call("BCryptDuplicateHash", &[original, HASH_OUT, 0, 0, 1]),
+        STATUS_INVALID_PARAMETER
+    );
+    assert_eq!(guest.call("BCryptDestroyHash", &[original]), STATUS_SUCCESS);
+    assert_eq!(
+        guest.call("BCryptDestroyHash", &[duplicate]),
+        STATUS_SUCCESS
+    );
+    assert_eq!(read(&guest, OBJECT, 16), [0; 16].to_vec());
     assert_eq!(
         guest.call("BCryptCloseAlgorithmProvider", &[provider, 0]),
         STATUS_SUCCESS

@@ -3092,6 +3092,26 @@ pub(crate) mod handlers {
         )
     }
 
+    /// BCryptDuplicateHash clones all state of an existing hash object.
+    pub fn bcrypt_duplicate_hash(
+        context: &mut ServiceContext<'_>,
+        hash: u64,
+        output: u64,
+        object: u64,
+        object_length: u32,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_duplicate_hash_typed(
+            context.state,
+            context.memory,
+            hash,
+            output,
+            object,
+            object_length,
+            flags,
+        )
+    }
+
     /// BCryptHashData appends bytes to a live hash.
     pub fn bcrypt_hash_data(
         context: &mut ServiceContext<'_>,

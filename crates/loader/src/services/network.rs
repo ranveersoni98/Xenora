@@ -17,6 +17,7 @@ const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_DEV_NOT_EXIST: u32 = 55;
+const ERROR_NO_DATA: u32 = 232;
 const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -333,6 +334,150 @@ fn parse_ipv6_exact(units: &[u16]) -> Option<[u8; 16]> {
     text.parse::<Ipv6Addr>()
         .ok()
         .map(|address| address.octets())
+}
+
+fn hex_nibble(nibble: u8) -> u8 {
+    match nibble {
+        0..=9 => b'0' + nibble,
+        _ => b'A' + nibble - 10,
+    }
+}
+
+fn format_eui48(bytes: &[u8; 6]) -> [u8; 17] {
+    let mut text = [0u8; 17];
+    for (index, byte) in bytes.iter().enumerate() {
+        let at = index * 3;
+        text[at] = hex_nibble(byte >> 4);
+        text[at + 1] = hex_nibble(byte & 0xf);
+        if index != 5 {
+            text[at + 2] = b'-';
+        }
+    }
+    text
+}
+
+fn write_ethernet_text(
+    memory: &mut GuestMemory,
+    output: u64,
+    text: &[u8; 17],
+    wide: bool,
+) -> Outcome<()> {
+    if wide {
+        for (index, byte) in text.iter().enumerate() {
+            memory
+                .write_u16(output + 2 * index as u64, u16::from(*byte))
+                .map_err(fault)?;
+        }
+        memory.write_u16(output + 34, 0).map_err(fault)
+    } else {
+        memory.write_bytes(output, text).map_err(fault)?;
+        memory.write_u8(output + 17, 0).map_err(fault)
+    }
+}
+
+/// RtlEthernetAddressToStringA/W format an EUI-48 address in uppercase dash notation.
+fn rtl_ethernet_address_to_string_impl(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+    wide: u32,
+) -> Outcome<u64> {
+    let mut bytes = [0u8; 6];
+    context
+        .memory
+        .read_bytes(address, &mut bytes)
+        .map_err(fault)?;
+    let text = format_eui48(&bytes);
+    write_ethernet_text(context.memory, output, &text, wide != 0)?;
+    Ok(output + if wide != 0 { 34 } else { 17 })
+}
+
+pub(crate) fn rtl_ethernet_address_to_string_a(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    rtl_ethernet_address_to_string_impl(context, address, output, 0)
+}
+
+pub(crate) fn rtl_ethernet_address_to_string_w(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    rtl_ethernet_address_to_string_impl(context, address, output, 1)
+}
+
+fn parse_eui48_units(units: &[u16]) -> Option<[u8; 6]> {
+    if units.len() != 17 {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let at = index * 3;
+        if index != 5 && units[at + 2] != u16::from(b'-') {
+            return None;
+        }
+        let high = char::from_u32(u32::from(units[at]))?.to_digit(16)?;
+        let low = char::from_u32(u32::from(units[at + 1]))?.to_digit(16)?;
+        *byte = ((high << 4) | low) as u8;
+    }
+    Some(bytes)
+}
+
+/// RtlEthernetStringToAddressA/W parse the first complete dash-notation EUI-48 prefix.
+fn rtl_ethernet_string_to_address_impl(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    terminator: u64,
+    address: u64,
+    wide: u32,
+) -> Outcome<u32> {
+    if text == 0 || terminator == 0 || address == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let mut units = Vec::with_capacity(17);
+    for index in 0..17u64 {
+        let unit = if wide != 0 {
+            context.memory.read_u16(text + 2 * index).map_err(fault)?
+        } else {
+            u16::from(context.memory.read_u8(text + index).map_err(fault)?)
+        };
+        if unit == 0 {
+            context.memory.write_u64(terminator, text).map_err(fault)?;
+            return Ok(STATUS_INVALID_PARAMETER);
+        }
+        units.push(unit);
+    }
+    let Some(bytes) = parse_eui48_units(&units) else {
+        context.memory.write_u64(terminator, text).map_err(fault)?;
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    context.memory.write_bytes(address, &bytes).map_err(fault)?;
+    let width = if wide != 0 { 2 } else { 1 };
+    context
+        .memory
+        .write_u64(terminator, text + 17 * width)
+        .map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
+pub(crate) fn rtl_ethernet_string_to_address_a(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    terminator: u64,
+    address: u64,
+) -> Outcome<u32> {
+    rtl_ethernet_string_to_address_impl(context, text, terminator, address, 0)
+}
+
+pub(crate) fn rtl_ethernet_string_to_address_w(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    terminator: u64,
+    address: u64,
+) -> Outcome<u32> {
+    rtl_ethernet_string_to_address_impl(context, text, terminator, address, 1)
 }
 
 fn ipv6_scoped_port_text(bytes: [u8; 16], scope: u32, port: u16) -> String {
@@ -1166,6 +1311,26 @@ pub(crate) fn convert_interface_guid_to_luid(
 }
 
 /// GetIpAddrTable serializes the one loopback IPv4 row.
+/// GetIpNetTable honestly reports an empty ARP/neighbor table on the loopback-only machine.
+pub(crate) fn get_ip_net_table(
+    context: &mut ServiceContext<'_>,
+    table: u64,
+    size: u64,
+    _sort: u32,
+) -> Outcome<u32> {
+    if size == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let capacity = context.memory.read_u32(size).map_err(fault)?;
+    const REQUIRED: u32 = 4;
+    if table == 0 || capacity < REQUIRED {
+        context.memory.write_u32(size, REQUIRED).map_err(fault)?;
+        return Ok(ERROR_INSUFFICIENT_BUFFER);
+    }
+    context.memory.write_u32(table, 0).map_err(fault)?;
+    Ok(ERROR_NO_DATA)
+}
+
 pub(crate) fn get_ip_addr_table(
     context: &mut ServiceContext<'_>,
     table: u64,
@@ -1226,6 +1391,23 @@ fn loopback_if_row() -> Vec<u8> {
     put32(&mut row, 600, description.len() as u32);
     row[604..604 + description.len()].copy_from_slice(description);
     row
+}
+
+/// InitializeUnicastIpAddressEntry writes the documented default MIB row.
+pub(crate) fn initialize_unicast_ip_address_entry(
+    context: &mut ServiceContext<'_>,
+    row: u64,
+) -> Outcome<()> {
+    // x64 MIB_UNICASTIPADDRESS_ROW is 80 bytes: SOCKADDR_INET occupies 28,
+    // padding precedes the eight-byte interface LUID, and the creation timestamp
+    // finishes at offset 79.
+    let mut bytes = [0u8; 80];
+    bytes[44..48].copy_from_slice(&16u32.to_le_bytes()); // IpPrefixOriginUnchanged
+    bytes[48..52].copy_from_slice(&16u32.to_le_bytes()); // IpSuffixOriginUnchanged
+    bytes[52..56].copy_from_slice(&u32::MAX.to_le_bytes()); // infinite valid lifetime
+    bytes[56..60].copy_from_slice(&u32::MAX.to_le_bytes()); // infinite preferred lifetime
+    bytes[60] = 0xff; // illegal prefix-length sentinel
+    context.memory.write_bytes(row, &bytes).map_err(fault)
 }
 
 fn valid_guid_text(text: &str) -> bool {

@@ -366,6 +366,7 @@ fn cleanup_map(
     Ok(entries)
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the unwind-info fields
 fn cleanup_state(
     memory: &GuestMemory,
     base: u64,
@@ -427,10 +428,8 @@ fn cleanup_plan(
     } else {
         Vec::new()
     };
-    if flags & TRY_MAP != 0 {
-        if Cursor::new(memory, base, size, cursor.word()?)?.count()? != 0 {
-            return Err(BAD);
-        }
+    if flags & TRY_MAP != 0 && Cursor::new(memory, base, size, cursor.word()?)?.count()? != 0 {
+        return Err(BAD);
     }
     let mut state = cleanup_state(
         memory,
@@ -453,6 +452,7 @@ fn cleanup_plan(
     Ok(plan)
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the RtlUnwindEx callback shape
 fn active_personality(
     args: &Win64Args,
     cpu: &mut CpuState,

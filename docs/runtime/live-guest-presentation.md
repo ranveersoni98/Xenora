@@ -138,7 +138,10 @@ The statistics bar reports:
 The window keeps exactly one decoded frame and one Metal texture, so memory use
 is fixed for a given guest resolution regardless of how long the session runs.
 Resolution changes reallocate the texture once; the surface letterboxes or
-pillarboxes to preserve square guest pixels.
+pillarboxes to preserve square guest pixels. When MetalFX upscaling is
+selected and in use, the window also holds one MetalFX scaler and one private
+output texture at the on-screen size. See
+[MetalFX upscaling in the Guest Presentation window](../app/metalfx-presentation.md).
 
 ## Pause, resume, stop and shutdown
 
@@ -181,7 +184,8 @@ Errors keep their origin:
 
 Apple Silicon has unified memory, so the surface writes directly into a shared
 `rgba8Unorm` texture; the app does not copy through a discrete-memory staging
-buffer. The window retains one frame and one texture. At launch it reads the
+buffer. The window retains one frame and one texture, plus the MetalFX output
+texture while MetalFX upscaling is in use. At launch it reads the
 Metal device's recommended working-set size and refuses to start if the largest
 frame the ABI permits would not fit that budget, rather than failing mid-frame.
 

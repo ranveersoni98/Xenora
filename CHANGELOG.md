@@ -36,6 +36,8 @@ exact revision and known limitations.
 
 - Centralize the guest CPUID baseline in a capability model that also derives hypothetical XCR0, XGETBV and processor-feature results. Guest CPUID values remain unchanged; the production system-information service and XGETBV instruction still require coordinated integration (#2425).
 
+- Extend the correctness-gated guest DBT benchmark with explicit native branch-publication and alternating indirect/native modes, additive JSON mode and publication counters, and comparison of equivalent original guest workloads. The experimental mode remains opt-in.
+
 - Native fragment draws can sample a live heap-backed RGBA8 texture directly. The draw binds the owning heap’s residency set and rejects a texture or sampler from a different device; no texture re-upload is needed between draws (#2427).
 
 - Add independent known-answer coverage for the MUBUF multi-word and atomic subset in the semantic-review package. `buffer_load_dwordx2`, `buffer_load_dwordx4`, `buffer_store_dwordx2`, `buffer_store_dwordx4`, `buffer_atomic_add` and `buffer_atomic_cmpswap` now have 18 hand-derived cases covering returning and non-returning atomics, compare-equal and compare-unequal swaps, wrapping lane patterns, dropped out-of-image components and out-of-range lanes. The expectations come only from the AMD RDNA 2 ISA guide and the documented synthetic buffer ABI, and each case runs on the compiler, the reference interpreter and the independent semantic-review interpreter. Excluded encodings and incomplete EXEC are refused by all three. CPU-only local evidence; no native Metal run and no Windows or Xbox execution claim (#2478).

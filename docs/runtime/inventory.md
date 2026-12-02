@@ -12,11 +12,11 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1549 |
-| Typed registry services | 1105 |
+| Canonical services | 1553 |
+| Typed registry services | 1109 |
 | Manual code registrations | 444 |
 | Canonical libraries | 39 |
-| Implemented | 347 |
+| Implemented | 351 |
 | Partial | 1195 |
 | Stub | 7 |
 | Data-import services | 20 |
@@ -37,7 +37,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-crt-private-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 10 | 10 | 0 | 0 | 4 | 6 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 56 | 56 | 0 | 0 | 24 | 32 | 0 | 0 |
-| <code>iphlpapi.dll</code> | <code>other</code> | 10 | 10 | 0 | 0 | 8 | 2 | 0 | 0 |
+| <code>iphlpapi.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 12 | 2 | 0 | 0 |
 | <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 319 | 53 | 0 | 20 | 345 | 7 | 4 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |

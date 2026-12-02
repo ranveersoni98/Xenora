@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1105] = [
+pub static SERVICES: [ServiceMetadata; 1109] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11824,6 +11824,50 @@ pub static SERVICES: [ServiceMetadata; 1105] = [
     },
     ServiceMetadata {
         library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceLuidToNameW",
+        parameters: &[Parameter { name: "luid", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer",
+        reference: "iphlpapi.h ConvertInterfaceLuidToNameW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceLuidToNameA",
+        parameters: &[Parameter { name: "luid", kind: "ptr" }, Parameter { name: "name", kind: "ptr" }, Parameter { name: "length", kind: "u64" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null or unknown identifiers or ERROR_NOT_ENOUGH_MEMORY for a short output buffer",
+        reference: "iphlpapi.h ConvertInterfaceLuidToNameA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceNameToLuidW",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "luid", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or ERROR_INVALID_NAME outside Xenora's exact loopback interface name",
+        reference: "iphlpapi.h ConvertInterfaceNameToLuidW",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
+        symbol: "ConvertInterfaceNameToLuidA",
+        parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "luid", kind: "ptr" }],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "ERROR_INVALID_PARAMETER for null output or ERROR_INVALID_NAME outside Xenora's exact loopback interface name",
+        reference: "iphlpapi.h ConvertInterfaceNameToLuidA",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
         symbol: "ConvertLengthToIpv4Mask",
         parameters: &[Parameter { name: "length", kind: "u32" }, Parameter { name: "mask", kind: "ptr" }],
         result: "u32",
@@ -21791,6 +21835,44 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::convert_interface_guid_to_luid(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceLuidToNameW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_luid_to_name_w(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceLuidToNameA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_luid_to_name_a(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceNameToLuidW", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_name_to_luid_w(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "ConvertInterfaceNameToLuidA", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::convert_interface_name_to_luid_a(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

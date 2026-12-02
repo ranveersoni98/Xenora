@@ -13,6 +13,8 @@ use std::net::Ipv6Addr;
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INVALID_NAME: u32 = 123;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -29,6 +31,8 @@ const LOOPBACK_GUID: [u8; 16] = [
     0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x6c, 0x6f, 0x6f, 0x70, 0x00, 0x01,
 ];
 const ADAPTER_SIZE: usize = 448;
+const IF_MAX_STRING_SIZE: usize = 256;
+const LOOPBACK_NAME: &str = "loopback";
 
 fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
@@ -348,6 +352,119 @@ pub(crate) fn convert_interface_luid_to_index(
     context
         .memory
         .write_u32(index_out, LOOPBACK_INDEX)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// ConvertInterfaceLuidToNameW writes Xenora's loopback interface name as UTF-16.
+pub(crate) fn convert_interface_luid_to_name_w(
+    context: &mut ServiceContext<'_>,
+    luid: u64,
+    name: u64,
+    length: u64,
+) -> Outcome<u32> {
+    if luid == 0 || name == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if context.memory.read_u64(luid).map_err(fault)? != LOOPBACK_LUID {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let units: Vec<_> = LOOPBACK_NAME.encode_utf16().collect();
+    if length <= units.len() as u64 {
+        return Ok(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    write_wide(context.memory, name, &units)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// ConvertInterfaceLuidToNameA writes Xenora's ASCII loopback interface name.
+pub(crate) fn convert_interface_luid_to_name_a(
+    context: &mut ServiceContext<'_>,
+    luid: u64,
+    name: u64,
+    length: u64,
+) -> Outcome<u32> {
+    if luid == 0 || name == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if context.memory.read_u64(luid).map_err(fault)? != LOOPBACK_LUID {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if length <= LOOPBACK_NAME.len() as u64 {
+        return Ok(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let mut bytes = LOOPBACK_NAME.as_bytes().to_vec();
+    bytes.push(0);
+    context.memory.write_bytes(name, &bytes).map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// ConvertInterfaceNameToLuidW resolves Xenora's exact loopback interface name.
+pub(crate) fn convert_interface_name_to_luid_w(
+    context: &mut ServiceContext<'_>,
+    name: u64,
+    luid_out: u64,
+) -> Outcome<u32> {
+    if luid_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if name == 0 {
+        return Ok(ERROR_INVALID_NAME);
+    }
+    let mut units = Vec::new();
+    let mut terminated = false;
+    for index in 0..=IF_MAX_STRING_SIZE {
+        let unit = context
+            .memory
+            .read_u16(name + 2 * index as u64)
+            .map_err(fault)?;
+        if unit == 0 {
+            terminated = true;
+            break;
+        }
+        units.push(unit);
+    }
+    if !terminated || units.len() > IF_MAX_STRING_SIZE {
+        return Ok(ERROR_INVALID_NAME);
+    }
+    if String::from_utf16(&units).ok().as_deref() != Some(LOOPBACK_NAME) {
+        return Ok(ERROR_INVALID_NAME);
+    }
+    context
+        .memory
+        .write_u64(luid_out, LOOPBACK_LUID)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// ConvertInterfaceNameToLuidA resolves Xenora's exact ASCII loopback interface name.
+pub(crate) fn convert_interface_name_to_luid_a(
+    context: &mut ServiceContext<'_>,
+    name: u64,
+    luid_out: u64,
+) -> Outcome<u32> {
+    if luid_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if name == 0 {
+        return Ok(ERROR_INVALID_NAME);
+    }
+    let mut bytes = Vec::new();
+    let mut terminated = false;
+    for index in 0..=IF_MAX_STRING_SIZE {
+        let byte = context.memory.read_u8(name + index as u64).map_err(fault)?;
+        if byte == 0 {
+            terminated = true;
+            break;
+        }
+        bytes.push(byte);
+    }
+    if !terminated || bytes.len() > IF_MAX_STRING_SIZE || bytes != LOOPBACK_NAME.as_bytes() {
+        return Ok(ERROR_INVALID_NAME);
+    }
+    context
+        .memory
+        .write_u64(luid_out, LOOPBACK_LUID)
         .map_err(fault)?;
     Ok(ERROR_SUCCESS)
 }

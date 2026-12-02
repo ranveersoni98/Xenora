@@ -12,6 +12,10 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "ConvertInterfaceLuidToGuid"),
     ("iphlpapi.dll", "ConvertInterfaceLuidToIndex"),
     ("iphlpapi.dll", "ConvertInterfaceGuidToLuid"),
+    ("iphlpapi.dll", "ConvertInterfaceLuidToNameW"),
+    ("iphlpapi.dll", "ConvertInterfaceLuidToNameA"),
+    ("iphlpapi.dll", "ConvertInterfaceNameToLuidW"),
+    ("iphlpapi.dll", "ConvertInterfaceNameToLuidA"),
     ("iphlpapi.dll", "ConvertLengthToIpv4Mask"),
     ("iphlpapi.dll", "ConvertIpv4MaskToLength"),
     ("iphlpapi.dll", "GetExtendedUdpTable"),
@@ -198,6 +202,52 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     assert_eq!(g.call("ConvertInterfaceLuidToIndex", &[0, OUT + 0x90]), 87);
     assert_eq!(g.call("ConvertInterfaceGuidToLuid", &[OUT + 0x68, 0]), 87);
     assert_eq!(g.call("ConvertInterfaceIndexToLuid", &[2, OUT + 0x70]), 2);
+    // Interface names round-trip in both Unicode and ASCII forms.
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameW", &[OUT + 0x60, TEXT, 9]),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT), "loopback");
+    assert_eq!(
+        g.call("ConvertInterfaceNameToLuidW", &[TEXT, OUT + 0x98]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), luid);
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameW", &[OUT + 0x60, TEXT, 300]),
+        0,
+        "larger output buffers are valid even though interface names are capped"
+    );
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameW", &[OUT + 0x60, TEXT, 8]),
+        8
+    );
+    wide(&mut g, TEXT, "Loopback");
+    assert_eq!(
+        g.call("ConvertInterfaceNameToLuidW", &[TEXT, OUT + 0x98]),
+        123
+    );
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameA", &[OUT + 0x60, TEXT, 9]),
+        0
+    );
+    assert_eq!(
+        (0..9)
+            .map(|i| g.memory.read_u8(TEXT + i).unwrap())
+            .collect::<Vec<_>>(),
+        b"loopback ".to_vec()
+    );
+    assert_eq!(
+        g.call("ConvertInterfaceNameToLuidA", &[TEXT, OUT + 0x98]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x98), luid);
+    assert_eq!(
+        g.call("ConvertInterfaceLuidToNameA", &[OUT + 0x60, TEXT, 8]),
+        8
+    );
+    assert_eq!(g.call("ConvertInterfaceNameToLuidA", &[0, OUT + 0x98]), 123);
+
     // IPv4 prefix lengths convert to network-order contiguous masks and back.
     assert_eq!(g.call("ConvertLengthToIpv4Mask", &[24, OUT + 0x90]), 0);
     assert_eq!(g.u32_at(OUT + 0x90), 0x00ff_ffff);

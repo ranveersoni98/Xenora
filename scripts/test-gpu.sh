@@ -77,6 +77,11 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_smem_fixture -- \
 
 
 
+# Checked-in VOP3P integer and dot-product fixtures against the documented replay (#2574).
+cargo test --locked -p xenora-acceptance --test v9_vop3p_integer_fixtures --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_vop3p_integer_fixtures -- \
+    --ignored --nocapture --test-threads=1
+
 cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload --no-run
 timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test mixed_workload -- \
     --nocapture --test-threads=1

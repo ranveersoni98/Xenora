@@ -6146,6 +6146,54 @@ llvm = "assembled fixture matched"
 
 
 [[instruction]]
+form = "scratch_load_ubyte"
+encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, unsigned 8-bit zero-extended load, 64-byte zero-initialized per-thread allocation, whole-access out-of-range zero result"
+representation = "8 B"
+lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "scratch_load_sbyte"
+encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, signed 8-bit sign-extended load, 64-byte zero-initialized per-thread allocation, whole-access out-of-range zero result"
+representation = "8 B"
+lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "scratch_load_ushort"
+encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, unsigned 16-bit zero-extended load, 64-byte zero-initialized per-thread allocation, whole-access out-of-range zero result"
+representation = "8 B"
+lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "scratch_load_sshort"
+encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, signed 16-bit sign-extended load, 64-byte zero-initialized per-thread allocation, whole-access out-of-range zero result"
+representation = "8 B"
+lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "scratch_load_dword"
 encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, 64-byte zero-initialized per-thread allocation, whole-access out-of-range zero result, conservative vector-memory wait separation"
 representation = "8 B"
@@ -6184,6 +6232,30 @@ llvm = "three-way passed"
 [[instruction]]
 form = "scratch_load_dwordx4"
 encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, four consecutive dwords, 64-byte zero-initialized per-thread allocation, whole-access out-of-range zero results"
+representation = "8 B"
+lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "scratch_store_byte"
+encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, 8-bit low-byte store, 64-byte zero-initialized per-thread allocation, whole-access out-of-range store ignore"
+representation = "8 B"
+lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "scratch_store_short"
+encoding = "SCRATCH, Wave32, VGPR private-memory byte offset, null SADDR, zero immediate offset, LDS/cache-control bits clear, 16-bit low-halfword store, 64-byte zero-initialized per-thread allocation, whole-access out-of-range store ignore"
 representation = "8 B"
 lowering = "MSL thread private byte memory with explicit whole-access bounds checks"
 reference = "implemented"

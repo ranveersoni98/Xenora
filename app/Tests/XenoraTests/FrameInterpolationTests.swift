@@ -255,7 +255,8 @@ struct MetalFXFrameInterpolationTests {
     /// enlarged frames around it.
     @available(macOS 26.0, *)
     func windowPath(_ frames: [TemporalFixtureFrame], render: PixelSize, output: PixelSize, temporal: Bool,
-                    interpolationJitter: (SIMD2<Float>) -> SIMD2<Float> = { $0 })
+                    interpolationJitter: (SIMD2<Float>) -> SIMD2<Float> = { $0 },
+                    motionScale: SIMD2<Float> = SIMD2(1, 1))
         throws -> (generated: [Float], previous: [Float], current: [Float]) {
         let harness = try TemporalHarness()
         let history = try OutputFrameHistory(device: harness.device)
@@ -272,7 +273,7 @@ struct MetalFXFrameInterpolationTests {
             try harness.renderer.encode(frame, previous: index == 0 ? nil : frames[index - 1], jitter: jitter,
                                         into: targets, commandBuffer: command)
             var metadata = TemporalFrameMetadata(renderSize: render, outputSize: output, jitter: jitter,
-                                                 renderTargetGeneration: targets.generation)
+                                                 motionVectorScale: motionScale, renderTargetGeneration: targets.generation)
             var source: MTLTexture = targets.color
             if let scaler {
                 source = try scaler.encode(color: targets.color, depth: targets.depth, motion: targets.motion,
@@ -303,12 +304,18 @@ struct MetalFXFrameInterpolationTests {
         let run = try windowPath(movingQuad(4, step: step), render: PixelSize(width: 128, height: 128),
                                  output: size, temporal: false)
         let reference = try TemporalHarness().reference(frame(quadAt: 0.35 + 2.5 * step), size: size)
+        let outputUnits = try windowPath(movingQuad(4, step: step), render: PixelSize(width: 128, height: 128),
+                                         output: size, temporal: false, motionScale: SIMD2(2, 2))
         let errors = (TemporalTestSupport.meanAbsoluteError(run.generated, reference),
                       TemporalTestSupport.meanAbsoluteError(run.previous, reference),
                       TemporalTestSupport.meanAbsoluteError(run.current, reference))
-        print("frame-interpolation bilinear 128->256: generated MAE \(errors.0), previous MAE \(errors.1), current MAE \(errors.2)")
+        let outputUnitError = TemporalTestSupport.meanAbsoluteError(outputUnits.generated, reference)
+        print("frame-interpolation bilinear 128->256: generated MAE \(errors.0), output-unit scale MAE \(outputUnitError), previous MAE \(errors.1), current MAE \(errors.2)")
         #expect(errors.0 < errors.1)
         #expect(errors.0 < errors.2)
+        // MetalFX already accounts for the declared render-to-output size
+        // change; passing output-pixel units double-applies it on this Mac.
+        #expect(errors.0 < outputUnitError)
     }
 
     @Test func temporalOutputIsInterpolatedToo() throws {

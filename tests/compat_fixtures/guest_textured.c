@@ -33,6 +33,7 @@
 //   0   every check passed
 //   1..6  the number of the check that failed
 //   7   the CLI variant could not export its guest framebuffer
+//   8   an invalid sampler descriptor did not return E_INVALIDARG
 //
 // Build with tests/compat_fixtures/build-guest-textured.sh.
 
@@ -44,6 +45,8 @@ typedef unsigned int u32;
 #ifdef GATE_BC1_EXPORT
 #define GATE_BC1
 #define FRAME_EXPORT_PATH "C:\\bc1-frame.rgba"
+#elif defined(GATE_DESC_EXPORT)
+#define FRAME_EXPORT_PATH "C:\\desc-frame.rgba"
 #elif defined(GATE_MIRROR_EXPORT)
 #define FRAME_EXPORT_PATH "C:\\mirror-frame.rgba"
 #endif
@@ -52,6 +55,13 @@ typedef unsigned int u32;
 IMPORT u64 CreateFileA(const char *, u32, u32, void *, u32, u32, u64);
 IMPORT int WriteFile(u64, const void *, u32, u32 *, void *);
 IMPORT int CloseHandle(u64);
+#endif
+
+#ifdef GATE_DESC_EXPORT
+// Win64 D3D12_SAMPLER_DESC field order: POINT, WRAP/BORDER/CLAMP,
+// zero bias, anisotropy 1, NEVER, white border and mip range [0,1].
+static const u32 sampler_desc[13] = {0,1,4,3,0,1,1,0x3f800000,0x3f800000,0x3f800000,0x3f800000,0,0x3f800000};
+IMPORT int XenoraCreateSamplerFromDesc(u64 device,u64 heap,u32 slot,const u32 *desc);
 #endif
 
 // xenora_graphics.dll. Every export returns an HRESULT: 0 is S_OK.
@@ -186,7 +196,7 @@ __declspec(allocate(".gate")) struct guest_textured_result guest_textured_result
 // One little-endian BC1 block. Endpoints are red and green. Only texel
 // (1,2), sampled at UV (0.25,0.5), selects the green endpoint.
 static unsigned char texture_pixels[TEXTURE_BYTES] = {0x00,0xf8,0xe0,0x07,0,0,4,0};
-#elif defined(GATE_MIRROR_EXPORT)
+#elif defined(GATE_MIRROR_EXPORT) || defined(GATE_DESC_EXPORT)
 // Distinct red bytes identify both row and column after addressing.
 static unsigned char texture_pixels[TEXTURE_BYTES] = {10,0,0,255, 20,0,0,255, 30,0,0,255, 40,0,0,255};
 #else
@@ -205,7 +215,12 @@ static unsigned char texture_pixels[TEXTURE_BYTES] = {
 // those first three records form a degenerate triangle, so even an indexed
 // UV fetch cannot produce a blue frame when positions are fetched in order.
 static float scene[][VERTEX_FLOATS] = {
-#if defined(GATE_MIRROR_EXPORT)
+#if defined(GATE_DESC_EXPORT)
+    // U spans 2..4; V runs from -0.5 at the top to 1.5 at the bottom.
+    {-1.0f,-1.0f,0.5f,1.0f, 2.0f,1.5f,0.0f,0.0f},
+    { 3.0f,-1.0f,0.5f,1.0f, 6.0f,1.5f,0.0f,0.0f},
+    {-1.0f, 3.0f,0.5f,1.0f, 2.0f,-2.5f,0.0f,0.0f},
+#elif defined(GATE_MIRROR_EXPORT)
     // Across the viewport U runs 2..4; from top to bottom V runs -2..0.
     {-1.0f,-1.0f,0.5f,1.0f, 2.0f,0.0f,0.0f,0.0f},
     { 3.0f,-1.0f,0.5f,1.0f, 6.0f,0.0f,0.0f,0.0f},
@@ -330,9 +345,19 @@ static u32 run(void) {
     outcome.create_srv =
         XenoraCreateShaderResourceView(device_handle, outcome.srv_heap, 0, outcome.texture,
                                        TEXTURE_FORMAT);
+#ifdef GATE_DESC_EXPORT
+    outcome.create_sampler = XenoraCreateSamplerFromDesc(device_handle, outcome.sampler_heap, 0,
+                                                        sampler_desc);
+    // A refused replacement may not erase the sampler that the draw will use.
+    static const u32 unsupported_filter[13] = {0x15,3,3,3,0,1,1,0,0,0,0,0,0};
+    if ((u32)XenoraCreateSamplerFromDesc(device_handle, outcome.sampler_heap, 0,
+                                        unsupported_filter) != 0x80070057u)
+        return 8;
+#else
     outcome.create_sampler =
         XenoraCreateSampler(device_handle, outcome.sampler_heap, 0, SAMPLER_FILTER_POINT,
                             SAMPLE_U, SAMPLE_V, SAMPLER_ADDRESS_CLAMP);
+#endif
     outcome.create_root_signature =
         XenoraCreateRootSignature(device_handle, ROOT_SRV, ROOT_SAMPLER, &outcome.root_signature);
 

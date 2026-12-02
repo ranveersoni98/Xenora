@@ -294,3 +294,26 @@ fn reference_exports_the_guest_mirror_frame() {
 fn metal_exports_the_guest_mirror_frame() {
     check_exported_mirror_frame("metal");
 }
+
+fn check_guest_sampler_desc(backend: &str) {
+    let pixels =
+        exported_texture_frame(backend, "guest-textured-desc-O1.exe", r"C:\desc-frame.rgba");
+    let top = [10, 10, 20, 20, 10, 10, 20, 20];
+    let bottom = [30, 30, 40, 40, 30, 30, 40, 40];
+    let white = [255; 8];
+    let expected: Vec<u8> = [white, white, top, top, bottom, bottom, white, white]
+        .into_iter()
+        .flatten()
+        .flat_map(|r| if r == 255 { [255; 4] } else { [r, 0, 0, 255] })
+        .collect();
+    assert_eq!(pixels, expected);
+}
+#[test]
+fn reference_samples_guest_wrap_and_border_desc() {
+    check_guest_sampler_desc("reference");
+}
+#[test]
+#[ignore = "requires native Metal"]
+fn metal_samples_guest_wrap_and_border_desc() {
+    check_guest_sampler_desc("metal");
+}

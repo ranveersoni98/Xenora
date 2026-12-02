@@ -8720,6 +8720,13 @@ service combase.dll CoMarshalInterface(stream: ptr, iid: ptr, object: ptr, desti
     ref combaseapi.h CoMarshalInterface
     test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
 
+service combase.dll CoMarshalInterThreadInterfaceInStream(iid: ptr, object: ptr, stream: ptr) -> i32
+    handler co_marshal_inter_thread_interface_in_stream
+    status partial
+    fails CO_E_NOT_SUPPORTED outside Xenora's bounded in-process marshal model or E_NOINTERFACE for unsupported interfaces; wire/table marshaling is unsupported
+    ref combaseapi.h CoMarshalInterThreadInterfaceInStream
+    test runtime_com_extensions::interthread_marshal_helper_creates_rewound_stream
+
 service combase.dll CoUnmarshalInterface(stream: ptr, iid: ptr, object: ptr) -> i32
     handler co_unmarshal_interface
     status partial

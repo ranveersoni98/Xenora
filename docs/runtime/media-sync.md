@@ -97,7 +97,12 @@ The crate tests cover exact non-accumulating clock conversion, hold, present,
 late-present and drop boundaries, malformed timestamps, stream-duration bounds,
 queue capacity, EOF after the final frame duration, pause/resume, seek reset
 and rejection, finite looping, zero-duration behavior, close expiry, concurrent
-producer/clock use, and 10,000 sequential frame-decision cycles.
+producer/clock use, and 10,000 sequential frame-decision cycles. A deterministic
+512-case adversarial timestamp corpus compares acceptance with an independent
+validation predicate across overflow, overlap, stream-end, queue-capacity and
+extreme-duration inputs. The concurrency regression also bounds producer waits
+and yields in the consumer loop so scheduler starvation fails explicitly instead
+of hanging the test.
 
 Local verification command:
 

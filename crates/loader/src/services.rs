@@ -1309,6 +1309,19 @@ fn cell_memory(result: Result<u64, ExitReason>) -> Result<u64, MemoryError> {
 /// Register the services generated from `runtime/services.txt` and the
 /// hand-written fixture services.
 pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
+    // Model the default terminate/abort path only, never return to the caller.
+    let wave12_terminate = Arc::clone(&state);
+    registry.register_with_status(
+        "vcruntime140.dll",
+        "__std_terminate",
+        crate::imports::ServiceStatus::Partial,
+        move |_, _, _| {
+            Err(crate::cpu::ExitReason::ProcessExit(
+                wave12_terminate.exit_process(3),
+            ))
+        },
+    );
+
     msvc_exception_query::register(registry);
     msvc_exception_data::register(registry);
     msvc_rtti::register(registry);

@@ -223,6 +223,7 @@ fn inproc_marshaling_round_trips_host_objects_and_releases_streams() {
         guest.call("CoMarshalInterface", &[stream, IID, stream, 3, 0, 0]),
         S_OK
     );
+    assert_eq!(invoke(&mut guest, SEEK, stream, 0, 0, 0), S_OK);
     assert_eq!(
         guest.call("CoGetInterfaceAndReleaseStream", &[stream, IID, OUT]),
         S_OK
@@ -238,6 +239,7 @@ fn inproc_marshaling_round_trips_host_objects_and_releases_streams() {
         guest.call("CoMarshalInterface", &[stream, IID, stream, 3, 0, 0]),
         S_OK
     );
+    assert_eq!(invoke(&mut guest, SEEK, stream, 0, 0, 0), S_OK);
     assert_eq!(
         guest.call("CoUnmarshalInterface", &[stream, IID, OUT]),
         S_OK
@@ -259,6 +261,7 @@ fn inproc_marshaling_round_trips_host_objects_and_releases_streams() {
         guest.call("CoMarshalInterface", &[stream, IID, stream, 3, 0, 0]),
         S_OK
     );
+    assert_eq!(invoke(&mut guest, SEEK, stream, 0, 0, 0), S_OK);
     assert_eq!(guest.call("CoReleaseMarshalData", &[stream]), S_OK);
     assert_eq!(
         guest.call("CoUnmarshalInterface", &[stream, IID, OUT]),

@@ -47,6 +47,38 @@ struct LibraryModelTests {
         return destination
     }
 
+    private func sessionReport(completed: Set<String>) -> SessionCompatibilityReport {
+        let categories = [
+            "runtime_initialization", "image_admission", "image_mapping", "relocation",
+            "import_binding", "cpu_execution", "graphics_submission", "frame_presentation",
+            "session_shutdown",
+        ]
+        return SessionCompatibilityReport(
+            schemaVersion: 1,
+            kind: "session_compatibility_report",
+            status: "completed",
+            scope: "runtime_observed",
+            source: "test",
+            protocol: "complete",
+            application: "Evidence",
+            graphicsBackend: "reference",
+            stages: categories.map { category in
+                SessionCompatibilityReport.Stage(
+                    category: category,
+                    state: completed.contains(category) ? "observed_completed" : "not_observed",
+                    detail: nil
+                )
+            },
+            unsupportedCapabilities: [],
+            outcome: SessionCompatibilityReport.Outcome(
+                kind: "guest_exit", guestStatus: 0, phase: nil, message: nil,
+                messageTruncated: false, workerCode: 0, workerSignal: nil, exitReason: nil, exitStatus: 0
+            ),
+            resources: SessionCompatibilityReport.Resources(openHandles: 0),
+            interpretation: "test"
+        )
+    }
+
     @Test func fileReferencesResolveAndMatchCaseInsensitively() throws {
         let file = try copyFixture(as: "Reference Game.exe", in: root.appendingPathComponent("refs", isDirectory: true))
         let reference = LibraryFileReference(url: file)
@@ -204,6 +236,69 @@ struct LibraryModelTests {
         #expect(run.graphicsBackend == .metal)
     }
 
+
+
+    @Test func runtimeEvidenceCannotSkipEarlierLadderStages() throws {
+        let library = model()
+        let file = try copyFixture(as: "Skipped Evidence.exe", in: root.appendingPathComponent("skipped-evidence", isDirectory: true))
+        let id = try #require(library.addExecutable(file))
+        library.recordLaunch(for: file, result: ProgramRunResult(
+            exitStatus: 0, guestExitStatus: 0, standardOutput: "", standardError: "",
+            truncated: false, lastStage: nil, launchError: nil, hostMilliseconds: 1,
+            sessionCompatibility: sessionReport(completed: ["runtime_initialization", "frame_presentation"])
+        ))
+        #expect(library.items.first { $0.id == id }?.compatibilityLevel == .notTested)
+
+        library.recordLaunch(for: file, result: ProgramRunResult(
+            exitStatus: 0, guestExitStatus: 0, standardOutput: "", standardError: "",
+            truncated: false, lastStage: nil, launchError: nil, hostMilliseconds: 1,
+            sessionCompatibility: sessionReport(completed: [
+                "runtime_initialization", "image_admission", "image_mapping", "relocation",
+                "import_binding", "cpu_execution", "graphics_submission",
+            ])
+        ))
+        #expect(library.items.first { $0.id == id }?.compatibilityLevel == .graphicsSubmissionVerified)
+    }
+
+    @Test func aStructureChangeDuringScanDiscardsTheStaleOutcome() async throws {
+        let library = model()
+        let scan = root.appendingPathComponent("stale-scan", isDirectory: true)
+        for index in 0..<12 {
+            _ = try copyFixture(as: "Game\(index).exe", in: scan)
+        }
+        let folderID = try #require(library.addFolder(scan))
+        library.removeFolder(folderID)
+        try await waitForScan(library)
+        #expect(library.items.isEmpty)
+        #expect(library.folders.isEmpty)
+    }
+
+    @Test func artworkImportUsesTheItemThatOpenedThePicker() async throws {
+        let library = model()
+        let first = try copyFixture(as: "First Art.exe", in: root.appendingPathComponent("art-target", isDirectory: true))
+        let second = try copyFixture(as: "Second Art.exe", in: root.appendingPathComponent("art-target", isDirectory: true))
+        let firstID = try #require(library.addExecutable(first))
+        let secondID = try #require(library.addExecutable(second))
+        library.select(firstID)
+
+        let bitmap = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        let source = root.appendingPathComponent("target-artwork.png")
+        try png.write(to: source)
+        library.requestArtwork(for: secondID)
+        library.importArtworkFinished(.success(source))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (library.items.first { $0.id == secondID }?.artwork) == nil {
+            guard ContinuousClock.now < deadline else { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(library.items.first { $0.id == firstID }?.artwork == nil)
+        #expect(library.items.first { $0.id == secondID }?.artwork != nil)
+    }
 
     @Test func anUnreadableSavedSchemaIsNotOverwritten() async throws {
         let storeDirectory = root.appendingPathComponent("future-schema-store", isDirectory: true)

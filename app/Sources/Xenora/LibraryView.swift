@@ -387,7 +387,7 @@ private struct LibraryDetailFields: View {
             Button("Rescan") { model.scanNow() }.disabled(model.scanning)
         }
         HStack {
-            Button("Set Artwork…") { model.requestArtwork() }
+            Button("Set Artwork…") { model.requestArtwork(for: item.id) }
             Button("Clear Artwork") { model.clearArtwork(for: item.id) }.disabled(item.artwork == nil)
             Button("Reveal in Finder") {
                 if let url = model.resolvedURL(for: item.id) {

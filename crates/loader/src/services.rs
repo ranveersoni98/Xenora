@@ -12,6 +12,7 @@
 mod advapi;
 mod codepages;
 mod com;
+mod com_ext;
 pub mod com_fixture;
 mod compare;
 mod console;
@@ -38,6 +39,7 @@ mod cxx_abi;
 mod datetime;
 mod environment;
 mod errors;
+mod eventing;
 mod events;
 mod file_mapping;
 mod files;
@@ -68,6 +70,8 @@ mod msvc_thread_create;
 mod msvc_xnotify;
 mod msvc_xtime;
 mod msvc_yarn;
+mod network;
+mod oleauto;
 mod platform_fixture;
 mod pointer;
 mod process;
@@ -82,6 +86,8 @@ pub(crate) mod threads;
 mod user32;
 pub mod wasapi;
 mod winhttp;
+mod winrt;
+mod winrt_activation;
 mod winsock;
 mod xasync;
 pub mod xaudio2;
@@ -457,6 +463,11 @@ pub struct ServicesState {
     /// The COM apartment of each guest thread and the task allocator.
     com: Mutex<com::Com>,
     com_fixture: Mutex<com_fixture::Fixture>,
+    pub(crate) com_ext: Mutex<com_ext::ComExt>,
+    pub(crate) oleauto: Mutex<oleauto::OleAuto>,
+    pub(crate) network: Mutex<network::Network>,
+    pub(crate) eventing: Mutex<eventing::Eventing>,
+    pub(crate) winrt: Mutex<winrt::WinRt>,
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
     crt_streams: Mutex<crt_streams::StandardStreams>,
@@ -509,7 +520,7 @@ pub struct ServicesState {
     /// The live CNG random-generation provider tokens of the process. The
     /// token values come from a machine-wide atomic so a handle from one
     /// process can never equal a handle in another's table.
-    pub(crate) cng_providers: Mutex<std::collections::BTreeSet<u64>>,
+    pub(crate) cng: Mutex<advapi::CngState>,
     pub(crate) crt_strtok_position: Mutex<u64>,
     pub(crate) safer_levels: Mutex<advapi::SaferLevels>,
     pub(crate) msvc_lockit_slots: Mutex<Option<u64>>,
@@ -622,6 +633,10 @@ impl ServicesState {
         &self.threadpool
     }
 
+    pub(crate) fn winsock(&self) -> std::sync::MutexGuard<'_, winsock::Winsock> {
+        self.winsock.lock().expect("Winsock state")
+    }
+
     /// Record the static TLS templates of the initial package images.
     /// Replacing an earlier batch is correct because a state object belongs
     /// to one package run at a time.
@@ -718,7 +733,7 @@ impl ServicesState {
             local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             narrow_environment_heap: Mutex::new(None),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
-            cng_providers: Mutex::new(std::collections::BTreeSet::new()),
+            cng: Mutex::default(),
             crt_rand_legacy: crt_legacy::RandState::default(),
             crt_rand_ucrt: crt_legacy::RandState::default(),
             crt_umask: Mutex::new(0),
@@ -746,6 +761,11 @@ impl ServicesState {
             console: Mutex::default(),
             com: Mutex::default(),
             com_fixture: Mutex::default(),
+            com_ext: Mutex::default(),
+            oleauto: Mutex::default(),
+            network: Mutex::default(),
+            eventing: Mutex::default(),
+            winrt: Mutex::default(),
             threads: Mutex::default(),
             hooks: Arc::default(),
             atexit: Mutex::default(),
@@ -1301,6 +1321,7 @@ fn cell_memory(result: Result<u64, ExitReason>) -> Result<u64, MemoryError> {
 /// hand-written fixture services.
 pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
     crate::runtime_table::register(registry, &state);
+    com_ext::register_object_methods(registry, &state);
     xaudio2::register(registry, &state);
     wasapi::register(registry, &state);
     registry.hooks = Some(Arc::clone(&state.hooks));
@@ -2577,6 +2598,52 @@ pub(crate) mod handlers {
         string_from_guid2,
     };
 
+    // Event tracing and UUID services.
+    pub(crate) use super::eventing::{
+        event_activity_id_control, event_register, event_set_information, event_unregister,
+        event_write_transfer, uuid_create,
+    };
+
+    // Controlled networking and IP Helper services.
+    pub(crate) use super::network::{
+        convert_interface_index_to_luid, convert_interface_luid_to_guid, free_addr_info_w,
+        free_mib_table, get_adapters_addresses, get_addr_info_w, get_extended_udp_table,
+        get_ip_addr_table, get_name_info_w, rtl_ipv4_address_to_string_w,
+        rtl_ipv4_string_to_address_ex_w,
+    };
+
+    // OLE Automation string services.
+    pub(crate) use super::oleauto::{
+        sys_add_ref_string, sys_alloc_string, sys_alloc_string_len, sys_free_string,
+        sys_realloc_string, sys_realloc_string_len, sys_release_string, sys_string_byte_len,
+        sys_string_len, variant_clear, variant_copy, variant_init,
+    };
+
+    // Extended COM infrastructure services.
+    pub(crate) use super::com_ext::{
+        co_create_free_threaded_marshaler, co_decrement_mta_usage, co_get_apartment_type,
+        co_get_interface_and_release_stream, co_increment_mta_usage, co_marshal_interface,
+        co_release_marshal_data, co_wait_for_multiple_handles, create_stream_on_hglobal,
+        ro_get_agile_reference,
+    };
+
+    // WinRT activation and restricted-error services.
+    pub(crate) use super::winrt_activation::{
+        get_restricted_error_info, is_error_propagation_enabled, ro_activate_instance,
+        ro_get_activation_factory, ro_get_buffer_marshaler, ro_get_matching_restricted_error_info,
+        ro_initialize, ro_originate_error, ro_originate_error_w, ro_report_failed_delegate,
+        ro_transform_error, ro_uninitialize, set_restricted_error_info,
+    };
+
+    // WinRT HSTRING services.
+    pub(crate) use super::winrt::{
+        windows_compare_string_ordinal, windows_concat_string, windows_create_string,
+        windows_create_string_reference, windows_delete_string, windows_delete_string_buffer,
+        windows_duplicate_string, windows_get_string_len, windows_get_string_raw_buffer,
+        windows_is_string_empty, windows_preallocate_string_buffer, windows_promote_string_buffer,
+        windows_string_has_embedded_null, windows_trim_string_end, windows_trim_string_start,
+    };
+
     /// The XInput controller-state services; ordinal 100 stays handwritten.
     pub(crate) use super::xinput::{
         xinput_enable, xinput_get_audio_device_ids, xinput_get_battery_information,
@@ -2997,6 +3064,94 @@ pub(crate) mod handlers {
         flags: u64,
     ) -> Outcome<u64> {
         super::advapi::bcrypt_close_algorithm_provider_typed(context.state, provider, flags)
+    }
+
+    /// BCryptCreateHash creates independent incremental hash state.
+    #[allow(clippy::too_many_arguments)] // Catalog adapter preserves the guest ABI.
+    pub fn bcrypt_create_hash(
+        context: &mut ServiceContext<'_>,
+        algorithm: u64,
+        output: u64,
+        object: u64,
+        object_length: u32,
+        secret: u64,
+        secret_length: u32,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_create_hash_typed(
+            context.state,
+            context.memory,
+            algorithm,
+            output,
+            object,
+            object_length,
+            secret,
+            secret_length,
+            flags,
+        )
+    }
+
+    /// BCryptHashData appends bytes to a live hash.
+    pub fn bcrypt_hash_data(
+        context: &mut ServiceContext<'_>,
+        hash: u64,
+        input: u64,
+        input_length: u32,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_hash_data_typed(
+            context.state,
+            context.memory,
+            hash,
+            input,
+            input_length,
+            flags,
+        )
+    }
+
+    /// BCryptFinishHash writes the exact digest length.
+    pub fn bcrypt_finish_hash(
+        context: &mut ServiceContext<'_>,
+        hash: u64,
+        output: u64,
+        output_length: u32,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_finish_hash_typed(
+            context.state,
+            context.memory,
+            hash,
+            output,
+            output_length,
+            flags,
+        )
+    }
+
+    /// BCryptDestroyHash destroys one hash handle.
+    pub fn bcrypt_destroy_hash(context: &mut ServiceContext<'_>, hash: u64) -> Outcome<u64> {
+        super::advapi::bcrypt_destroy_hash_typed(context.state, context.memory, hash)
+    }
+
+    /// BCryptGetProperty reports documented CNG properties.
+    pub fn bcrypt_get_property(
+        context: &mut ServiceContext<'_>,
+        object: u64,
+        property: u64,
+        output: u64,
+        output_length: u32,
+        result_length: u64,
+        flags: u64,
+    ) -> Outcome<u64> {
+        super::advapi::bcrypt_get_property_typed(
+            context.state,
+            context.memory,
+            object,
+            property,
+            output,
+            output_length,
+            result_length,
+            flags,
+        )
     }
 
     /// CreateToolhelp32Snapshot opens the process enumeration.

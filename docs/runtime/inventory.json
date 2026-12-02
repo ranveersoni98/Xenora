@@ -14,6 +14,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoCreateFreeThreadedMarshaler",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoCreateFreeThreadedMarshaler"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoCreateGuid",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -44,11 +54,71 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoDecrementMTAUsage",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoDecrementMTAUsage"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetApartmentType",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "CoGetApartmentType"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetInterfaceAndReleaseStream",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoGetInterfaceAndReleaseStream"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoIncrementMTAUsage",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoIncrementMTAUsage"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoInitializeEx",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
       "status": "partial",
       "symbol": "CoInitializeEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoMarshalInterface",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoMarshalInterface"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoReleaseMarshalData",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoReleaseMarshalData"
     },
     {
       "api_set": true,
@@ -89,6 +159,16 @@
       "library": "api-ms-win-core-com-l1-1-0.dll",
       "status": "partial",
       "symbol": "CoUninitialize"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CreateStreamOnHGlobal",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateStreamOnHGlobal"
     },
     {
       "api_set": true,
@@ -134,6 +214,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoCreateFreeThreadedMarshaler",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoCreateFreeThreadedMarshaler"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoCreateGuid",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-1.dll",
@@ -144,11 +234,71 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoDecrementMTAUsage",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoDecrementMTAUsage"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetApartmentType",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "CoGetApartmentType"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetInterfaceAndReleaseStream",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoGetInterfaceAndReleaseStream"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoIncrementMTAUsage",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoIncrementMTAUsage"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoInitializeEx",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-1.dll",
       "status": "partial",
       "symbol": "CoInitializeEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoMarshalInterface",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoMarshalInterface"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoReleaseMarshalData",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoReleaseMarshalData"
     },
     {
       "api_set": true,
@@ -194,6 +344,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CreateStreamOnHGlobal",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CreateStreamOnHGlobal"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "IIDFromString",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-1.dll",
@@ -209,6 +369,16 @@
       "library": "api-ms-win-core-com-l1-1-1.dll",
       "status": "partial",
       "symbol": "PropVariantClear"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoGetAgileReference",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "RoGetAgileReference"
     },
     {
       "api_set": true,
@@ -5259,6 +5429,306 @@
       "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
       "status": "partial",
       "symbol": "WerRegisterFile"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsCompareStringOrdinal",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsCompareStringOrdinal"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsConcatString",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsConcatString"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsCreateString",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsCreateString"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsCreateStringReference",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsCreateStringReference"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsDeleteString",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsDeleteString"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsDeleteStringBuffer",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WindowsDeleteStringBuffer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsDuplicateString",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsDuplicateString"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsGetStringLen",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsGetStringLen"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsGetStringRawBuffer",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsGetStringRawBuffer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsIsStringEmpty",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsIsStringEmpty"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsPreallocateStringBuffer",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WindowsPreallocateStringBuffer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsPromoteStringBuffer",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "WindowsPromoteStringBuffer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsStringHasEmbeddedNull",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsStringHasEmbeddedNull"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsTrimStringEnd",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsTrimStringEnd"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsTrimStringStart",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "WindowsTrimStringStart"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsCompareStringOrdinal",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsCompareStringOrdinal"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsConcatString",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsConcatString"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsCreateString",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsCreateString"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsCreateStringReference",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsCreateStringReference"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsDeleteString",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsDeleteString"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsDeleteStringBuffer",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "WindowsDeleteStringBuffer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsDuplicateString",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsDuplicateString"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsGetStringLen",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsGetStringLen"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsGetStringRawBuffer",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsGetStringRawBuffer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsIsStringEmpty",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsIsStringEmpty"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsPreallocateStringBuffer",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "WindowsPreallocateStringBuffer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsPromoteStringBuffer",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "WindowsPromoteStringBuffer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsStringHasEmbeddedNull",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsStringHasEmbeddedNull"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsTrimStringEnd",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsTrimStringEnd"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "WindowsTrimStringStart",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-string-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "WindowsTrimStringStart"
     },
     {
       "api_set": true,
@@ -11659,6 +12129,56 @@
       "kind": "name",
       "library": "advapi32.dll",
       "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "EventActivityIdControl"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "EventRegister"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "EventSetInformation"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "EventUnregister"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "EventWriteTransfer"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetSecurityInfo"
@@ -11901,7 +12421,57 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "BCryptCreateHash"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "BCryptDestroyHash"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "BCryptFinishHash"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "BCryptGenRandom"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BCryptGetProperty"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "BCryptHashData"
     },
     {
       "data_import": false,
@@ -11922,6 +12492,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CLSIDFromString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoCreateFreeThreadedMarshaler"
     },
     {
       "data_import": false,
@@ -11961,7 +12541,47 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CoDecrementMTAUsage"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "CoGetApartmentType"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CoGetClassObject"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoGetInterfaceAndReleaseStream"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoIncrementMTAUsage"
     },
     {
       "data_import": false,
@@ -11982,6 +12602,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoInitializeEx"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoMarshalInterface"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoReleaseMarshalData"
     },
     {
       "data_import": false,
@@ -12031,7 +12671,47 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CoWaitForMultipleHandles"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateStreamOnHGlobal"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "GetRestrictedErrorInfo"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "IIDFromString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "IsErrorPropagationEnabled"
     },
     {
       "data_import": false,
@@ -12051,7 +12731,327 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "RoActivateInstance"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RoGetActivationFactory"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RoGetAgileReference"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RoGetMatchingRestrictedErrorInfo"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RoInitialize"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RoOriginateError"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RoOriginateErrorW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RoReportFailedDelegate"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RoTransformError"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RoUninitialize"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "SetRestrictedErrorInfo"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "StringFromGUID2"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsCompareStringOrdinal"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsConcatString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsCreateString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsCreateStringReference"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsDeleteString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WindowsDeleteStringBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsDuplicateString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsGetStringLen"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsGetStringRawBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsIsStringEmpty"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WindowsPreallocateStringBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WindowsPromoteStringBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsStringHasEmbeddedNull"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsTrimStringEnd"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "WindowsTrimStringStart"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ConvertInterfaceIndexToLuid"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "ConvertInterfaceLuidToGuid"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "FreeMibTable"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetAdaptersAddresses"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetExtendedUdpTable"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "iphlpapi.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "GetIpAddrTable"
     },
     {
       "data_import": false,
@@ -19225,6 +20225,146 @@
     },
     {
       "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RtlIpv4AddressToStringW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "RtlIpv4StringToAddressExW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SysAddRefString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "SysAllocString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "SysAllocStringLen"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "SysFreeString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "SysReAllocString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "SysReAllocStringLen"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "SysReleaseString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "SysStringByteLen"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "SysStringLen"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "VariantClear"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "VariantCopy"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "VariantInit"
+    },
+    {
+      "data_import": false,
       "family": "windows-system",
       "kind": "name",
       "library": "psapi.dll",
@@ -19232,6 +20372,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetModuleInformation"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "UuidCreate"
     },
     {
       "data_import": false,
@@ -23145,6 +24295,46 @@
     },
     {
       "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "wintypes.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RoGetBufferMarshaler"
+    },
+    {
+      "data_import": false,
+      "family": "windows-networking",
+      "kind": "name",
+      "library": "ws2_32.dll",
+      "source": "typed",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "FreeAddrInfoW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-networking",
+      "kind": "name",
+      "library": "ws2_32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetAddrInfoW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-networking",
+      "kind": "name",
+      "library": "ws2_32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetNameInfoW"
+    },
+    {
+      "data_import": false,
       "family": "windows-networking",
       "kind": "name",
       "library": "ws2_32.dll",
@@ -23812,6 +25002,196 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "XAudio2CreateWithVersionInfo"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AgileResolve"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferGetCapacity"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferGetLength"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferPutLength"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferRuntimeClassName"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BufferTrustLevel"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FactoryActivateInstance"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RestrictedGetErrorDetails"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StreamCommit"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StreamRead"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StreamRevert"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StreamSeek"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StreamSetSize"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StreamStat"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StreamWrite"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Unsupported"
     },
     {
       "data_import": false,
@@ -25865,21 +27245,21 @@
     }
   ],
   "summary": {
-    "aliases": 1139,
-    "api_set_aliases": 922,
-    "canonical_services": 1428,
+    "aliases": 1186,
+    "api_set_aliases": 969,
+    "canonical_services": 1519,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 294,
+    "implemented": 337,
     "implicit_status_services": 19,
-    "libraries": 33,
-    "manual_services": 421,
+    "libraries": 39,
+    "manual_services": 440,
     "ordinal_aliases": 35,
-    "partial": 1127,
+    "partial": 1175,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1007,
-    "typed_services": 1007,
+    "typed_registry_entries": 1079,
+    "typed_services": 1079,
     "wanted_imports": null,
     "wanted_missing": null
   },

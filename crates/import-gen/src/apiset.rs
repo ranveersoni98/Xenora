@@ -164,6 +164,10 @@ pub fn get_api_sets_for_canonical(canonical: &str) -> &'static [&'static str] {
         "combase.dll" => &[
             "api-ms-win-core-com-l1-1-0.dll",
             "api-ms-win-core-com-l1-1-1.dll",
+            // Microsoft's winstring.h API metadata names these WinRT string
+            // sets and ComBase.dll as the exporting module.
+            "api-ms-win-core-winrt-string-l1-1-0.dll",
+            "api-ms-win-core-winrt-string-l1-1-1.dll",
         ],
         _ => &[],
     }

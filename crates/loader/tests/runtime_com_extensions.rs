@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! PE-bound checks for Xenora's bounded in-process COM infrastructure.
+
+mod support;
+
+use support::{Guest, SCRATCH, routine};
+
+const COM: &str = "combase.dll";
+const KERNEL32: &str = "kernel32.dll";
+const IMPORTS: &[(&str, &str)] = &[
+    (COM, "CoInitializeEx"),
+    (COM, "CoUninitialize"),
+    (COM, "CoGetApartmentType"),
+    (COM, "CoIncrementMTAUsage"),
+    (COM, "CoDecrementMTAUsage"),
+    (COM, "CoWaitForMultipleHandles"),
+    (COM, "CreateStreamOnHGlobal"),
+    (COM, "CoCreateFreeThreadedMarshaler"),
+    (COM, "CoMarshalInterface"),
+    (COM, "CoGetInterfaceAndReleaseStream"),
+    (COM, "CoReleaseMarshalData"),
+    (COM, "RoGetAgileReference"),
+    (KERNEL32, "CreateEventW"),
+    (KERNEL32, "CloseHandle"),
+];
+
+const S_OK: u64 = 0;
+const E_INVALIDARG: u64 = 0x8007_0057;
+const CO_E_NOTINITIALIZED: u64 = 0x8004_01f0;
+const CO_E_NOT_SUPPORTED: u64 = 0x8000_4021;
+const RPC_S_CALLPENDING: u64 = 0x8001_0115;
+const OBJECT: u64 = SCRATCH;
+const ARG1: u64 = SCRATCH + 8;
+const ARG2: u64 = SCRATCH + 0x10;
+const ARG3: u64 = SCRATCH + 0x18;
+const OUT: u64 = SCRATCH + 0x40;
+const IID: u64 = SCRATCH + 0x60;
+const BUFFER: u64 = SCRATCH + 0x100;
+
+fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
+    let mut out = [0; 16];
+    out[..4].copy_from_slice(&d1.to_le_bytes());
+    out[4..6].copy_from_slice(&d2.to_le_bytes());
+    out[6..8].copy_from_slice(&d3.to_le_bytes());
+    out[8..].copy_from_slice(&d4);
+    out
+}
+fn iid_stream() -> [u8; 16] {
+    guid(0x0c, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46])
+}
+fn iid_agile() -> [u8; 16] {
+    guid(
+        0x94ea2b94,
+        0xe9cc,
+        0x49e0,
+        [0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90],
+    )
+}
+
+fn load_args() -> Vec<u8> {
+    let mut code = Vec::new();
+    for (reg, slot) in [(0x0cu8, 0u64), (0x14, 8), (0x04, 0x10), (0x0c, 0x18)] {
+        if slot >= 0x10 {
+            code.extend_from_slice(&[0x4c, 0x8b, reg, 0x25])
+        } else {
+            code.extend_from_slice(&[0x48, 0x8b, reg, 0x25])
+        }
+        code.extend_from_slice(&(SCRATCH + slot).to_le_bytes()[..4].to_vec());
+    }
+    code.extend_from_slice(&[0x48, 0x8b, 0x01]); // mov rax,[rcx] (vtable)
+    code
+}
+fn vtable_routine(offset: u8) -> Vec<u8> {
+    let mut code = load_args();
+    if offset == 0 {
+        code.extend_from_slice(&[0xff, 0x10])
+    } else {
+        code.extend_from_slice(&[0xff, 0x50, offset])
+    }
+    code.push(0xf4);
+    code
+}
+fn routines() -> Vec<Vec<u8>> {
+    vec![
+        vtable_routine(0),
+        vtable_routine(8),
+        vtable_routine(16),
+        vtable_routine(24),
+        vtable_routine(32),
+        vtable_routine(40),
+    ]
+}
+const QI: usize = 0;
+const ADDREF: usize = 1;
+const RELEASE: usize = 2;
+const READ: usize = 3;
+const WRITE: usize = 4;
+const SEEK: usize = 5;
+
+fn invoke(guest: &mut Guest, index: usize, object: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    for (address, value) in [(OBJECT, object), (ARG1, a1), (ARG2, a2), (ARG3, a3)] {
+        guest.memory.write_u64(address, value).unwrap();
+    }
+    let (cpu, exit) = guest.execute(routine(index), 1000);
+    assert_eq!(exit, xenora_loader::cpu::ExitReason::Halt);
+    cpu.get(xenora_loader::cpu::Register::Rax)
+}
+
+fn create_stream(guest: &mut Guest) -> u64 {
+    assert_eq!(guest.call("CreateStreamOnHGlobal", &[0, 1, OUT]), S_OK);
+    let stream = guest.u64_at(OUT);
+    assert_ne!(stream, 0);
+    let vtable = guest.memory.read_u64(stream).unwrap();
+    assert_ne!(vtable, 0, "object has a guest vtable");
+    assert_ne!(guest.memory.read_u64(vtable).unwrap(), 0);
+    stream
+}
+
+#[test]
+fn com_apartment_type_and_mta_cookies_follow_lifetime() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(
+        guest.call("CoGetApartmentType", &[OUT, OUT + 8]),
+        CO_E_NOTINITIALIZED
+    );
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK); // MTA
+    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), S_OK);
+    assert_eq!(guest.u32_at(OUT), 1);
+    assert_eq!(guest.u32_at(OUT + 8), 0);
+    assert_eq!(guest.call("CoIncrementMTAUsage", &[OUT + 0x10]), S_OK);
+    let cookie = guest.u64_at(OUT + 0x10);
+    assert_ne!(cookie, 0);
+    assert_eq!(guest.call("CoDecrementMTAUsage", &[cookie]), S_OK);
+    assert_eq!(guest.call("CoDecrementMTAUsage", &[cookie]), E_INVALIDARG);
+    guest.call("CoUninitialize", &[]);
+}
+
+#[test]
+fn com_wait_for_multiple_handles_reports_signaled_index_and_timeout() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    let event = guest.call("CreateEventW", &[0, 0, 1, 0]);
+    assert_ne!(event, 0);
+    guest.memory.write_u64(SCRATCH + 0x80, event).unwrap();
+    assert_eq!(
+        guest.call("CoWaitForMultipleHandles", &[0, 0, 1, SCRATCH + 0x80, OUT]),
+        S_OK
+    );
+    assert_eq!(guest.u32_at(OUT), 0);
+    let unsignaled = guest.call("CreateEventW", &[0, 0, 0, 0]);
+    guest.memory.write_u64(SCRATCH + 0x80, unsignaled).unwrap();
+    assert_eq!(
+        guest.call("CoWaitForMultipleHandles", &[0, 0, 1, SCRATCH + 0x80, OUT]),
+        RPC_S_CALLPENDING
+    );
+    assert_eq!(
+        guest.call("CoWaitForMultipleHandles", &[0, 0, 0, SCRATCH + 0x80, OUT]),
+        0x8001_0102
+    );
+    assert_eq!(guest.call("CloseHandle", &[event]), 1);
+    assert_eq!(guest.call("CloseHandle", &[unsignaled]), 1);
+}
+
+#[test]
+fn memory_stream_vtable_read_write_seek_stat_and_cleanup() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    let stream = create_stream(&mut guest);
+    guest.memory.write_bytes(BUFFER, b"abcdef").unwrap();
+    assert_eq!(invoke(&mut guest, WRITE, stream, BUFFER, 3, 0), 0);
+    assert_eq!(invoke(&mut guest, SEEK, stream, 0, 0, OUT + 8), 0);
+    assert_eq!(guest.u64_at(OUT + 8), 0);
+    guest.memory.write_bytes(BUFFER + 0x20, &[0; 8]).unwrap();
+    assert_eq!(
+        invoke(&mut guest, READ, stream, BUFFER + 0x20, 6, OUT + 0x10),
+        0
+    );
+    assert_eq!(guest.u32_at(OUT + 0x10), 3);
+    assert_eq!(&read(&guest, BUFFER + 0x20, 3), b"abc");
+    assert_eq!(invoke(&mut guest, ADDREF, stream, 0, 0, 0), 2);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 1);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
+    assert!(
+        guest.memory.read_u64(stream).is_err(),
+        "final release unmaps object memory"
+    );
+}
+
+fn read(guest: &Guest, address: u64, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    guest.memory.read_bytes(address, &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn free_threaded_marshaler_has_guest_vtable_lifetime() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("CoCreateFreeThreadedMarshaler", &[0, OUT]), S_OK);
+    let marshaler = guest.u64_at(OUT);
+    assert_ne!(marshaler, 0);
+    assert_eq!(invoke(&mut guest, ADDREF, marshaler, 0, 0, 0), 2);
+    assert_eq!(invoke(&mut guest, RELEASE, marshaler, 0, 0, 0), 1);
+    assert_eq!(invoke(&mut guest, RELEASE, marshaler, 0, 0, 0), 0);
+}
+
+#[test]
+fn inproc_marshaling_round_trips_host_objects_and_releases_streams() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    guest.memory.write_bytes(IID, &iid_stream()).unwrap();
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK);
+    let stream = create_stream(&mut guest);
+    assert_eq!(
+        guest.call("CoMarshalInterface", &[stream, IID, stream, 3, 0, 0]),
+        S_OK
+    );
+    assert_eq!(
+        guest.call("CoGetInterfaceAndReleaseStream", &[stream, IID, OUT]),
+        S_OK
+    );
+    assert_eq!(guest.u64_at(OUT), stream);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
+    assert!(guest.memory.read_u64(stream).is_err());
+
+    let stream = create_stream(&mut guest);
+    assert_eq!(
+        guest.call("CoMarshalInterface", &[stream, IID, stream, 0, 0, 0]),
+        CO_E_NOT_SUPPORTED
+    );
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
+    guest.call("CoUninitialize", &[]);
+}
+
+#[test]
+fn agile_reference_resolves_host_objects_with_reference_lifetime() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    guest.memory.write_bytes(IID, &iid_stream()).unwrap();
+    let stream = create_stream(&mut guest);
+    assert_eq!(
+        guest.call("RoGetAgileReference", &[0, IID, stream, OUT]),
+        S_OK
+    );
+    let agile = guest.u64_at(OUT);
+    assert_ne!(agile, 0);
+    guest.memory.write_bytes(IID + 0x20, &iid_stream()).unwrap();
+    assert_eq!(invoke(&mut guest, READ, agile, IID + 0x20, OUT + 8, 0), 0); // Resolve is slot 3, same vtable offset as Read.
+    assert_eq!(guest.u64_at(OUT + 8), stream);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 2); // initial + agile-held reference remain
+    assert_eq!(invoke(&mut guest, RELEASE, agile, 0, 0, 0), 0);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
+
+    guest.memory.write_bytes(IID + 0x20, &iid_agile()).unwrap();
+    assert_eq!(
+        guest.call("RoGetAgileReference", &[9, IID + 0x20, 0xdead, OUT]),
+        E_INVALIDARG
+    );
+}
+
+#[test]
+fn com_extension_rejects_foreign_objects_without_fabricating_marshaling() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    guest.memory.write_bytes(IID, &iid_stream()).unwrap();
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK);
+    let stream = create_stream(&mut guest);
+    assert_eq!(
+        guest.call("CoMarshalInterface", &[stream, IID, 0xdead_beef, 3, 0, 0]),
+        E_INVALIDARG
+    );
+    assert_eq!(
+        guest.call("RoGetAgileReference", &[0, IID, 0xdead_beef, OUT]),
+        E_INVALIDARG
+    );
+    assert_eq!(invoke(&mut guest, QI, stream, IID, OUT + 0x10, 0), 0);
+    assert_eq!(guest.u64_at(OUT + 0x10), stream);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 1);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
+    guest.call("CoUninitialize", &[]);
+}

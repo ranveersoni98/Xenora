@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! WinRT activation and restricted-error integration tests.
+
+mod support;
+
+use support::{Guest, SCRATCH, routine};
+
+const COM: &str = "combase.dll";
+const WINRT: &str = "combase.dll";
+const OLE: &str = "oleaut32.dll";
+const IMPORTS: &[(&str, &str)] = &[
+    (COM, "WindowsCreateString"),
+    (COM, "WindowsDeleteString"),
+    (COM, "WindowsGetStringLen"),
+    (WINRT, "RoInitialize"),
+    (WINRT, "RoUninitialize"),
+    (WINRT, "RoActivateInstance"),
+    (WINRT, "RoGetActivationFactory"),
+    ("wintypes.dll", "RoGetBufferMarshaler"),
+    (WINRT, "GetRestrictedErrorInfo"),
+    (WINRT, "SetRestrictedErrorInfo"),
+    (WINRT, "RoOriginateError"),
+    (WINRT, "RoOriginateErrorW"),
+    (WINRT, "RoTransformError"),
+    (WINRT, "IsErrorPropagationEnabled"),
+    (WINRT, "RoGetMatchingRestrictedErrorInfo"),
+    (WINRT, "RoReportFailedDelegate"),
+    (OLE, "SysFreeString"),
+    (OLE, "SysStringLen"),
+    (OLE, "SysStringByteLen"),
+];
+const S_OK: u64 = 0;
+const S_FALSE: u64 = 1;
+const E_INVALIDARG: u64 = 0x8007_0057;
+const REGDB_E_CLASSNOTREG: u64 = 0x8004_0154;
+const CO_E_NOTINITIALIZED: u64 = 0x8004_01f0;
+const E_FAIL: u64 = 0x8000_4005;
+const OUT: u64 = SCRATCH;
+const ARG1: u64 = SCRATCH + 8;
+const ARG2: u64 = SCRATCH + 0x10;
+const ARG3: u64 = SCRATCH + 0x18;
+const ARG4: u64 = SCRATCH + 0x20;
+const TEXT: u64 = SCRATCH + 0x80;
+
+fn wide(guest: &mut Guest, text: &str) -> u64 {
+    let units: Vec<_> = text.encode_utf16().collect();
+    for (i, unit) in units.iter().enumerate() {
+        guest.memory.write_u16(TEXT + 2 * i as u64, *unit).unwrap();
+    }
+    guest
+        .memory
+        .write_u16(TEXT + 2 * units.len() as u64, 0)
+        .unwrap();
+    assert_eq!(
+        guest.call("WindowsCreateString", &[TEXT, units.len() as u64, OUT]),
+        0
+    );
+    guest.u64_at(OUT)
+}
+
+fn load_args() -> Vec<u8> {
+    let mut code = Vec::new();
+    for (reg, slot) in [(0x0cu8, 0u64), (0x14, 8), (0x04, 0x10), (0x0c, 0x18)] {
+        if slot >= 0x10 {
+            code.extend_from_slice(&[0x4c, 0x8b, reg, 0x25])
+        } else {
+            code.extend_from_slice(&[0x48, 0x8b, reg, 0x25])
+        }
+        code.extend_from_slice(&(SCRATCH + slot).to_le_bytes()[..4].to_vec());
+    }
+    code.extend_from_slice(&[0x48, 0x8b, 0x01]); // mov rax,[rcx]
+    code
+}
+fn vtable_routine(offset: u8, five_args: bool) -> Vec<u8> {
+    let mut code = Vec::new();
+    if five_args {
+        code.extend_from_slice(&[0x48, 0xc7, 0x44, 0x24, 0x20]);
+        code.extend_from_slice(&(ARG4 as u32).to_le_bytes());
+    }
+    code.extend(load_args());
+    if offset == 0 {
+        code.extend_from_slice(&[0xff, 0x10])
+    } else {
+        code.extend_from_slice(&[0xff, 0x50, offset])
+    }
+    code.push(0xf4);
+    code
+}
+fn routines() -> Vec<Vec<u8>> {
+    vec![
+        vtable_routine(16, false),
+        vtable_routine(24, false),
+        vtable_routine(32, false),
+        vtable_routine(48, false),
+        vtable_routine(56, false),
+        vtable_routine(64, false),
+        vtable_routine(24, true),
+    ]
+}
+const RELEASE: usize = 0;
+const SLOT3: usize = 1;
+const CLASSNAME: usize = 2;
+const CAPACITY: usize = 3;
+const LENGTH: usize = 4;
+const PUTLENGTH: usize = 5;
+const ERRORDETAILS: usize = 6;
+fn invoke(guest: &mut Guest, index: usize, object: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+    for (address, value) in [
+        (OUT, object),
+        (ARG1, a1),
+        (ARG2, a2),
+        (ARG3, a3),
+        (ARG4, a4),
+    ] {
+        guest.memory.write_u64(address, value).unwrap();
+    }
+    let (cpu, exit) = guest.execute(routine(index), 1000);
+    assert_eq!(exit, xenora_loader::cpu::ExitReason::Halt);
+    cpu.get(xenora_loader::cpu::Register::Rax)
+}
+fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
+    let mut out = [0; 16];
+    out[..4].copy_from_slice(&d1.to_le_bytes());
+    out[4..6].copy_from_slice(&d2.to_le_bytes());
+    out[6..8].copy_from_slice(&d3.to_le_bytes());
+    out[8..].copy_from_slice(&d4);
+    out
+}
+
+#[test]
+fn winrt_activation_registers_buffer_class_and_lifetime() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    let class = wide(&mut guest, "Windows.Storage.Streams.Buffer");
+    assert_eq!(
+        guest.call("RoActivateInstance", &[class, OUT + 0x30]),
+        CO_E_NOTINITIALIZED
+    );
+    assert_eq!(guest.call("RoInitialize", &[1]), 0);
+    assert_eq!(guest.call("RoActivateInstance", &[class, OUT + 0x30]), 0);
+    let buffer = guest.u64_at(OUT + 0x30);
+    assert_ne!(buffer, 0);
+    assert_eq!(invoke(&mut guest, CAPACITY, buffer, OUT + 0x38, 0, 0, 0), 0);
+    assert_eq!(guest.u32_at(OUT + 0x38), 0);
+    assert_eq!(invoke(&mut guest, LENGTH, buffer, OUT + 0x38, 0, 0, 0), 0);
+    assert_eq!(guest.u32_at(OUT + 0x38), 0);
+    assert_eq!(
+        invoke(&mut guest, PUTLENGTH, buffer, 1, 0, 0, 0),
+        E_INVALIDARG
+    );
+    assert_eq!(
+        invoke(&mut guest, CLASSNAME, buffer, OUT + 0x40, 0, 0, 0),
+        0
+    );
+    let name = guest.u64_at(OUT + 0x40);
+    assert_eq!(guest.call("WindowsGetStringLen", &[name]), 30);
+    assert_eq!(guest.call("WindowsDeleteString", &[name]), 0);
+    assert_eq!(invoke(&mut guest, RELEASE, buffer, 0, 0, 0, 0), 0);
+
+    let iid = guid(0x35, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+    guest.memory.write_bytes(TEXT, &iid).unwrap();
+    assert_eq!(
+        guest.call("RoGetActivationFactory", &[class, TEXT, OUT + 0x48]),
+        0
+    );
+    let factory = guest.u64_at(OUT + 0x48);
+    assert_eq!(invoke(&mut guest, SLOT3, factory, OUT + 0x50, 0, 0, 0), 0);
+    let instance = guest.u64_at(OUT + 0x50);
+    assert_ne!(instance, 0);
+    assert_eq!(invoke(&mut guest, RELEASE, instance, 0, 0, 0, 0), 0);
+    assert_eq!(invoke(&mut guest, RELEASE, factory, 0, 0, 0, 0), 0);
+
+    let bad = wide(&mut guest, "Contoso.DoesNotExist");
+    assert_eq!(
+        guest.call("RoActivateInstance", &[bad, OUT + 0x30]),
+        REGDB_E_CLASSNOTREG
+    );
+    assert_eq!(guest.call("WindowsDeleteString", &[bad]), 0);
+    assert_eq!(guest.call("WindowsDeleteString", &[class]), 0);
+    guest.call("RoUninitialize", &[]);
+}
+
+#[test]
+fn buffer_marshaler_is_a_real_owned_object_with_explicit_unsupported_methods() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("RoGetBufferMarshaler", &[OUT]), 0);
+    let marshaler = guest.u64_at(OUT);
+    assert_ne!(marshaler, 0);
+    assert_ne!(
+        invoke(&mut guest, SLOT3, marshaler, 0, 0, 0, 0),
+        0,
+        "IMarshal wire methods fail explicitly"
+    );
+    assert_eq!(invoke(&mut guest, RELEASE, marshaler, 0, 0, 0, 0), 0);
+}
+
+#[test]
+fn restricted_error_objects_round_trip_details_and_thread_state() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    let message = wide(&mut guest, "bad input");
+    assert_eq!(guest.call("IsErrorPropagationEnabled", &[]), 1);
+    assert_eq!(guest.call("GetRestrictedErrorInfo", &[OUT + 0x30]), S_FALSE);
+    assert_eq!(
+        guest.call("RoOriginateError", &[E_FAIL as u32 as u64, message]),
+        1
+    );
+    assert_eq!(
+        guest.call(
+            "RoGetMatchingRestrictedErrorInfo",
+            &[E_FAIL as u32 as u64, OUT + 0x28]
+        ),
+        S_OK
+    );
+    let matching = guest.u64_at(OUT + 0x28);
+    assert_ne!(matching, 0);
+    assert_eq!(invoke(&mut guest, RELEASE, matching, 0, 0, 0, 0), 0);
+    assert_eq!(guest.call("GetRestrictedErrorInfo", &[OUT + 0x30]), S_OK);
+    let info = guest.u64_at(OUT + 0x30);
+    assert_ne!(info, 0);
+    assert_eq!(
+        invoke(
+            &mut guest,
+            ERRORDETAILS,
+            info,
+            OUT + 0x38,
+            OUT + 0x40,
+            OUT + 0x48,
+            OUT + 0x50
+        ),
+        0
+    );
+    let description = guest.u64_at(OUT + 0x38);
+    assert_eq!(guest.u32_at(OUT + 0x40), E_FAIL as u32);
+    assert_eq!(guest.call("SysStringLen", &[description]), 9);
+    assert_eq!(guest.call("SysStringByteLen", &[description]), 18);
+    guest.call("SysFreeString", &[description]);
+    guest.call("SysFreeString", &[guest.u64_at(OUT + 0x48)]);
+    assert_eq!(guest.call("RoReportFailedDelegate", &[0, info]), 0);
+    assert_eq!(guest.call("SetRestrictedErrorInfo", &[info]), 0);
+    assert_eq!(invoke(&mut guest, RELEASE, info, 0, 0, 0, 0), 0);
+    assert_eq!(guest.call("GetRestrictedErrorInfo", &[OUT + 0x30]), S_OK);
+    let object = guest.u64_at(OUT + 0x30);
+    assert_eq!(invoke(&mut guest, RELEASE, object, 0, 0, 0, 0), 0);
+    assert_eq!(guest.call("GetRestrictedErrorInfo", &[OUT + 0x30]), S_FALSE);
+    assert_eq!(
+        guest.call(
+            "RoTransformError",
+            &[E_FAIL as u32 as u64, E_FAIL as u32 as u64, message]
+        ),
+        0
+    );
+    assert_eq!(
+        guest.call(
+            "RoTransformError",
+            &[E_FAIL as u32 as u64, E_INVALIDARG as u32 as u64, message]
+        ),
+        1
+    );
+    assert_eq!(guest.call("GetRestrictedErrorInfo", &[OUT + 0x30]), S_OK);
+    let object = guest.u64_at(OUT + 0x30);
+    assert_eq!(invoke(&mut guest, RELEASE, object, 0, 0, 0, 0), 0);
+    assert_eq!(guest.call("WindowsDeleteString", &[message]), 0);
+}
+
+#[test]
+fn originate_error_w_bounds_and_truncates_messages() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    for (i, unit) in "abcdef".encode_utf16().chain([0]).enumerate() {
+        guest.memory.write_u16(TEXT + 2 * i as u64, unit).unwrap();
+    }
+    assert_eq!(
+        guest.call("RoOriginateErrorW", &[E_FAIL as u32 as u64, 3, TEXT]),
+        1
+    );
+    assert_eq!(guest.call("GetRestrictedErrorInfo", &[OUT + 0x30]), S_OK);
+    let info = guest.u64_at(OUT + 0x30);
+    assert_eq!(
+        invoke(
+            &mut guest,
+            ERRORDETAILS,
+            info,
+            OUT + 0x38,
+            OUT + 0x40,
+            OUT + 0x48,
+            OUT + 0x50
+        ),
+        0
+    );
+    assert_eq!(guest.call("SysStringLen", &[guest.u64_at(OUT + 0x38)]), 3);
+    guest.call("SysFreeString", &[guest.u64_at(OUT + 0x38)]);
+    guest.call("SysFreeString", &[guest.u64_at(OUT + 0x48)]);
+    assert_eq!(invoke(&mut guest, RELEASE, info, 0, 0, 0, 0), 0);
+    assert_eq!(guest.call("RoOriginateErrorW", &[0, 3, TEXT]), 0);
+    assert_eq!(
+        guest.call(
+            "RoGetMatchingRestrictedErrorInfo",
+            &[E_FAIL as u32 as u64, OUT + 0x30]
+        ),
+        S_FALSE
+    );
+}

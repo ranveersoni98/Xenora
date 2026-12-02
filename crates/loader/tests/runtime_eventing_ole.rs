@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+mod support;
+use support::{Guest, SCRATCH};
+const IMPORTS: &[(&str, &str)] = &[
+    ("advapi32.dll", "EventRegister"),
+    ("advapi32.dll", "EventUnregister"),
+    ("advapi32.dll", "EventWriteTransfer"),
+    ("advapi32.dll", "EventActivityIdControl"),
+    ("advapi32.dll", "EventSetInformation"),
+    ("rpcrt4.dll", "UuidCreate"),
+    ("oleaut32.dll", "SysAllocString"),
+    ("oleaut32.dll", "SysFreeString"),
+    ("oleaut32.dll", "SysStringLen"),
+    ("oleaut32.dll", "SysAddRefString"),
+    ("oleaut32.dll", "SysReAllocString"),
+    ("oleaut32.dll", "VariantInit"),
+    ("oleaut32.dll", "VariantClear"),
+    ("oleaut32.dll", "VariantCopy"),
+];
+const OUT: u64 = SCRATCH;
+fn wide(g: &mut Guest, address: u64, text: &str) {
+    for (i, u) in text.encode_utf16().chain([0]).enumerate() {
+        g.memory.write_u16(address + 2 * i as u64, u).unwrap();
+    }
+}
+
+#[test]
+fn event_registration_activity_transfer_and_uuid_lifecycle() {
+    let mut g = Guest::new(IMPORTS, &[]);
+    let guid = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    g.memory.write_bytes(OUT, &guid).unwrap();
+    assert_eq!(g.call("EventRegister", &[OUT, 0, 0, OUT + 0x10]), 0);
+    let provider = g.u64_at(OUT + 0x10);
+    assert_ne!(provider, 0);
+    // WriteTransfer validates descriptor and two payload descriptors.
+    g.memory
+        .write_bytes(
+            OUT + 0x20,
+            &[1, 0, 42, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
+    g.memory.write_bytes(OUT + 0x80, b"abcdef").unwrap();
+    g.memory.write_u32(OUT + 0x100, 6).unwrap();
+    g.memory.write_u64(OUT + 0x108, OUT + 0x80).unwrap();
+    g.memory.write_u32(OUT + 0x110, 0).unwrap();
+    g.memory.write_u64(OUT + 0x118, 0).unwrap();
+    assert_eq!(
+        g.call(
+            "EventWriteTransfer",
+            &[provider, OUT + 0x20, 0, 0, 2, OUT + 0x100]
+        ),
+        0
+    );
+    assert_eq!(
+        g.call("EventWriteTransfer", &[0xdead, OUT + 0x20, 0, 0, 0, 0]),
+        6
+    );
+    assert_eq!(g.call("EventSetInformation", &[provider, 0, 0, 0]), 50);
+    assert_eq!(g.call("EventActivityIdControl", &[3, OUT + 0x40]), 0);
+    let first = (0..16)
+        .map(|i| g.memory.read_u8(OUT + 0x40 + i).unwrap())
+        .collect::<Vec<_>>();
+    assert_ne!(first, vec![0; 16]);
+    assert_eq!(g.call("EventActivityIdControl", &[2, OUT + 0x40]), 0);
+    assert_eq!(g.call("EventActivityIdControl", &[5, OUT + 0x60]), 0);
+    assert_eq!(
+        (0..16)
+            .map(|i| g.memory.read_u8(OUT + 0x60 + i).unwrap())
+            .collect::<Vec<_>>(),
+        first
+    );
+    assert_eq!(g.call("EventUnregister", &[provider]), 0);
+    assert_eq!(g.call("EventUnregister", &[provider]), 6);
+    assert_eq!(g.call("UuidCreate", &[OUT + 0x90]), 0);
+    assert_ne!(
+        (0..16)
+            .map(|i| g.memory.read_u8(OUT + 0x90 + i).unwrap())
+            .collect::<Vec<_>>(),
+        vec![0; 16]
+    );
+    assert_eq!(g.memory.read_u8(OUT + 0x96).unwrap() & 0xf0, 0x40);
+    assert_eq!(g.memory.read_u8(OUT + 0x98).unwrap() & 0xc0, 0x80);
+}
+
+#[test]
+fn oleautomation_bstr_variant_copy_clear_lifecycle() {
+    let mut g = Guest::new(IMPORTS, &[]);
+    wide(&mut g, OUT, "owned");
+    let bstr = g.call("SysAllocString", &[OUT]);
+    assert_ne!(bstr, 0);
+    assert_eq!(g.call("SysStringLen", &[bstr]), 5);
+    assert_eq!(g.call("SysAddRefString", &[bstr]), 0);
+    // Reallocate through a pointer, then use it as a deep-copied VARIANT payload.
+    wide(&mut g, OUT, "replacement");
+    g.memory.write_u64(OUT + 0x20, bstr).unwrap();
+    assert_eq!(g.call("SysReAllocString", &[OUT + 0x20, OUT]), 1);
+    let replacement = g.u64_at(OUT + 0x20);
+    assert_ne!(replacement, bstr);
+    assert_eq!(g.call("SysStringLen", &[replacement]), 11);
+    g.call("VariantInit", &[OUT + 0x40]);
+    g.memory.write_u16(OUT + 0x40, 8).unwrap();
+    g.memory.write_u64(OUT + 0x48, replacement).unwrap();
+    assert_eq!(g.call("VariantCopy", &[OUT + 0x60, OUT + 0x40]), 0);
+    let copy = g.u64_at(OUT + 0x68);
+    assert_ne!(copy, 0);
+    assert_ne!(copy, replacement);
+    assert_eq!(g.call("SysStringLen", &[copy]), 11);
+    assert_eq!(g.call("VariantClear", &[OUT + 0x60]), 0);
+    assert_eq!(g.u16_at(OUT + 0x60), 0);
+    assert!(
+        g.memory.read_u64(copy - 4).is_err(),
+        "VariantClear releases the copied BSTR"
+    );
+    assert_eq!(g.call("VariantClear", &[OUT + 0x40]), 0);
+    assert!(g.memory.read_u64(replacement - 4).is_err());
+    // Unsupported array/byref forms fail explicitly rather than fabricating ownership.
+    g.memory.write_u16(OUT + 0x80, 0x2000 | 3).unwrap();
+    assert_eq!(g.call("VariantClear", &[OUT + 0x80]), 0x8002_0008);
+}

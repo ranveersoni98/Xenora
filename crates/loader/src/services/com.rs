@@ -118,6 +118,13 @@ impl Com {
         self.apartments.remove(&teb);
     }
 
+    /// Public COM apartment type number: 0 for STA, 1 for MTA.
+    pub(super) fn apartment_type(&self, teb: u64) -> Option<u8> {
+        self.apartments
+            .get(&teb)
+            .map(|apartment| u8::from(!apartment.single_threaded))
+    }
+
     fn task_heap(&self, memory: &GuestMemory) -> Option<u64> {
         self.task_heap.filter(|heap| memory.has_heap(*heap))
     }

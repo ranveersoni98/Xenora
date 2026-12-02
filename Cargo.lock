@@ -252,6 +252,7 @@ dependencies = [
  "xenora",
  "xenora-loader",
  "xenora-metal",
+ "xenora-ref",
  "xenora-shader",
  "xenora-texture",
  "xenora-xtre",
@@ -290,6 +291,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-gameinput"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-import-gen"
 version = "0.1.0"
 
@@ -322,6 +327,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-media"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-metal"
 version = "0.1.0"
 dependencies = [
@@ -336,7 +345,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenora-package-vfs"
+version = "0.1.0"
+
+[[package]]
+name = "xenora-profile"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-ref"
+version = "0.1.0"
+
+[[package]]
+name = "xenora-save"
 version = "0.1.0"
 
 [[package]]

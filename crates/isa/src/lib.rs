@@ -342,8 +342,8 @@ pub enum CompareRelation {
 pub enum ExportTarget {
     /// Vertex clip position.
     Position0,
-    /// Vertex parameter slot zero.
-    Parameter0,
+    /// Vertex parameter slot 0-7 in Xenora's bounded multi-varying contract.
+    Parameter(u8),
     /// Pixel color attachment zero.
     RenderTarget0,
 }
@@ -1600,7 +1600,9 @@ impl fmt::Display for Instruction {
             } => {
                 let (name, flags) = match target {
                     ExportTarget::Position0 => ("pos0", " done"),
-                    ExportTarget::Parameter0 => ("param0", ""),
+                    ExportTarget::Parameter(index) => {
+                        return write!(formatter, " param{index}, v{a}, v{b}, v{c}, v{d}");
+                    }
                     ExportTarget::RenderTarget0 => ("mrt0", " done vm"),
                 };
                 write!(formatter, " {name}, v{a}, v{b}, v{c}, v{d}{flags}")
@@ -1742,7 +1744,8 @@ impl fmt::Display for Instruction {
                 let last_coord = coord
                     + if matches!(self, Self::ImageSampleD { .. }) {
                         5
-                    } else if matches!(self, Self::ImageSampleL { .. } | Self::ImageSampleB { .. }) {
+                    } else if matches!(self, Self::ImageSampleL { .. } | Self::ImageSampleB { .. })
+                    {
                         2
                     } else {
                         1

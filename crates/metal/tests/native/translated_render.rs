@@ -316,6 +316,42 @@ fn translated_packed_integer_shader() {
 }
 
 #[test]
+fn translated_multivarying_pixel_shader() {
+    let compiled = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../../fixtures/rdna2/x9-multivarying-vs.bin"),
+        include_bytes!("../../../../fixtures/rdna2/x9-multivarying-ps.bin"),
+    )
+    .expect("compile multivarying graphics fixture");
+    let mut positions = POSITIONS;
+    positions[1] = positions[1].map(|component| 2.0 * component);
+    let colors = [
+        [0.0, 0.0, 0.0, 1.0],
+        [128.0 / 255.0, 0.0, 64.0 / 255.0, 1.0],
+        [0.0, 128.0 / 255.0, 64.0 / 255.0, 1.0],
+    ];
+    let actual = context()
+        .render_rgba8(&compiled.msl, ENTRIES, &positions, &colors, [4, 4], CLEAR)
+        .expect("draw translated multivarying pixel shader");
+
+    // Red/green are PARAM0 and match the single-varying proof. Blue and
+    // alpha come from PARAM1, whose vertex shader halves the source color;
+    // uniform alpha therefore becomes exactly one half.
+    let expected: Vec<u8> = (0..4)
+        .flat_map(|y| {
+            (0..4).flat_map(move |x| {
+                let u = 2 * x + 1;
+                let v = 2 * (7 - 2 * y);
+                let sum = 32 - u;
+                let byte = |value| ((value + sum / 2) / sum) as u8;
+                [byte(128 * u), byte(128 * v), byte(32 * (u + v)), 128]
+            })
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn translated_integer_pixel_shader() {
     let compiled = compile_graphics(
         Architecture::Gfx1030,

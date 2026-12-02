@@ -1,0 +1,835 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Bounded clean-room persistent save containers.
+//!
+//! This is an original host-side middleware model informed by public Microsoft
+//! XGameSave documentation. It deliberately does not implement the guest ABI,
+//! Xbox Live authentication, cloud synchronization or an authentic console
+//! storage format. Containers are serialized as one original snapshot file and
+//! replaced atomically so every submitted multi-blob update succeeds or leaves
+//! the previous committed snapshot intact.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MAX_CONTAINER_NAME_BYTES: usize = 256;
+pub const MAX_BLOB_NAME_BYTES: usize = 256;
+pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_UPDATE_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_CONTAINER_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_CONTAINERS: usize = 1024;
+pub const MAX_BLOBS_PER_CONTAINER: usize = 1024;
+const MAX_NAME_DEPTH: usize = 32;
+const SNAPSHOT_MAGIC: &[u8; 8] = b"XNSAVE01";
+const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_HEADER_BYTES: usize = 36;
+const SNAPSHOT_FILE: &str = "container.xnsv";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    InvalidContainerName,
+    InvalidBlobName,
+    BlobTooLarge,
+    UpdateTooLarge,
+    ContainerTooLarge,
+    QuotaExceeded,
+    ContainerNotFound,
+    BlobNotFound,
+    DuplicateBlobAction,
+    HandleExpired,
+    ContainerInUse,
+    CorruptContainer(String),
+    TooManyContainers,
+    TooManyBlobs,
+    Io(io::ErrorKind),
+    PoisonedLock,
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidContainerName => f.write_str("invalid save container name"),
+            Self::InvalidBlobName => f.write_str("invalid save blob name"),
+            Self::BlobTooLarge => f.write_str("save blob exceeds the 16 MiB bound"),
+            Self::UpdateTooLarge => f.write_str("save update exceeds the 16 MiB bound"),
+            Self::ContainerTooLarge => {
+                f.write_str("save container exceeds the host snapshot bound")
+            }
+            Self::QuotaExceeded => f.write_str("save provider quota exceeded"),
+            Self::ContainerNotFound => f.write_str("save container not found"),
+            Self::BlobNotFound => f.write_str("save blob not found"),
+            Self::DuplicateBlobAction => {
+                f.write_str("a save update contains two actions for one blob")
+            }
+            Self::HandleExpired => f.write_str("save provider or container handle has expired"),
+            Self::ContainerInUse => f.write_str("save container still has open handles"),
+            Self::CorruptContainer(name) => write!(f, "save container `{name}` is corrupt"),
+            Self::TooManyContainers => {
+                f.write_str("save provider container count exceeds its bound")
+            }
+            Self::TooManyBlobs => f.write_str("save container blob count exceeds its bound"),
+            Self::Io(kind) => write!(f, "save storage I/O error: {kind:?}"),
+            Self::PoisonedLock => f.write_str("save storage lock is poisoned"),
+        }
+    }
+}
+impl std::error::Error for SaveError {}
+
+pub type Result<T> = std::result::Result<T, SaveError>;
+
+fn io_error(error: io::Error) -> SaveError {
+    SaveError::Io(error.kind())
+}
+
+fn valid_container_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_CONTAINER_NAME_BYTES || !name.is_ascii() {
+        return false;
+    }
+    let split = name.rfind('/').map_or(0, |index| index + 1);
+    let (path, file) = (&name[..split], &name[split..]);
+    if file.is_empty() || file.ends_with('.') || file.contains("..") {
+        return false;
+    }
+    path.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'/')
+        && file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+fn valid_blob_name(name: &str) -> bool {
+    // The public pages name only a byte limit. Xenora's host model makes the
+    // additional conservative choice of non-empty printable ASCII. Blob names
+    // never become host paths in this snapshot format, so `/` needs no special
+    // traversal rule here.
+    !name.is_empty()
+        && name.len() <= MAX_BLOB_NAME_BYTES
+        && name.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobInfo {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerInfo {
+    pub name: String,
+    pub display_name: String,
+    pub blob_count: u32,
+    pub total_size: u64,
+    pub last_modified: SystemTime,
+    pub needs_sync: bool,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quota {
+    pub limit: u64,
+    pub used: u64,
+    pub remaining: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Snapshot {
+    generation: u64,
+    blobs: BTreeMap<String, Vec<u8>>,
+}
+
+impl Snapshot {
+    fn data_bytes(&self) -> u64 {
+        self.blobs.values().map(|data| data.len() as u64).sum()
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    const fn table() -> [u32; 256] {
+        let mut table = [0u32; 256];
+        let mut index = 0;
+        while index < 256 {
+            let mut value = index as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                value = if value & 1 != 0 {
+                    (value >> 1) ^ 0xedb8_8320
+                } else {
+                    value >> 1
+                };
+                bit += 1;
+            }
+            table[index] = value;
+            index += 1;
+        }
+        table
+    }
+    const TABLE: [u32; 256] = table();
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc = TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+fn serialize_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>> {
+    if snapshot.blobs.len() > MAX_BLOBS_PER_CONTAINER {
+        return Err(SaveError::TooManyBlobs);
+    }
+    let data_bytes = snapshot.data_bytes();
+    if data_bytes > MAX_CONTAINER_BYTES {
+        return Err(SaveError::ContainerTooLarge);
+    }
+    let entry_bytes = snapshot.blobs.iter().try_fold(0u64, |total, (name, data)| {
+        total
+            .checked_add(6)
+            .and_then(|value| value.checked_add(name.len() as u64))
+            .and_then(|value| value.checked_add(data.len() as u64))
+    });
+    let entry_bytes = entry_bytes.ok_or(SaveError::ContainerTooLarge)?;
+    let total_bytes = entry_bytes
+        .checked_add(SNAPSHOT_HEADER_BYTES as u64)
+        .ok_or(SaveError::ContainerTooLarge)?;
+    if total_bytes > MAX_CONTAINER_BYTES {
+        return Err(SaveError::ContainerTooLarge);
+    }
+    let mut entries = Vec::with_capacity(entry_bytes as usize);
+    for (name, data) in &snapshot.blobs {
+        entries.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        entries.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        entries.extend_from_slice(name.as_bytes());
+        entries.extend_from_slice(data);
+    }
+    let mut out = Vec::with_capacity(total_bytes as usize);
+    out.extend_from_slice(SNAPSHOT_MAGIC);
+    out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    out.extend_from_slice(&snapshot.generation.to_le_bytes());
+    out.extend_from_slice(&(snapshot.blobs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    out.extend_from_slice(&crc32(&entries).to_le_bytes());
+    out.extend_from_slice(&entries);
+    Ok(out)
+}
+
+fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
+    if bytes.len() < count {
+        return None;
+    }
+    let (head, tail) = bytes.split_at(count);
+    *bytes = tail;
+    Some(head)
+}
+
+fn parse_snapshot(name: &str, bytes: &[u8]) -> Result<Snapshot> {
+    let corrupt = || SaveError::CorruptContainer(name.to_owned());
+    if bytes.len() > MAX_CONTAINER_BYTES as usize || bytes.len() < SNAPSHOT_HEADER_BYTES {
+        return Err(corrupt());
+    }
+    if bytes[..8] != SNAPSHOT_MAGIC[..]
+        || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != SNAPSHOT_VERSION
+    {
+        return Err(corrupt());
+    }
+    let generation = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+    let blob_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    let entry_len = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+    let expected_crc = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+    if blob_count > MAX_BLOBS_PER_CONTAINER
+        || entry_len != bytes.len() - SNAPSHOT_HEADER_BYTES
+        || crc32(&bytes[SNAPSHOT_HEADER_BYTES..]) != expected_crc
+    {
+        return Err(corrupt());
+    }
+    let mut entries = &bytes[SNAPSHOT_HEADER_BYTES..];
+    let mut blobs = BTreeMap::new();
+    for _ in 0..blob_count {
+        let name_len = take(&mut entries, 2)
+            .map(|x| u16::from_le_bytes(x.try_into().unwrap()) as usize)
+            .ok_or_else(corrupt)?;
+        let data_len = take(&mut entries, 4)
+            .map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize)
+            .ok_or_else(corrupt)?;
+        let name_bytes = take(&mut entries, name_len).ok_or_else(corrupt)?;
+        let data = take(&mut entries, data_len).ok_or_else(corrupt)?;
+        let blob_name = std::str::from_utf8(name_bytes)
+            .map_err(|_| corrupt())?
+            .to_owned();
+        if !valid_blob_name(&blob_name)
+            || data.len() > MAX_BLOB_BYTES
+            || blobs.contains_key(&blob_name)
+        {
+            return Err(corrupt());
+        }
+        blobs.insert(blob_name, data.to_vec());
+    }
+    if !entries.is_empty() {
+        return Err(corrupt());
+    }
+    Ok(Snapshot { generation, blobs })
+}
+
+fn containers_root(root: &Path) -> PathBuf {
+    root.join("containers")
+}
+
+fn relative_container_path(name: &str) -> PathBuf {
+    // Encode the logical name rather than using it as a host path. This is
+    // collision-free for every publicly valid name, including empty path
+    // segments, and cannot contain separators, dots or other host-sensitive
+    // characters. Components are capped well below common filename limits.
+    let mut hex = String::with_capacity(name.len() * 2);
+    for byte in name.bytes() {
+        hex.push(char::from_digit((byte >> 4).into(), 16).unwrap());
+        hex.push(char::from_digit((byte & 15).into(), 16).unwrap());
+    }
+    let mut path = PathBuf::new();
+    for chunk in hex.as_bytes().chunks(120) {
+        path.push(std::str::from_utf8(chunk).unwrap());
+    }
+    path
+}
+
+fn decode_encoded_container_name(encoded: &str) -> Option<String> {
+    let hex: String = encoded
+        .chars()
+        .filter(|&character| character != '/')
+        .collect();
+    if hex.is_empty() || hex.len() > MAX_CONTAINER_NAME_BYTES * 2 || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+    let name = String::from_utf8(bytes).ok()?;
+    valid_container_name(&name).then_some(name)
+}
+
+fn container_dir(root: &Path, name: &str) -> PathBuf {
+    containers_root(root).join(relative_container_path(name))
+}
+
+fn snapshot_path(root: &Path, name: &str) -> PathBuf {
+    container_dir(root, name).join(SNAPSHOT_FILE)
+}
+
+fn reject_symlink_components(root: &Path, name: &str) -> Result<()> {
+    let mut current = containers_root(root);
+    if let Ok(metadata) = fs::symlink_metadata(&current)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(SaveError::InvalidContainerName);
+    }
+    for component in relative_container_path(name).components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(SaveError::InvalidContainerName);
+        }
+        current.push(component);
+        if let Ok(metadata) = fs::symlink_metadata(&current)
+            && metadata.file_type().is_symlink()
+        {
+            return Err(SaveError::InvalidContainerName);
+        }
+    }
+    Ok(())
+}
+
+fn load_snapshot(root: &Path, name: &str) -> Result<Option<(Snapshot, SystemTime)>> {
+    reject_symlink_components(root, name)?;
+    let path = snapshot_path(root, name);
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_CONTAINER_BYTES {
+        return Err(SaveError::CorruptContainer(name.to_owned()));
+    }
+    let bytes = fs::read(&path).map_err(io_error)?;
+    let snapshot = parse_snapshot(name, &bytes)?;
+    let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+    Ok(Some((snapshot, modified)))
+}
+
+fn cleanup_stale_temporary_files(directory: &Path) -> Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(io_error)?;
+        if entry.file_type().map_err(io_error)?.is_file() {
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|text| text.starts_with(".container-") && text.ends_with(".tmp"))
+            {
+                fs::remove_file(entry.path()).map_err(io_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_container_storage(root: &Path, name: &str) -> Result<()> {
+    let directory = container_dir(root, name);
+    cleanup_stale_temporary_files(&directory)?;
+    fs::remove_file(directory.join(SNAPSHOT_FILE)).map_err(io_error)?;
+
+    // Containers are independent names even when one name is a path prefix of
+    // another. Remove only empty directories left by this exact container;
+    // nested containers and their snapshot files must remain untouched.
+    let base = containers_root(root);
+    let mut current = directory.as_path();
+    while current != base && current.starts_with(&base) {
+        if fs::remove_dir(current).is_err() {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    Ok(())
+}
+
+fn write_snapshot_atomic(
+    root: &Path,
+    name: &str,
+    snapshot: &Snapshot,
+    sequence: u64,
+) -> Result<()> {
+    reject_symlink_components(root, name)?;
+    let directory = container_dir(root, name);
+    fs::create_dir_all(&directory).map_err(io_error)?;
+    cleanup_stale_temporary_files(&directory)?;
+    let bytes = serialize_snapshot(snapshot)?;
+    let temporary = directory.join(format!(".container-{}-{sequence}.tmp", std::process::id()));
+    let outcome = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(io_error)?;
+        file.write_all(&bytes).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        drop(file);
+        fs::rename(&temporary, directory.join(SNAPSHOT_FILE)).map_err(io_error)?;
+        if let Ok(directory_file) = File::open(&directory) {
+            let _ = directory_file.sync_all();
+        }
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    outcome
+}
+
+fn scan_containers(root: &Path) -> Result<Vec<(String, Snapshot, SystemTime)>> {
+    let base = containers_root(root);
+    match fs::symlink_metadata(&base) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(SaveError::InvalidContainerName);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error(error)),
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(base.clone(), String::new(), 0usize)];
+    while let Some((directory, prefix, depth)) = stack.pop() {
+        if depth > MAX_NAME_DEPTH || out.len() >= MAX_CONTAINERS {
+            return Err(SaveError::TooManyContainers);
+        }
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(io_error)?;
+            let file_type = entry.file_type().map_err(io_error)?;
+            if file_type.is_symlink() {
+                return Err(SaveError::InvalidContainerName);
+            }
+            let entry_name = entry.file_name();
+            let text = entry_name.to_str().ok_or(SaveError::InvalidContainerName)?;
+            if file_type.is_dir() {
+                let child = if prefix.is_empty() {
+                    text.to_owned()
+                } else {
+                    format!("{prefix}/{text}")
+                };
+                stack.push((entry.path(), child, depth + 1));
+            } else if file_type.is_file() && text == SNAPSHOT_FILE {
+                let Some(name) = decode_encoded_container_name(&prefix) else {
+                    return Err(SaveError::InvalidContainerName);
+                };
+                let bytes = fs::read(entry.path()).map_err(io_error)?;
+                let snapshot = parse_snapshot(&name, &bytes)?;
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                out.push((name, snapshot, modified));
+            }
+        }
+    }
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(out)
+}
+
+fn container_info(name: &str, snapshot: &Snapshot, modified: SystemTime) -> ContainerInfo {
+    ContainerInfo {
+        name: name.to_owned(),
+        display_name: name.to_owned(),
+        blob_count: snapshot.blobs.len() as u32,
+        total_size: snapshot.data_bytes(),
+        last_modified: modified,
+        needs_sync: false,
+        generation: snapshot.generation,
+    }
+}
+
+struct ProviderInner {
+    root: PathBuf,
+    quota: u64,
+    active: AtomicBool,
+    commit_lock: Mutex<()>,
+    open_containers: Mutex<HashMap<String, usize>>,
+    temporary_sequence: AtomicU64,
+}
+
+impl ProviderInner {
+    fn active(&self) -> Result<()> {
+        if self.active.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(SaveError::HandleExpired)
+        }
+    }
+
+    fn commit_guard(&self) -> Result<MutexGuard<'_, ()>> {
+        self.commit_lock.lock().map_err(|_| SaveError::PoisonedLock)
+    }
+
+    fn open_guard(&self) -> Result<MutexGuard<'_, HashMap<String, usize>>> {
+        self.open_containers
+            .lock()
+            .map_err(|_| SaveError::PoisonedLock)
+    }
+}
+
+/// A bounded local save provider. One provider owns one dedicated host root;
+/// external modification of that root is outside the supported model.
+pub struct SaveProvider {
+    inner: Arc<ProviderInner>,
+}
+
+impl SaveProvider {
+    pub fn open(root: impl AsRef<Path>, quota_bytes: u64) -> Result<Self> {
+        let root = root.as_ref();
+        fs::create_dir_all(root).map_err(io_error)?;
+        let root = root.canonicalize().map_err(io_error)?;
+        if !root.is_dir() {
+            return Err(SaveError::Io(io::ErrorKind::NotADirectory));
+        }
+        Ok(Self {
+            inner: Arc::new(ProviderInner {
+                root,
+                quota: quota_bytes,
+                active: AtomicBool::new(true),
+                commit_lock: Mutex::new(()),
+                open_containers: Mutex::new(HashMap::new()),
+                temporary_sequence: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    pub fn open_with_default_quota(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open(root, DEFAULT_QUOTA_BYTES)
+    }
+
+    pub fn close(&self) {
+        self.inner.active.store(false, Ordering::SeqCst);
+    }
+
+    fn check_active(&self) -> Result<()> {
+        self.inner.active()
+    }
+
+    pub fn create_container(&self, name: &str) -> Result<SaveContainer> {
+        self.check_active()?;
+        if !valid_container_name(name) {
+            return Err(SaveError::InvalidContainerName);
+        }
+        reject_symlink_components(&self.inner.root, name)?;
+        let mut open = self.inner.open_guard()?;
+        let count = open.entry(name.to_owned()).or_insert(0);
+        *count += 1;
+        Ok(SaveContainer {
+            provider: Arc::clone(&self.inner),
+            name: name.to_owned(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub fn enumerate_containers(&self) -> Result<Vec<ContainerInfo>> {
+        self.check_active()?;
+        scan_containers(&self.inner.root).map(|items| {
+            items
+                .into_iter()
+                .map(|(name, snapshot, modified)| container_info(&name, &snapshot, modified))
+                .collect()
+        })
+    }
+
+    pub fn delete_container(&self, name: &str) -> Result<()> {
+        self.check_active()?;
+        if !valid_container_name(name) {
+            return Err(SaveError::InvalidContainerName);
+        }
+        let open = self.inner.open_guard()?;
+        if open.get(name).copied().unwrap_or(0) != 0 {
+            return Err(SaveError::ContainerInUse);
+        }
+        if load_snapshot(&self.inner.root, name)?.is_none() {
+            return Err(SaveError::ContainerNotFound);
+        }
+        remove_container_storage(&self.inner.root, name)
+    }
+
+    pub fn quota(&self) -> Result<Quota> {
+        self.check_active()?;
+        let used = scan_containers(&self.inner.root)?
+            .iter()
+            .map(|(_, snapshot, _)| snapshot.data_bytes())
+            .sum();
+        Ok(Quota {
+            limit: self.inner.quota,
+            used,
+            remaining: self.inner.quota.saturating_sub(used),
+        })
+    }
+}
+
+/// A closeable name binding for one save container.
+pub struct SaveContainer {
+    provider: Arc<ProviderInner>,
+    name: String,
+    closed: AtomicBool,
+}
+
+impl SaveContainer {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn close(&self) {
+        self.close_inner();
+    }
+
+    fn close_inner(&self) -> bool {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        if let Ok(mut open) = self.provider.open_containers.lock()
+            && let Some(count) = open.get_mut(&self.name)
+        {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.name);
+            }
+        }
+        true
+    }
+
+    fn check_active(&self) -> Result<()> {
+        self.provider.active()?;
+        if self.closed.load(Ordering::SeqCst) {
+            Err(SaveError::HandleExpired)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn info(&self) -> Result<ContainerInfo> {
+        self.check_active()?;
+        let Some((snapshot, modified)) = load_snapshot(&self.provider.root, &self.name)? else {
+            return Err(SaveError::ContainerNotFound);
+        };
+        Ok(container_info(&self.name, &snapshot, modified))
+    }
+
+    pub fn enumerate_blobs(&self) -> Result<Vec<BlobInfo>> {
+        self.check_active()?;
+        let Some((snapshot, _)) = load_snapshot(&self.provider.root, &self.name)? else {
+            return Err(SaveError::ContainerNotFound);
+        };
+        Ok(snapshot
+            .blobs
+            .iter()
+            .map(|(name, data)| BlobInfo {
+                name: name.clone(),
+                size: data.len() as u64,
+            })
+            .collect())
+    }
+
+    pub fn read_blob(&self, name: &str) -> Result<Vec<u8>> {
+        self.check_active()?;
+        if !valid_blob_name(name) {
+            return Err(SaveError::InvalidBlobName);
+        }
+        let Some((snapshot, _)) = load_snapshot(&self.provider.root, &self.name)? else {
+            return Err(SaveError::ContainerNotFound);
+        };
+        snapshot
+            .blobs
+            .get(name)
+            .cloned()
+            .ok_or(SaveError::BlobNotFound)
+    }
+
+    pub fn create_update(&self) -> Result<SaveUpdate> {
+        self.check_active()?;
+        Ok(SaveUpdate {
+            container: self.clone_binding()?,
+            actions: BTreeMap::new(),
+            written_bytes: 0,
+        })
+    }
+
+    fn clone_binding(&self) -> Result<SaveContainer> {
+        self.provider.active()?;
+        let mut open = self.provider.open_guard()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(SaveError::HandleExpired);
+        }
+        *open.entry(self.name.clone()).or_insert(0) += 1;
+        Ok(SaveContainer {
+            provider: Arc::clone(&self.provider),
+            name: self.name.clone(),
+            closed: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Drop for SaveContainer {
+    fn drop(&mut self) {
+        self.close_inner();
+    }
+}
+
+#[derive(Clone, Debug)]
+enum BlobAction {
+    Write(Vec<u8>),
+    Delete,
+}
+
+/// One consumable atomic update. Validation failures consume no storage state;
+/// like the public handle contract, `submit` consumes the update either way.
+pub struct SaveUpdate {
+    container: SaveContainer,
+    actions: BTreeMap<String, BlobAction>,
+    written_bytes: usize,
+}
+
+impl SaveUpdate {
+    fn check_active(&self) -> Result<()> {
+        self.container.check_active()
+    }
+
+    pub fn write_blob(&mut self, name: &str, data: impl AsRef<[u8]>) -> Result<()> {
+        self.check_active()?;
+        if !valid_blob_name(name) {
+            return Err(SaveError::InvalidBlobName);
+        }
+        let data = data.as_ref();
+        if data.len() > MAX_BLOB_BYTES {
+            return Err(SaveError::BlobTooLarge);
+        }
+        if self.written_bytes.saturating_add(data.len()) > MAX_UPDATE_BYTES {
+            return Err(SaveError::UpdateTooLarge);
+        }
+        if self.actions.contains_key(name) {
+            return Err(SaveError::DuplicateBlobAction);
+        }
+        if self.actions.len() >= MAX_BLOBS_PER_CONTAINER {
+            return Err(SaveError::TooManyBlobs);
+        }
+        self.written_bytes += data.len();
+        self.actions
+            .insert(name.to_owned(), BlobAction::Write(data.to_vec()));
+        Ok(())
+    }
+
+    pub fn delete_blob(&mut self, name: &str) -> Result<()> {
+        self.check_active()?;
+        if !valid_blob_name(name) {
+            return Err(SaveError::InvalidBlobName);
+        }
+        if self.actions.contains_key(name) {
+            return Err(SaveError::DuplicateBlobAction);
+        }
+        if self.actions.len() >= MAX_BLOBS_PER_CONTAINER {
+            return Err(SaveError::TooManyBlobs);
+        }
+        self.actions.insert(name.to_owned(), BlobAction::Delete);
+        Ok(())
+    }
+
+    pub fn submit(self) -> Result<()> {
+        self.container.check_active()?;
+        let provider = &self.container.provider;
+        let _guard = provider.commit_guard()?;
+        let existing = load_snapshot(&provider.root, &self.container.name)?;
+        let mut snapshot = existing.map(|(snapshot, _)| snapshot).unwrap_or_default();
+        snapshot.generation = snapshot.generation.saturating_add(1);
+        let old_container_bytes = snapshot.data_bytes();
+        for (name, action) in &self.actions {
+            match action {
+                BlobAction::Write(data) => {
+                    snapshot.blobs.insert(name.clone(), data.clone());
+                }
+                BlobAction::Delete => {
+                    if snapshot.blobs.remove(name).is_none() {
+                        return Err(SaveError::BlobNotFound);
+                    }
+                }
+            }
+        }
+        if snapshot.blobs.len() > MAX_BLOBS_PER_CONTAINER {
+            return Err(SaveError::TooManyBlobs);
+        }
+        let new_container_bytes = snapshot.data_bytes();
+        if new_container_bytes > MAX_CONTAINER_BYTES {
+            return Err(SaveError::ContainerTooLarge);
+        }
+        let all = scan_containers(&provider.root)?;
+        let total_used: u64 = all
+            .iter()
+            .map(|(_, snapshot, _)| snapshot.data_bytes())
+            .sum();
+        let other_usage = total_used.saturating_sub(old_container_bytes);
+        if other_usage.saturating_add(new_container_bytes) > provider.quota {
+            return Err(SaveError::QuotaExceeded);
+        }
+        let sequence = provider.temporary_sequence.fetch_add(1, Ordering::SeqCst);
+        write_snapshot_atomic(&provider.root, &self.container.name, &snapshot, sequence)
+    }
+
+    pub fn close(self) {}
+}

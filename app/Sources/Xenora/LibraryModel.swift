@@ -4,7 +4,9 @@ import AppKit
 import CXenora
 import CryptoKit
 import Foundation
+import ImageIO
 import Observation
+import UniformTypeIdentifiers
 
 private let libraryTextLimit = 4 * 1024
 
@@ -692,6 +694,16 @@ enum LibraryScanner {
                 itemID: itemID, reference: reference ?? LibraryFileReference(url: url), key: resolved.key,
                 path: url.path, displayName: name, error: "The path is not a regular file.", availability: .notRegular
             )
+        } catch InspectionInputError.cannotRead(let code) {
+            return missingFile(
+                itemID: itemID,
+                reference: reference ?? LibraryFileReference(url: url),
+                key: resolved.key,
+                path: url.path,
+                displayName: name,
+                error: code == ENOENT ? "The file is missing." : "The file could not be read.",
+                availability: code == ENOENT ? .missing : .unreadable
+            )
         } catch {
             return missingFile(
                 itemID: itemID, reference: reference ?? LibraryFileReference(url: url), key: resolved.key,
@@ -848,6 +860,8 @@ final class LibraryModel {
     var addingExecutables = false
     var addingFolder = false
     var choosingArtwork = false
+    @ObservationIgnored private var artworkTargetID: UUID?
+    @ObservationIgnored private var structureRevision: UInt64 = 0
     private(set) var loading = false
     private(set) var scanning = false
     private(set) var scanProgress = LibraryScanProgress(discoveredFiles: 0, scannedFiles: 0, currentName: nil)
@@ -910,7 +924,10 @@ final class LibraryModel {
 
     func requestAddExecutables() { addingExecutables = true }
     func requestAddFolder() { addingFolder = true }
-    func requestArtwork() { choosingArtwork = true }
+    func requestArtwork(for id: UUID? = nil) {
+        artworkTargetID = id ?? selectedItemID
+        choosingArtwork = true
+    }
 
     @discardableResult
     func addExecutable(_ url: URL) -> UUID? {
@@ -931,6 +948,7 @@ final class LibraryModel {
             displayName: url.deletingPathExtension().lastPathComponent,
             executable: LibraryFileReference(url: url)
         )
+        structureRevision &+= 1
         items.append(item)
         selectedItemID = item.id
         scanError = nil
@@ -950,6 +968,7 @@ final class LibraryModel {
                 displayName: url.deletingPathExtension().lastPathComponent,
                 executable: LibraryFileReference(url: url)
             )
+            structureRevision &+= 1
             items.append(item)
             selectedItemID = item.id
         }
@@ -972,6 +991,7 @@ final class LibraryModel {
             displayName: url.lastPathComponent,
             reference: LibraryFileReference(url: url)
         )
+        structureRevision &+= 1
         folders.append(folder)
         scanError = nil
         persist()
@@ -980,6 +1000,8 @@ final class LibraryModel {
     }
 
     func removeFolder(_ id: UUID) {
+        guard folders.contains(where: { $0.id == id }) else { return }
+        structureRevision &+= 1
         folders.removeAll { $0.id == id }
         persist()
     }
@@ -987,6 +1009,7 @@ final class LibraryModel {
     func removeItem(_ id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         let artwork = items[index].artwork
+        structureRevision &+= 1
         items.remove(at: index)
         if selectedItemID == id { selectedItemID = nil }
         if let artwork {
@@ -1059,6 +1082,7 @@ final class LibraryModel {
         let scanItems = items
         let scanFolders = folders
         let limits = scanLimits
+        let expectedStructureRevision = structureRevision
         let progress: LibraryScanner.ProgressHandler = { [weak self] update in
             guard let self else { return }
             await self.scanProgress(update)
@@ -1068,7 +1092,9 @@ final class LibraryModel {
                 let outcome = try await Task.detached(priority: .userInitiated) {
                     try await LibraryScanner.scan(items: scanItems, folders: scanFolders, limits: limits, progress: progress)
                 }.value
-                applyScan(outcome)
+                if structureRevision == expectedStructureRevision {
+                    applyScan(outcome)
+                }
             } catch is CancellationError {
                 scanError = nil
             } catch {
@@ -1129,8 +1155,8 @@ final class LibraryModel {
     func importArtworkFinished(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            guard let selectedItemID else { return }
-            setArtwork(url, for: selectedItemID)
+            guard let artworkTargetID else { return }
+            setArtwork(url, for: artworkTargetID)
         case .failure(let error):
             if let cocoa = error as? CocoaError, cocoa.code == .userCancelled { return }
             scanError = "The artwork could not be opened: \(error.localizedDescription)"
@@ -1143,6 +1169,9 @@ final class LibraryModel {
                 let png = try await Task.detached(priority: .userInitiated) {
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+                    let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
+                    guard size <= LibraryArtworkThumbnail.maximumSourceBytes else { throw LibraryArtworkError.cannotEncode }
                     let source = try Data(contentsOf: url)
                     return try LibraryArtworkThumbnail.pngData(from: source)
                 }.value
@@ -1261,13 +1290,13 @@ final class LibraryModel {
         func completed(_ category: String) -> Bool {
             report.stages.contains { $0.category == category && $0.state == "observed_completed" }
         }
-        if completed("frame_presentation") { return .framePresentationVerified }
-        if completed("graphics_submission") { return .graphicsSubmissionVerified }
-        if completed("cpu_execution") { return .guestExecutionVerified }
-        if completed("import_binding") { return .importBindingVerified }
-        if completed("image_mapping"), completed("relocation") { return .loadingVerified }
-        if completed("image_admission") { return .parsingVerified }
-        return nil
+        guard completed("image_admission") else { return nil }
+        guard completed("image_mapping"), completed("relocation") else { return .parsingVerified }
+        guard completed("import_binding") else { return .loadingVerified }
+        guard completed("cpu_execution") else { return .importBindingVerified }
+        guard completed("graphics_submission") else { return .guestExecutionVerified }
+        guard completed("frame_presentation") else { return .graphicsSubmissionVerified }
+        return .framePresentationVerified
     }
 
     private func sessionEvidenceDetail(_ report: SessionCompatibilityReport?) -> String {
@@ -1308,17 +1337,20 @@ final class LibraryModel {
         visibleItems = filtered.sorted { lhs, rhs in
             switch sortOrder {
             case .title:
-                lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+                let order = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+                return order != .orderedSame
+                    ? order == .orderedAscending
+                    : lhs.id.uuidString < rhs.id.uuidString
             case .recentlyLaunched:
-                (lhs.lastLaunch?.date ?? .distantPast) != (rhs.lastLaunch?.date ?? .distantPast)
+                return (lhs.lastLaunch?.date ?? .distantPast) != (rhs.lastLaunch?.date ?? .distantPast)
                     ? (lhs.lastLaunch?.date ?? .distantPast) > (rhs.lastLaunch?.date ?? .distantPast)
                     : lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             case .dateAdded:
-                lhs.addedAt != rhs.addedAt
+                return lhs.addedAt != rhs.addedAt
                     ? lhs.addedAt > rhs.addedAt
                     : lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             case .size:
-                (lhs.sizeBytes ?? 0) != (rhs.sizeBytes ?? 0)
+                return (lhs.sizeBytes ?? 0) != (rhs.sizeBytes ?? 0)
                     ? (lhs.sizeBytes ?? 0) > (rhs.sizeBytes ?? 0)
                     : lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             }
@@ -1357,40 +1389,30 @@ enum LibraryArtworkError: Error {
 
 enum LibraryArtworkThumbnail {
     static let maximumPixelSize = 192
+    static let maximumSourceBytes = 32 * 1024 * 1024
 
     static func pngData(from source: Data) throws -> Data {
-        guard let image = NSImage(data: source) else { throw LibraryArtworkError.notAnImage }
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { throw LibraryArtworkError.notAnImage }
-        let scale = min(1, CGFloat(maximumPixelSize) / max(size.width, size.height))
-        let outputSize = NSSize(
-            width: max(1, (size.width * scale).rounded()),
-            height: max(1, (size.height * scale).rounded())
-        )
-        guard let representation = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: Int(outputSize.width),
-            pixelsHigh: Int(outputSize.height),
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
+        guard source.count <= maximumSourceBytes,
+              let imageSource = CGImageSourceCreateWithData(source as CFData, [
+                kCGImageSourceShouldCache: false,
+              ] as CFDictionary) else { throw LibraryArtworkError.notAnImage }
+        let thumbnailOptions = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
+        ] as CFDictionary
+        guard let image = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbnailOptions) else {
+            throw LibraryArtworkError.notAnImage
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output as CFMutableData, UTType.png.identifier as CFString, 1, nil
         ) else { throw LibraryArtworkError.cannotEncode }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: representation)
-        NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(
-            in: NSRect(origin: .zero, size: outputSize),
-            from: NSRect(origin: .zero, size: size),
-            operation: .sourceOver,
-            fraction: 1
-        )
-        NSGraphicsContext.restoreGraphicsState()
-        guard let png = representation.representation(using: .png, properties: [:]),
-              png.count <= LibraryStore.artworkByteLimit else { throw LibraryArtworkError.cannotEncode }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw LibraryArtworkError.cannotEncode }
+        let png = output as Data
+        guard png.count <= LibraryStore.artworkByteLimit else { throw LibraryArtworkError.cannotEncode }
         return png
     }
 }

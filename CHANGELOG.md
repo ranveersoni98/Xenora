@@ -8,6 +8,50 @@ exact revision and known limitations.
 
 ### Added
 
+- Add Wave32 Local Data Share reads and writes of 64, 96 and 128 bits. The
+  compiler checks the complete memory span and returns consecutive registers
+  together at the LGKM wait. Three synthetic shaders matched both CPU
+  references and native Metal readback on an Apple M1 Max. Independent
+  acceptance is pending.
+
+- Add four Wave32 Local Data Share dword-pair forms. Strided reads and writes
+  use two independently scaled offsets, and returning exchanges report both
+  previous words from distinct addresses. Six synthetic shaders matched both
+  CPU references and native Metal readback on an Apple M1 Max. Independent
+  acceptance is pending.
+
+- Add five Wave32 Local Data Share dword forms for masked OR, compare and store,
+  and exchange. Synthetic shaders matched both CPU references and native Metal
+  readback on an Apple M1 Max, including a return register that aliases the
+  replacement source. Independent acceptance is pending.
+
+- Add eight Wave32 Local Data Share dword atomics for subtraction, reverse
+  subtraction, and bounded increment and decrement, with and without a register
+  return. The synthetic shaders matched both CPU references and native Metal
+  readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add eight Wave32 Local Data Share dword atomics for signed and unsigned
+  minimum and maximum, with and without a register return. Contended
+  reductions and disjoint returning shaders matched both CPU references and
+  native Metal readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add the six Wave32 Local Data Share dword atomics for AND, OR and XOR
+  with and without a register return. Contended reductions and disjoint
+  returning forms matched both CPU references and native Metal readback on
+  an Apple M1 Max. Independent acceptance is pending.
+
+- Add bounded Wave32 `ds_write_b8` and `ds_write_b16` to update disjoint
+  bytes within Local Data Share. Metal uses relaxed atomic word updates, and
+  the CPU references reject overlapping store bytes in one instruction.
+  Two packed-write shaders matched both CPU references and native Metal
+  readback on an Apple M1 Max. Independent acceptance is pending.
+
+- Add four gfx1030 Local Data Share reads for signed and unsigned 8-bit and
+  16-bit values in Wave32 shaders. Xenora checks alignment and bounds before
+  emitting a relaxed atomic Metal word load and extends the extracted result
+  to a 32-bit register. Six synthetic shaders matched both CPU references
+  and native readback on an Apple M1 Max. Independent acceptance is pending.
+
 - Recover the local named-pipe subset: `CreateNamedPipeA` now creates one inbound or outbound server instance instead of reporting every call unsupported, and `WaitNamedPipeW` and `SetNamedPipeHandleState` move from stub to bounded implementations. Names are indexed only in the local `\\.\pipe\<name>` namespace; one server instance per name is modeled, while duplex access, additional instances and client collection parameters return documented errors rather than a false handle. The three services and the existing `CreatePipe`/`PeekNamedPipe` entries now also resolve through `api-ms-win-core-namedpipe-l1-1-0.dll`. Tests: runtime_pipes::named_pipe_server_instance_and_modes.
 
 - Recover the graphics and input boundary: `D3D12ConfigureVirtualMemoryX`, `D3D12XboxCreateDevice`, versioned root-signature serialization, seven `XboxBvhBuilder` methods including batched build/rehydrate, `XGCreateTextureComputer` and the GameInput v0 ordinal-1 factory. Device objects, the common root-signature blob subset, the CPU BVH reference builder, linear texture-computer layout and an empty GameInput device set are bounded; GPU execution, console BVH hardware, tiled resource layouts and real input devices remain unsupported. Tests: module units and runtime_file_types wave19/20/32/34/40/42/45.

@@ -1530,6 +1530,78 @@ fn programs_without_samples_bind_no_fault_word() {
     }
 }
 
+/// The preparation witnesses are now the first typed-load contract fixtures:
+/// non-NSA 2D image_load/image_load_mip with UNORM integer addressing, a
+/// linear RGBA8 resource and a zero out-of-range result.
+const IMAGE_LOAD_FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/image-load.bin");
+const IMAGE_LOAD_MIP_FIXTURE: &[u8] = include_bytes!("../../../fixtures/rdna2/image-load-mip.bin");
+
+#[test]
+fn typed_image_loads_compile_to_bounded_texture_reads() {
+    for (fixture, form) in [
+        (IMAGE_LOAD_FIXTURE, "image_load.2d.f32"),
+        (IMAGE_LOAD_MIP_FIXTURE, "image_load_mip.2d.f32"),
+    ] {
+        let compiled = compile(Architecture::Gfx1030, fixture).expect("compile typed image load");
+        assert!(compiled.ir.contains(form), "{}: {}", form, compiled.ir);
+        assert!(
+            compiled
+                .msl
+                .contains("texture2d<float, access::read> tex0 [[texture(0)]]"),
+            "typed reads use read access: {}",
+            compiled.msl
+        );
+        assert!(
+            !compiled.msl.contains("sampler samp0")
+                && !compiled.msl.contains("fault [[buffer(2)]]"),
+            "typed loads have no sampler or sample fault word: {}",
+            compiled.msl
+        );
+        assert_eq!(
+            compiled.msl.matches("tex0.read(uint2").count(),
+            4,
+            "dmask 0xf reads R, G, B and A: {}",
+            compiled.msl
+        );
+        assert_eq!(
+            compiled.msl.matches("tex0.get_num_mip_levels()").count(),
+            4,
+            "every component bounds-checks the mip: {}",
+            compiled.msl
+        );
+        assert!(
+            compiled.msl.contains("tex0.get_width") && compiled.msl.contains("tex0.get_height"),
+            "coordinates are bounds-checked before every read: {}",
+            compiled.msl
+        );
+    }
+}
+
+#[test]
+fn typed_image_load_requires_the_two_resource_descriptor_loads() {
+    let mut program: Vec<u32> = (0..12).map(|index| 0xbe88_0380 + (index << 16)).collect();
+    program.extend([
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0), without the resource loads
+        0x7e04_0280, // v_mov_b32_e32 v2, 0
+        0x7e06_0280, // v_mov_b32_e32 v3, 0
+        0xf000_1f08, // image_load v5, v[2:3], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+        0x0002_0502,
+        0xbf81_0000, // s_endpgm
+    ]);
+    let error = compile(Architecture::Gfx1030, &words(&program)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CompileError::DescriptorProvenance {
+                register: 8,
+                expected: "s_buffer_load_dwordx4 s[8:11], s[0:3], 0x0",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
 fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }

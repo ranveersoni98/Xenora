@@ -498,6 +498,18 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     sampler,
                     dmask,
                 },
+                ImageSampleOp::ImageLoad => Instruction::ImageLoad {
+                    dst,
+                    coord,
+                    resource,
+                    dmask,
+                },
+                ImageSampleOp::ImageLoadMip => Instruction::ImageLoadMip {
+                    dst,
+                    coord,
+                    resource,
+                    dmask,
+                },
             },
             len,
         ));
@@ -955,10 +967,20 @@ fn image_sample_operands(
     // (12-17) and SLC clear (25). The data mask (8-11) and opcode stay variable.
     const MIMG_FIXED_MASK: u32 = 0x0203_f0fe;
     const MIMG_FIXED_2D: u32 = 0x0000_0008;
-    if first & MIMG_FIXED_MASK != MIMG_FIXED_2D {
+    let load = matches!(op, ImageSampleOp::ImageLoad | ImageSampleOp::ImageLoadMip);
+    let expected_fixed = if load {
+        MIMG_FIXED_2D | 0x1000 // UNORM: integer texel addressing
+    } else {
+        MIMG_FIXED_2D
+    };
+    if first & MIMG_FIXED_MASK != expected_fixed {
         return Err(unsupported(
             mnemonic,
-            "expected dim:SQ_RSRC_IMG_2D with zero modifier flags",
+            if load {
+                "expected dim:SQ_RSRC_IMG_2D unorm with other modifier flags clear"
+            } else {
+                "expected dim:SQ_RSRC_IMG_2D with zero modifier flags"
+            },
         ));
     }
     let dmask = ((first >> 8) & 0xf) as u8;
@@ -979,6 +1001,12 @@ fn image_sample_operands(
     let dst = ((second >> 8) & 0xff) as u8;
     let resource = (((second >> 16) & 0x1f) * 4) as u8;
     let sampler = (((second >> 21) & 0x1f) * 4) as u8;
+    if load && sampler != 0 {
+        return Err(unsupported(
+            mnemonic,
+            "typed image loads have no sampler operand and require a zero sampler field",
+        ));
+    }
 
     // One destination VGPR per DMASK-selected component.
     let components = u16::from(dmask.count_ones() as u8);
@@ -987,8 +1015,8 @@ fn image_sample_operands(
     }
     // The address tuple is (u, v) for LZ and (u, v, lod) for L.
     let address_components: u16 = match op {
-        ImageSampleOp::ImageSampleLz => 2,
-        ImageSampleOp::ImageSampleL => 3,
+        ImageSampleOp::ImageSampleLz | ImageSampleOp::ImageLoad => 2,
+        ImageSampleOp::ImageSampleL | ImageSampleOp::ImageLoadMip => 3,
     };
     if u16::from(coord) + address_components - 1 > 255 {
         return Err(unsupported(mnemonic, "coordinate tuple exceeds v255"));
@@ -1003,7 +1031,7 @@ fn image_sample_operands(
             "resource descriptor must fit in normal SGPRs s[0:105]",
         ));
     }
-    if sampler > 102 {
+    if !load && sampler > 102 {
         return Err(unsupported(
             mnemonic,
             "sampler descriptor must fit in normal SGPRs s[0:105]",

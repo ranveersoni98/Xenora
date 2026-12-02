@@ -298,6 +298,53 @@ pub fn sample_rgba8_2d(
     Ok([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+/// Read one integer-addressed RGBA8 texel under Xenora's explicit typed-image
+/// zeroing contract.
+///
+/// Coordinates are the raw 32-bit address words. A mip outside the descriptor
+/// or an x/y coordinate outside that level's extent contributes no texel and
+/// yields `Ok(None)`, which the instruction interpreters write as zero. This
+/// bounded contract deliberately chooses zeroing rather than guessing at
+/// clamping behavior the public RDNA 2 guide does not specify for typed image
+/// loads. Texture backing-store shortfalls remain hard errors.
+pub fn load_rgba8_2d(
+    data: &[u8],
+    desc: &Rgba8TextureDesc,
+    mip: u32,
+    x_bits: u32,
+    y_bits: u32,
+) -> Result<Option<[u8; 4]>, SamplingError> {
+    let required = desc.required_size()?;
+    if data.len() < required {
+        return Err(SamplingError::BufferTooSmall);
+    }
+    let Some(layout) = desc.mip_layouts.get(mip as usize) else {
+        return Ok(None);
+    };
+    let x = x_bits as usize;
+    let y = y_bits as usize;
+    if x >= layout.width || y >= layout.height {
+        return Ok(None);
+    }
+    let row_start = layout
+        .offset
+        .checked_add(
+            y.checked_mul(layout.row_pitch)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let texel_offset = row_start
+        .checked_add(
+            x.checked_mul(RGBA8_TEXEL_BYTES)
+                .ok_or(SamplingError::InvalidOffset)?,
+        )
+        .ok_or(SamplingError::InvalidOffset)?;
+    let bytes = data
+        .get(texel_offset..texel_offset + RGBA8_TEXEL_BYTES)
+        .ok_or(SamplingError::BufferTooSmall)?;
+    Ok(Some([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
 /// The RDNA 2 image resource descriptor (T#) type value for a 2D texture.
 pub const T_TYPE_2D: u32 = 9;
 /// The RDNA 2 data format value for `8_8_8_8_UNORM` (RGBA8 unorm).

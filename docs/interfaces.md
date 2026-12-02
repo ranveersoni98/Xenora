@@ -2621,6 +2621,19 @@ API implements a bounded subset: no region copies, format reinterpretation,
 multisampling, additional mip or array slices, or guest export for this
 command. A guest-backed source acts as an upload source in this model.
 
+### Translated typed image loads
+
+`NativeCompute::run_words_typed_image` executes a compiled gfx1030 compute
+kernel containing the bounded non-NSA 2D `IMAGE_LOAD` or `IMAGE_LOAD_MIP`
+forms. The input carries the same strictly validated linear RGBA8 unorm T#
+shape as the sampling contract in words 0-7. The backend compares width,
+height and mip count with the bound `MetalRgba8Texture` before dispatch. There
+is no sampler descriptor, sampler binding or sample-domain fault word. The
+kernel reads integer texels with Metal read access; Xenora's explicit bounded
+contract returns zero for an out-of-range coordinate or mip. Other image
+formats, dimensions, store operations, NSA and cache/modifier bits are
+unsupported.
+
 ### Guest texture binding (descriptor tables)
 
 `GraphicsContext` supports sampling one texture in the pixel stage through a

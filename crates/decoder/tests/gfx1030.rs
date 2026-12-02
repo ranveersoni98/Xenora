@@ -1514,6 +1514,30 @@ fn reference_op(instruction: Instruction) -> Op {
             src0,
             src1,
         ),
+        Instruction::ImageLoad {
+            dst,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageLoad {
+            dst,
+            coord,
+            resource,
+            dmask,
+            explicit_mip: false,
+        },
+        Instruction::ImageLoadMip {
+            dst,
+            coord,
+            resource,
+            dmask,
+        } => Op::ImageLoad {
+            dst,
+            coord,
+            resource,
+            dmask,
+            explicit_mip: true,
+        },
         Instruction::ImageSampleLz {
             dst,
             coord,

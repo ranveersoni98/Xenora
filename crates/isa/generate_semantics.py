@@ -98,6 +98,8 @@ OPERATIONS = {
     # and MSL lowering implement.
     "image_sample_lz": "ImageSampleLz",
     "image_sample_l": "ImageSampleL",
+    "image_load": "ImageLoad",
+    "image_load_mip": "ImageLoadMip",
     "ds_write": "DataShareWrite",
     "ds_write2": "DataShareWrite2",
     "ds_read": "DataShareRead",
@@ -150,7 +152,7 @@ OPERATIONS = {
 }
 # MIMG image operations. Their operand rule has kind "image"; behaviour comes
 # from the MIMG contract (docs/shaders/mimg.md), not from a primitive function.
-IMAGE_OPERATIONS = {"image_sample_lz", "image_sample_l"}
+IMAGE_OPERATIONS = {"image_sample_lz", "image_sample_l", "image_load", "image_load_mip"}
 # Unary operations read one source; they need an operand rule of the unary kind.
 UNARY = {
     "not", "brev", "bcnt0", "bcnt1", "ff0", "ff1", "flbit", "sext", "abs",
@@ -1797,8 +1799,8 @@ def _check_xml(form, rule, snapshot, errors):
         # Their variable widths (VADDR is 2 or 3 f32 components, SRSRC 4 or 8
         # SGPRs) are validated by the decoder, not through the ALU field rules.
         actual = set(operands)
-        if actual != {"VDATA", "VADDR", "SRSRC", "SSAMP"}:
-            errors.append(f"{label}: XML image operands {sorted(actual)} are not VDATA/VADDR/SRSRC/SSAMP")
+        if actual not in ({"VDATA", "VADDR", "SRSRC"}, {"VDATA", "VADDR", "SRSRC", "SSAMP"}):
+            errors.append(f"{label}: XML image operands {sorted(actual)} are not VDATA/VADDR/SRSRC with an optional SSAMP")
         else:
             if operands["VDATA"][:3] != ("FMT_ANY", "OPR_VGPR", 128) or operands["VDATA"][3:] != (False, True):
                 errors.append(f"{label}: VDATA must be a written 128-bit VGPR")
@@ -1806,7 +1808,7 @@ def _check_xml(form, rule, snapshot, errors):
                 errors.append(f"{label}: VADDR must be a read address input")
             if operands["SRSRC"][1:] != ("OPR_SREG_NONULL", 256, True, False):
                 errors.append(f"{label}: SRSRC must be a read 256-bit aligned SGPR")
-            if operands["SSAMP"][1:] != ("OPR_SREG_NONULL", 128, True, False):
+            if "SSAMP" in operands and operands["SSAMP"][1:] != ("OPR_SREG_NONULL", 128, True, False):
                 errors.append(f"{label}: SSAMP must be a read 128-bit aligned SGPR")
         return
     if rule is None:

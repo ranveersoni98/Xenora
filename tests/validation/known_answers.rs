@@ -678,6 +678,128 @@ mod review {
         code
     }
 
+    const IMAGE_LOAD: &[u8] = include_bytes!("../../fixtures/rdna2/image-load.bin");
+    const IMAGE_LOAD_MIP: &[u8] = include_bytes!("../../fixtures/rdna2/image-load-mip.bin");
+
+    fn packed_i16x2(x: i32, y: i32) -> u32 {
+        u32::from(x as u16) | (u32::from(y as u16) << 16)
+    }
+
+    /// Synthetic typed-load input: a two-level 4x4/2x2 RGBA8 T# at words 0-7,
+    /// controlled packed coordinate words at 8+lane for the first lanes, zero
+    /// padding through word 63, and tightly packed texel words from word 64.
+    /// The dispatch intentionally includes lanes beyond the controlled matrix:
+    /// their coordinate words are padding, texture data or zeroes past the end,
+    /// and the expected model applies the same address rule to every lane.
+    fn image_load_input() -> Vec<u32> {
+        let mut input = vec![
+            0x0000_0001, // T# base-address field 1 -> byte offset 0x100
+            0xC380_0000, // min lod 0, format 56, width-1 3 high bits
+            0x8000_C000, // width-1 3 low bits, height-1 3, resource level 1
+            0x9001_0fac, // dst_sel RGBA, base 0, last 1, type 9 (2D)
+            0,
+            0,
+            0,
+            0, // extension words
+        ];
+        let cases = [
+            (0, 0),
+            (3, 3),
+            (1, 1),
+            (3, 0),
+            (0, 3),
+            (-1, 0),
+            (4, 0),
+            (0, -1),
+            (0, 4),
+            (-32768, 0),
+            (32767, 0),
+            (1, 2),
+            (2, 1),
+            (2, 2),
+            (1, 0),
+            (0, 1),
+        ];
+        for (lane, &(x, y)) in cases.iter().enumerate() {
+            input.push(packed_i16x2(x, y));
+            assert_eq!(input.len(), 8 + lane + 1);
+        }
+        input.resize(64, 0);
+        input.extend(image_sample_texels());
+        input
+    }
+
+    /// Independently derive the selected typed-load component. The fixture
+    /// sign-extends both 16-bit halves, but only the in-range positive matrix
+    /// depends on that; every negative half becomes a large unsigned address
+    /// and is outside the texture. Out-of-range lanes read zero by Xenora's
+    /// explicit bounded contract.
+    fn image_load_expected(input: &[u32], mip: u32, component: usize) -> Vec<u32> {
+        (0..input.len())
+            .map(|lane| {
+                let word = input.get(8 + lane).copied().unwrap_or(0);
+                let x = word & 0xffff;
+                let y = word >> 16;
+                let extent = 4usize >> mip;
+                let in_bounds = (x as usize) < extent && (y as usize) < extent;
+                if !in_bounds {
+                    0
+                } else {
+                    (f32::from(texel_byte(mip, x as usize, y as usize, component)) / 255.0)
+                        .to_bits()
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn image_load_reads_base_level_zero_on_both_interpreters() {
+        let input = image_load_input();
+        for (destination, component) in image_sample_destinations(0xf) {
+            let code = store_destination(IMAGE_LOAD, destination);
+            let expected = image_load_expected(&input, 0, component);
+            verify(&code, &input, Some(&expected));
+        }
+        let expected = image_load_expected(&input, 0, 0);
+        assert_eq!(expected[0], 0x0000_0000); // byte 0 / 255
+        assert_eq!(expected[1], 0x3e70_f0f1); // byte 60 / 255 at (3,3)
+        assert_eq!(expected[5], 0, "x=-1 is outside the level");
+        assert_eq!(expected[6], 0, "x=4 is outside the level");
+        assert_ne!(expected[1], expected[2], "distinct texels must not alias");
+    }
+
+    #[test]
+    fn image_load_mip_reads_the_explicit_integer_level_on_both_interpreters() {
+        let input = image_load_input();
+        for (destination, component) in image_sample_destinations(0xf) {
+            let code = store_destination(IMAGE_LOAD_MIP, destination);
+            let expected = image_load_expected(&input, 1, component);
+            verify(&code, &input, Some(&expected));
+        }
+        let expected = image_load_expected(&input, 1, 0);
+        assert_eq!(expected[0], 0x3e80_8081); // byte 64 / 255 at mip 1 (0,0)
+        assert_eq!(expected[1], 0, "(3,3) is outside the 2x2 mip");
+        assert_eq!(expected[2], 0x3ea8_a8a9); // byte 84 / 255 at mip 1 (1,1)
+        assert_ne!(expected[0], expected[2]);
+    }
+
+    #[test]
+    fn image_load_fixtures_carry_the_expected_mimg_form() {
+        for (fixture, explicit) in [(IMAGE_LOAD, false), (IMAGE_LOAD_MIP, true)] {
+            let program = xenora_ref::decode(fixture).expect("decode typed image load fixture");
+            assert!(program.iter().any(|instruction| matches!(
+                instruction.op,
+                xenora_ref::Op::ImageLoad {
+                    dst: 5,
+                    coord: 2,
+                    resource: 8,
+                    dmask: 0xf,
+                    explicit_mip: actual,
+                } if actual == explicit
+            )));
+        }
+    }
+
     #[test]
     fn image_sample_lz_dmask_matrix_matches_independent_reference() {
         let input = image_sample_input();

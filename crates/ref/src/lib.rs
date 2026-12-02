@@ -322,6 +322,16 @@ pub enum Op {
     },
     /// Threadgroup barrier; a no-op in the production one-wave workgroup model.
     Barrier,
+    /// MIMG 2D typed image load (IMAGE_LOAD or IMAGE_LOAD_MIP) writing one
+    /// VGPR per DMASK-selected component; `explicit_mip` reads the integer mip
+    /// from `coord + 2` instead of the descriptor base level.
+    ImageLoad {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+        explicit_mip: bool,
+    },
     /// MIMG 2D image sample (IMAGE_SAMPLE_LZ or IMAGE_SAMPLE_L) writing one
     /// VGPR per DMASK-selected component; `explicit_lod` reads the LOD from
     /// `coord + 2` instead of level zero.
@@ -2661,9 +2671,12 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, ReferenceError> {
         )
     });
     if uses_flat
-        && program
-            .iter()
-            .any(|instruction| matches!(instruction.op, Op::ImageSample { .. }))
+        && program.iter().any(|instruction| {
+            matches!(
+                instruction.op,
+                Op::ImageSample { .. } | Op::ImageLoad { .. }
+            )
+        })
     {
         return Err(error(0, "flat and image memory cannot be mixed"));
     }
@@ -4073,17 +4086,30 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
             // its low six bits and byte 0 its low bit. Non-NSA is two dwords.
             [low, flags, op_lo, 0xf0, vaddr, vdata, srsrc, ssamp, ..] => {
                 let opcode = u16::from(*low & 1) << 7 | u16::from(*op_lo >> 2);
-                let explicit_lod = match opcode {
-                    39 => false,
-                    36 => true,
+                enum MimgKind {
+                    Load { explicit_mip: bool },
+                    Sample { explicit_lod: bool },
+                }
+                let kind = match opcode {
+                    0 => MimgKind::Load {
+                        explicit_mip: false,
+                    },
+                    1 => MimgKind::Load { explicit_mip: true },
+                    36 => MimgKind::Sample { explicit_lod: true },
+                    39 => MimgKind::Sample {
+                        explicit_lod: false,
+                    },
                     _ => return Err(error(offset, "unsupported MIMG opcode")),
                 };
+                let load = matches!(kind, MimgKind::Load { .. });
                 // Bounded scope (guide Table 41, printed page 69): non-NSA, DIM
-                // 2D, DLC/UNORM/GLC/DA/R128/TFE/LWE clear, a nonzero DMASK, and
-                // clear reserved/A16/D16 bits.
+                // 2D, DLC/GLC/DA/R128/TFE/LWE clear, a nonzero DMASK, and clear
+                // reserved/A16/D16 bits. Samples require normalized addressing
+                // (UNORM clear); integer texel loads require UNORM set.
                 let dmask = *flags & 0xf;
+                let expected_flags = if load { 0x10 } else { 0 };
                 if *low & 0xfe != 0x08
-                    || *flags & 0xf0 != 0
+                    || *flags & 0xf0 != expected_flags
                     || dmask == 0
                     || *op_lo & 0x3 != 0
                     || *ssamp & 0xfc != 0
@@ -4092,22 +4118,37 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 }
                 let resource = (*srsrc & 0x1f) * 4;
                 let sampler = ((*srsrc >> 5) | ((*ssamp & 0x3) << 3)) * 4;
-                if resource > 98 || sampler > 102 {
+                if resource > 98 || (!load && sampler > 102) || (load && sampler != 0) {
                     return Err(error(offset, "unsupported MIMG descriptor registers"));
                 }
+                let address_dwords = match kind {
+                    MimgKind::Load { explicit_mip } if explicit_mip => 3,
+                    MimgKind::Load { .. } => 2,
+                    MimgKind::Sample { explicit_lod } if explicit_lod => 3,
+                    MimgKind::Sample { .. } => 2,
+                };
                 let data_end = u32::from(*vdata) + dmask.count_ones();
-                let address_end = u32::from(*vaddr) + if explicit_lod { 3 } else { 2 };
+                let address_end = u32::from(*vaddr) + address_dwords;
                 if data_end > 256 || address_end > 256 {
                     return Err(error(offset, "unsupported MIMG register span"));
                 }
                 (
-                    Op::ImageSample {
-                        dst: *vdata,
-                        coord: *vaddr,
-                        resource,
-                        sampler,
-                        dmask,
-                        explicit_lod,
+                    match kind {
+                        MimgKind::Load { explicit_mip } => Op::ImageLoad {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            dmask,
+                            explicit_mip,
+                        },
+                        MimgKind::Sample { explicit_lod } => Op::ImageSample {
+                            dst: *vdata,
+                            coord: *vaddr,
+                            resource,
+                            sampler,
+                            dmask,
+                            explicit_lod,
+                        },
                     },
                     8,
                 )
@@ -4464,7 +4505,7 @@ impl OutputProof {
                 self.clear(dst, 2);
                 return Ok(());
             }
-            Op::ImageSample { dst, dmask, .. } => {
+            Op::ImageSample { dst, dmask, .. } | Op::ImageLoad { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
                 return Ok(());
             }
@@ -4639,6 +4680,7 @@ fn execute_wave(
                     | Op::WaitWrite
                     | Op::WaitScalar
                     | Op::ImageSample { .. }
+                    | Op::ImageLoad { .. }
                     | Op::DataShareWrite { .. }
                     | Op::DataShareWrite2 { .. }
                     | Op::DataShareRead { .. }
@@ -6302,6 +6344,62 @@ fn execute_wave(
                 } else {
                     Err(error(offset, "lane did not write its output"))
                 };
+            }
+            Op::ImageLoad {
+                dst,
+                coord,
+                resource,
+                dmask,
+                explicit_mip,
+            } => {
+                let resource_words = read_descriptor_words(&scalars, resource, 8, offset)?;
+                let (desc, base) = texture_sampling::parse_resource_descriptor(
+                    resource_words[..8].try_into().unwrap(),
+                )
+                .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let bytes = buffer
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect::<Vec<u8>>();
+                let required = desc
+                    .required_size()
+                    .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                let data = bytes
+                    .get(base..base.saturating_add(required))
+                    .ok_or_else(|| error(offset, "texture data outside the input buffer"))?;
+
+                // Every source is read before any destination write. Out-of-range
+                // coordinates and mip levels deterministically read zero in this
+                // bounded typed-load contract.
+                let mut writes: Vec<(usize, u8, u32)> = Vec::new();
+                for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                    let x = read(lane, coord)?;
+                    let y = read(lane, coord + 1)?;
+                    let mip = if explicit_mip {
+                        read(lane, coord + 2)?
+                    } else {
+                        0
+                    };
+                    let texel = texture_sampling::load_rgba8_2d(data, &desc, mip, x, y)
+                        .map_err(|detail| error(offset, descriptor_detail(detail)))?;
+                    let mut slot = dst;
+                    for component in 0..4u8 {
+                        if dmask & (1 << component) == 0 {
+                            continue;
+                        }
+                        let value = texel.map_or(0, |texel| {
+                            (f32::from(texel[usize::from(component)]) / 255.0).to_bits()
+                        });
+                        writes.push((lane, slot, value));
+                        slot += 1;
+                    }
+                }
+                for (lane, dst, value) in writes {
+                    if dst == 0 || pending_vmem_contains(&pending_read, dst) {
+                        return Err(error(offset, "write to immutable or pending VGPR"));
+                    }
+                    registers[lane][usize::from(dst)] = Some(value);
+                }
             }
             Op::ImageSample {
                 dst,

@@ -1619,6 +1619,7 @@ fn reference_op(instruction: Instruction) -> Op {
             sampler,
             dmask,
             explicit_lod: false,
+            biased: false,
         },
         Instruction::ImageSampleL {
             dst,
@@ -1633,6 +1634,22 @@ fn reference_op(instruction: Instruction) -> Op {
             sampler,
             dmask,
             explicit_lod: true,
+            biased: false,
+        },
+        Instruction::ImageSampleB {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+        } => Op::ImageSample {
+            dst,
+            coord,
+            resource,
+            sampler,
+            dmask,
+            explicit_lod: true,
+            biased: true,
         },
         Instruction::Export { .. } | Instruction::Interpolate { .. } => {
             panic!("compute reference matrix received a graphics instruction")
@@ -2317,6 +2334,7 @@ fn compares_fixture_instructions_against_llvm() {
         include_bytes!("../../../fixtures/rdna2/image-sample-lz-dmaskf.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod0.bin"),
         include_bytes!("../../../fixtures/rdna2/image-sample-l-lod1.bin"),
+        include_bytes!("../../../fixtures/rdna2/image-sample-b.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b32.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-bit-tests-b64.bin"),
         include_bytes!("../../../fixtures/rdna2/sopc-wide-compare.bin"),
@@ -2328,8 +2346,8 @@ fn compares_fixture_instructions_against_llvm() {
     // Independently disassembling the 65 checked-in fixtures, high-register
     // probe and 758-row assembled matrix with LLVM gfx1030 yields these
     // totals. Each mnemonic is checked against LLVM before it enters forms.
-    assert_eq!(count, 2397, "instructions compared");
-    assert_eq!(forms.len(), 396, "forms compared: {forms:?}");
+    assert_eq!(count, 2424, "instructions compared");
+    assert_eq!(forms.len(), 397, "forms compared: {forms:?}");
     eprintln!(
         "{count} three-way instruction comparisons across {} forms",
         forms.len()

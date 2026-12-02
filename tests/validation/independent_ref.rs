@@ -276,7 +276,8 @@ enum Insn {
         dmask: u8,
     },
     /// MIMG 2D image sample into `dst..` with one VGPR per DMASK component;
-    /// the LOD is level zero or read from `coord + 2` (`explicit_lod`).
+    /// the LOD is level zero or read from the address tuple (`explicit_lod`).
+    /// `biased` is the bounded IMAGE_SAMPLE_B tuple order (bias, u, v).
     ImageSample {
         dst: u8,
         coord: u8,
@@ -284,6 +285,7 @@ enum Insn {
         sampler: u8,
         dmask: u8,
         explicit_lod: bool,
+        biased: bool,
     },
     End,
 }
@@ -1471,6 +1473,7 @@ fn run_wave(
                 sampler,
                 dmask,
                 explicit_lod,
+                biased,
             } => {
                 if let Some(error) = first_error(&lanes) {
                     return Err(error);
@@ -1480,7 +1483,7 @@ fn run_wave(
                     &sgpr,
                     execution_mask,
                     buffer,
-                    (dst, coord, resource, sampler, dmask, explicit_lod),
+                    (dst, coord, resource, sampler, dmask, explicit_lod, biased),
                     offset,
                 )
                 .map(|()| None)
@@ -1841,7 +1844,7 @@ fn image_sample(
     sgpr: &[Option<u32>; 128],
     exec: u32,
     buffer: &[u32],
-    (dst, coord, resource, sampler, dmask, explicit_lod): (u8, u8, u8, u8, u8, bool),
+    (dst, coord, resource, sampler, dmask, explicit_lod, biased): (u8, u8, u8, u8, u8, bool, bool),
     offset: usize,
 ) -> Result<(), String> {
     let r = resource_words(sgpr, resource, 8, offset)?;
@@ -1905,14 +1908,49 @@ fn image_sample(
     let base = ((r[0] as u64) | (u64::from(r[1] & 0xff) << 32)) << 8;
     let base = base as usize;
     let mips = last_level - base_level + 1;
+    if biased {
+        let mut uniform_coordinates = None;
+        for (lane_index, lane) in lanes.iter().enumerate() {
+            if exec & (1 << lane_index) == 0 {
+                continue;
+            }
+            let coordinates = (
+                read_vgpr(lane, coord + 1, offset)?,
+                read_vgpr(lane, coord + 2, offset)?,
+            );
+            if let Some(expected) = uniform_coordinates {
+                if coordinates != expected {
+                    return Err(format!(
+                        "{offset:#x}: biased image sample coordinates are not wave-uniform"
+                    ));
+                }
+            } else {
+                uniform_coordinates = Some(coordinates);
+            }
+        }
+    }
     for (lane_index, lane) in lanes.iter_mut().enumerate() {
         if exec & (1 << lane_index) == 0 {
             continue;
         }
-        let u = read_vgpr(lane, coord, offset)?;
-        let v = read_vgpr(lane, coord + 1, offset)?;
+        let (u, v) = if biased {
+            (
+                read_vgpr(lane, coord + 1, offset)?,
+                read_vgpr(lane, coord + 2, offset)?,
+            )
+        } else {
+            (
+                read_vgpr(lane, coord, offset)?,
+                read_vgpr(lane, coord + 1, offset)?,
+            )
+        };
         let mip = if explicit_lod {
-            let lod = f32::from_bits(read_vgpr(lane, coord + 2, offset)?);
+            let lod_bits = if biased {
+                read_vgpr(lane, coord, offset)?
+            } else {
+                read_vgpr(lane, coord + 2, offset)?
+            };
+            let lod = f32::from_bits(lod_bits);
             if !lod.is_finite() || lod < 0.0 || lod.fract() != 0.0 || lod as u32 >= mips {
                 return Err(format!(
                     "{offset:#x}: explicit LOD is not a representable integer mip level"
@@ -5084,7 +5122,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             Load { explicit_mip: bool },
             Store { explicit_mip: bool },
             ResInfo,
-            Sample { explicit_lod: bool },
+            Sample { explicit_lod: bool, biased: bool },
         }
         let kind = match opcode {
             0 => MimgKind::Load {
@@ -5096,9 +5134,17 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             },
             9 => MimgKind::Store { explicit_mip: true },
             14 => MimgKind::ResInfo,
-            36 => MimgKind::Sample { explicit_lod: true },
+            36 => MimgKind::Sample {
+                explicit_lod: true,
+                biased: false,
+            },
+            37 => MimgKind::Sample {
+                explicit_lod: true,
+                biased: true,
+            },
             39 => MimgKind::Sample {
                 explicit_lod: false,
+                biased: false,
             },
             _ => return Err(fail("unsupported MIMG opcode")),
         };
@@ -5136,7 +5182,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             MimgKind::Store { explicit_mip } if explicit_mip => 3,
             MimgKind::Store { .. } => 2,
             MimgKind::ResInfo => 1,
-            MimgKind::Sample { explicit_lod } if explicit_lod => 3,
+            MimgKind::Sample { explicit_lod, .. } if explicit_lod => 3,
             MimgKind::Sample { .. } => 2,
         };
         if u16::from(dst) + components - 1 > 255 || u16::from(coord) + address - 1 > 255 {
@@ -5164,13 +5210,17 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                     resource,
                     dmask,
                 },
-                MimgKind::Sample { explicit_lod } => Insn::ImageSample {
+                MimgKind::Sample {
+                    explicit_lod,
+                    biased,
+                } => Insn::ImageSample {
                     dst,
                     coord,
                     resource,
                     sampler,
                     dmask,
                     explicit_lod,
+                    biased,
                 },
             },
             8,

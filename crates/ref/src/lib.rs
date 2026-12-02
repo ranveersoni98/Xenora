@@ -349,9 +349,9 @@ pub enum Op {
         dmask: u8,
         explicit_mip: bool,
     },
-    /// MIMG 2D image sample (IMAGE_SAMPLE_LZ or IMAGE_SAMPLE_L) writing one
-    /// VGPR per DMASK-selected component; `explicit_lod` reads the LOD from
-    /// `coord + 2` instead of level zero.
+    /// MIMG 2D image sample (IMAGE_SAMPLE_LZ, IMAGE_SAMPLE_L or bounded
+    /// IMAGE_SAMPLE_B) writing one VGPR per DMASK-selected component;
+    /// `explicit_lod` reads the LOD from the address tuple instead of level zero.
     ImageSample {
         dst: u8,
         coord: u8,
@@ -359,6 +359,8 @@ pub enum Op {
         sampler: u8,
         dmask: u8,
         explicit_lod: bool,
+        /// Whether the explicit level is the leading instruction bias of IMAGE_SAMPLE_B.
+        biased: bool,
     },
     End,
 }
@@ -4116,7 +4118,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     Load { explicit_mip: bool },
                     Store { explicit_mip: bool },
                     ResInfo,
-                    Sample { explicit_lod: bool },
+                    Sample { explicit_lod: bool, biased: bool },
                 }
                 let kind = match opcode {
                     0 => MimgKind::Load {
@@ -4128,9 +4130,17 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     },
                     9 => MimgKind::Store { explicit_mip: true },
                     14 => MimgKind::ResInfo,
-                    36 => MimgKind::Sample { explicit_lod: true },
+                    36 => MimgKind::Sample {
+                        explicit_lod: true,
+                        biased: false,
+                    },
+                    37 => MimgKind::Sample {
+                        explicit_lod: true,
+                        biased: true,
+                    },
                     39 => MimgKind::Sample {
                         explicit_lod: false,
+                        biased: false,
                     },
                     _ => return Err(error(offset, "unsupported MIMG opcode")),
                 };
@@ -4164,7 +4174,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     MimgKind::Store { explicit_mip } if explicit_mip => 3,
                     MimgKind::Store { .. } => 2,
                     MimgKind::ResInfo => 1,
-                    MimgKind::Sample { explicit_lod } if explicit_lod => 3,
+                    MimgKind::Sample { explicit_lod, .. } if explicit_lod => 3,
                     MimgKind::Sample { .. } => 2,
                 };
                 let data_end = u32::from(*vdata) + dmask.count_ones();
@@ -4194,13 +4204,17 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             resource,
                             dmask,
                         },
-                        MimgKind::Sample { explicit_lod } => Op::ImageSample {
+                        MimgKind::Sample {
+                            explicit_lod,
+                            biased,
+                        } => Op::ImageSample {
                             dst: *vdata,
                             coord: *vaddr,
                             resource,
                             sampler,
                             dmask,
                             explicit_lod,
+                            biased,
                         },
                     },
                     8,
@@ -6602,6 +6616,7 @@ fn execute_wave(
                 sampler,
                 dmask,
                 explicit_lod,
+                biased,
             } => {
                 // The T# and S# descriptors are wave-uniform: read and validate
                 // them once, then sample for each active lane.
@@ -6629,13 +6644,39 @@ fn execute_wave(
 
                 // Active lanes sample and write one VGPR per DMASK component.
                 // All sources are read before any destination is written, so a
-                // destination may overlap a coordinate register.
+                // destination may overlap a coordinate register. A biased sample
+                // is bounded to wave-uniform coordinate bits: then the derivative
+                // LOD is zero and the instruction bias is the explicit mip level.
+                if biased {
+                    let mut uniform_coordinates = None;
+                    for lane in (0..lanes).filter(|&lane| executes(lane)) {
+                        let coordinates = (read(lane, coord + 1)?, read(lane, coord + 2)?);
+                        if let Some(expected) = uniform_coordinates {
+                            if coordinates != expected {
+                                return Err(error(
+                                    offset,
+                                    "biased image sample coordinates are not wave-uniform",
+                                ));
+                            }
+                        } else {
+                            uniform_coordinates = Some(coordinates);
+                        }
+                    }
+                }
                 let mut writes: Vec<(usize, u8, u32)> = Vec::new();
                 for lane in (0..lanes).filter(|&lane| executes(lane)) {
-                    let u = read(lane, coord)?;
-                    let v = read(lane, coord + 1)?;
+                    let (u, v) = if biased {
+                        (read(lane, coord + 1)?, read(lane, coord + 2)?)
+                    } else {
+                        (read(lane, coord)?, read(lane, coord + 1)?)
+                    };
                     let mip = if explicit_lod {
-                        texture_sampling::lod_to_mip(read(lane, coord + 2)?, &desc)
+                        let lod_word = if biased {
+                            read(lane, coord)?
+                        } else {
+                            read(lane, coord + 2)?
+                        };
+                        texture_sampling::lod_to_mip(lod_word, &desc)
                             .map_err(|detail| error(offset, descriptor_detail(detail)))?
                     } else {
                         0

@@ -112,6 +112,44 @@ same T#/S# words from the input buffer and refuses a descriptor that fails
 validation or disagrees with the bound texture (width, height, mip count) or
 sampler state.
 
+
+## Typed integer texel loads
+
+`IMAGE_LOAD` and `IMAGE_LOAD_MIP` are implemented for the same linear RGBA8
+unorm 2D T# scope, without a sampler. The encoding is non-NSA, DIM 2D, DMASK
+1-15, A16/D16/TFE/LWE/R128/DA and cache flags clear, and `unorm` set: the
+public LLVM syntax documentation describes this bit as selecting non-normalized
+(integer) addressing. VADDR is `(x, y)` for `IMAGE_LOAD` and `(x, y, mip)` for
+`IMAGE_LOAD_MIP`; the words are raw integer coordinates rather than binary32
+normalized coordinates. `IMAGE_LOAD` uses the descriptor base level, which is
+zero in the bounded T# scope. `IMAGE_LOAD_MIP` uses the raw integer mip word.
+
+The public RDNA 2 guide text available to Xenora does not settle typed-load
+behavior for a coordinate or mip outside the resource. Xenora therefore makes
+the first contract explicit rather than guessing hardware behavior: an active
+lane outside the selected mip extent, or whose mip is outside the descriptor,
+receives zero in every DMASK-selected component. In-range RGBA8 texels convert
+exactly as `byte / 255.0` in R, G, B, A DMASK order. A malformed descriptor or
+a backing store too small for the declared mip chain remains a whole-dispatch
+refusal. Inactive EXEC lanes preserve their destinations. Clamping is not used.
+
+The generated MSL binds the texture as `texture2d<float, access::read>`,
+checks the mip and integer coordinates before `tex0.read`, and selects zero in
+the ternary result. Because Metal texture objects cannot expose sample and
+typed-read access through one access qualifier, a compute fixture that mixes
+these typed loads with `IMAGE_SAMPLE*` is currently refused. The backend entry
+point is `NativeCompute::run_words_typed_image`; it validates the input T#
+against the bound texture's width, height and mip count and binds no sampler
+or sample fault word.
+
+The two assembled fixtures use a two-level 4x4/2x2 texture whose texel byte is
+`(level << 6) | (y << 4) | (x << 2) | channel`. They cover in-range texels,
+negative and positive out-of-range coordinates, DMASK channel order, base-level
+selection for plain `IMAGE_LOAD`, explicit mip 1 for `IMAGE_LOAD_MIP`, and
+CPU-reference/second-interpreter/native-Metal equality. `image_store`,
+non-RGBA8 formats, arrays, cubes, 3D images, NSA, packed addresses, subword
+results and cache/control modifiers remain unsupported and are refused.
+
 ## Evidence
 
 Local unit tests cover the descriptor refusals and the sampling arithmetic.

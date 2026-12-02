@@ -250,6 +250,15 @@ enum Insn {
     Ds(u8, u8, u8, u8, u16, u8),
     /// `s_barrier`: the bounded workgroup is one wave, so execution is already synchronized.
     Barrier,
+    /// MIMG 2D integer-coordinate image load into `dst..` with one VGPR per
+    /// DMASK component; the mip is zero or read from `coord + 2`.
+    ImageLoad {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+        explicit_mip: bool,
+    },
     /// MIMG 2D image sample into `dst..` with one VGPR per DMASK component;
     /// the LOD is level zero or read from `coord + 2` (`explicit_lod`).
     ImageSample {
@@ -287,7 +296,7 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
     if flat_mode
         && program
             .iter()
-            .any(|(_, insn)| matches!(insn, Insn::ImageSample { .. }))
+            .any(|(_, insn)| matches!(insn, Insn::ImageSample { .. } | Insn::ImageLoad { .. }))
     {
         return Err("flat and image memory cannot be mixed".to_string());
     }
@@ -521,7 +530,7 @@ impl WriteProof {
                 self.clear(dst, if shape == 3 { 2 } else { 1 });
                 return Ok(());
             }
-            Insn::ImageSample { dst, dmask, .. } => {
+            Insn::ImageSample { dst, dmask, .. } | Insn::ImageLoad { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
                 return Ok(());
             }
@@ -720,6 +729,7 @@ fn run_wave(
                     | Insn::WaitWrite
                     | Insn::WaitScalar
                     | Insn::ImageSample { .. }
+                    | Insn::ImageLoad { .. }
                     | Insn::Ds(..)
                     | Insn::Barrier
             )
@@ -1365,6 +1375,26 @@ fn run_wave(
                 }
                 Ok(None)
             }
+            Insn::ImageLoad {
+                dst,
+                coord,
+                resource,
+                dmask,
+                explicit_mip,
+            } => {
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                image_load(
+                    &mut lanes,
+                    &sgpr,
+                    execution_mask,
+                    buffer,
+                    (dst, coord, resource, dmask, explicit_mip),
+                    offset,
+                )
+                .map(|()| None)
+            }
             Insn::ImageSample {
                 dst,
                 coord,
@@ -1472,6 +1502,136 @@ fn sample_texel(
         .get(offset + y * w + x)
         .ok_or_else(|| "texture data outside the input buffer".to_string())?;
     Ok(word.to_le_bytes())
+}
+
+/// Validate the independent interpreter's bounded linear RGBA8 2D resource
+/// descriptor and return `(width, height, base word, mip count)`.
+fn image_resource(
+    sgpr: &[Option<u32>; 128],
+    resource: u8,
+    offset: usize,
+) -> Result<(usize, usize, usize, u32), String> {
+    let r = resource_words(sgpr, resource, 8, offset)?;
+    if r[4..].iter().any(|&word| word != 0) {
+        return Err(format!(
+            "{offset:#x}: nonzero 256-bit resource extension words"
+        ));
+    }
+    let ty = (r[3] >> 28) & 0xf;
+    let format = (r[1] >> 20) & 0x1ff;
+    let width1 = (r[1] >> 30) | ((r[2] & 0x3fff) << 2);
+    let height1 = (r[2] >> 14) & 0xffff;
+    if width1 & 0xc000 != 0 || height1 & 0xc000 != 0 {
+        return Err(format!(
+            "{offset:#x}: resource width or height sets a reserved high bit"
+        ));
+    }
+    if ty != 9 {
+        return Err(format!(
+            "{offset:#x}: resource descriptor is not a 2D image"
+        ));
+    }
+    if format != 56 {
+        return Err(format!(
+            "{offset:#x}: resource descriptor is not RGBA8 unorm"
+        ));
+    }
+    if (r[3] >> 20) & 0x1f != 0 {
+        return Err(format!("{offset:#x}: resource swizzle mode is not linear"));
+    }
+    if (r[1] >> 8) & 0xfff != 0 {
+        return Err(format!("{offset:#x}: resource minimum LOD is nonzero"));
+    }
+    let base_level = (r[3] >> 12) & 0xf;
+    let last_level = (r[3] >> 16) & 0xf;
+    if last_level < base_level {
+        return Err(format!(
+            "{offset:#x}: resource last level is below base level"
+        ));
+    }
+    if (r[2] >> 31) & 1 != 1 || (r[3] & 0xfff) != 0xfac || base_level != 0 {
+        return Err(format!(
+            "{offset:#x}: unsupported resource level or channel select"
+        ));
+    }
+    let base = ((r[0] as u64) | (u64::from(r[1] & 0xff) << 32)) << 8;
+    Ok((
+        width1 as usize + 1,
+        height1 as usize + 1,
+        base as usize / 4,
+        last_level - base_level + 1,
+    ))
+}
+
+/// Independent integer texel fetch. The source words index texels directly:
+/// negative two's-complement bit patterns are large unsigned coordinates and
+/// every out-of-range coordinate or mip deterministically reads zero. The
+/// calculation deliberately uses mip-extent arithmetic rather than sharing the
+/// production reference's byte-slice helper.
+#[allow(clippy::too_many_arguments)]
+fn load_texel(
+    wave: &[u32],
+    base_word: usize,
+    width: usize,
+    height: usize,
+    mips: u32,
+    mip: u32,
+    x: u32,
+    y: u32,
+) -> Result<Option<[u8; 4]>, String> {
+    if mip >= mips {
+        return Ok(None);
+    }
+    let w = (width >> mip).max(1);
+    let h = (height >> mip).max(1);
+    if x as usize >= w || y as usize >= h {
+        return Ok(None);
+    }
+    let mut offset = base_word;
+    for level in 0..mip {
+        offset += (width >> level).max(1) * (height >> level).max(1);
+    }
+    let word = wave
+        .get(offset + y as usize * w + x as usize)
+        .ok_or_else(|| "texture data outside the input buffer".to_string())?;
+    Ok(Some(word.to_le_bytes()))
+}
+
+/// Execute one MIMG integer-coordinate image load for the whole wave.
+fn image_load(
+    lanes: &mut [Lane],
+    sgpr: &[Option<u32>; 128],
+    exec: u32,
+    buffer: &[u32],
+    (dst, coord, resource, dmask, explicit_mip): (u8, u8, u8, u8, bool),
+    offset: usize,
+) -> Result<(), String> {
+    let (width, height, base, mips) = image_resource(sgpr, resource, offset)?;
+    for (lane_index, lane) in lanes.iter_mut().enumerate() {
+        if exec & (1 << lane_index) == 0 {
+            continue;
+        }
+        let x = read_vgpr(lane, coord, offset)?;
+        let y = read_vgpr(lane, coord + 1, offset)?;
+        let mip = if explicit_mip {
+            read_vgpr(lane, coord + 2, offset)?
+        } else {
+            0
+        };
+        let texel = load_texel(buffer, base, width, height, mips, mip, x, y)?;
+        let mut slot = dst;
+        for component in 0..4u8 {
+            if dmask & (1 << component) == 0 {
+                continue;
+            }
+            check_destination(slot, lane.pending_read, lane.pending_ds, offset)?;
+            lane.vgpr[usize::from(slot)] = Some(texel.map_or(0, |texel| {
+                (f32::from(texel[usize::from(component)]) / 255.0).to_bits()
+            }));
+            slot += 1;
+        }
+    }
+    Ok(())
 }
 
 /// Execute one MIMG image sample for the whole wave, writing one VGPR per
@@ -4722,14 +4882,27 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
     // clear. Only the two explicit-LOD sample forms are accepted.
     if first >> 24 == 0xf0 {
         let opcode = ((first & 1) << 7) | ((first >> 18) & 0x7f);
-        let explicit_lod = match opcode {
-            36 => true,
-            39 => false,
+        enum MimgKind {
+            Load { explicit_mip: bool },
+            Sample { explicit_lod: bool },
+        }
+        let kind = match opcode {
+            0 => MimgKind::Load {
+                explicit_mip: false,
+            },
+            1 => MimgKind::Load { explicit_mip: true },
+            36 => MimgKind::Sample { explicit_lod: true },
+            39 => MimgKind::Sample {
+                explicit_lod: false,
+            },
             _ => return Err(fail("unsupported MIMG opcode")),
         };
-        // Non-NSA, DIM 2D, DLC/UNORM/GLC/DA/R128/TFE/LWE and the reserved bit
-        // clear, DMASK nonzero.
-        if first & 0x0203_f0fe != 0x8 || (first >> 8) & 0xf == 0 {
+        let load = matches!(kind, MimgKind::Load { .. });
+        // Non-NSA, DIM 2D, DLC/GLC/DA/R128/TFE/LWE and the reserved bit clear,
+        // DMASK nonzero. Samples use normalized addresses; typed integer texel
+        // loads require the UNORM encoding bit.
+        let expected = if load { 0x1008 } else { 0x8 };
+        if first & 0x0203_f0fe != expected || (first >> 8) & 0xf == 0 {
             return Err(fail("unsupported MIMG encoding or data mask"));
         }
         let second = word(code, offset + 4).map_err(|_| fail("truncated MIMG"))?;
@@ -4741,22 +4914,36 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         let dst = ((second >> 8) & 0xff) as u8;
         let resource = (((second >> 16) & 0x1f) * 4) as u8;
         let sampler = (((second >> 21) & 0x1f) * 4) as u8;
-        if resource > 98 || sampler > 102 {
+        if resource > 98 || (!load && sampler > 102) || (load && sampler != 0) {
             return Err(fail("unsupported MIMG descriptor registers"));
         }
         let components = u16::from(dmask.count_ones() as u8);
-        let address = if explicit_lod { 3 } else { 2 };
+        let address = match kind {
+            MimgKind::Load { explicit_mip } if explicit_mip => 3,
+            MimgKind::Load { .. } => 2,
+            MimgKind::Sample { explicit_lod } if explicit_lod => 3,
+            MimgKind::Sample { .. } => 2,
+        };
         if u16::from(dst) + components - 1 > 255 || u16::from(coord) + address - 1 > 255 {
             return Err(fail("unsupported MIMG register span"));
         }
         return Ok((
-            Insn::ImageSample {
-                dst,
-                coord,
-                resource,
-                sampler,
-                dmask,
-                explicit_lod,
+            match kind {
+                MimgKind::Load { explicit_mip } => Insn::ImageLoad {
+                    dst,
+                    coord,
+                    resource,
+                    dmask,
+                    explicit_mip,
+                },
+                MimgKind::Sample { explicit_lod } => Insn::ImageSample {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                    explicit_lod,
+                },
             },
             8,
         ));

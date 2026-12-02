@@ -459,6 +459,16 @@ enum Op {
     },
     /// `s_barrier`: synchronize the synthetic workgroup's threadgroup memory.
     DsBarrier,
+    /// MIMG 2D typed texel load: the selected channel of `tex0.read` as float bits.
+    /// Coordinates and the mip are integer bit patterns. Out-of-range lanes read zero
+    /// under Xenora's explicit bounded image-memory contract.
+    ImageLoad {
+        x: Value,
+        y: Value,
+        mip: Value,
+        component: u8,
+        explicit_mip: bool,
+    },
     /// MIMG 2D texture sample: the selected channel of
     /// `tex0.sample(samp0, float2(u, v), level(lod))` as float bits. The texture
     /// and sampler are the synthetic ABI bindings, not register operands.
@@ -581,6 +591,7 @@ impl Op {
                 ..
             } => vec![mask, fallthrough, taken],
             Self::Reuse(source) => vec![source],
+            Self::ImageLoad { x, y, mip, .. } => vec![x, y, mip],
             Self::Sample { u, v, lod, .. } => vec![u, v, lod],
         }
     }
@@ -845,6 +856,19 @@ impl Op {
                 }
             }
             Self::Reuse(source) => name(source),
+            Self::ImageLoad {
+                x,
+                y,
+                mip,
+                component,
+                ..
+            } => {
+                let channel = ["r", "g", "b", "a"][usize::from(component)];
+                let (x, y, mip) = (name(x), name(y), name(mip));
+                format!(
+                    "((({mip} < tex0.get_num_mip_levels()) && ({x} < tex0.get_width({mip})) && ({y} < tex0.get_height({mip}))) ? as_type<uint>(tex0.read(uint2({x}, {y}), {mip}).{channel}) : 0u)"
+                )
+            }
             Self::Sample {
                 u,
                 v,
@@ -1559,6 +1583,17 @@ pub fn compile_with(
     let samples = operations
         .iter()
         .any(|(_, operation)| matches!(operation, Op::Sample { .. }));
+    let image_loads = operations
+        .iter()
+        .any(|(_, operation)| matches!(operation, Op::ImageLoad { .. }));
+    if samples && image_loads {
+        // One texture object cannot expose both Metal sample and typed-read access.
+        // The bounded fixtures keep the operations in separate programs.
+        return Err(CompileError::Verify {
+            offset: 0,
+            reason: "typed image loads cannot be mixed with texture sampling",
+        });
+    }
     let uses_ds = operations.iter().any(|(_, operation)| {
         matches!(
             operation,
@@ -1573,6 +1608,8 @@ pub fn compile_with(
     // parameter list is built in one piece instead of rewriting the signature.
     let sampled = if samples {
         "    texture2d<float, access::sample> tex0 [[texture(0)]],\n    sampler samp0 [[sampler(0)]],\n    device atomic_uint* fault [[buffer(2)]],\n"
+    } else if image_loads {
+        "    texture2d<float, access::read> tex0 [[texture(0)]],\n"
     } else {
         ""
     };
@@ -2361,6 +2398,18 @@ pub fn compile_with(
             Op::Reuse(source) => (
                 format!("{dest} = reuse.u32 {source}"),
                 format!("uint {dest} = {source};"),
+            ),
+            Op::ImageLoad {
+                component,
+                explicit_mip,
+                ..
+            } => (
+                format!(
+                    "{dest} = image_load{}.2d.f32 tex0[{channel}]",
+                    if explicit_mip { "_mip" } else { "" },
+                    channel = ["r", "g", "b", "a"][usize::from(component)],
+                ),
+                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::Sample {
                 u,
@@ -3360,6 +3409,26 @@ fn verify_descriptor_provenance(
     Ok(())
 }
 
+/// Every typed image load reads only the two synthetic resource-descriptor loads;
+/// no sampler descriptor exists in the instruction encoding.
+fn verify_load_descriptor_provenance(
+    origins: &[Option<u32>; 128],
+    offset: usize,
+) -> Result<(), CompileError> {
+    for (slot, origin) in origins.iter().enumerate().take(16).skip(8) {
+        let (_, expected_offset, expected) =
+            descriptor_load(slot).expect("resource descriptor registers are contiguous");
+        if *origin != Some(expected_offset) {
+            return Err(CompileError::DescriptorProvenance {
+                offset,
+                register: slot as u8,
+                expected,
+            });
+        }
+    }
+    Ok(())
+}
+
 type PendingDsReturn = Option<(usize, Value, Option<(usize, Value)>)>;
 
 /// Prove the flat access contract for one lane-affine byte offset:
@@ -3431,7 +3500,10 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         && decoded.iter().any(|instruction| {
             matches!(
                 instruction.instruction,
-                Instruction::ImageSampleLz { .. } | Instruction::ImageSampleL { .. }
+                Instruction::ImageSampleLz { .. }
+                    | Instruction::ImageSampleL { .. }
+                    | Instruction::ImageLoad { .. }
+                    | Instruction::ImageLoadMip { .. }
             )
         })
     {
@@ -3560,6 +3632,12 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             }
             Instruction::Export { .. } | Instruction::Interpolate { .. } => {
                 "graphics instruction is unsupported in a compute fixture"
+            }
+            Instruction::ImageLoad { resource, .. }
+            | Instruction::ImageLoadMip { resource, .. }
+                if resource != 8 =>
+            {
+                "typed image load outside synthetic resource binding ABI s[8:15]"
             }
             Instruction::ImageSampleLz {
                 resource, sampler, ..
@@ -3826,6 +3904,8 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 | Instruction::WaitStore
                 | Instruction::ImageSampleLz { .. }
                 | Instruction::ImageSampleL { .. }
+                | Instruction::ImageLoad { .. }
+                | Instruction::ImageLoadMip { .. }
                 | Instruction::VectorUnary { .. }
                 | Instruction::VectorSwap { .. }
                 | Instruction::VectorUnaryVop3 { .. }
@@ -5577,6 +5657,71 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 }
                 continue;
             }
+            Instruction::ImageLoad {
+                dst, coord, dmask, ..
+            }
+            | Instruction::ImageLoadMip {
+                dst, coord, dmask, ..
+            } => {
+                let first_slot = usize::from(dst);
+                let end_slot = first_slot + dmask.count_ones() as usize;
+                if end_slot > registers.len() {
+                    return Err(error(
+                        "image load destination span exceeds the register file",
+                    ));
+                }
+                if scalar_load_pending(&scalars) {
+                    return Err(error("image load before the scalar descriptor load wait"));
+                }
+                verify_load_descriptor_provenance(&descriptor_origin, offset)?;
+                let explicit_mip =
+                    matches!(instruction.instruction, Instruction::ImageLoadMip { .. });
+                let x = read(coord)?;
+                let y = read(coord + 1)?;
+                let mip = if explicit_mip {
+                    read(coord + 2)?
+                } else {
+                    let zero = Value(operations.len());
+                    facts.push(KnownBits::constant(0));
+                    operations.push((offset, Op::Constant(0)));
+                    zero
+                };
+                let components = (0..4u8).filter(|&component| dmask & (1 << component) != 0);
+                for (slot, component) in (first_slot..end_slot).zip(components) {
+                    if slot == 0
+                        || pending_load.as_ref().is_some_and(|writes| {
+                            writes.iter().any(|(register, _)| *register == slot)
+                        })
+                        || pending_ds_contains(pending_ds_return, slot)
+                    {
+                        return Err(error(
+                            "instruction writes the index register or replaces a pending load",
+                        ));
+                    }
+                    let load = Value(operations.len());
+                    facts.push(KnownBits::UNKNOWN);
+                    operations.push((
+                        offset,
+                        Op::ImageLoad {
+                            x,
+                            y,
+                            mip,
+                            component,
+                            explicit_mip,
+                        },
+                    ));
+                    registers[slot] = Some(merge_lanes(
+                        &mut operations,
+                        &mut facts,
+                        offset,
+                        exec,
+                        exec_runtime,
+                        load,
+                        registers[slot],
+                    )?);
+                }
+                continue;
+            }
             Instruction::ImageSampleLz {
                 dst, coord, dmask, ..
             }
@@ -6271,6 +6416,19 @@ fn map_uses(operation: Op, map: impl Fn(Value) -> Value) -> Op {
             returns,
         },
         Op::DsBarrier => operation,
+        Op::ImageLoad {
+            x,
+            y,
+            mip,
+            component,
+            explicit_mip,
+        } => Op::ImageLoad {
+            x: map(x),
+            y: map(y),
+            mip: map(mip),
+            component,
+            explicit_mip,
+        },
         Op::Sample {
             u,
             v,

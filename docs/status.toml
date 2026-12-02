@@ -3893,6 +3893,30 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "image_load"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm typed texel load at the descriptor base level, UNORM integer addressing, DMASK 1-15, zero result for an out-of-range coordinate under Xenora's bounded contract"
+representation = "8 B"
+lowering = "MSL texture read with explicit mip and coordinate bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "image_load_mip"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm typed texel load at an explicit integer mip, UNORM integer addressing, DMASK 1-15, zero result for an out-of-range coordinate or mip under Xenora's bounded contract"
+representation = "8 B"
+lowering = "MSL texture read with explicit mip and coordinate bounds checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "image_sample_lz"
 encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, explicit LOD 0, DMASK 1-15, point filter and clamp-to-last-texel addressing"
 representation = "8 B"

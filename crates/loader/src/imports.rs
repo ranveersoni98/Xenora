@@ -1031,6 +1031,23 @@ impl ImportRegistry {
         status: ServiceStatus,
         handler: fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<(), ExitReason>,
     ) {
+        self.register_context_service_with(module, symbol, status, handler);
+    }
+
+    /// Register a context service whose handler captures per-registry state,
+    /// such as the trampoline addresses of helper services.
+    pub(crate) fn register_context_service_with<F>(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        handler: F,
+    ) where
+        F: Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<(), ExitReason>
+            + Send
+            + Sync
+            + 'static,
+    {
         self.register_with_status(module, symbol, status, move |args, cpu, memory| {
             handler(args, cpu, memory).map(|()| 0)
         });
@@ -1197,6 +1214,19 @@ impl ImportRegistry {
             .copied()
             .or_else(|| self.dynamic_trampolines.get(rip))
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
+        if std::env::var_os("XENORA_SERVICE_TRACE").is_some() {
+            let descriptor = &self.handlers[service_idx];
+            eprintln!(
+                "[service-enter] module={} symbol={:?} status={:?}",
+                descriptor.module, descriptor.symbol, descriptor.status,
+            );
+            let result = self.dispatch_service(service_idx, cpu, memory);
+            eprintln!(
+                "[service-leave] result={result:?} rax={:#x}",
+                cpu.get(Register::Rax),
+            );
+            return result;
+        }
         self.dispatch_service(service_idx, cpu, memory)
     }
 

@@ -15,6 +15,8 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetIpAddrTable"),
     ("ntdll.dll", "RtlIpv4AddressToStringW"),
     ("ntdll.dll", "RtlIpv4StringToAddressExW"),
+    ("ntdll.dll", "RtlIpv6AddressToStringW"),
+    ("ntdll.dll", "RtlIpv6StringToAddressW"),
 ];
 const OUT: u64 = SCRATCH;
 const TEXT: u64 = SCRATCH + 0x100;
@@ -54,6 +56,21 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         0xC000_000D
     );
     wide(&mut g, TEXT, "127.0.0.1:443");
+    // IPv6 compressed formatting and exact numeric parsing round trip.
+    wide(&mut g, TEXT, "2001:0db8:0000:0000:0000:ff00:0042:8329");
+    assert_eq!(
+        g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x20), TEXT + 78);
+    let end6 = g.call("RtlIpv6AddressToStringW", &[OUT + 0x30, TEXT + 0x180]);
+    assert_ne!(end6, 0);
+    assert_eq!(read_wide(&g, TEXT + 0x180), "2001:db8::ff00:42:8329");
+    wide(&mut g, TEXT, "2001:::1");
+    assert_eq!(
+        g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
+        0xC000_000D
+    );
     // Numeric getaddrinfo result: AF_INET, sockaddr length and network-order port/address.
     wide(&mut g, TEXT, "127.0.0.1");
     wide(&mut g, TEXT + 0x20, "443");

@@ -2600,8 +2600,9 @@ pub(crate) mod handlers {
 
     // Event tracing and UUID services.
     pub(crate) use super::eventing::{
-        event_activity_id_control, event_enabled, event_provider_enabled, event_register, event_set_information, event_unregister,
-        event_write, event_write_string, event_write_transfer, uuid_create,
+        event_activity_id_control, event_enabled, event_provider_enabled, event_register,
+        event_set_information, event_unregister, event_write, event_write_string,
+        event_write_transfer, uuid_create,
     };
 
     // Controlled networking and IP Helper services.
@@ -2609,7 +2610,8 @@ pub(crate) mod handlers {
         convert_interface_index_to_luid, convert_interface_luid_to_guid, free_addr_info_w,
         free_mib_table, get_adapters_addresses, get_addr_info_w, get_extended_udp_table,
         get_ip_addr_table, get_name_info_w, rtl_ipv4_address_to_string_w,
-        rtl_ipv4_string_to_address_ex_w,
+        rtl_ipv4_string_to_address_ex_w, rtl_ipv6_address_to_string_w,
+        rtl_ipv6_string_to_address_w,
     };
 
     // OLE Automation string services.

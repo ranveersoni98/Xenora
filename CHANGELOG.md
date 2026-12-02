@@ -184,6 +184,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- The app tests compile again with the macOS 26 SDK that CI uses. The GPU capability test named `MTLGPUFamily.apple11`, which exists only in newer SDKs, so the "Native app build and smoke" job failed to build its tests on every pull request after #2460. The test now spells out that family's raw value from Apple's header. Locally, the old and new lists were type-checked against the macOS 26.5 and 27.2 SDKs: the old list fails on 26.5 with the CI error, and the new one compiles on both. The 6 capability tests passed on an Apple M1 Max with none skipped.
+
 - Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
 
 - Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.

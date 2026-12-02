@@ -22,7 +22,8 @@ cleanup and deterministic deletion.
 `CreateStreamOnHGlobal` returns a real guest-callable COM object with a vtable,
 reference counting, read/write/seek/stat behavior and deterministic backing-store
 release. Xenora can marshal supported in-process objects by writing a bounded
-in-process record to the stream and can unmarshal that record only while the
+in-process record to the stream, reports that record's size through
+`CoGetMarshalSizeMax`, and can unmarshal the record only while the
 target object remains valid. Agile references use the documented
 `IAgileReference` interface identity and hold and release their target.
 The free-threaded marshaler is a real object, but cross-apartment and wire

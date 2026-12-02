@@ -18,6 +18,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CreateStreamOnHGlobal"),
     (COM, "CoCreateFreeThreadedMarshaler"),
     (COM, "CoMarshalInterface"),
+    (COM, "CoGetMarshalSizeMax"),
     (COM, "CoReleaseMarshalData"),
     (COM, "CoMarshalInterThreadInterfaceInStream"),
     (COM, "CoUnmarshalInterface"),
@@ -219,6 +220,20 @@ fn inproc_marshaling_round_trips_host_objects_and_releases_streams() {
     guest.memory.write_bytes(IID, &iid_stream()).unwrap();
     assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK);
     let stream = create_stream(&mut guest);
+    assert_eq!(
+        guest.call("CoGetMarshalSizeMax", &[OUT, IID, stream, 3, 0, 0]),
+        S_OK
+    );
+    assert_eq!(guest.u32_at(OUT), 32);
+    assert_eq!(
+        guest.call("CoGetMarshalSizeMax", &[OUT, IID, stream, 0, 0, 0]),
+        CO_E_NOT_SUPPORTED
+    );
+    assert_eq!(
+        guest.call("CoGetMarshalSizeMax", &[OUT, IID, 0xdead_beef, 3, 0, 0]),
+        E_INVALIDARG
+    );
+
     assert_eq!(
         guest.call("CoMarshalInterface", &[stream, IID, stream, 3, 0, 0]),
         S_OK

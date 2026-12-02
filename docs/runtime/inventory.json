@@ -84,6 +84,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetMarshalSizeMax",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoGetMarshalSizeMax"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoIncrementMTAUsage",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -259,6 +269,16 @@
       "library": "api-ms-win-core-com-l1-1-1.dll",
       "status": "partial",
       "symbol": "CoGetInterfaceAndReleaseStream"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetMarshalSizeMax",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoGetMarshalSizeMax"
     },
     {
       "api_set": true,
@@ -12692,6 +12712,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoGetInterfaceAndReleaseStream"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoGetMarshalSizeMax"
     },
     {
       "data_import": false,
@@ -27685,9 +27715,9 @@
     }
   ],
   "summary": {
-    "aliases": 1192,
-    "api_set_aliases": 975,
-    "canonical_services": 1557,
+    "aliases": 1194,
+    "api_set_aliases": 977,
+    "canonical_services": 1558,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 355,
@@ -27695,11 +27725,11 @@
     "libraries": 39,
     "manual_services": 444,
     "ordinal_aliases": 35,
-    "partial": 1195,
+    "partial": 1196,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1113,
-    "typed_services": 1113,
+    "typed_registry_entries": 1114,
+    "typed_services": 1114,
     "wanted_imports": null,
     "wanted_missing": null
   },

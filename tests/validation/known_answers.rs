@@ -894,7 +894,8 @@ mod review {
     }
 
     /// Partial-DMASK input with a nonzero initial texture pattern. The store
-    /// replaces red and blue; green and alpha are the original texel bytes.
+    /// replaces red and blue; AMD's whole-element write rule zero-fills green
+    /// and alpha rather than preserving the original texel bytes.
     fn image_store_dmask5_input() -> Vec<u32> {
         let mut input = vec![
             0x0000_0001,
@@ -934,24 +935,16 @@ mod review {
         input
     }
 
-    fn initial_texel_byte(input: &[u32], x: usize, y: usize, component: usize) -> u8 {
-        input[64 + y * 8 + x].to_le_bytes()[component]
-    }
-
     fn image_store_dmask5_expected(input: &[u32], component: usize) -> Vec<u32> {
         (0..input.len())
             .map(|lane| {
                 if lane % 32 >= 2 {
                     return 0;
                 }
-                let coord = input[8 + lane];
-                let x = (coord & 0xffff) as usize;
-                let y = (coord >> 16) as usize;
                 let byte = match component {
                     0 => lane as u8 + 1,
-                    1 => initial_texel_byte(input, x, y, 1),
+                    1 | 3 => 0,
                     2 => 64,
-                    3 => initial_texel_byte(input, x, y, 3),
                     _ => unreachable!(),
                 };
                 (f32::from(byte) / 255.0).to_bits()
@@ -960,7 +953,7 @@ mod review {
     }
 
     #[test]
-    fn image_store_partial_dmask_preserves_unselected_channels() {
+    fn image_store_partial_dmask_zero_fills_unselected_channels() {
         let input = image_store_dmask5_input();
         for (vgpr, component) in [(12, 0), (13, 1), (14, 2), (15, 3)] {
             let code = store_destination(IMAGE_STORE_DMASK5, vgpr);

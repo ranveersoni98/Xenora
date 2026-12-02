@@ -2662,6 +2662,22 @@ mip range; the sampler remains the existing point-filtered clamp sampler with
 zero sampler LOD bias. Non-uniform coordinates, fractional bias and general
 implicit derivative LOD computation are unsupported rather than emulated.
 
+### Translated single-component gathers
+
+`NativeCompute::run_words_sampled` also executes the bounded non-NSA 2D
+`IMAGE_GATHER4` form. Its address tuple is `(u, v)`, the texture is mip zero
+and DMASK must select exactly one R/G/B/A channel. Unlike ordinary samples,
+the instruction always writes four consecutive destination VGPRs. Because the
+public RDNA 2 text does not specify the order of the four returned texels,
+Xenora explicitly defines its translation contract as the Apple Metal gather
+order `(-,+)`, `(+,+)`, `(+,-)`, `(-,-)` with half-texel unnormalized deltas.
+That contract is documented as Metal-compatible bounded behavior, not as
+independently verified AMD or Xbox hardware ordering. Generated MSL uses
+`texture2d::gather`, checks finite coordinates through the existing sample
+fault word, and preserves destinations in inactive EXEC lanes. Multi-bit DMASK,
+other formats or dimensions, explicit-LOD gather variants, NSA, packed forms
+and cache/modifier bits are unsupported.
+
 ### Translated resource-information queries
 
 `NativeCompute::run_words_typed_image` also executes a compiled gfx1030

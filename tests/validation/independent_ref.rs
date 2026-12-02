@@ -287,6 +287,15 @@ enum Insn {
         explicit_lod: bool,
         biased: bool,
     },
+    /// MIMG 2D gather of one component from four texels; unlike ordinary
+    /// samples the result is always four consecutive VGPRs.
+    ImageGather4 {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
     End,
 }
 
@@ -556,6 +565,10 @@ impl WriteProof {
             }
             Insn::ImageSample { dst, dmask, .. } | Insn::ImageLoad { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
+                return Ok(());
+            }
+            Insn::ImageGather4 { dst, .. } => {
+                self.clear(dst, 4);
                 return Ok(());
             }
             Insn::ImageGetResInfo { dst, .. } => {
@@ -1466,6 +1479,26 @@ fn run_wave(
                 )
                 .map(|()| None)
             }
+            Insn::ImageGather4 {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            } => {
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                image_gather4(
+                    &mut lanes,
+                    &sgpr,
+                    execution_mask,
+                    buffer,
+                    (dst, coord, resource, sampler, dmask),
+                    offset,
+                )
+                .map(|()| None)
+            }
             Insn::ImageSample {
                 dst,
                 coord,
@@ -1973,6 +2006,73 @@ fn image_sample(
             lane.vgpr[usize::from(slot)] =
                 Some((f32::from(texel[usize::from(component)]) / 255.0).to_bits());
             slot += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Execute one single-component 2x2 gather. The independent oracle uses the
+/// documented Metal ordering `(-,+)`, `(+,+)`, `(+,-)`, `(-,-)` and computes
+/// each neighbor with its own truncating nearest-sample arithmetic rather than
+/// sharing the production byte-slice helper.
+#[allow(clippy::too_many_arguments)]
+fn image_gather4(
+    lanes: &mut [Lane],
+    sgpr: &[Option<u32>; 128],
+    exec: u32,
+    buffer: &[u32],
+    (dst, coord, resource, sampler, dmask): (u8, u8, u8, u8, u8),
+    offset: usize,
+) -> Result<(), String> {
+    let (width, height, base_word, _mips) = image_resource(sgpr, resource, offset)?;
+    let s = resource_words(sgpr, sampler, 4, offset)?;
+    let r = resource_words(sgpr, resource, 8, offset)?;
+    let last_level = (r[3] >> 16) & 0xf;
+    let clamp = (s[0] & 0x3f) == 0x12 && (s[0] >> 6) & 0x7 == 2;
+    let point = ((s[2] >> 20) & 0xf) == 0 && (s[2] >> 24) & 0x3 == 0;
+    let mip_filter = (s[2] >> 26) & 0x3 == 1;
+    let bias = (s[2] & 0xfff) == 0 && (s[2] >> 12) & 0x3 == 0;
+    let min_lod = s[1] & 0xfff;
+    let max_lod = (s[1] >> 12) & 0xfff;
+    if !clamp || !point || !mip_filter || !bias || min_lod != 0 || max_lod < last_level << 8 {
+        return Err(format!(
+            "{offset:#x}: sampler is not point filtering with clamp addressing and an explicit mip level"
+        ));
+    }
+    if lanes.iter().any(|lane| lane.pending_write) {
+        return Err(format!("{offset:#x}: image gather before the store wait"));
+    }
+    let du = 0.5 / width as f32;
+    let dv = 0.5 / height as f32;
+    let component = usize::try_from(dmask.trailing_zeros()).unwrap();
+    for (lane_index, lane) in lanes.iter_mut().enumerate() {
+        if exec & (1 << lane_index) == 0 {
+            continue;
+        }
+        let u = f32::from_bits(read_vgpr(lane, coord, offset)?);
+        let v = f32::from_bits(read_vgpr(lane, coord + 1, offset)?);
+        if !u.is_finite() || !v.is_finite() {
+            return Err(format!("{offset:#x}: non-finite gather coordinates"));
+        }
+        let positions = [
+            (u - du, v + dv),
+            (u + du, v + dv),
+            (u + du, v - dv),
+            (u - du, v - dv),
+        ];
+        for (index, (x, y)) in positions.into_iter().enumerate() {
+            let texel = sample_texel(
+                buffer,
+                base_word * 4,
+                width,
+                height,
+                0,
+                x.to_bits(),
+                y.to_bits(),
+            )?;
+            let slot = dst + index as u8;
+            check_destination(slot, lane.pending_read, lane.pending_ds, offset)?;
+            lane.vgpr[usize::from(slot)] = Some((f32::from(texel[component]) / 255.0).to_bits());
         }
     }
     Ok(())
@@ -5117,15 +5217,16 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         return Ok((Insn::Barrier, 4));
     }
     // MIMG (guide 8.2 and 13.9 Table 100, printed page 277): byte 3 (bits
-    // 24-31) carries the ENCODING 0b111100 with the opcode's high bit and SLC
-    // clear. Only the bounded typed-load/store/query and explicit-LOD sample forms are accepted.
-    if first >> 24 == 0xf0 {
+    // 24-31) carries the ENCODING 0b111100, opcode bit 6 and SLC clear. Only
+    // the bounded typed, query, explicit-LOD sample and gather forms are accepted.
+    if (first >> 24) & 0xfe == 0xf0 {
         let opcode = ((first & 1) << 7) | ((first >> 18) & 0x7f);
         enum MimgKind {
             Load { explicit_mip: bool },
             Store { explicit_mip: bool },
             ResInfo,
             Sample { explicit_lod: bool, biased: bool },
+            Gather4,
         }
         let kind = match opcode {
             0 => MimgKind::Load {
@@ -5149,6 +5250,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 explicit_lod: false,
                 biased: false,
             },
+            64 => MimgKind::Gather4,
             _ => return Err(fail("unsupported MIMG opcode")),
         };
         let typed = matches!(
@@ -5163,6 +5265,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         if first & 0x0203_f0fe != expected
             || dmask_bits == 0
             || (matches!(kind, MimgKind::ResInfo) && dmask_bits != 0xf)
+            || (matches!(kind, MimgKind::Gather4) && !dmask_bits.is_power_of_two())
         {
             return Err(fail("unsupported MIMG encoding or data mask"));
         }
@@ -5178,13 +5281,18 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         if resource > 98 || (!typed && sampler > 102) || (typed && sampler != 0) {
             return Err(fail("unsupported MIMG descriptor registers"));
         }
-        let components = u16::from(dmask.count_ones() as u8);
+        let components = if matches!(kind, MimgKind::Gather4) {
+            4
+        } else {
+            u16::from(dmask.count_ones() as u8)
+        };
         let address = match kind {
             MimgKind::Load { explicit_mip } if explicit_mip => 3,
             MimgKind::Load { .. } => 2,
             MimgKind::Store { explicit_mip } if explicit_mip => 3,
             MimgKind::Store { .. } => 2,
             MimgKind::ResInfo => 1,
+            MimgKind::Gather4 => 2,
             MimgKind::Sample { explicit_lod, .. } if explicit_lod => 3,
             MimgKind::Sample { .. } => 2,
         };
@@ -5211,6 +5319,13 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                     dst,
                     coord,
                     resource,
+                    dmask,
+                },
+                MimgKind::Gather4 => Insn::ImageGather4 {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
                     dmask,
                 },
                 MimgKind::Sample {

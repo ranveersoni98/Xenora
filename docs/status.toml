@@ -3965,6 +3965,18 @@ decoded = true
 llvm = "three-way passed"
 
 [[instruction]]
+form = "image_gather4"
+encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, single-component 2x2 gather with address tuple (u,v), DMASK exactly one bit, four destination positions in Xenora's documented Metal-compatible order, mip zero, point filter and clamp-to-last-texel addressing"
+representation = "8 B"
+lowering = "MSL texture gather with explicit finite-coordinate domain checks"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
 form = "image_sample_lz"
 encoding = "MIMG, Wave32, non-NSA, 2D RGBA8 unorm, explicit LOD 0, DMASK 1-15, point filter and clamp-to-last-texel addressing"
 representation = "8 B"

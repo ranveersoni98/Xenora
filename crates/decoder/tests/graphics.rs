@@ -22,7 +22,7 @@ fn decodes_export_registers_and_interpolation_fields_in_byte_order() {
                 offset: 0,
                 byte_len: 8,
                 instruction: Instruction::Export {
-                    target: ExportTarget::Parameter0,
+                    target: ExportTarget::Parameter(0),
                     sources: [255, 128, 15, 1],
                 },
             },
@@ -66,7 +66,7 @@ fn rejects_truncated_export_and_each_invalid_operand_field() {
             },
         },
     );
-    for bit in 0..26 {
+    for bit in (0..26).filter(|bit| ![4, 6, 7, 8].contains(bit)) {
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&(valid ^ (1 << bit)).to_le_bytes());
         assert!(

@@ -2424,11 +2424,13 @@ are outside this interface.
 ### Translated offscreen stages
 
 `compile_graphics` decodes two original gfx1030 byte streams and links
-one vertex position export, an optional four-component parameter export,
-and one pixel color export. Buffer 0 supplies positions to vertex vector
-registers 0–3 and buffer 1 supplies colors to registers 4–7. The pixel
-stage can consume parameter zero through matching, adjacent interpolation
-phase pairs. This maps to center-perspective interpolation in Metal.
+one vertex position export, up to eight independent four-component parameter
+exports PARAM0-7, and one pixel color export. Buffer 0 supplies positions to
+vertex vector registers 0–3 and buffer 1 supplies colors to registers 4–7.
+The pixel stage can consume exactly the exported parameter slots attr0-7
+through matching, adjacent interpolation phase pairs; unused or unexported
+slots are rejected at link time. This maps to center-perspective interpolation
+in Metal.
 The vertex stage supports a bounded set of 32-bit floating-point add and
 multiply forms. Both stages support the VOP1 unary operations whose semantics
 the compute path implements (the bitwise complement, bit reverse, bit scans,
@@ -2447,7 +2449,8 @@ ABI also supports register and finite literal moves. Non-default selection, clam
 negate fields, binary32 arithmetic in the pixel stage and unsupported stage
 instructions or export combinations fail explicitly. The
 Xbox graphics ABI, hardware-specific floating-point modes, image instructions,
-and additional varyings remain unsupported.
+more than eight varyings, compressed exports, other export targets and
+non-centered/non-perspective interpolation remain unsupported.
 
 ## Graphics draw and blend contracts
 

@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1091 |
+| Services with a declared ABI | 1093 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1076 |
-| Unique handler implementations | 1000 |
+| Generated adapters | 1078 |
+| Unique handler implementations | 1002 |
 | Implemented | 265 |
-| Partial | 819 |
+| Partial | 821 |
 | Stub | 7 |
-| Conformance-tested through guest dispatch | 1091 |
+| Conformance-tested through guest dispatch | 1093 |
 | API-set aliases (not services) | 951 |
 | Independently accepted | 0 |
 
@@ -1098,6 +1098,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `advapi32.dll!EventRegister` | `(provider_id: ptr, callback: ptr, context_value: ptr, output: ptr) -> u32` | partial | ERROR_INVALID_PARAMETER for null or zero provider identity; ETW controller callbacks and sessions are not modelled |
 | `advapi32.dll!EventUnregister` | `(handle: u64) -> u32` | implemented | ERROR_INVALID_HANDLE for foreign or already-unregistered providers |
 | `advapi32.dll!EventWrite` | `(handle: u64, descriptor: ptr, count: u32, data: ptr) -> u32` | partial | ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model |
+| `advapi32.dll!EventEnabled` | `(handle: u64, descriptor: ptr) -> u32` | partial | no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling events |
+| `advapi32.dll!EventProviderEnabled` | `(handle: u64, level: u32, keyword: u64) -> u32` | partial | no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling providers |
 | `advapi32.dll!EventWriteString` | `(handle: u64, level: u32, keyword: u64, string: ptr) -> u32` | partial | ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER for a null string or ERROR_ARITHMETIC_OVERFLOW beyond Xenora's documented 64 KiB event boundary; validated events are discarded because Xenora has no ETW session/listener model |
 | `advapi32.dll!EventWriteTransfer` | `(handle: u64, descriptor: ptr, activity: ptr, related: ptr, count: u32, data: ptr) -> u32` | partial | ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model |
 | `advapi32.dll!EventActivityIdControl` | `(control: u32, activity: ptr) -> u32` | implemented | ERROR_INVALID_PARAMETER for null output or an unknown documented control code |

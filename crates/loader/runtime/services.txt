@@ -9005,6 +9005,20 @@ service advapi32.dll EventWrite(handle: u64, descriptor: ptr, count: u32, data: 
     ref evntprov.h EventWrite
     test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
 
+service advapi32.dll EventEnabled(handle: u64, descriptor: ptr) -> u32
+    handler event_enabled
+    status partial
+    fails no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling events
+    ref evntprov.h EventEnabled
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
+service advapi32.dll EventProviderEnabled(handle: u64, level: u32, keyword: u64) -> u32
+    handler event_provider_enabled
+    status partial
+    fails no error for a valid registration; returns false because Xenora has no ETW session or listener capable of enabling providers
+    ref evntprov.h EventProviderEnabled
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
 service advapi32.dll EventWriteString(handle: u64, level: u32, keyword: u64, string: ptr) -> u32
     handler event_write_string
     status partial

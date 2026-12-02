@@ -169,7 +169,6 @@ objectively with bilinear filtering or a native-resolution render.
 - Temporal scaling, frame interpolation and denoising are not used anywhere. The presentation stream supplies color only.
 - Scaling is presentation-only and does not reduce guest rendering work.
 - HDR presentation and wide-gamut color are not handled. Guest frames are treated as 8-bit display-encoded color.
-- The window uploads each frame into a shared texture that an earlier command buffer may still be reading. This predates MetalFX. It is planned for the frame transport work tracked in #2448.
 - No physical display, compositor or external-display behavior was measured.
 - The development Mac was an Apple M1 Max. No other Apple GPU has been tested.
 - Nothing here concerns Xbox hardware or commercial software.

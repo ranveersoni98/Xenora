@@ -2377,8 +2377,10 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
         }
         let (pipeline, _, _) = self.prepare_compute_pipeline(source, entry)?;
         let width_limit = self.pipeline_group_width_limit(&pipeline);
-        let group_width = MAX_THREADS_PER_GROUP.min(width_limit).max(1);
-        let group_count = word_count.div_ceil(group_width);
+        let group_width = word_count
+            .min(MAX_THREADS_PER_GROUP)
+            .min(width_limit)
+            .max(1);
 
         autoreleasepool(|_| {
             let command = self
@@ -2404,8 +2406,7 @@ kernel void sample_rgba8(texture2d<float, access::sample> tex [[texture(0)]],
                 encoder.setBuffer_offset_atIndex(Some(input), 0, 0);
                 encoder.setBuffer_offset_atIndex(Some(output), 0, 1);
             }
-            encoder
-                .dispatchThreadgroups_threadsPerThreadgroup(size(group_count), size(group_width));
+            encoder.dispatchThreads_threadsPerThreadgroup(size(word_count), size(group_width));
             encoder.endEncoding();
             complete_command(&command)
         })

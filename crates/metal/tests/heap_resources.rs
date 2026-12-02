@@ -501,3 +501,107 @@ fn fragment_samples_live_placement_texture_after_mip_update() {
         assert_eq!(arena.stats(), before);
     }
 }
+
+#[test]
+fn resource_ids_cannot_select_another_arenas_live_buffer() {
+    let gpu = context();
+    let make = || native(HeapArena::new(&gpu, HeapConfig::native_shared(64 * 1024)));
+    let a = make();
+    let b = make();
+    let mut a_in = native(a.allocate_buffer(GuestGpuAddress(0x1000), 4));
+    let mut a_out = native(a.allocate_buffer(GuestGpuAddress(0x2000), 4));
+    let b_in = native(b.allocate_buffer(GuestGpuAddress(0x3000), 4));
+    let b_out = native(b.allocate_buffer(GuestGpuAddress(0x4000), 4));
+    native(a_in.write_words(&[7]));
+    native(a_out.write_words(&[0xfeed_face]));
+    // Both arenas have issued the same ordinals, but not the same handles.
+    assert_eq!(
+        a.guest_address_of(b_in.id()).unwrap_err().operation,
+        "unknown resource"
+    );
+    let run =
+        |input, output| a.run_compute_resident(&gpu, MIX_KERNEL, "resident_mix", input, output, 1);
+    for (input, output) in [(b_in.id(), a_out.id()), (a_in.id(), b_out.id())] {
+        assert_eq!(
+            run(input, output).unwrap_err().operation,
+            "unknown resource"
+        );
+        assert_eq!(native(a_out.read_words(1)), [0xfeed_face]);
+    }
+    native(run(a_in.id(), a_out.id()));
+    assert_eq!(
+        native(a_out.read_words(1)),
+        [(7 ^ 0xa5a5_5a5au32).wrapping_add(3)]
+    );
+    let stale = b_in.id();
+    drop(b_in);
+    let addr = GuestGpuAddress(0x3000);
+    for _ in 0..128 {
+        let reused = native(b.allocate_buffer(addr, 4));
+        assert_ne!(reused.id(), stale);
+        assert_eq!(native(b.guest_address_of(reused.id())), addr);
+        assert_eq!(
+            b.guest_address_of(stale).unwrap_err().operation,
+            "use-after-release"
+        );
+    }
+    assert_eq!(
+        b.guest_address_of(stale).unwrap_err().operation,
+        "use-after-release"
+    );
+    assert_eq!(
+        a.guest_address_of(stale).unwrap_err().operation,
+        "unknown resource"
+    );
+    drop(b_out);
+    drop(b);
+    let c = make();
+    let _first = native(c.allocate_buffer(addr, 4));
+    assert_eq!(
+        c.guest_address_of(stale).unwrap_err().operation,
+        "unknown resource"
+    );
+}
+
+#[test]
+fn resident_grid_leaves_every_word_after_the_requested_extent_untouched() {
+    let gpu = context();
+    let arena = native(HeapArena::new(&gpu, HeapConfig::native_shared(64 * 1024)));
+    let input_words: Vec<u32> = (0..128).collect();
+    let guard = [0xfeedface; 128];
+    let mut input = native(arena.allocate_buffer(GuestGpuAddress(0x8000), 512));
+    let mut output = native(arena.allocate_buffer(GuestGpuAddress(0x9000), 512));
+    native(input.write_words(&input_words));
+    for count in [1, 31, 32, 33, 63, 64, 65, 127, 128] {
+        native(output.write_words(&guard));
+        native(arena.run_compute_resident(
+            &gpu,
+            MIX_KERNEL,
+            "resident_mix",
+            input.id(),
+            output.id(),
+            count,
+        ));
+        let actual = native(output.read_words(128));
+        let expected: Vec<u32> = input_words[..count]
+            .iter()
+            .map(|&v| (v ^ 0xa5a55a5a).wrapping_add(v * 17 + 3))
+            .collect();
+        assert_eq!(&actual[..count], expected, "active grid {count}");
+        assert_eq!(&actual[count..], &guard[count..], "words past grid {count}");
+    }
+    assert_eq!(
+        arena
+            .run_compute_resident(
+                &gpu,
+                MIX_KERNEL,
+                "resident_mix",
+                input.id(),
+                output.id(),
+                129
+            )
+            .unwrap_err()
+            .operation,
+        "buffer bounds"
+    );
+}

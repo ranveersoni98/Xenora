@@ -79,7 +79,7 @@ IPv4, IPv6 and EUI-48 dash-notation conversion parse and format network-order ad
 `addrinfoW`/socket address memory owned by the returned allocation; symbolic
 DNS and service-name lookup are intentionally absent, while numeric IPv6
 socket forms are supported. `GetNameInfoW` is numeric-only. Xenora exposes one software loopback adapter, stable synthetic
-interface LUID/GUID forward/reverse LUID/GUID/name/alias conversion plus RFC 2553 index/name helpers and IPv4 prefix-mask conversion, loopback-only best-interface selection and legacy adapter-index queries, one loopback IPv4 table row, a one-row MIB-II interface table and a process-local UDP
+interface LUID/GUID forward/reverse LUID/GUID/name/alias conversion plus RFC 2553 index/name helpers and IPv4 prefix-mask conversion, loopback-only best-interface selection and legacy adapter-index queries and documented unicast-row initialization, one loopback IPv4 table row, a one-row MIB-II interface table and a process-local UDP
 owner-PID table. `GetAdaptersAddresses` currently omits DNS
 substructures. No external route or network hardware is claimed.
 

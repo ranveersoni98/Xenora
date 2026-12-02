@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1147] = [
+pub static SERVICES: [ServiceMetadata; 1148] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12099,6 +12099,17 @@ pub static SERVICES: [ServiceMetadata; 1147] = [
     },
     ServiceMetadata {
         library: "iphlpapi.dll",
+        symbol: "InitializeUnicastIpAddressEntry",
+        parameters: &[Parameter { name: "row", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "guest fault on unwritable row memory",
+        reference: "netioapi.h InitializeUnicastIpAddressEntry",
+        tests: &["runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized"],
+    },
+    ServiceMetadata {
+        library: "iphlpapi.dll",
         symbol: "GetAdapterIndex",
         parameters: &[Parameter { name: "name", kind: "ptr" }, Parameter { name: "index", kind: "ptr" }],
         result: "u32",
@@ -22549,6 +22560,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u32 = handlers::get_ip_addr_table(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("iphlpapi.dll", "InitializeUnicastIpAddressEntry", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::initialize_unicast_ip_address_entry(&mut context, a0)?;
+        Ok(0)
     });
     let s = state.clone();
     registry.register_with_status("iphlpapi.dll", "GetAdapterIndex", ServiceStatus::Partial, move |args, cpu, memory| {

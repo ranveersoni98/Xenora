@@ -1,0 +1,12 @@
+[package]
+name = "xenora-save"
+description = "Bounded host-side persistent save containers for original synthetic data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

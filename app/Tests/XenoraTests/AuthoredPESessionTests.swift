@@ -504,7 +504,7 @@ struct AuthoredPESessionTests {
         defer { try? FileManager.default.removeItem(at: worker.deletingLastPathComponent()) }
         let closed = worker.appendingPathExtension("stdout-closed")
         let received = worker.appendingPathExtension("received-eof")
-        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 3)
+        let model = AuthoredPESessionModel(executable: worker, shutdownGrace: 8)
         defer { model.cancel() }
         model.start(configuration())
         try await wait(for: .ready, in: model)

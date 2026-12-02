@@ -11,6 +11,30 @@ use xenora_loader::imports::{ImportRegistry, ServiceStatus};
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
 
 #[test]
+fn rtl_support_api_set_resolves_to_the_canonical_handlers() {
+    let mut registry = ImportRegistry::new();
+    register_standard_services(
+        &mut registry,
+        Arc::new(ServicesState::new(Arc::new(MockClock::new(0)))),
+    );
+    for symbol in [
+        "RtlCaptureContext",
+        "RtlLookupFunctionEntry",
+        "RtlVirtualUnwind",
+    ] {
+        let name = ImportName::Name(symbol.to_owned());
+        let canonical = registry
+            .resolve("kernel32.dll", &name)
+            .expect("canonical service");
+        let alias = registry
+            .resolve("api-ms-win-core-rtlsupport-l1-1-0.dll", &name)
+            .expect("API-set alias");
+        assert_eq!(alias.status, canonical.status, "{symbol}");
+        assert_ne!(alias.status, ServiceStatus::Stub, "{symbol}");
+    }
+}
+
+#[test]
 fn every_standard_service_classification_resolves_to_a_registered_handler() {
     let mut registry = ImportRegistry::new();
     let state = ServicesState::new(Arc::new(MockClock::new(0)));

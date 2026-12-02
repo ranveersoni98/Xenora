@@ -2534,7 +2534,11 @@ while fragment slots 0 through 3 are available. A pass writes one through four
 simultaneous color targets, each `RGBA8Unorm` or `RGBA16Float`, optionally with
 a stored `Depth32Float` attachment. Dimensions are bounded by 1920×1080 and a
 pass accepts at most 16 triangle draws. Color bytes are read back tightly
-packed; RGBA16Float readback preserves the exact binary16 channel bits. Stored
+packed; RGBA16Float readback preserves the exact binary16 channel bits. The
+pipeline is created with Metal binding reflection and every used constant-buffer
+slot must have a corresponding bound pass constant before encoding; used
+non-buffer bindings are rejected because this primitive does not bind textures
+or samplers. Attachment-count reflection is still not implemented. Stored
 depth is read back with a grid-stride compute dispatch, so depth readback is
 not limited to the older 4096-word fixture dispatch. This is a trusted-MSL
 primitive only: constant-buffer descriptors, guest command ordering and upload

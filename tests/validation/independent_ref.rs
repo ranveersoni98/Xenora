@@ -1890,13 +1890,10 @@ fn image_store(
         let word = words
             .get_mut(index)
             .ok_or_else(|| format!("{offset:#x}: texture data outside the input buffer"))?;
-        let mut merged = word.to_le_bytes();
-        for component in 0..4usize {
-            if dmask & (1 << component) != 0 {
-                merged[component] = texel[component];
-            }
-        }
-        *word = u32::from_le_bytes(merged);
+        // DMASK controls which source VGPRs are read, not which memory
+        // channels survive: the public RDNA 2 text defines a whole-element
+        // write with zero fill for components absent from the DMASK stream.
+        *word = u32::from_le_bytes(texel);
         lanes[lane_index].pending_write = true;
     }
     Ok(())

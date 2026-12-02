@@ -184,6 +184,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Resident Metal compute dispatches exactly the requested number of words. Short grids and partial final groups no longer write past their logical output, even when the backing buffer is larger (#2555).
+
 - Placement heap resource handles identify their owning arena. A handle from another arena can no longer select a live local buffer with the same allocation number. Released handles are still rejected without storing a permanent record for every dropped resource (#2549).
 
 - Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.

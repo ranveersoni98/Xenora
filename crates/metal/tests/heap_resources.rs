@@ -562,3 +562,46 @@ fn resource_ids_cannot_select_another_arenas_live_buffer() {
         "unknown resource"
     );
 }
+
+#[test]
+fn resident_grid_leaves_every_word_after_the_requested_extent_untouched() {
+    let gpu = context();
+    let arena = native(HeapArena::new(&gpu, HeapConfig::native_shared(64 * 1024)));
+    let input_words: Vec<u32> = (0..128).collect();
+    let guard = [0xfeedface; 128];
+    let mut input = native(arena.allocate_buffer(GuestGpuAddress(0x8000), 512));
+    let mut output = native(arena.allocate_buffer(GuestGpuAddress(0x9000), 512));
+    native(input.write_words(&input_words));
+    for count in [1, 31, 32, 33, 63, 64, 65, 127, 128] {
+        native(output.write_words(&guard));
+        native(arena.run_compute_resident(
+            &gpu,
+            MIX_KERNEL,
+            "resident_mix",
+            input.id(),
+            output.id(),
+            count,
+        ));
+        let actual = native(output.read_words(128));
+        let expected: Vec<u32> = input_words[..count]
+            .iter()
+            .map(|&v| (v ^ 0xa5a55a5a).wrapping_add(v * 17 + 3))
+            .collect();
+        assert_eq!(&actual[..count], expected, "active grid {count}");
+        assert_eq!(&actual[count..], &guard[count..], "words past grid {count}");
+    }
+    assert_eq!(
+        arena
+            .run_compute_resident(
+                &gpu,
+                MIX_KERNEL,
+                "resident_mix",
+                input.id(),
+                output.id(),
+                129
+            )
+            .unwrap_err()
+            .operation,
+        "buffer bounds"
+    );
+}

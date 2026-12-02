@@ -106,6 +106,7 @@ fn routines() -> Vec<Vec<u8>> {
         vtable_routine(24, true),
         vtable_routine(0, false),
         vtable_routine(8, false),
+        vtable_routine(40, false),
     ]
 }
 const RELEASE: usize = 0;
@@ -117,6 +118,7 @@ const PUTLENGTH: usize = 5;
 const ERRORDETAILS: usize = 6;
 const QUERYINTERFACE: usize = 7;
 const ADDREF: usize = 8;
+const STREAM_SEEK: usize = 9;
 fn invoke(guest: &mut Guest, index: usize, object: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     for (address, value) in [
         (OUT, object),
@@ -260,6 +262,10 @@ fn buffer_factory_views_and_byte_access_share_object_lifetime() {
             &[marshal_stream, TEXT, access, 3, 0, 0]
         ),
         0
+    );
+    assert_eq!(
+        invoke(&mut guest, STREAM_SEEK, marshal_stream, 0, 0, 0, 0),
+        S_OK
     );
     assert_eq!(
         guest.call(

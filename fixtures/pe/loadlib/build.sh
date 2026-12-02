@@ -54,6 +54,7 @@ cat > kernel32.def <<'DEF'
 LIBRARY kernel32.dll
 EXPORTS
     LoadLibraryA
+    LoadLibraryExW
     GetProcAddress
     FreeLibrary
     ExitProcess
@@ -87,3 +88,9 @@ link /entry:entry /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /ma
 
 chmod 644 "$outdir/xenora_loadlib.dll" "$outdir/xenora_loadlib_missing.dll" \
     "$outdir/xenora_loadlib_fail.dll" "$outdir/loadlib-consumer.exe"
+
+"$clang" $flags -DXENORA_SYSTEM_SCOPE     -c "$here/consumer.c" -o consumer-system.obj
+
+link /entry:entry /subsystem:console /nodefaultlib /dynamicbase /timestamp:0 /machine:x64     "/out:$outdir/loadlib-system-consumer.exe" consumer-system.obj kernel32.lib
+
+chmod 644 "$outdir/loadlib-system-consumer.exe"

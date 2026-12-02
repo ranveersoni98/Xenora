@@ -51,8 +51,14 @@ pub fn register_synthetic_lifecycle(registry: &mut ImportRegistry, state: Arc<Se
         "XGameRuntimeUninitialize",
         ServiceStatus::Partial,
         move |_, _, _| {
-            let queues = state.gdk_queues.lock().unwrap();
-            lifecycle.lock().unwrap().uninitialize(queues.open_count());
+            let queue_resources = { state.gdk_queues.lock().unwrap().active_runtime_resources() };
+
+            let async_resources = { state.xasync_ops.lock().unwrap().active_runtime_resources() };
+
+            lifecycle
+                .lock()
+                .unwrap()
+                .uninitialize(queue_resources.saturating_add(async_resources));
             Ok(0)
         },
     );

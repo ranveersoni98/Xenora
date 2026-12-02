@@ -1040,6 +1040,16 @@ fn walk(
                 phase |= EXCEPTION_TARGET_UNWIND;
             }
         }
+        if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+            eprintln!(
+                "[seh-frame] frame={} rip={:#x} rsp={:#x} next_rip={:#x} handler={:?}",
+                dispatch.frames,
+                frame.rip,
+                frame.get(Register::Rsp),
+                next.rip,
+                found.handler
+            );
+        }
         dispatch.establisher = found.establisher;
         dispatch.next = next;
         dispatch.leaf = false;
@@ -1190,6 +1200,12 @@ fn unhandled(
         .exception_frames
         .iter()
         .any(|(&(t, _), pending)| t == teb && pending.filter);
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+        eprintln!(
+            "[seh-filter] address={filter:#x} nested={}",
+            dispatch.filter || filtering
+        );
+    }
     if filter == 0 || dispatch.filter || filtering {
         return default_action(&dispatch, cpu, memory);
     }
@@ -1231,6 +1247,12 @@ fn default_action(
     let code = memory
         .read_u32(dispatch.scratch + RECORD_AT)
         .map_err(fault)?;
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+        eprintln!(
+            "[seh-default] code={code:#010x} origin={:#x} frames={}",
+            dispatch.origin.rip, dispatch.frames
+        );
+    }
     let mut stop = dispatch.origin.clone();
     if dispatch.raised {
         // As at the call into RaiseException: RSP on its return address, so
@@ -1303,6 +1325,10 @@ pub(crate) fn resume(cpu: &mut CpuState, memory: &mut GuestMemory) -> Result<(),
         _ => return Err(ExitReason::InvalidUnwind),
     };
     let disposition = cpu.get(Register::Rax) as u32;
+    if std::env::var_os("XENORA_EXCEPTION_TRACE").is_some() {
+        eprintln!("[seh-disposition] value={disposition}");
+    }
+
     match (dispatch.unwind, disposition) {
         (Some(target), DISPOSITION_CONTINUE_SEARCH) => {
             if dispatch.establisher == target.frame {

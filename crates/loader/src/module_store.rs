@@ -201,6 +201,7 @@ pub struct ProvisionedModuleStore {
     modules: Vec<ProvisionedModule>,
     index: BTreeMap<String, usize>,
     total_bytes: u64,
+    runtime_images: BTreeSet<String>,
 }
 
 impl ProvisionedModuleStore {
@@ -244,9 +245,75 @@ impl ProvisionedModuleStore {
                 .index
                 .insert(module.canonical_name.clone(), selected.modules.len());
             selected.total_bytes += module.bytes.len() as u64;
+            if self.runtime_images.contains(&module.canonical_name) {
+                selected.runtime_images.insert(module.canonical_name.clone());
+            }
             selected.modules.push(module.clone());
         }
         selected
+    }
+
+    /// Explicit snapshot admission into the synthetic system location.
+    pub fn insert_system_fixture(
+        &mut self,
+        name: impl Into<String>,
+        bytes: impl Into<Arc<[u8]>>,
+        services: &ImportRegistry,
+    ) -> Result<(), ModuleStoreError> {
+        self.insert_at(ProvisionedModuleLocation::System, name, bytes, services)
+    }
+
+    /// A normal application admission does not confer system-scope eligibility.
+    pub fn insert_runtime_image(
+        &mut self,
+        name: String,
+        bytes: Vec<u8>,
+        services: &ImportRegistry,
+    ) -> Result<(), String> {
+        let canonical = name.to_ascii_lowercase();
+
+        {
+            let graph = ModuleGraph::build(&[PackageModule {
+                file_name: &name,
+                bytes: &bytes,
+            }])
+            .map_err(|error| error.to_string())?;
+
+            let module = &graph.modules()[0];
+
+            if !module.is_dll {
+                return Err(format!("Runtime image {name} is not a DLL"));
+            }
+
+            let exports = module
+                .exports
+                .as_ref()
+                .ok_or_else(|| format!("Runtime image {name} has no export table"))?;
+
+            if !exports.module.eq_ignore_ascii_case(&name) {
+                return Err(format!(
+                    "Runtime image identity mismatch: requested {:?}, exported {:?}",
+                    name, exports.module
+                ));
+            }
+        }
+
+        self.insert_at(ProvisionedModuleLocation::System, name, bytes, services)
+            .map_err(|error| error.to_string())?;
+
+        self.runtime_images.insert(canonical);
+        Ok(())
+    }
+
+    pub fn is_runtime_image(&self, name: &str) -> bool {
+        self.runtime_images.contains(&name.to_ascii_lowercase())
+    }
+
+    pub fn is_system_fixture(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|module| {
+            module.location == ProvisionedModuleLocation::System
+                && !self.is_runtime_image(name)
+        })
     }
 
     /// Admit one immutable image snapshot under a bounded logical name.

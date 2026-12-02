@@ -12,20 +12,20 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1426 |
+| Canonical services | 1428 |
 | Typed registry services | 1007 |
-| Manual code registrations | 419 |
-| Canonical libraries | 32 |
-| Implemented | 292 |
+| Manual code registrations | 421 |
+| Canonical libraries | 33 |
+| Implemented | 294 |
 | Partial | 1127 |
 | Stub | 7 |
 | Data-import services | 20 |
-| Aliases of every kind | 1132 |
-| API-set aliases | 915 |
+| Aliases of every kind | 1139 |
+| API-set aliases | 922 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
-| Structural consistency findings | 4 |
+| Structural consistency findings | 6 |
 
 ## Canonical services by library
 
@@ -34,6 +34,7 @@ independent acceptance or compatibility claims.
 | <code>advapi32.dll</code> | <code>windows-system</code> | 24 | 24 | 0 | 0 | 1 | 23 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>api-ms-win-crt-private-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 3 | 3 | 0 | 0 | 0 | 3 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 14 | 14 | 0 | 0 | 0 | 14 | 0 | 0 |
 | <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 319 | 53 | 0 | 20 | 345 | 7 | 4 |
@@ -71,7 +72,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 915 |
+| API-set | 922 |
 | Ordinal | 35 |
 | Other module | 182 |
 
@@ -151,6 +152,8 @@ None.
 | 2 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppStateChangeNotification"}</code> |
 | 3 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "RegisterAppConstrainedChangeNotification"}</code> |
 | 4 | <code>{"kind": "name", "library": "api-ms-win-core-psm-appnotify-l1-1-1.dll", "source": "manual", "status": "partial", "symbol": "UnregisterAppConstrainedChangeNotification"}</code> |
+| 5 | <code>{"kind": "name", "library": "api-ms-win-crt-private-l1-1-0.dll", "source": "manual", "status": "implemented", "symbol": "wcschr"}</code> |
+| 6 | <code>{"kind": "name", "library": "api-ms-win-crt-private-l1-1-0.dll", "source": "manual", "status": "implemented", "symbol": "wcsstr"}</code> |
 
 ## Wanted imports
 

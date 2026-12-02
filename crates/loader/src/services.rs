@@ -1796,6 +1796,8 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     process::register(registry, &state);
     threadpool::register(registry, &state);
     // Last: the module catalog lists every service registered before it.
+    wave87_register_api_sets(registry);
+    wave87b_crt::register(registry);
     modules::register(registry, &state);
 }
 
@@ -10957,5 +10959,237 @@ pub(crate) mod handlers {
             unique,
             output,
         )
+    }
+}
+
+const WAVE87_API_SETS: &[(&str, &str, &str)] = &[
+    (
+        "api-ms-win-core-synch-ansi-l1-1-0.dll",
+        "kernel32.dll",
+        "CreateSemaphoreA",
+    ),
+    (
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "kernel32.dll",
+        "OpenSemaphoreW",
+    ),
+    (
+        "api-ms-win-core-com-l1-1-0.dll",
+        "combase.dll",
+        "CoCreateInstanceEx",
+    ),
+    (
+        "api-ms-win-core-errorhandling-l1-1-0.dll",
+        "kernel32.dll",
+        "RaiseException",
+    ),
+    (
+        "api-ms-win-core-debug-l1-1-0.dll",
+        "kernel32.dll",
+        "DebugBreak",
+    ),
+    (
+        "api-ms-win-core-kernel32-legacy-l1-1-0.dll",
+        "kernel32.dll",
+        "GetComputerNameW",
+    ),
+    (
+        "api-ms-win-core-localization-l1-2-0.dll",
+        "kernel32.dll",
+        "FormatMessageW",
+    ),
+];
+
+fn wave87_register_api_sets(registry: &mut ImportRegistry) {
+    use crate::import_table::ImportName;
+    use crate::imports::ServiceStatus;
+
+    for &(module, target, symbol) in WAVE87_API_SETS {
+        if registry.is_image_provider(module) {
+            continue;
+        }
+
+        let name = ImportName::Name(symbol.to_owned());
+
+        if registry.resolve(module, &name).is_some() {
+            continue;
+        }
+
+        let Some(handler) = registry.resolve(target, &name) else {
+            continue;
+        };
+
+        if handler.status == ServiceStatus::Stub {
+            continue;
+        }
+
+        registry
+            .try_alias(module, target, symbol)
+            .expect("verified Win32 API-set alias");
+    }
+}
+
+#[cfg(test)]
+mod wave87_api_set_tests {
+    use super::*;
+    use crate::import_table::ImportName;
+
+    #[test]
+    fn wave87_aliases_preserve_handler_identity() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+
+        for &(module, target, symbol) in WAVE87_API_SETS {
+            let name = ImportName::Name(symbol.to_owned());
+
+            let canonical = registry
+                .resolve(target, &name)
+                .unwrap_or_else(|| panic!("Missing target: {target}!{symbol}"));
+
+            let alias = registry
+                .resolve(module, &name)
+                .unwrap_or_else(|| panic!("Missing alias: {module}!{symbol}"));
+
+            assert!(std::ptr::eq(canonical, alias));
+            assert_eq!(canonical.status, alias.status);
+        }
+    }
+}
+
+mod wave87b_crt {
+    use crate::cpu::ExitReason;
+    use crate::imports::{ImportRegistry, ServiceStatus};
+    use crate::memory::{GuestMemory, MemoryError};
+
+    const MODULE: &str = "api-ms-win-crt-private-l1-1-0.dll";
+
+    fn advance(ptr: u64) -> Result<u64, ExitReason> {
+        ptr.checked_add(2)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))
+    }
+
+    fn wcschr(memory: &GuestMemory, mut ptr: u64, target: u16) -> Result<u64, ExitReason> {
+        loop {
+            let ch = memory.read_u16(ptr).map_err(ExitReason::MemoryFault)?;
+
+            if ch == target {
+                return Ok(ptr);
+            }
+            if ch == 0 {
+                return Ok(0);
+            }
+            ptr = advance(ptr)?;
+        }
+    }
+
+    fn wcsstr(memory: &GuestMemory, mut haystack: u64, needle: u64) -> Result<u64, ExitReason> {
+        let first = memory.read_u16(needle).map_err(ExitReason::MemoryFault)?;
+
+        if first == 0 {
+            return Ok(haystack);
+        }
+
+        loop {
+            let ch = memory.read_u16(haystack).map_err(ExitReason::MemoryFault)?;
+
+            if ch == 0 {
+                return Ok(0);
+            }
+
+            if ch == first {
+                let mut h = haystack;
+                let mut n = needle;
+
+                loop {
+                    let expected = memory.read_u16(n).map_err(ExitReason::MemoryFault)?;
+
+                    if expected == 0 {
+                        return Ok(haystack);
+                    }
+
+                    let actual = memory.read_u16(h).map_err(ExitReason::MemoryFault)?;
+
+                    if actual != expected {
+                        break;
+                    }
+
+                    h = advance(h)?;
+                    n = advance(n)?;
+                }
+            }
+
+            haystack = advance(haystack)?;
+        }
+    }
+
+    pub(super) fn register(registry: &mut ImportRegistry) {
+        if registry.is_image_provider(MODULE) {
+            return;
+        }
+
+        if !registry.has_binding(MODULE, "wcschr") {
+            registry.register_with_status(
+                MODULE,
+                "wcschr",
+                ServiceStatus::Implemented,
+                |args, _, memory| wcschr(memory, args.rcx, args.rdx as u16),
+            );
+        }
+
+        if !registry.has_binding(MODULE, "wcsstr") {
+            registry.register_with_status(
+                MODULE,
+                "wcsstr",
+                ServiceStatus::Implemented,
+                |args, _, memory| wcsstr(memory, args.rcx, args.rdx),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::memory::MemoryPermissions;
+
+        fn put(memory: &mut GuestMemory, base: u64, s: &str) {
+            for (i, ch) in s.encode_utf16().chain(std::iter::once(0)).enumerate() {
+                memory.write_u16(base + i as u64 * 2, ch).unwrap();
+            }
+        }
+
+        #[test]
+        fn wave87b_utf16_character_search() {
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+
+            put(&mut memory, 0x1000, "hello");
+
+            assert_eq!(wcschr(&memory, 0x1000, 108), Ok(0x1004));
+            assert_eq!(wcschr(&memory, 0x1000, 0), Ok(0x100a));
+            assert_eq!(wcschr(&memory, 0x1000, 122), Ok(0));
+        }
+
+        #[test]
+        fn wave87b_utf16_substring_search() {
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+
+            put(&mut memory, 0x1000, "ababc");
+            put(&mut memory, 0x1100, "abc");
+
+            assert_eq!(wcsstr(&memory, 0x1000, 0x1100), Ok(0x1004));
+
+            put(&mut memory, 0x1100, "xyz");
+            assert_eq!(wcsstr(&memory, 0x1000, 0x1100), Ok(0));
+
+            put(&mut memory, 0x1100, "");
+            assert_eq!(wcsstr(&memory, 0x1000, 0x1100), Ok(0x1000));
+        }
     }
 }

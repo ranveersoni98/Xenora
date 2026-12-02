@@ -4,7 +4,7 @@
 // drives the D3D12-style guest graphics command path with a texture bound.
 //
 // It creates a device, a command queue, a command allocator and a command
-// list, uploads a 2 by 2 R8G8B8A8 texture and a vertex buffer out of guest
+// list, uploads a 2 by 2 R8G8B8A8 texture (one 4 by 4 block for BC1) and a vertex buffer out of guest
 // memory, creates a shader-resource-view heap, a sampler heap, a shader
 // resource view, a sampler and a root signature, records a textured draw,
 // executes it, reads the rendered framebuffer back into guest memory, asks
@@ -94,16 +94,21 @@ IMPORT void XenoraNoSuchService(void);
 #define FRAME_HEIGHT 8
 #define FRAME_BYTES (FRAME_WIDTH * FRAME_HEIGHT * 4)
 
-// The texture: 2 by 2 R8G8B8A8, row major.
 // The stride of one vertex record: a float4 position followed by a float4
 // texture coordinate.
 #define VERTEX_STRIDE_TEXTURED 32
+#ifdef GATE_BC1
+#define TEXTURE_WIDTH 4
+#define TEXTURE_HEIGHT 4
+#define TEXTURE_BYTES 8
+#define TEXTURE_FORMAT 71 /* DXGI_FORMAT_BC1_UNORM */
+#else
 #define TEXTURE_WIDTH 2
 #define TEXTURE_HEIGHT 2
 #define TEXTURE_BYTES (TEXTURE_WIDTH * TEXTURE_HEIGHT * 4)
 
-// The texture format the service calls R8G8B8A8_UNORM.
 #define TEXTURE_FORMAT 28
+#endif
 
 // The descriptor heap types: one heap for shader resource views, one for
 // samplers. Each holds a single descriptor.
@@ -156,6 +161,11 @@ struct guest_textured_result {
 __declspec(allocate(".gate")) struct guest_textured_result guest_textured_result = {
     0x67727478u, 0, 0, 0, 0, 0, 0, 0};
 
+#ifdef GATE_BC1
+// One little-endian BC1 block. Endpoints are red and green. Only texel
+// (1,2), sampled at UV (0.25,0.5), selects the green endpoint.
+static unsigned char texture_pixels[TEXTURE_BYTES] = {0x00,0xf8,0xe0,0x07,0,0,4,0};
+#else
 // The texture pixels: column 0 is red, column 1 is blue, and both rows of a
 // column hold the same colour so that the sampled result does not depend on
 // which row the sampler picks.
@@ -165,6 +175,7 @@ static unsigned char texture_pixels[TEXTURE_BYTES] = {
     255, 0, 0, 255,   /* row 1, column 0: red */
     0, 0, 255, 255,   /* row 1, column 1: blue */
 };
+#endif
 
 // Sequential draws use a red full-screen triangle. In the indexed variants
 // those first three records form a degenerate triangle, so even an indexed

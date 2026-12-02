@@ -8984,6 +8984,20 @@ service ntdll.dll RtlIpv4StringToAddressExW(text: ptr, strict: u32, address: ptr
     ref ip2string.h RtlIpv4StringToAddressExW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service ntdll.dll RtlIpv6AddressToStringW(address: ptr, output: ptr) -> ptr
+    handler rtl_ipv6_address_to_string_w
+    status implemented
+    fails null for null input or output
+    ref ip2string.h RtlIpv6AddressToStringW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service ntdll.dll RtlIpv6StringToAddressW(text: ptr, terminator: ptr, address: ptr) -> u32
+    handler rtl_ipv6_string_to_address_w
+    status partial
+    fails STATUS_INVALID_PARAMETER for malformed input; scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW
+    ref ip2string.h RtlIpv6StringToAddressW
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service advapi32.dll EventRegister(provider_id: ptr, callback: ptr, context_value: ptr, output: ptr) -> u32
     handler event_register
     status partial

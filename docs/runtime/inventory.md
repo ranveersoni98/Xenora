@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1535 |
-| Typed registry services | 1091 |
+| Canonical services | 1539 |
+| Typed registry services | 1095 |
 | Manual code registrations | 444 |
 | Canonical libraries | 39 |
-| Implemented | 342 |
-| Partial | 1186 |
+| Implemented | 343 |
+| Partial | 1189 |
 | Stub | 7 |
 | Data-import services | 20 |
 | Aliases of every kind | 1192 |
@@ -31,7 +31,7 @@ independent acceptance or compatibility claims.
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| <code>advapi32.dll</code> | <code>windows-system</code> | 31 | 31 | 0 | 0 | 3 | 28 | 0 | 0 |
+| <code>advapi32.dll</code> | <code>windows-system</code> | 33 | 33 | 0 | 0 | 3 | 30 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-crt-private-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
@@ -47,7 +47,7 @@ independent acceptance or compatibility claims.
 | <code>msvcp140_atomic_wait.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>msvcp140_codecvt_ids.dll</code> | <code>other</code> | 4 | 4 | 0 | 4 | 0 | 4 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
-| <code>ntdll.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 2 | 0 | 0 | 0 |
+| <code>ntdll.dll</code> | <code>other</code> | 4 | 4 | 0 | 0 | 3 | 1 | 0 | 0 |
 | <code>oleaut32.dll</code> | <code>other</code> | 15 | 15 | 0 | 0 | 10 | 5 | 0 | 0 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>rpcrt4.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 |

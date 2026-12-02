@@ -9,6 +9,7 @@ use crate::cpu::ExitReason;
 use crate::memory::{GuestMemory, MemoryError};
 use crate::runtime::ServiceContext;
 use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -114,6 +115,52 @@ fn ipv4_units(address: u32) -> Vec<u16> {
         .join(".")
         .encode_utf16()
         .collect()
+}
+
+fn parse_ipv6_exact(units: &[u16]) -> Option<[u8; 16]> {
+    let text = String::from_utf16(units).ok()?;
+    text.parse::<Ipv6Addr>()
+        .ok()
+        .map(|address| address.octets())
+}
+
+/// RtlIpv6AddressToStringW writes compressed IPv6 text and answers the terminator.
+pub(crate) fn rtl_ipv6_address_to_string_w(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    if address == 0 || output == 0 {
+        return Err(fault(MemoryError::UnmappedAddress(address.max(output))));
+    }
+    let mut bytes = [0; 16];
+    context
+        .memory
+        .read_bytes(address, &mut bytes)
+        .map_err(fault)?;
+    let units: Vec<u16> = Ipv6Addr::from(bytes).to_string().encode_utf16().collect();
+    write_wide(context.memory, output, &units)?;
+    Ok(output + 2 * units.len() as u64)
+}
+
+/// RtlIpv6StringToAddressW parses a complete numeric IPv6 string.
+pub(crate) fn rtl_ipv6_string_to_address_w(
+    context: &mut ServiceContext<'_>,
+    input: u64,
+    terminator: u64,
+    address: u64,
+) -> Outcome<u32> {
+    if input == 0 || terminator == 0 || address == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let units = read_wide(context.memory, input, 46)?;
+    let end = input + 2 * units.len() as u64;
+    context.memory.write_u64(terminator, end).map_err(fault)?;
+    let Some(bytes) = parse_ipv6_exact(&units) else {
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    context.memory.write_bytes(address, &bytes).map_err(fault)?;
+    Ok(STATUS_SUCCESS)
 }
 
 /// RtlIpv4AddressToStringW writes dotted decimal and answers the terminator address.

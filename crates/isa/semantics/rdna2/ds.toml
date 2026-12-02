@@ -7,6 +7,33 @@ src = [{ field = "ADDR", class = "vgpr" }, { field = "DATA0", class = "vgpr" }]
 max_literals = 0
 unsupported = []
 
+[operand_rules.ds_swizzle]
+family = "DS"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "ADDR", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
+[operand_rules.ds_permute]
+family = "DS"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = [{ field = "ADDR", class = "vgpr" }, { field = "DATA0", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
+[operand_rules.ds_write_addtid]
+family = "DS"
+src = [{ field = "DATA0", class = "vgpr" }]
+max_literals = 0
+unsupported = []
+
+[operand_rules.ds_read_addtid]
+family = "DS"
+dst = { field = "VDST", class = "vgpr", min = 0, max = 255 }
+src = []
+max_literals = 0
+unsupported = []
+
 [operand_rules.ds_write2]
 family = "DS"
 src = [{ field = "ADDR", class = "vgpr" }, { field = "DATA0", class = "vgpr" }, { field = "DATA1", class = "vgpr" }]
@@ -1062,4 +1089,307 @@ vcc = "unchanged"
 exec = "unchanged"
 wave = "wave32"
 spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "10.4.3", page = 96 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_WRITE_ADDTID_B32"
+opcode = 176
+family = "DS"
+variant = "WriteAddTidB32"
+operation = "ds_write_addtid"
+signedness = "bitwise"
+carry_in = "none"
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+width = 32
+operands = "ds_write_addtid"
+spec = [{ document = "guide", section = "10.4.3", page = 96 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ_ADDTID_B32"
+opcode = 177
+family = "DS"
+variant = "ReadAddTidB32"
+operation = "ds_read_addtid"
+signedness = "bitwise"
+carry_in = "none"
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+width = 32
+operands = "ds_read_addtid"
+spec = [{ document = "guide", section = "10.4.3", page = 96 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+[[form]]
+name = "DS_PERMUTE_B32"
+family = "DS"
+opcode = 178
+variant = "PermuteB32"
+operation = "ds_permute"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_permute"
+spec = [
+  { document = "guide", section = "10.4.4", page = 97 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_BPERMUTE_B32"
+family = "DS"
+opcode = 179
+variant = "BpermuteB32"
+operation = "ds_permute"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_permute"
+spec = [
+  { document = "guide", section = "12.13", page = 205 },
+  { document = "guide", section = "12.13", page = 206 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_SWIZZLE_B32"
+family = "DS"
+opcode = 53
+variant = "SwizzleB32"
+operation = "ds_swizzle"
+signedness = "bitwise"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_swizzle"
+spec = [
+  { document = "guide", section = "12.13.1", page = 207 },
+  { document = "guide", section = "12.13.1", page = 208 },
+  { document = "guide", section = "12.13.1", page = 209 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_WRITE_B8_D16_HI"
+family = "DS"
+opcode = 160
+variant = "WriteB8D16Hi"
+operation = "ds_write"
+signedness = "bitwise"
+carry_in = "none"
+width = 8
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_write"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_WRITE_B16_D16_HI"
+family = "DS"
+opcode = 161
+variant = "WriteB16D16Hi"
+operation = "ds_write"
+signedness = "bitwise"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_write"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ_U8_D16"
+family = "DS"
+opcode = 162
+variant = "ReadU8D16"
+operation = "ds_read"
+signedness = "unsigned"
+carry_in = "none"
+width = 8
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_read"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ_U8_D16_HI"
+family = "DS"
+opcode = 163
+variant = "ReadU8D16Hi"
+operation = "ds_read"
+signedness = "unsigned"
+carry_in = "none"
+width = 8
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_read"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ_I8_D16"
+family = "DS"
+opcode = 164
+variant = "ReadI8D16"
+operation = "ds_read"
+signedness = "signed"
+carry_in = "none"
+width = 8
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_read"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ_I8_D16_HI"
+family = "DS"
+opcode = 165
+variant = "ReadI8D16Hi"
+operation = "ds_read"
+signedness = "signed"
+carry_in = "none"
+width = 8
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_read"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ_U16_D16"
+family = "DS"
+opcode = 166
+variant = "ReadU16D16"
+operation = "ds_read"
+signedness = "unsigned"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_read"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_READ_U16_D16_HI"
+family = "DS"
+opcode = 167
+variant = "ReadU16D16Hi"
+operation = "ds_read"
+signedness = "unsigned"
+carry_in = "none"
+width = 16
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_read"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 204 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+family = "DS"
+name = "DS_CMPST_F32"
+opcode = 17
+variant = "CmpstF32"
+operation = "ds_atomic_cmpst"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_write2"
+spec = [
+  { document = "guide", section = "10.4.3", page = 95 },
+  { document = "guide", section = "12.13", page = 190 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+family = "DS"
+name = "DS_CMPST_RTN_F32"
+opcode = 49
+variant = "CmpstRtnF32"
+operation = "ds_atomic_cmpst"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_atomic_dual_return"
+spec = [
+  { document = "guide", section = "10.4.3", page = 95 },
+  { document = "guide", section = "12.13", page = 195 },
+]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_ADD_F32"
+family = "DS"
+opcode = 21
+variant = "AddF32"
+operation = "ds_atomic_add"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_write"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 190 }]
+verify = ["reference", "independent", "metal", "llvm_encoding"]
+
+[[form]]
+name = "DS_ADD_RTN_F32"
+family = "DS"
+opcode = 85
+variant = "AddRtnF32"
+operation = "ds_atomic_add"
+signedness = "float"
+carry_in = "none"
+width = 32
+scc = "unchanged"
+vcc = "unchanged"
+exec = "unchanged"
+wave = "wave32"
+operands = "ds_atomic_return"
+spec = [{ document = "guide", section = "10.4.3", page = 95 }, { document = "guide", section = "12.13", page = 201 }]
 verify = ["reference", "independent", "metal", "llvm_encoding"]

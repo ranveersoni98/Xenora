@@ -4,7 +4,7 @@ Comparison: `wave63-boot` against main `3dbe95d28`; this is an inventory of chan
 
 The selected PE reached relocation before an unresolved import stopped startup. The complete live registry comparison at that checkpoint found 140 missing keys and one stub among 587 distinct imports. Synthetic fixture namespaces are not evidence of console execution.
 
-After the standard class-throw and RTTI recovery, the generated live inventory reports 1692 canonical services: 298 implemented, 1314 partial and 80 stub. A partial status means the registered handler implements only its documented subset; it is not a claim of complete library compatibility.
+After the class-throw, RTTI and Bink recovery, the generated live inventory reports 1747 canonical services: 298 implemented, 1369 partial and 80 stub. A partial status means the registered handler implements only its documented subset; it is not a claim of complete library compatibility.
 
 | File | Status, scope and verification |
 | --- | --- |
@@ -49,10 +49,6 @@ After the standard class-throw and RTTI recovery, the generated live inventory r
 | `crates/loader/src/services/advapi/bcrypt.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/apu_memory.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/audio_hal_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/bink_allocator.rs` | Pending Bink subsystem integration and callback lifecycle review; historical worker-only registration was excluded. |
-| `crates/loader/src/services/bink_container.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/bink_playback_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/bink_workers.rs` | Excluded pending a real worker contract: historical workers only wait for shutdown and cannot process decoding jobs; their success return would overstate support. |
 | `crates/loader/src/services/bvh_fixture_bridge.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/chad_dsp.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/com.rs` | Pending source and contract review; no recovery or verification claim. |
@@ -66,6 +62,10 @@ After the standard class-throw and RTTI recovery, the generated live inventory r
 | `crates/loader/src/services/crt_streams.rs` | Recovered bounded Fiopen, wide formatting and wide stat. Tests: runtime_file_types wave3, wave4 and wave5. |
 | `crates/loader/src/services/d3d12_xs_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/d3d_root_blob.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/bink_allocator.rs` | Recovered the guest allocator callbacks and owned-allocation bounds. Test: runtime_file_types wave36_bink_allocator_callbacks. |
+| `crates/loader/src/services/bink_container.rs` | Recovered bounded Bink container parsing, keyframe lookup and packet cursors from public format documentation. No decoder, GPU resource or DRM behavior. Test: services::bink_container::tests. |
+| `crates/loader/src/services/bink_playback_fixture.rs` | Recovered the 23-name Bink2Scarlett playback surface, frame-buffer registration and guest file callbacks. Only handles issued by the explicit in-memory fixture are admitted; real `HBINK` layouts and media decode remain unsupported. Tests: services::bink_playback_fixture::tests and runtime_file_types wave28/37/38/46/47. |
+| `crates/loader/src/services/bink_workers.rs` | Recovered the multi-worker start/stop/join lifecycle and global teardown. Test: runtime_file_types wave35 and wave36. |
 | `crates/loader/src/services/dstorage_identity.rs` | Recovered factory IUnknown identity and reference counting; console-specific factory, file and queue interfaces remain unsupported. Test: runtime_file_types wave17_storage_factory_identity. |
 | `crates/loader/src/services/environment.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/errors.rs` | Pending source and contract review; no recovery or verification claim. |

@@ -10,6 +10,10 @@
 //! - Xbox physical memory: `XMemAlloc`, `XMemFree`
 
 mod advapi;
+mod bink_allocator;
+mod bink_container;
+mod bink_playback_fixture;
+mod bink_workers;
 mod codepages;
 mod com;
 pub mod com_fixture;
@@ -1331,6 +1335,8 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     crate::runtime_table::register(registry, &state);
     xaudio2::register(registry, &state);
     wasapi::register(registry, &state);
+    bink_workers::register(registry);
+    bink_playback_fixture::register(registry, &state);
     registry.hooks = Some(Arc::clone(&state.hooks));
     threads::register(registry, &state);
     static_cxx::register(registry);

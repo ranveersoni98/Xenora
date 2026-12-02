@@ -93,6 +93,54 @@ pub(crate) fn event_unregister(context: &mut ServiceContext<'_>, handle: u64) ->
     }
 }
 
+fn validate_event_data(context: &mut ServiceContext<'_>, count: u32, data: u64) -> Outcome<u32> {
+    if count > MAX_EVENT_DATA || (count != 0 && data == 0) {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    for index in 0..count {
+        let base = data + 16 * u64::from(index);
+        let pointer = context.memory.read_u64(base).map_err(fault)?;
+        let size = context.memory.read_u32(base + 8).map_err(fault)?;
+        if size != 0 {
+            let mut byte = [0u8; 1];
+            context
+                .memory
+                .read_bytes(pointer, &mut byte)
+                .map_err(fault)?;
+            if size > 1 {
+                context
+                    .memory
+                    .read_bytes(pointer + u64::from(size) - 1, &mut byte)
+                    .map_err(fault)?;
+            }
+        }
+    }
+    Ok(ERROR_SUCCESS)
+}
+
+/// EventWrite validates the event descriptor and every user payload descriptor.
+/// Events are not delivered because no ETW session model exists.
+pub(crate) fn event_write(
+    context: &mut ServiceContext<'_>,
+    handle: u64,
+    descriptor: u64,
+    count: u32,
+    data: u64,
+) -> Outcome<u32> {
+    if !eventing(context.state).providers.contains_key(&handle) {
+        return Ok(ERROR_INVALID_HANDLE);
+    }
+    if descriptor == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let mut fixed = [0u8; 16];
+    context
+        .memory
+        .read_bytes(descriptor, &mut fixed)
+        .map_err(fault)?;
+    validate_event_data(context, count, data)
+}
+
 /// EventWriteTransfer validates the event descriptor and every user payload descriptor.
 /// Events are not delivered because no ETW session model exists.
 pub(crate) fn event_write_transfer(
@@ -129,25 +177,7 @@ pub(crate) fn event_write_transfer(
             .read_bytes(related, &mut ignore)
             .map_err(fault)?;
     }
-    for index in 0..count {
-        let base = data + 16 * u64::from(index);
-        let size = context.memory.read_u32(base).map_err(fault)?;
-        let pointer = context.memory.read_u64(base + 8).map_err(fault)?;
-        if size != 0 {
-            let mut byte = [0u8; 1];
-            context
-                .memory
-                .read_bytes(pointer, &mut byte)
-                .map_err(fault)?;
-            if size > 1 {
-                context
-                    .memory
-                    .read_bytes(pointer + u64::from(size) - 1, &mut byte)
-                    .map_err(fault)?;
-            }
-        }
-    }
-    Ok(ERROR_SUCCESS)
+    validate_event_data(context, count, data)
 }
 
 /// EventActivityIdControl implements documented get/set/create control codes.

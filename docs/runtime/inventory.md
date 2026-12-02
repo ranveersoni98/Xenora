@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1527 |
-| Typed registry services | 1083 |
+| Canonical services | 1528 |
+| Typed registry services | 1084 |
 | Manual code registrations | 444 |
 | Canonical libraries | 39 |
 | Implemented | 339 |
-| Partial | 1181 |
+| Partial | 1182 |
 | Stub | 7 |
 | Data-import services | 20 |
 | Aliases of every kind | 1186 |
@@ -31,7 +31,7 @@ independent acceptance or compatibility claims.
 
 | Library | Family | Total | Typed | Manual | Data | Implemented | Partial | Stub | Implicit status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| <code>advapi32.dll</code> | <code>windows-system</code> | 29 | 29 | 0 | 0 | 3 | 26 | 0 | 0 |
+| <code>advapi32.dll</code> | <code>windows-system</code> | 30 | 30 | 0 | 0 | 3 | 27 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-0.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-crt-private-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |

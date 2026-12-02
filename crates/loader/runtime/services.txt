@@ -8957,10 +8957,17 @@ service advapi32.dll EventUnregister(handle: u64) -> u32
     ref evntprov.h EventUnregister
     test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
 
+service advapi32.dll EventWrite(handle: u64, descriptor: ptr, count: u32, data: ptr) -> u32
+    handler event_write
+    status partial
+    fails ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model
+    ref evntprov.h EventWrite
+    test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
+
 service advapi32.dll EventWriteTransfer(handle: u64, descriptor: ptr, activity: ptr, related: ptr, count: u32, data: ptr) -> u32
     handler event_write_transfer
     status partial
-    fails ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validated events are discarded because Xenora has no ETW session/listener model
+    fails ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER; validates the documented x64 EVENT_DATA_DESCRIPTOR layout, then discards the event because Xenora has no ETW session/listener model
     ref evntprov.h EventWriteTransfer
     test runtime_eventing_ole::event_registration_activity_transfer_and_uuid_lifecycle
 

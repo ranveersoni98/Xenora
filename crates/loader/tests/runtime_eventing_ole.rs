@@ -6,6 +6,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("combase.dll", "CreateStreamOnHGlobal"),
     ("advapi32.dll", "EventRegister"),
     ("advapi32.dll", "EventUnregister"),
+    ("advapi32.dll", "EventWrite"),
     ("advapi32.dll", "EventWriteTransfer"),
     ("advapi32.dll", "EventActivityIdControl"),
     ("advapi32.dll", "EventSetInformation"),
@@ -47,10 +48,15 @@ fn event_registration_activity_transfer_and_uuid_lifecycle() {
         )
         .unwrap();
     g.memory.write_bytes(OUT + 0x80, b"abcdef").unwrap();
-    g.memory.write_u32(OUT + 0x100, 6).unwrap();
-    g.memory.write_u64(OUT + 0x108, OUT + 0x80).unwrap();
-    g.memory.write_u32(OUT + 0x110, 0).unwrap();
-    g.memory.write_u64(OUT + 0x118, 0).unwrap();
+    // x64 EVENT_DATA_DESCRIPTOR is Ptr at offset zero and Size at offset eight.
+    g.memory.write_u64(OUT + 0x100, OUT + 0x80).unwrap();
+    g.memory.write_u32(OUT + 0x108, 6).unwrap();
+    g.memory.write_u64(OUT + 0x110, 0).unwrap();
+    g.memory.write_u32(OUT + 0x118, 0).unwrap();
+    assert_eq!(
+        g.call("EventWrite", &[provider, OUT + 0x20, 2, OUT + 0x100]),
+        0
+    );
     assert_eq!(
         g.call(
             "EventWriteTransfer",

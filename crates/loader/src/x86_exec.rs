@@ -10,7 +10,8 @@
 //! the state unchanged. Flags that the architecture leaves undefined keep their
 //! previous value, which is permitted but not something guests may rely on.
 
-use crate::cpu::{CpuState, ExitReason, RFlags, Register, X87State, cpuid};
+use crate::cpu::xstate::PointerFormat;
+use crate::cpu::{CpuState, ExitReason, RFlags, Register, cpuid};
 use crate::memory::GuestMemory;
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment};
 use crate::x86_simd;
@@ -1033,12 +1034,31 @@ pub fn execute(
         // PREFETCHh), so executing one here changes no guest state and raises
         // no guest fault. The address bytes are consumed by the decoder.
         Op::Prefetchnta | Op::Prefetcht0 | Op::Prefetcht1 | Op::Prefetcht2 => {}
-        // The control, status and tag words take their initial values. The
-        // no-wait form checks no pending exception, and the data registers,
-        // which Xenora does not model, are left alone and only tagged empty
-        // (Intel SDM Vol. 2A, "FINIT/FNINIT"). FNINIT also clears the x87
-        // instruction and data pointers and last opcode, which are not modelled.
-        Op::Fninit => cpu.x87 = X87State::INIT,
+        // FNINIT is a no-wait reset of the x87 environment; the physical
+        // data registers retain their payloads and are only tagged empty.
+        Op::Fninit => {
+            let mut state = cpu.extended_state();
+            state.fninit();
+            cpu.restore_extended_state(state);
+        }
+        Op::Fxsave | Op::Fxrstor => {
+            let RmOperand::Mem(operand) = rm_operand(insn)? else {
+                return Err(ExitReason::IllegalInstruction(0));
+            };
+            let location = address(cpu, &operand);
+            let format = if insn.rex_w {
+                PointerFormat::Pointer64
+            } else {
+                PointerFormat::Legacy32
+            };
+            let mut state = cpu.extended_state();
+            if insn.op == Op::Fxsave {
+                state.fxsave_guest(memory, location, format)?;
+            } else {
+                state.fxrstor_guest(memory, location, format)?;
+                cpu.restore_extended_state(state);
+            }
+        }
         Op::Cpuid => {
             // The leaf is EAX and the subleaf ECX. Each result is a 32-bit
             // register write, so the upper halves are cleared.

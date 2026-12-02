@@ -336,4 +336,4 @@ sources = ["crates/profile/src/lib.rs", "crates/profile/tests/profile.rs", "docs
 retrieved = "2026-12-02"
 architecture = "Apple M1 Max, macOS, native arm64 Rust debug tests"
 test = "cargo test --locked -p xenora-profile"
-uncertainty = "Eight original host-side tests use synthetic fixture data only. No Windows reference comparison, Xbox hardware, guest ABI, Xbox Live network, real account, commercial title or independent acceptance is claimed."
+uncertainty = "Nine original host-side tests use synthetic fixture data only. No Windows reference comparison, Xbox hardware, guest ABI, Xbox Live network, real account, commercial title or independent acceptance is claimed."

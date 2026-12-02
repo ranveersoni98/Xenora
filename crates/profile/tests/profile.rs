@@ -213,3 +213,13 @@ fn concurrent_duplication_and_queries_are_race_free() {
         thread.join().unwrap();
     }
 }
+
+#[test]
+fn ten_thousand_handle_churn_cycles_leave_table_reusable() {
+    let directory = LocalUserDirectory::with_default_fixture();
+    let user = directory.user_handle(1).unwrap();
+    for _ in 0..10_000 {
+        drop(user.duplicate().unwrap());
+    }
+    assert!(user.duplicate().is_ok());
+}

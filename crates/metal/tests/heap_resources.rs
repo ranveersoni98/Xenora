@@ -440,3 +440,64 @@ fn readback_staging_obeys_the_same_placement_budget_as_guest_buffers() {
     );
     assert_eq!(arena.stats(), before);
 }
+
+#[test]
+fn fragment_samples_live_placement_texture_after_mip_update() {
+    use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
+    // Interpolate U,V; sample RGBA at LOD zero; export the sample to MRT0.
+    let pixel: Vec<u8> = [
+        0xc8080000u32,
+        0xc8090001,
+        0xc80c0100,
+        0xc80d0101,
+        0xf09c0f08,
+        0x00400402,
+        0xf800180f,
+        0x07060504,
+        0xbf810000,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let shader = compile_graphics(
+        Architecture::Gfx1030,
+        include_bytes!("../../../fixtures/rdna2/x9-varying-vs.bin"),
+        &pixel,
+    )
+    .unwrap();
+    let gpu = context();
+    let arena = native(HeapArena::new(&gpu, HeapConfig::native_shared(64 * 1024)));
+    let mut texture = native(arena.allocate_rgba8_texture(
+        GuestGpuAddress(0xc000),
+        MetalRgba8TextureDesc::new(2, 1, 2).unwrap(),
+    ));
+    let nearest = xenora_texture::SamplerDesc::nearest_clamp();
+    let base = native(xenora_metal::MetalSampler::new(gpu.device(), nearest));
+    let tail = native(xenora_metal::MetalSampler::new(
+        gpu.device(),
+        nearest.with_lod_range(1., 1.),
+    ));
+    let positions = [[-1., -1., 0., 1.], [3., -1., 0., 1.], [-1., 3., 0., 1.]];
+    let uv = [[0., 0.5, 0., 1.], [2., 0.5, 0., 1.], [0., 0.5, 0., 1.]];
+    let draw = |tex: &xenora_metal::HeapTexture, sampler: &xenora_metal::MetalSampler| {
+        native(gpu.render_rgba8_sampled_heap(
+            &shader.msl,
+            [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
+            &positions,
+            &uv,
+            [2, 1],
+            [0; 4],
+            tex,
+            sampler,
+        ))
+    };
+    let colors = [11, 21, 31, 41, 51, 61, 71, 81];
+    native(texture.upload_mip(&Rgba8MipLevel::new_packed(0, 2, 1, &colors)));
+    let before = arena.stats();
+    for rgba in [[17, 53, 91, 137], [201, 151, 101, 51]] {
+        native(texture.upload_mip(&Rgba8MipLevel::new_packed(1, 1, 1, &rgba)));
+        assert_eq!(draw(&texture, &tail), rgba.repeat(2));
+        assert_eq!(draw(&texture, &base), colors);
+        assert_eq!(arena.stats(), before);
+    }
+}

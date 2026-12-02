@@ -9155,6 +9155,55 @@ service iphlpapi.dll GetIpAddrTable(table: ptr, size: ptr, sorted: u32) -> u32
     ref iphlpapi.h GetIpAddrTable
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll GetAdapterIndex(name: ptr, index: ptr) -> u32
+    handler get_adapter_index
+    status partial
+    fails ERROR_INVALID_PARAMETER for malformed names or null pointers and ERROR_DEV_NOT_EXIST for a well-formed device GUID unknown to Xenora; only the canonical synthetic loopback device name is resolved
+    ref iphlpapi.h GetAdapterIndex
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetFriendlyIfIndex(index: u32) -> u32
+    handler get_friendly_if_index
+    status implemented
+    fails never; returns the documented lower 24 interface-index bits
+    ref iphlpapi.h GetFriendlyIfIndex
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetNumberOfInterfaces(count: ptr) -> u32
+    handler get_number_of_interfaces
+    status implemented
+    fails ERROR_INVALID_PARAMETER for null output
+    ref iphlpapi.h GetNumberOfInterfaces
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetBestInterface(destination: u32, index: ptr) -> u32
+    handler get_best_interface
+    status partial
+    fails ERROR_INVALID_PARAMETER for null output or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1
+    ref iphlpapi.h GetBestInterface
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetBestInterfaceEx(destination: ptr, index: ptr) -> u32
+    handler get_best_interface_ex
+    status partial
+    fails ERROR_INVALID_PARAMETER for null pointers or unsupported address families or ERROR_NOT_FOUND because Xenora's loopback-only route machine has no route except exact 127.0.0.1 or ::1
+    ref netioapi.h GetBestInterfaceEx
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetIfTable(table: ptr, size: ptr, sorted: u32) -> u32
+    handler get_if_table
+    status partial
+    fails ERROR_INVALID_PARAMETER for null size or ERROR_INSUFFICIENT_BUFFER with the serialized one-row table size; statistics and link speed are zero because Xenora does not track hardware counters
+    ref iphlpapi.h GetIfTable
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
+service iphlpapi.dll GetIfEntry(row: ptr) -> u32
+    handler get_if_entry
+    status partial
+    fails ERROR_INVALID_PARAMETER for a null row or ERROR_FILE_NOT_FOUND for an unknown interface index; statistics and link speed are zero because Xenora does not track hardware counters
+    ref iphlpapi.h GetIfEntry
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service ntdll.dll RtlIpv4AddressToStringA(address: ptr, output: ptr) -> ptr
     handler rtl_ipv4_address_to_string_a
     status implemented
@@ -9228,7 +9277,7 @@ service ntdll.dll RtlIpv6AddressToStringExA(address: ptr, scope: u32, port: u32,
 service ntdll.dll RtlIpv6StringToAddressA(text: ptr, terminator: ptr, address: ptr) -> u32
     handler rtl_ipv6_string_to_address_a
     status partial
-    fails STATUS_INVALID_PARAMETER for malformed input; only a complete numeric IPv6 string is accepted and prefix terminator behavior is not yet modelled
+    fails STATUS_INVALID_PARAMETER when no numeric IPv6 prefix exists; success parses the longest valid ANSI prefix and reports its byte terminator, while scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExA
     ref ip2string.h RtlIpv6StringToAddressA
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
@@ -9249,7 +9298,7 @@ service ntdll.dll RtlIpv6AddressToStringW(address: ptr, output: ptr) -> ptr
 service ntdll.dll RtlIpv6StringToAddressW(text: ptr, terminator: ptr, address: ptr) -> u32
     handler rtl_ipv6_string_to_address_w
     status partial
-    fails STATUS_INVALID_PARAMETER for malformed input; scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW
+    fails STATUS_INVALID_PARAMETER when no numeric IPv6 prefix exists; success parses the longest valid prefix and reports its terminator, while scope identifiers, brackets and trailing-port grammar are reserved for RtlIpv6StringToAddressExW
     ref ip2string.h RtlIpv6StringToAddressW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 

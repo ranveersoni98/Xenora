@@ -23,7 +23,10 @@ struct LiveGuestDisplayView: View {
     @State private var rendererError: String?
     @Bindable var graphics: GraphicsSettingsStore
     @State private var presentationReport: GuestPresentationReport?
-    @State private var sessionGeneration = 0
+    @State private var telemetry = PerformanceTelemetryModel()
+    @State private var aspectMode = GuestAspectMode.preserve
+    @State private var showPerformanceOverlay = false
+    @State private var screenshotMessage: String?
     /// `nil` without a Metal device.
     let capabilities: GraphicsCapabilities?
 
@@ -64,6 +67,13 @@ struct LiveGuestDisplayView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 190)
+                Picker("Aspect", selection: $aspectMode) {
+                    ForEach(GuestAspectMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: 170)
                 Picker("Upscaling", selection: $graphics.settings.presentationUpscaling) {
                     ForEach(UpscalingMode.allCases) { mode in
                         Text(upscalingTitle(mode)).tag(mode)
@@ -85,6 +95,16 @@ struct LiveGuestDisplayView: View {
                         .disabled(executable == nil)
                         .keyboardShortcut(.defaultAction)
                 }
+                Button("Restart") { restart() }
+                    .disabled(executable == nil || model.phase == .starting || model.phase == .stopping)
+                    .help("End the current session, wait for its process to be reaped, then start a new one in this same window.")
+                Button("Screenshot") { captureScreenshot() }
+                    .disabled(model.frame == nil)
+                    .help("Save the exact unscaled guest frame as a PNG in Pictures/Xenora.")
+                Button("Export Metrics…") { exportTelemetry() }
+                    .disabled(telemetry.samples.isEmpty)
+                Toggle("Performance", isOn: $showPerformanceOverlay)
+                    .toggleStyle(.checkbox)
                 Button("Full Screen") { NSApp.keyWindow?.toggleFullScreen(nil) }
                     .keyboardShortcut("f", modifiers: [.command, .shift])
             }
@@ -92,6 +112,12 @@ struct LiveGuestDisplayView: View {
                 .font(.callout)
                 .foregroundStyle(statusColor)
                 .lineLimit(2)
+            if let screenshotMessage {
+                Text(screenshotMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
             if !model.diagnostics.isEmpty {
                 DisclosureGroup("Launcher diagnostics") {
                     ScrollView {
@@ -113,7 +139,8 @@ struct LiveGuestDisplayView: View {
             MetalGuestSurface(
                 frame: model.frame,
                 scaling: graphics.settings.presentationUpscaling,
-                sessionGeneration: sessionGeneration,
+                aspectMode: aspectMode,
+                sessionGeneration: model.sessionGeneration,
                 onButton: { bit, pressed in model.setButton(bit, pressed: pressed) },
                 onPointer: { x, y in model.movePointer(toX: x, y: y) },
                 onRendererError: { message in
@@ -123,9 +150,26 @@ struct LiveGuestDisplayView: View {
                 },
                 onReport: { report in
                     if presentationReport != report { presentationReport = report }
+                    telemetry.record(PerformanceSessionInput(
+                        sessionGeneration: model.sessionGeneration,
+                        guestFrames: model.stats.frames,
+                        guestFramesPerSecond: model.stats.framesPerSecond,
+                        lastGuestFrameMilliseconds: model.stats.lastFrameMilliseconds,
+                        averageGuestFrameMilliseconds: model.stats.averageFrameMilliseconds,
+                        presentedFrames: UInt64(report.transport.shown),
+                        displayLatencyMedianMilliseconds: report.transport.displayLatency?.medianMilliseconds,
+                        gpuFrameMilliseconds: report.gpuMilliseconds,
+                        graphicsAllocationBytes: report.transport.uploadTextureBytes + report.metalFXOutputBytes,
+                        inputWidth: report.plan?.input.width ?? model.frame?.width,
+                        inputHeight: report.plan?.input.height ?? model.frame?.height,
+                        outputWidth: report.plan?.output.width,
+                        outputHeight: report.plan?.output.height,
+                        scalingSummary: report.plan?.summary
+                    ))
                 }
             )
             overlay
+            performanceOverlay
         }
         .accessibilityLabel("Live guest presentation")
     }
@@ -170,6 +214,54 @@ struct LiveGuestDisplayView: View {
         }
     }
 
+
+    @ViewBuilder
+    private var performanceOverlay: some View {
+        if showPerformanceOverlay, model.frame != nil {
+            VStack {
+                HStack {
+                    Spacer()
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(model.stats.frames) frames")
+                        if model.stats.framesPerSecond > 0 {
+                            Text(String(format: "%.1f guest frames/s", model.stats.framesPerSecond))
+                        }
+                        if let presented = telemetry.latest?.presentedFramesPerSecond {
+                            Text(String(format: "%.1f presented frames/s", presented))
+                        }
+                        if let latency = presentationReport?.transport.displayLatency {
+                            Text(String(format: "display %.1f ms median", latency.medianMilliseconds))
+                        }
+                        if let scaling = presentationReport?.plan?.summary {
+                            Text(scaling)
+                        }
+                        if let gpu = telemetry.latest?.gpuFrameMilliseconds {
+                            Text(String(format: "GPU %.2f ms", gpu))
+                        }
+                        if let memory = telemetry.latest?.processMemoryBytes {
+                            Text("memory \(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory))")
+                        }
+                        if let cpu = telemetry.latest?.processCPUPercent {
+                            Text(String(format: "process CPU %.1f%%", cpu))
+                        }
+                        if let thermal = telemetry.latest?.thermalState {
+                            Text("thermal \(thermal)")
+                        }
+                        Text("unavailable: generated FPS, guest CPU time, instructions, shader cache")
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.white)
+                    .padding(8)
+                    .background(.black.opacity(0.55), in: .rect(cornerRadius: 7))
+                    .padding(10)
+                }
+                Spacer()
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
     private func message(_ title: String, _ detail: String) -> some View {
         VStack(spacing: 8) {
             Text(title).font(.headline).foregroundStyle(.white)
@@ -186,6 +278,24 @@ struct LiveGuestDisplayView: View {
     private var statistics: some View {
         VStack(alignment: .leading, spacing: 6) {
             frameStatistics
+
+            DisclosureGroup("Session information") {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                    GridRow { Text("Executable").foregroundStyle(.secondary); Text(executable?.path ?? "None selected") }
+                    GridRow { Text("Backend").foregroundStyle(.secondary); Text(backend == .metal ? "Metal" : "Reference") }
+                    GridRow { Text("Session").foregroundStyle(.secondary); Text("#\(model.sessionGeneration) · \(phaseTitle)") }
+                    GridRow { Text("Inputs").foregroundStyle(.secondary); Text("\(model.inputsSent) of \(LiveGuestSessionModel.maxFrames)") }
+                    if let frame = model.frame {
+                        GridRow { Text("Frame hash").foregroundStyle(.secondary); Text(String(frame.digestHex.prefix(24)) + "…").monospaced() }
+                    }
+                    if let controller = model.controller {
+                        GridRow { Text("Controller").foregroundStyle(.secondary); Text(controller.name) }
+                    }
+                }
+                .font(.caption)
+                .textSelection(.enabled)
+                .padding(.top, 3)
+            }
             if let note = scalingNote {
                 Text(note)
                     .font(.caption)
@@ -268,14 +378,75 @@ struct LiveGuestDisplayView: View {
         return model.statusText.isEmpty ? "Idle." : model.statusText
     }
 
-    private func start() {
-        guard let executable, executable.isFileURL else { return }
-        rendererError = nil
-        sessionGeneration += 1
-        model.start(AuthoredPESessionConfiguration(
+    private var phaseTitle: String {
+        switch model.phase {
+        case .idle: "idle"
+        case .starting: "starting"
+        case .ready: "ready"
+        case .presenting: "presenting"
+        case .paused: "paused"
+        case .stopping: "stopping"
+        case .finished: "finished"
+        case .failed: "failed"
+        }
+    }
+
+    private func configuration() -> AuthoredPESessionConfiguration? {
+        guard let executable, executable.isFileURL else { return nil }
+        return AuthoredPESessionConfiguration(
             executable: AuthoredPESessionImage(url: executable),
             companions: [],
             backend: backend
-        ))
+        )
+    }
+
+    private func start() {
+        guard let configuration = configuration() else { return }
+        rendererError = nil
+        screenshotMessage = nil
+        model.start(configuration)
+    }
+
+    private func restart() {
+        guard let configuration = configuration() else { return }
+        rendererError = nil
+        screenshotMessage = nil
+        model.restart(configuration)
+    }
+
+    private func exportTelemetry() {
+        do {
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.json, .commaSeparatedText]
+            panel.nameFieldStringValue = "xenora-performance-\(Int(Date().timeIntervalSince1970)).json"
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
+            if destination.pathExtension.lowercased() == "csv" {
+                try telemetry.csv().write(to: destination, atomically: true, encoding: .utf8)
+            } else {
+                try telemetry.jsonData().write(to: destination, options: .atomic)
+            }
+            screenshotMessage = "Performance metrics exported: \(destination.path)"
+        } catch {
+            screenshotMessage = "Performance metric export failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func captureScreenshot() {
+        guard let frame = model.frame else { return }
+        do {
+            let data = try frame.pngData()
+            let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser
+            let directory = pictures.appendingPathComponent("Xenora", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let timestamp = Int(Date().timeIntervalSince1970 * 1000)
+            let name = "xenora-session-\(model.sessionGeneration)-frame-\(frame.sequence)-\(timestamp).png"
+            let destination = directory.appendingPathComponent(name)
+            try data.write(to: destination, options: .atomic)
+            screenshotMessage = "Screenshot saved: \(destination.path)"
+            NSWorkspace.shared.activateFileViewerSelecting([destination])
+        } catch {
+            screenshotMessage = "Screenshot failed: \(error.localizedDescription)"
+        }
     }
 }

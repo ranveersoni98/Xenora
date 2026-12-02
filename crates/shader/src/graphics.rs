@@ -109,6 +109,7 @@ struct StageIr {
     position: Option<Export>,
     parameters: [Option<Export>; 8],
     colors: [Option<Export>; 4],
+    depth: Option<Export>,
 }
 
 impl StageIr {
@@ -167,16 +168,21 @@ pub fn compile_graphics(
         });
     }
     let color_count = usize::from(color_mask.count_ones() as u8);
-    let final_color_offset = pixel.colors[..color_count]
+    let final_export_offset = pixel.colors[..color_count]
         .iter()
         .flatten()
+        .chain(&pixel.depth)
         .map(|export| export.offset)
         .max()
         .expect("contiguous color export");
-    for export in pixel.colors[..color_count].iter().flatten() {
-        if export.done != (export.offset == final_color_offset) {
+    for export in pixel.colors[..color_count]
+        .iter()
+        .flatten()
+        .chain(&pixel.depth)
+    {
+        if export.done != (export.offset == final_export_offset) {
             return Err(CompileError::GraphicsLink {
-                reason: "pixel DONE must be set only on the final contiguous MRT export",
+                reason: "pixel DONE must be set only on the final MRT or MRTZ export",
             });
         }
     }
@@ -292,6 +298,9 @@ pub fn compile_graphics(
     for index in 0..color_count {
         let _ = writeln!(msl, "    float4 color{index} [[color({index})]];");
     }
+    if pixel.depth.is_some() {
+        msl.push_str("    float depth [[depth(any)]];\n");
+    }
     msl.push_str("};\n\n");
     let mut params = Vec::new();
     if interpolates {
@@ -322,6 +331,11 @@ pub fn compile_graphics(
             let field = format!("output.color{index}");
             emit_export(color, &target, &field, &mut ir, &mut msl);
         }
+    }
+    if let Some(depth) = &pixel.depth {
+        let [depth_value, _, _, _] = depth.values;
+        let _ = writeln!(ir, "{:04x}: export.f32 mrtz, {depth_value}", depth.offset);
+        let _ = writeln!(msl, "    output.depth = {depth_value};");
     }
     msl.push_str("    return output;\n}\n");
     Ok(CompiledShader {
@@ -968,6 +982,7 @@ fn lift(
                     (Stage::Pixel, ExportTarget::RenderTarget { index, .. }) => {
                         &mut ir.colors[usize::from(index)]
                     }
+                    (Stage::Pixel, ExportTarget::Depth { .. }) => &mut ir.depth,
                     _ => return Err(error("export target is invalid for this stage")),
                 };
                 if slot.is_some() {
@@ -978,7 +993,9 @@ fn lift(
                     values: [read(a)?, read(b)?, read(c)?, read(d)?],
                     done: matches!(
                         target,
-                        ExportTarget::Position0 | ExportTarget::RenderTarget { done: true, .. }
+                        ExportTarget::Position0
+                            | ExportTarget::RenderTarget { done: true, .. }
+                            | ExportTarget::Depth { done: true }
                     ),
                 });
                 exporting = true;

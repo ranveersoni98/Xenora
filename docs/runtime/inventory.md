@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1996 |
-| Typed registry services | 1136 |
-| Manual code registrations | 860 |
+| Canonical services | 2017 |
+| Typed registry services | 1143 |
+| Manual code registrations | 874 |
 | Canonical libraries | 68 |
-| Implemented | 369 |
-| Partial | 1548 |
+| Implemented | 372 |
+| Partial | 1566 |
 | Stub | 79 |
 | Data-import services | 23 |
 | Aliases of every kind | 1209 |
@@ -44,10 +44,10 @@ independent acceptance or compatibility claims.
 | <code>d3d12.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>gameinput.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>iphlpapi.dll</code> | <code>other</code> | 18 | 18 | 0 | 0 | 16 | 2 | 0 | 0 |
+| <code>iphlpapi.dll</code> | <code>other</code> | 25 | 25 | 0 | 0 | 18 | 7 | 0 | 0 |
 | <code>kernel32.dll</code> | <code>windows-system</code> | 374 | 321 | 53 | 0 | 20 | 348 | 6 | 4 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
-| <code>libhttpclient.gdk.dll</code> | <code>other</code> | 47 | 0 | 47 | 0 | 0 | 47 | 0 | 0 |
+| <code>libhttpclient.gdk.dll</code> | <code>other</code> | 58 | 0 | 58 | 0 | 0 | 58 | 0 | 0 |
 | <code>libstdc++-6.dll</code> | <code>c++-support</code> | 18 | 3 | 15 | 0 | 15 | 3 | 0 | 0 |
 | <code>libwinpthread-1.dll</code> | <code>c++-support</code> | 8 | 7 | 1 | 0 | 4 | 4 | 0 | 0 |
 | <code>mfplat.dll</code> | <code>other</code> | 6 | 0 | 6 | 0 | 0 | 6 | 0 | 0 |
@@ -67,7 +67,7 @@ independent acceptance or compatibility claims.
 | <code>vcruntime140_1.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>winhttp.dll</code> | <code>other</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>wintypes.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
-| <code>ws2_32.dll</code> | <code>windows-networking</code> | 68 | 3 | 65 | 0 | 7 | 61 | 0 | 6 |
+| <code>ws2_32.dll</code> | <code>windows-networking</code> | 70 | 3 | 67 | 0 | 7 | 63 | 0 | 6 |
 | <code>xapu.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
 | <code>xboxbvhbuilder.dll</code> | <code>other</code> | 7 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
@@ -81,7 +81,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 20 | 2 | 0 | 22 | 0 | 0 | 0 |
 | <code>xenora_gameinput_v0.dll</code> | <code>xenora-fixture</code> | 22 | 0 | 22 | 0 | 0 | 22 | 0 | 0 |
-| <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 35 | 0 | 35 | 0 | 35 | 0 | 0 | 0 |
+| <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 36 | 0 | 36 | 0 | 36 | 0 | 0 | 0 |
 | <code>xenora_mf_attributes.dll</code> | <code>xenora-fixture</code> | 38 | 0 | 38 | 0 | 0 | 16 | 22 | 0 |
 | <code>xenora_mf_pcm.dll</code> | <code>xenora-fixture</code> | 91 | 0 | 91 | 0 | 0 | 40 | 51 | 0 |
 | <code>xenora_msvc_class_exception.dll</code> | <code>xenora-fixture</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |

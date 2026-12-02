@@ -25,6 +25,13 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
+    ("iphlpapi.dll", "GetAdapterIndex"),
+    ("iphlpapi.dll", "GetFriendlyIfIndex"),
+    ("iphlpapi.dll", "GetNumberOfInterfaces"),
+    ("iphlpapi.dll", "GetBestInterface"),
+    ("iphlpapi.dll", "GetBestInterfaceEx"),
+    ("iphlpapi.dll", "GetIfTable"),
+    ("iphlpapi.dll", "GetIfEntry"),
     ("ntdll.dll", "RtlIpv4AddressToStringA"),
     ("ntdll.dll", "RtlIpv4AddressToStringExA"),
     ("ntdll.dll", "RtlIpv4AddressToStringW"),
@@ -260,8 +267,19 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     wide(&mut g, TEXT, "2001:::1");
     assert_eq!(
         g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
+        0
+    );
+    assert_eq!(
+        g.u64_at(OUT + 0x20),
+        TEXT + 12,
+        "terminates at the third colon"
+    );
+    wide(&mut g, TEXT, "not-ipv6");
+    assert_eq!(
+        g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
         0xC000_000D
     );
+    assert_eq!(g.u64_at(OUT + 0x20), TEXT);
     wide(&mut g, TEXT, "[fe80::1%7]:443");
     assert_eq!(
         g.call(
@@ -329,6 +347,12 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
     let end6a = g.call("RtlIpv6AddressToStringA", &[OUT + 0x30, ansi + 0x40]);
     assert_eq!(end6a, ansi + 0x40 + 22);
     assert_eq!(read_narrow(&g, ansi + 0x40), "2001:db8::ff00:42:8329");
+    narrow(&mut g, ansi, "2001:::1");
+    assert_eq!(
+        g.call("RtlIpv6StringToAddressA", &[ansi, OUT + 0x20, OUT + 0x30]),
+        0
+    );
+    assert_eq!(g.u64_at(OUT + 0x20), ansi + 6);
     narrow(&mut g, ansi, "[fe80::1%7]:443");
     assert_eq!(
         g.call(
@@ -572,6 +596,100 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         vec![127, 0, 0, 1]
     );
     assert_eq!(g.u16_at(OUT + 0x80 + 26), 1, "MIB_IPADDR_PRIMARY row type");
+
+    // Legacy interface queries expose the same one-interface machine.
+    wide(
+        &mut g,
+        TEXT,
+        r"\DEVICE\TCPIP_{58713751-7490-414E-A058-6C6F6F700001}",
+    );
+    assert_eq!(g.call("GetAdapterIndex", &[TEXT, OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    wide(
+        &mut g,
+        TEXT,
+        r"\DEVICE\TCPIP_{58713751-7490-414e-a058-6c6f6f700001}",
+    );
+    assert_eq!(
+        g.call("GetAdapterIndex", &[TEXT, OUT + 0x90]),
+        0,
+        "GUID hexadecimal digits are case-insensitive"
+    );
+    wide(
+        &mut g,
+        TEXT,
+        r"\DEVICE\TCPIP_{58713751-7490-414E-A058-6C6F6F700002}",
+    );
+    assert_eq!(g.call("GetAdapterIndex", &[TEXT, OUT + 0x90]), 55);
+    wide(&mut g, TEXT, "loopback");
+    assert_eq!(g.call("GetAdapterIndex", &[TEXT, OUT + 0x90]), 87);
+    assert_eq!(g.call("GetFriendlyIfIndex", &[0x1234_5678]), 0x0034_5678);
+    assert_eq!(g.call("GetNumberOfInterfaces", &[OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+
+    // Best-interface selection is honest about Xenora's loopback-only route machine.
+    let loopback_ipaddr = u32::from_le_bytes([127, 0, 0, 1]);
+    assert_eq!(
+        g.call(
+            "GetBestInterface",
+            &[u64::from(loopback_ipaddr), OUT + 0x90]
+        ),
+        0
+    );
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    assert_eq!(g.call("GetBestInterface", &[0x0808_0808, OUT + 0x90]), 1168);
+    let mut best_sa = [0u8; 28];
+    best_sa[..2].copy_from_slice(&2u16.to_le_bytes());
+    best_sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    g.memory.write_bytes(OUT + 0x700, &best_sa).unwrap();
+    assert_eq!(g.call("GetBestInterfaceEx", &[OUT + 0x700, OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    best_sa[..2].copy_from_slice(&23u16.to_le_bytes());
+    best_sa[4..8].copy_from_slice(&[0; 4]);
+    best_sa[8..24].copy_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+    g.memory.write_bytes(OUT + 0x700, &best_sa).unwrap();
+    assert_eq!(g.call("GetBestInterfaceEx", &[OUT + 0x700, OUT + 0x90]), 0);
+    assert_eq!(g.u32_at(OUT + 0x90), 1);
+    best_sa[8..24].copy_from_slice(&[0; 16]);
+    g.memory.write_bytes(OUT + 0x700, &best_sa).unwrap();
+    assert_eq!(
+        g.call("GetBestInterfaceEx", &[OUT + 0x700, OUT + 0x90]),
+        1168
+    );
+
+    // MIB-II interface table and entry expose the same single software loopback.
+    let if_table = OUT + 0x300;
+    g.memory.write_u32(OUT + 0x78, 4).unwrap();
+    assert_eq!(g.call("GetIfTable", &[if_table, OUT + 0x78, 0]), 122);
+    assert_eq!(g.u32_at(OUT + 0x78), 864);
+    assert_eq!(g.call("GetIfTable", &[if_table, OUT + 0x78, 0]), 0);
+    assert_eq!(g.u32_at(if_table), 1);
+    let row = if_table + 4;
+    assert_eq!(
+        read_wide(&g, row),
+        r"\DEVICE\TCPIP_{58713751-7490-414E-A058-6C6F6F700001}"
+    );
+    assert_eq!(g.u32_at(row + 512), 1);
+    assert_eq!(g.u32_at(row + 516), 24);
+    assert_eq!(g.u32_at(row + 520), 65_535);
+    assert_eq!(g.u32_at(row + 528), 0);
+    assert_eq!(g.u32_at(row + 540), 1);
+    assert_eq!(g.u32_at(row + 544), 5);
+    assert_eq!(g.u32_at(row + 600), 15);
+    assert_eq!(
+        (0..15)
+            .map(|i| g.memory.read_u8(row + 604 + i).unwrap())
+            .collect::<Vec<_>>(),
+        b"Xenora loopback".to_vec()
+    );
+    let entry = OUT + 0x500;
+    g.memory.write_bytes(entry, &[0; 0x360]).unwrap();
+    g.memory.write_u32(entry + 512, 1).unwrap();
+    assert_eq!(g.call("GetIfEntry", &[entry]), 0);
+    assert_eq!(g.u32_at(entry + 516), 24);
+    assert_eq!(g.u32_at(entry + 600), 15);
+    g.memory.write_u32(entry + 512, 2).unwrap();
+    assert_eq!(g.call("GetIfEntry", &[entry]), 2);
     // Adapter structure uses the documented x64 length/index and loopback type fields.
     g.memory.write_u32(OUT + 0x78, 0).unwrap();
     assert_eq!(

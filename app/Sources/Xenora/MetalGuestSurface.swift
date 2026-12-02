@@ -50,6 +50,20 @@ fragment float4 guest_fragment(
 }
 """
 
+/// How the guest frame is fitted to the session window.
+enum GuestAspectMode: String, CaseIterable, Identifiable, Sendable {
+    case preserve
+    case stretch
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .preserve: "Preserve aspect"
+        case .stretch: "Stretch to window"
+        }
+    }
+}
+
 /// What one presentation did, reported to the window.
 struct GuestPresentationReport: Equatable, Sendable {
     /// The scaling plan of the latest presentation; `nil` before the first.
@@ -94,6 +108,8 @@ final class GuestSurfaceRenderer {
 
     /// The user's upscaling choice for subsequent draws.
     var scaling = UpscalingMode.off
+    /// How the guest frame is fitted to the drawable.
+    var aspectMode = GuestAspectMode.preserve
     /// Receives presentation reports on the main actor: at once when the plan
     /// changes, otherwise at most every `reportInterval`, with a trailing
     /// report so the latest numbers always arrive.
@@ -190,11 +206,17 @@ final class GuestSurfaceRenderer {
             // `presentedTime` is host time in seconds, the same timebase as
             // `CACurrentMediaTime`, or zero when the drawable was never shown.
             drawable.addPresentedHandler { [weak self] presented in
+                PerformanceSignposts.event("Drawable presentation")
                 let presentedAt = presented.presentedTime
                 Task { @MainActor [weak self] in
                     self?.recordPresentation(receivedAt: receivedAt, presentedAt: presentedAt)
                 }
             }
+        }
+        let completionSignpost = PerformanceSignposts.identifier()
+        PerformanceSignposts.begin("GPU completion", id: completionSignpost)
+        command.addCompletedHandler { _ in
+            PerformanceSignposts.end("GPU completion", id: completionSignpost)
         }
         command.present(drawable)
         if let plan { report(plan, when: command) }
@@ -219,6 +241,9 @@ final class GuestSurfaceRenderer {
         commandBuffer: MTLCommandBuffer,
         liveResize: Bool
     ) -> PresentationScalingPlan? {
+        let encodingSignpost = PerformanceSignposts.identifier()
+        PerformanceSignposts.begin("Command encoding", id: encodingSignpost)
+        defer { PerformanceSignposts.end("Command encoding", id: encodingSignpost) }
         encodedFrameReceivedAt = nil
         if let waiting = pending {
             do throws(GuestFrameError) {
@@ -243,7 +268,7 @@ final class GuestSurfaceRenderer {
             // Conservatively mark the texture as read by this command buffer
             // before anything is encoded; the caller must commit it.
             ring.markCurrentUsed(by: commandBuffer)
-            let fit = Self.aspectFitPixels(content: input, into: target)
+            let fit = Self.presentationFrame(content: input, into: target, mode: aspectMode)
             var resolved = PresentationScalingPlan.resolve(
                 requested: scaling,
                 input: input,
@@ -264,6 +289,9 @@ final class GuestSurfaceRenderer {
                         stage = try MetalFXSpatialStage(device: device)
                         spatialStage = stage
                     }
+                    let metalFXSignpost = PerformanceSignposts.identifier()
+                    PerformanceSignposts.begin("MetalFX execution", id: metalFXSignpost)
+                    defer { PerformanceSignposts.end("MetalFX execution", id: metalFXSignpost) }
                     source = try stage.encode(
                         input: texture,
                         configuration: spatialConfiguration,
@@ -386,6 +414,20 @@ final class GuestSurfaceRenderer {
             znear: 0,
             zfar: 1
         )
+    }
+
+    /// The destination rectangle for the requested aspect behavior. Preserve
+    /// uses the centered aspect fit; stretch deliberately uses the whole
+    /// drawable and therefore may distort the guest image, as its label says.
+    nonisolated static func presentationFrame(
+        content: PixelSize, into target: PixelSize, mode: GuestAspectMode
+    ) -> (x: Int, y: Int, size: PixelSize) {
+        switch mode {
+        case .preserve:
+            aspectFitPixels(content: content, into: target)
+        case .stretch:
+            (0, 0, target)
+        }
     }
 
     /// The same centered fit in whole pixels, for an output texture that must
@@ -522,6 +564,7 @@ final class GuestMetalView: MTKView {
 struct MetalGuestSurface: NSViewRepresentable {
     let frame: LiveGuestFrame?
     var scaling = UpscalingMode.off
+    var aspectMode = GuestAspectMode.preserve
     /// Changes when a new session starts, which clears frame statistics.
     var sessionGeneration = 0
     let onButton: (UInt32, Bool) -> Void
@@ -545,6 +588,7 @@ struct MetalGuestSurface: NSViewRepresentable {
         view.onRendererError = onRendererError
         context.coordinator.attach(view)
         context.coordinator.renderer?.scaling = scaling
+        context.coordinator.renderer?.aspectMode = aspectMode
         context.coordinator.renderer?.onReport = onReport
         context.coordinator.renderer?.onNeedsDisplay = { [weak view] in
             guard let view else { return }
@@ -562,6 +606,10 @@ struct MetalGuestSurface: NSViewRepresentable {
             renderer.onReport = onReport
             if renderer.scaling != scaling {
                 renderer.scaling = scaling
+                view.setNeedsDisplay(view.bounds)
+            }
+            if renderer.aspectMode != aspectMode {
+                renderer.aspectMode = aspectMode
                 view.setNeedsDisplay(view.bounds)
             }
         }

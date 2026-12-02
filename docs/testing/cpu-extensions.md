@@ -407,6 +407,45 @@ literal expected 80-bit encodings, stack and tag wraparound, exception priority,
 behavior, pending flags, FNCLEX and an Intel-policy raw restored signaling
 NaN. Two independent source reviews checked the candidate before execution.
 
+### Internal x87 register transfers
+
+The stack model also supports FLD ST(i), FST/FSTP ST(i), FXCH, FFREE,
+FDECSTP/FINCSTP, FCHS and FABS. The public logical register type accepts
+only indices zero through seven. Register loads and stores preserve raw
+80-bit payloads and full tags; FLD captures the original source before TOP
+changes and FSTP addresses the destination before the original top is
+marked empty. The transfer policy follows the Intel extended-register
+instruction descriptions. AMD's FST instruction exception table does not
+explicitly exclude unsupported and signaling-NaN operands in the same way,
+so equivalence for those restored raw encodings remains unmeasured.
+
+All modeled operations first check the previous pending exception. Stack
+underflow raises IE and SF and clears C1; overflow raises IE and SF and
+sets C1. An empty FLD source takes priority over an occupied push slot
+according to Intel's general exception order and AMD table 6-19. Masked
+underflow copies or pushes the indefinite value; masked FXCH instead
+replaces each empty operand with indefinite before exchanging the pair,
+including aliased ST(0). Unmasked faults leave stack payloads, tags and
+TOP unchanged while recording the exception. FFREE marks only its logical
+tag empty, TOP rotation changes only TOP and C1, and FCHS/FABS operate on
+the raw sign bit. Undefined flags are preserved by the synthetic policy.
+
+These are data and status semantics only. The eventual guest dispatcher
+owns instruction pointers, actual pending exception delivery and retirement.
+
+On 2026-12-02, native ARM64 tests at `b8a0280e` passed 65 focused cases
+with zero failures or ignored cases. Twelve new independent tests covered
+raw register and tag transfers, wrapped TOP, aliases, all empty exchange
+combinations, masked and unmasked stack faults, pending exceptions,
+rotations and sign changes. Workspace format and strict loader Clippy
+passed. Two independent public-source reviews checked the scope and raw
+transfer policy. The evidence is class A for the local model only.
+
+Public sources (class B): [Intel SDM Vol. 2A individual instructions](https://cdrdv2-public.intel.com/812383/253666-sdm-vol-2a.pdf),
+[Intel Vol. 1 table 8-10 and exception order](https://cdrdv2-public.intel.com/835781/325462-sdm-vol-1-2abcd-3abcd-4.pdf#page=231),
+[AMD APM Vol. 1 tables 6-19 and 6-21](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=371)
+and [AMD APM Vol. 5](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26569.pdf).
+
 ### Checked x87 stack and control transfers
 
 The `cpu::x87_stack` guest-memory adapters connect the existing FLD binary32/64,

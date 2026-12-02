@@ -259,14 +259,11 @@ XSTATE_BV bit is clear. It validates the standard header and selected MXCSR
 before changing state. Invalid alignment, XCR0, header and MXCSR input leave
 the model and buffers unchanged.
 
-The model is deliberately separate from `CpuState` while decoder, DBT and
-runtime file ownership is coordinated. It has no guest-memory permission or
-partial-write model, no x87 arithmetic or exception delivery, no compacted
-save area, and no instruction decoding. The guest still refuses the instruction
-encodings listed above, and CPUID/XCR0 advertising is unchanged. Guest
-integration must attach the register file to `CpuState`, route FNINIT and the
-save/restore instructions together, enforce memory permissions and fault
-behavior, and independently accept the result before promoting feature bits.
+The original codec was separate from `CpuState`. It has no guest-memory
+permission or partial-write model, no x87 arithmetic or exception delivery,
+no compacted save area, and no instruction decoding. The subsequent checked
+memory and live-state integration is described below. CPUID/XCR0 advertising
+remains unchanged pending independent feature acceptance.
 
 Eight model tests use independent saved-image bytes and architectural fields,
 including nonzero TOP, MMX aliasing, both pointer formats, invalid restores,
@@ -312,11 +309,66 @@ legacy data and a preserved software tail across two pages. Two independent
 public-source reviews found no concrete issue in the implemented adapters.
 This test does not execute Metal or any x86 guest instruction.
 
-Actual guest dispatch and per-thread CPU state wiring remain pending.
-XSAVE guest saving also remains pending because disjoint selected writes
-need a checked scatter operation with sparse allocation preflight to
-preserve the synthetic transactional policy. The byte-area XSAVE codec is
-already tested; no capability bit is promoted by the new adapters.
+XSAVE guest saving remains pending because disjoint selected writes need a
+checked scatter operation with sparse allocation preflight to preserve the
+synthetic transactional policy. The byte-area XSAVE codec is already tested;
+no capability bit is promoted by the adapters.
+
+## Live FXSAVE and FXRSTOR instruction execution
+
+`CpuState` now owns all eight physical 80-bit x87 payloads and the five
+instruction/data pointer, selector and opcode fields. Existing XMM, YMM
+upper-half and MXCSR storage remains authoritative for interpreter and DBT;
+the checked state codec operates on a temporary snapshot. Both engines use
+that snapshot for FXSAVE/FXRSTOR, and a restore commits the extended state
+only after checked memory access and validation. FNINIT resets the x87
+control/status/tag words, pointers, opcode and selectors while preserving
+all physical payloads and SIMD state. Native DBT offsets for the original
+register fields remain unchanged, and the existing helper path is counted
+as a shared semantic instruction.
+
+The new memory-only `0F AE /0` and `/1` forms preserve effective legacy
+REX.W. Without it the save area contains the 32-bit pointer layout; with
+it the area uses 64-bit pointers. Both layouts transfer all sixteen XMM
+registers and leave YMM upper halves unchanged. Legal address-size and
+FS/GS/REX address extensions use the existing memory operand rules. Register
+encodings and LOCK or mandatory 66/F2/F3 prefixes are refused under the
+Intel no-mandatory-prefix policy. Save and restore are no-wait instructions;
+a pending x87 exception does not by itself prevent these transfers.
+
+The checked access contract described above is retained. The Intel-style
+synthetic codec saves the pointer fields even in cases where the AMD Vol. 5
+instruction description allows a narrower pointer update policy. Actual x86
+hardware behavior is unmeasured. Intel hardware also raises #UD if FXSR is
+clear; Xenora deliberately allows direct testing of its implemented FXSAVE
+forms while the conservative CPUID bit is withheld, consistent with its
+existing SIMD subset and its independent-acceptance policy. No feature bit
+is promoted. XSAVE/XRSTOR/XGETBV, remaining x87 guest opcodes, pending #MF
+delivery and the guest Windows CONTEXT serialization of x87 data are separate
+work. Internal CPU snapshots and cooperative thread contexts carry the new
+fields through the existing whole-CpuState copies.
+
+On 2026-12-02, native ARM64 tests at base `80e128c14` executed all four
+LLVM-assembled FXSAVE/FXRSTOR forms using both guest engines. The eight new
+`cpu_fxstate_execution` tests checked independently constructed 512-byte
+images, the nonzero TOP and physical tag/payload mapping, all sixteen XMM
+lanes, no-wait and FNINIT behavior, legal prefix/addressing, reserved MXCSR
+and checked memory faults, native/shared cached execution, and two distinct
+CPU contexts alternating at every instruction boundary. All eight passed.
+Nine focused loader targets, including the existing capability, SIMD state,
+extended state, x87 and integer-form suites, reported 95 passed, zero failed
+and zero ignored. The generated registry check and native LLVM fixture
+freshness check passed, including the four new rows in `fxstate.txt`.
+The native loader unit suite passed 841 tests with zero failures and seven
+ignored, and strict loader Clippy passed. Strict workspace Clippy found two
+`needless_range_loop` diagnostics at lines 33 and 47 of the unchanged
+`tests/acceptance/tests/v9_mubuf_fixtures.rs`. Both diagnostics were reproduced
+in an untouched archive of `80e128c14` using the specific acceptance target.
+The upstream diagnostics were reported on PR #2513. No complete workspace
+pass is claimed for this candidate.
+Two independent primary-source reviews checked the semantics and independent
+literal expected bytes. This is class A local synthetic CPU evidence, not
+native x86 hardware or independent feature admission.
 
 ## Isolated x87 stack and exact conversions
 

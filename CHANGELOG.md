@@ -216,6 +216,8 @@ exact revision and known limitations.
 
 - Connect the extended-state codec to checked guest memory for legacy FXSAVE/FXRSTOR and standard XRSTOR, including selected-component reads, preserved software bytes and fault-atomic restore. Twelve integration tests and one software sparse-memory test pass locally; guest instruction dispatch and XSAVE scatter write remain pending (#2523).
 
+- Execute FXSAVE/FXSAVE64 and FXRSTOR/FXRSTOR64 in the interpreter and ARM64 DBT using the checked state-image transfers and live per-thread x87/SIMD state. FNINIT clears the x87 environment and retains register payloads. CPU capability bits remain withheld pending acceptance; XSAVE-family dispatch remains separate (#2570).
+
 - Add an isolated x87/MMX and standard FXSAVE/FXRSTOR/XSAVE/XRSTOR state-image model with physical register aliasing, independent layout and component-mask tests, and transactional invalid-input handling. The guest CPU dispatch and capability bits remain unchanged pending coordinated integration and acceptance (#2383).
 
 - Add the 44 baseline MMX packed-integer compute semantics using the existing vector primitives, with exact 64-bit pack/unpack layout and physical x87/MMX alias transitions. Independent tests cover all operations and memory-width metadata. Guest decoder, moves and capability reporting remain pending (#2553).

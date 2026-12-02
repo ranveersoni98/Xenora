@@ -92,6 +92,7 @@ fn routines() -> Vec<Vec<u8>> {
         vtable_routine(24),
         vtable_routine(32),
         vtable_routine(40),
+        vtable_routine(96),
     ]
 }
 const QI: usize = 0;
@@ -100,6 +101,7 @@ const RELEASE: usize = 2;
 const READ: usize = 3;
 const WRITE: usize = 4;
 const SEEK: usize = 5;
+const STAT: usize = 6;
 
 fn invoke(guest: &mut Guest, index: usize, object: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     for (address, value) in [(OBJECT, object), (ARG1, a1), (ARG2, a2), (ARG3, a3)] {
@@ -117,6 +119,12 @@ fn create_stream(guest: &mut Guest) -> u64 {
     let vtable = guest.memory.read_u64(stream).unwrap();
     assert_ne!(vtable, 0, "object has a guest vtable");
     assert_ne!(guest.memory.read_u64(vtable).unwrap(), 0);
+    assert_eq!(invoke(guest, STAT, stream, SCRATCH + 0x200, 0, 0), 0);
+    assert_eq!(
+        guest.u64_at(SCRATCH + 0x210),
+        0,
+        "newly allocated empty streams have zero logical size"
+    );
     stream
 }
 

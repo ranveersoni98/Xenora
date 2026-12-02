@@ -818,7 +818,9 @@ pub(crate) fn create_stream_on_hglobal(
         Data::Stream {
             base,
             capacity,
-            size: capacity as u64,
+            // A caller-supplied HGLOBAL initially contains capacity bytes;
+            // a newly allocated empty stream starts with zero logical bytes.
+            size: if global == 0 { 0 } else { capacity as u64 },
             position: 0,
             release_memory,
         },

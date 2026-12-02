@@ -3153,3 +3153,331 @@ fn wave47_bink_framebuffer_and_callbacks() {
     assert_eq!(g.call("SubmitExternalPcm", &[samples, 1, 2, 48000]), 0);
     assert_eq!(g.call("OpenCallbackMemory", &[src, 72]), 0);
 }
+#[test]
+fn wave26_audio_fixture_heap_and_shape() {
+    use support::{Guest, SCRATCH};
+    const D: &str = "xenora_audio_fixture.dll";
+    const I: &[(&str, &str)] = &[
+        (D, "HeapCreate"),
+        (D, "HeapDestroy"),
+        (D, "ApuAlloc"),
+        (D, "ApuFree"),
+        (D, "MapVirtual"),
+        (D, "MapApu"),
+        (D, "IsValid"),
+        (D, "ShapeAlloc"),
+        (D, "ShapeFree"),
+    ];
+    let mut g = Guest::new(I, &[]);
+    let o = SCRATCH + 64;
+    assert_eq!(g.call("HeapCreate", &[4096, o]), 0);
+    let h = g.u64_at(o);
+    assert_eq!(g.call("ApuAlloc", &[h, 128, 64, o]), 0);
+    let p = g.u64_at(o);
+    assert_eq!(p % 64, 0);
+    assert_eq!(g.call("IsValid", &[h, p + 127, 1]), 1);
+    assert_eq!(g.call("IsValid", &[h, p + 127, 2]), 0);
+    assert_eq!(g.call("MapVirtual", &[h, p + 8, 16, o]), 0);
+    let off = g.u64_at(o);
+    assert_eq!(g.call("MapApu", &[h, off, 16, o]), 0);
+    assert_eq!(g.u64_at(o), p + 8);
+    assert_eq!(g.call("ShapeAlloc", &[h, 2, o]), 0);
+    let shape = g.u64_at(o);
+    assert_ne!(p, shape);
+    assert_eq!(g.call("ApuFree", &[h, shape]), 0x80070057);
+    assert_eq!(g.call("HeapDestroy", &[h]), 0x800700aa);
+    assert_eq!(g.call("ShapeFree", &[h, shape]), 0);
+    assert_eq!(g.call("ApuFree", &[h, p]), 0);
+    assert_eq!(g.call("IsValid", &[h, p, 1]), 0);
+    assert_eq!(g.call("HeapDestroy", &[h]), 0);
+}
+
+#[test]
+fn wave26_audio_fixture_queue_and_dsp() {
+    use support::{Guest, SCRATCH};
+    const D: &str = "xenora_audio_fixture.dll";
+    const I: &[(&str, &str)] = &[
+        (D, "QueueConnect"),
+        (D, "QueueEnqueue"),
+        (D, "QueueResultCount"),
+        (D, "QueueDequeue"),
+        (D, "QueueDisconnect"),
+        (D, "DspConnect"),
+        (D, "DspActivate"),
+        (D, "DspSubmit"),
+        (D, "DspDeactivate"),
+        (D, "DspDisconnect"),
+    ];
+    let mut g = Guest::new(I, &[]);
+    let o = SCRATCH + 64;
+    let p = SCRATCH + 128;
+    let dst = SCRATCH + 256;
+    g.memory.write_bytes(p, &[0xe8, 3, 0xb8, 11]).unwrap(); // 1000, 3000
+    assert_eq!(g.call("QueueConnect", &[1, o]), 0);
+    let q = g.u64_at(o);
+    assert_eq!(g.call("QueueEnqueue", &[q, p, 2, 16384]), 0);
+    assert_eq!(g.call("QueueEnqueue", &[q, p, 2, 16384]), 0x800700aa);
+    assert_eq!(g.call("QueueResultCount", &[q, o]), 0);
+    assert_eq!(g.u64_at(o), 1);
+    assert_eq!(g.call("QueueDequeue", &[q, dst, 1, o]), 0x8007007a);
+    assert_eq!(g.call("QueueDequeue", &[q, dst, 2, o]), 0);
+    assert_eq!(g.u64_at(o), 2);
+    assert_eq!(g.u16_at(dst), 500);
+    assert_eq!(g.u16_at(dst + 2), 1500);
+    assert_eq!(g.call("QueueDisconnect", &[q]), 0);
+    assert_eq!(g.call("DspConnect", &[1, o]), 0);
+    let c = g.u64_at(o);
+    assert_eq!(g.call("DspActivate", &[c, 1, o]), 0);
+    let s = g.u64_at(o);
+    assert_eq!(g.call("DspActivate", &[c, 1, o]), 0x800700aa);
+    assert_eq!(g.call("DspSubmit", &[s, p, 2, 32768]), 0);
+    assert_eq!(g.u16_at(p), 500);
+    assert_eq!(g.u16_at(p + 2), 2000);
+    assert_eq!(g.call("DspDisconnect", &[c]), 0x800700aa);
+    assert_eq!(g.call("DspDeactivate", &[s]), 0);
+    assert_eq!(g.call("DspDisconnect", &[c]), 0);
+}
+
+#[test]
+fn wave39_native_apu_memory() {
+    const D: &str = "AcpHal.dll";
+    let mut g = Guest::new(
+        &[
+            (D, "ApuCreateHeap"),
+            (D, "ApuAlloc"),
+            (D, "ApuFree"),
+            (D, "ApuMapVirtualAddress"),
+            (D, "ApuMapApuAddress"),
+            (D, "ApuIsVirtualAddressValid"),
+        ],
+        &[],
+    );
+    let out = SCRATCH + 64;
+    assert_eq!(g.call("ApuCreateHeap", &[4096, 256]), 0);
+    assert_eq!(g.call("ApuAlloc", &[out, 0, 128, 64]), 0);
+    let p = g.u64_at(out);
+    assert_ne!(p, 0);
+    assert_eq!(p % 64, 0);
+    assert_eq!(g.u64_at(p), 0);
+    g.memory.write_bytes(p + 8, &[1, 2, 3, 4]).unwrap();
+    let dev = g.call("ApuMapVirtualAddress", &[p]);
+    assert_ne!(dev, 0);
+    assert_eq!(g.call("ApuMapVirtualAddress", &[p + 8]), dev + 8);
+    assert_eq!(g.call("ApuMapApuAddress", &[dev + 8]), p + 8);
+    assert_eq!(g.call("ApuIsVirtualAddressValid", &[p + 8, 4]), 1);
+    assert_eq!(g.call("ApuIsVirtualAddressValid", &[p + 2, 4]), 0);
+    assert_eq!(g.call("ApuIsVirtualAddressValid", &[p, 6]), 0);
+    assert_eq!(g.call("ApuMapVirtualAddress", &[p + 128]), 0);
+    assert_eq!(g.call("ApuMapApuAddress", &[dev + 128]), 0);
+    assert_eq!(g.call("ApuAlloc", &[out, 0, 4096, 64]), 0x8007000e);
+    assert_eq!(g.u64_at(out), p);
+    assert_eq!(g.call("ApuAlloc", &[out, out + 8, 8, 4]), 0x80004001);
+    assert_eq!(g.u64_at(out), p);
+    g.call("ApuFree", &[p]);
+    assert_eq!(g.call("ApuMapVirtualAddress", &[p]), 0);
+    assert_eq!(g.call("ApuMapApuAddress", &[dev]), 0);
+    assert_eq!(g.call("ApuIsVirtualAddressValid", &[p, 4]), 0);
+    assert_eq!(g.call("ApuAlloc", &[out, 0, 128, 64]), 0);
+    let second = g.u64_at(out);
+    assert_ne!(g.call("ApuMapVirtualAddress", &[second]), dev);
+    g.call("ApuFree", &[second]);
+}
+
+#[test]
+fn wave41_xapu_tagged_queue() {
+    const D: &str = "xapu.dll";
+    const I: &[(&str, &str)] = &[
+        (D, "XApuConnect"),
+        (D, "XApuEnqueueCommand"),
+        (D, "XApuGetResultCount"),
+        (D, "XApuDequeueResult"),
+        (D, "XApuDisconnect"),
+    ];
+    let mut g = Guest::new(I, &[]);
+    let input = SCRATCH;
+    let output = SCRATCH + 64;
+    let handle = SCRATCH + 96;
+    let cmd = SCRATCH + 128;
+    let result = SCRATCH + 256;
+    let count = SCRATCH + 384;
+    let cfg: Vec<u8> = [0x31504158u32, 2, 1, 4096, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    g.memory.write_bytes(input, &cfg).unwrap();
+    assert_eq!(g.call("XApuConnect", &[input, output, handle]), 0);
+    let h = g.u64_at(handle);
+    let memory = g.u64_at(output);
+    assert_ne!(h, 0);
+    assert_ne!(memory, 0);
+    assert_eq!(g.u64_at(output + 8), 0);
+    assert_eq!(g.u64_at(memory), 0);
+    let mut bytes = [0; 24];
+    bytes[..4].copy_from_slice(&1u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&42u32.to_le_bytes());
+    g.memory.write_bytes(cmd, &bytes).unwrap();
+    assert_eq!(g.call("XApuEnqueueCommand", &[h, cmd, count]), 0);
+    assert_eq!(g.u16_at(count), 1);
+    assert_eq!(g.call("XApuGetResultCount", &[h, count]), 1);
+    assert_eq!(g.u16_at(count), 0);
+    assert_eq!(g.call("XApuDisconnect", &[h, 0]), 0x800700aa);
+    assert_eq!(g.call("XApuDequeueResult", &[h, result]), 0);
+    assert_eq!(g.u16_at(result), 1);
+    assert_eq!(g.u16_at(result + 8), 42);
+    assert_eq!(g.call("XApuGetResultCount", &[h, count]), 0);
+    assert_eq!(g.u16_at(count), 1);
+    assert_eq!(g.call("XApuDequeueResult", &[h, result]), 0x8ac81001);
+    bytes[..4].copy_from_slice(&3u32.to_le_bytes());
+    g.memory.write_bytes(cmd, &bytes).unwrap();
+    assert_eq!(g.call("XApuEnqueueCommand", &[h, cmd, 0]), 0x80004001);
+    bytes[..4].copy_from_slice(&2u32.to_le_bytes());
+    g.memory.write_bytes(cmd, &bytes).unwrap();
+    assert_eq!(g.call("XApuEnqueueCommand", &[h, cmd, 0]), 0);
+    assert_eq!(g.call("XApuDequeueResult", &[h, result]), 0);
+    assert_eq!(g.u16_at(result), 2);
+    assert_eq!(g.call("XApuDisconnect", &[h, 0]), 0);
+    assert_eq!(g.call("XApuDisconnect", &[h, 0]), 0x80070057);
+}
+
+#[test]
+fn wave43_chad_tagged_dsp() {
+    const D: &str = "chad.dll";
+    const I: &[(&str, &str)] = &[
+        (D, "XDspConnectWithMaximumStreamLimit"),
+        (D, "XDspActivate"),
+        (D, "XDspSubmitCommand"),
+        (D, "XDspDeactivate"),
+        (D, "XDspDisconnect"),
+    ];
+    let mut g = Guest::new(I, &[]);
+    let tag = 0x3150_5344_4152_4f4e;
+    let co = SCRATCH + 32;
+    let so = SCRATCH + 40;
+    let taps = SCRATCH + 64;
+    let input = SCRATCH + 128;
+    let output = SCRATCH + 256;
+    g.memory.write_u64(co, 0xdead).unwrap();
+    assert_eq!(
+        g.call("XDspConnectWithMaximumStreamLimit", &[0, 1, co, 0]),
+        0x80004001
+    );
+    assert_eq!(g.u64_at(co), 0xdead);
+    assert_eq!(
+        g.call("XDspConnectWithMaximumStreamLimit", &[tag, 1, co, 0]),
+        0
+    );
+    let client = g.u64_at(co);
+    g.memory.write_bytes(taps, &[0, 64, 0, 64]).unwrap();
+    assert_eq!(g.call("XDspActivate", &[client, taps, 2, so]), 0);
+    let stream = g.u64_at(so);
+    assert_eq!(g.call("XDspActivate", &[client, taps, 2, so]), 0x8007000e);
+    assert_eq!(g.u64_at(so), stream);
+    g.memory.write_bytes(input, &[0xe8, 3, 0xb8, 11]).unwrap();
+    assert_eq!(
+        g.call("XDspSubmitCommand", &[stream, input, 0, 2]),
+        0x80070057
+    );
+    assert_eq!(g.call("XDspSubmitCommand", &[stream, input, output, 2]), 0);
+    assert_eq!(g.u16_at(output), 500);
+    assert_eq!(g.u16_at(output + 2), 2000);
+    g.memory.write_bytes(input, &5000i16.to_le_bytes()).unwrap();
+    assert_eq!(g.call("XDspSubmitCommand", &[stream, input, input, 1]), 0);
+    assert_eq!(g.u16_at(input), 4000);
+    assert_eq!(g.call("XDspDisconnect", &[client]), 0x8ac810a4);
+    assert_eq!(g.call("XDspDeactivate", &[stream]), 0);
+    assert_eq!(
+        g.call("XDspSubmitCommand", &[stream, input, output, 1]),
+        0x80070057
+    );
+    assert_eq!(g.call("XDspDisconnect", &[client]), 0);
+}
+
+#[test]
+fn wave44_shape_shared_apu_lifecycle() {
+    const D: &str = "AcpHal.dll";
+    const P: &str = "xenora_shape_fixture.dll";
+    const I: &[(&str, &str)] = &[
+        (D, "ApuCreateHeap"),
+        (D, "ApuAlloc"),
+        (D, "ApuFree"),
+        (D, "ApuMapVirtualAddress"),
+        (D, "ApuMapApuAddress"),
+        (D, "AcpHalCreate"),
+        (D, "AcpHalAllocateShapeContexts"),
+        (D, "AcpHalReleaseShapeContexts"),
+        (P, "DestroyShapeHal"),
+    ];
+    let mut g = Guest::new(I, &[]);
+    let tag = 0x3150_4148_534f_4e58;
+    let o = SCRATCH + 64;
+    let p_out = o + 16;
+    g.memory.write_u64(o, 0xdead).unwrap();
+    assert_eq!(g.call("AcpHalCreate", &[0, 2, o, 0]), 0x80004001);
+    assert_eq!(g.u64_at(o), 0xdead);
+    assert_eq!(g.call("ApuCreateHeap", &[192, 0]), 0);
+    assert_eq!(g.call("AcpHalCreate", &[tag, 2, o, 0]), 0);
+    let h = g.u64_at(o);
+    assert_eq!(g.call("AcpHalCreate", &[tag, 2, o, 0]), 0);
+    let other = g.u64_at(o);
+    assert_ne!(h, other);
+    assert_eq!(g.call("AcpHalAllocateShapeContexts", &[h, 2, p_out]), 0);
+    let p = g.u64_at(p_out);
+    assert_eq!(p % 64, 0);
+    assert_eq!(g.u64_at(p), 0);
+    let device = g.call("ApuMapVirtualAddress", &[p + 64]);
+    assert_ne!(device, 0);
+    assert_eq!(g.call("ApuMapApuAddress", &[device]), p + 64);
+    assert_eq!(
+        g.call("AcpHalAllocateShapeContexts", &[h, 1, p_out]),
+        0x8007000e
+    );
+    assert_eq!(g.u64_at(p_out), p);
+    assert_eq!(
+        g.call("AcpHalAllocateShapeContexts", &[other, 2, p_out]),
+        0x8007000e
+    );
+    assert_eq!(g.call("ApuAlloc", &[o, 0, 65, 64]), 0x8007000e);
+    assert_eq!(
+        g.call("AcpHalReleaseShapeContexts", &[other, p, 2]),
+        0x80070057
+    );
+    assert_eq!(g.call("AcpHalReleaseShapeContexts", &[h, p, 1]), 0x80070057);
+    assert_eq!(g.call("DestroyShapeHal", &[h]), 0x800700aa);
+    assert_eq!(g.call("AcpHalReleaseShapeContexts", &[h, p, 2]), 0);
+    assert_eq!(g.call("ApuMapApuAddress", &[device]), 0);
+    assert_eq!(g.call("AcpHalReleaseShapeContexts", &[h, p, 2]), 0x80070057);
+    assert_eq!(g.call("ApuAlloc", &[o, 0, 192, 64]), 0);
+    let regular = g.u64_at(o);
+    assert_eq!(
+        g.call("AcpHalReleaseShapeContexts", &[other, regular, 3]),
+        0x80070057
+    );
+    assert_eq!(g.call("ApuFree", &[regular]), 0);
+    assert_eq!(g.call("DestroyShapeHal", &[h]), 0);
+    assert_eq!(g.call("DestroyShapeHal", &[other]), 0);
+    assert_eq!(
+        g.call("AcpHalAllocateShapeContexts", &[h, 1, p_out]),
+        0x80070057
+    );
+}
+
+#[test]
+fn wave44_shape_reject_generic_free() {
+    const D: &str = "AcpHal.dll";
+    let mut g = Guest::new(
+        &[
+            (D, "ApuCreateHeap"),
+            (D, "AcpHalCreate"),
+            (D, "AcpHalAllocateShapeContexts"),
+            (D, "ApuFree"),
+        ],
+        &[],
+    );
+    let o = SCRATCH + 64;
+    assert_eq!(g.call("ApuCreateHeap", &[4096, 0]), 0);
+    assert_eq!(g.call("AcpHalCreate", &[0x3150_4148_534f_4e58, 1, o, 0]), 0);
+    let h = g.u64_at(o);
+    assert_eq!(g.call("AcpHalAllocateShapeContexts", &[h, 1, o]), 0);
+    let p = g.u64_at(o);
+    assert_eq!(g.fails("ApuFree", &[p]), support::RUNTIME_LIMIT);
+}

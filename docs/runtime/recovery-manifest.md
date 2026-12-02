@@ -4,7 +4,7 @@ Comparison: `wave63-boot` against main `3dbe95d28`; this is an inventory of chan
 
 The selected PE reached relocation before an unresolved import stopped startup. The complete live registry comparison at that checkpoint found 140 missing keys and one stub among 587 distinct imports. Synthetic fixture namespaces are not evidence of console execution.
 
-After the class-throw, RTTI and Bink recovery, the generated live inventory reports 1747 canonical services: 298 implemented, 1369 partial and 80 stub. A partial status means the registered handler implements only its documented subset; it is not a claim of complete library compatibility.
+After the class-throw, RTTI, Bink and audio recovery, the generated live inventory reports 1786 canonical services: 298 implemented, 1408 partial and 80 stub. A partial status means the registered handler implements only its documented subset; it is not a claim of complete library compatibility.
 
 | File | Status, scope and verification |
 | --- | --- |
@@ -47,10 +47,10 @@ After the class-throw, RTTI and Bink recovery, the generated live inventory repo
 | `crates/loader/src/services.rs` | Partially integrated historical service registrations and reuse of newer typed handlers. Tests: runtime_file_types wave and recovered_ cases. Remaining registration differences require review. |
 | `crates/loader/src/services/advapi.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/advapi/bcrypt.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/apu_memory.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/audio_hal_fixture.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/apu_memory.rs` | Recovered APU heap allocation/free, address translation and SHAPE context allocation/release with bounded ownership. Real APU hardware and XDsp execution remain unsupported. Tests: services::apu_memory::tests and runtime_file_types wave39/44. |
+| `crates/loader/src/services/audio_hal_fixture.rs` | Recovered the synthetic audio fixture heap, SHAPE and queue/DSP paths. Fixture-only; no host audio device. Tests: services::audio_hal_fixture::tests and runtime_file_types wave26. |
 | `crates/loader/src/services/bvh_fixture_bridge.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/chad_dsp.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/chad_dsp.rs` | Recovered bounded chad.dll stream activation, connection limits, submit and disconnect commands. Test: services::chad_dsp::tests and runtime_file_types wave43. |
 | `crates/loader/src/services/com.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/console.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/crt.rs` | Pending source and contract review; no recovery or verification claim. |
@@ -106,7 +106,7 @@ After the class-throw, RTTI and Bink recovery, the generated live inventory repo
 | `crates/loader/src/services/threads.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/wasapi.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/winsock.rs` | Pending source and contract review; no recovery or verification claim. |
-| `crates/loader/src/services/xapu_queue.rs` | Pending source and contract review; no recovery or verification claim. |
+| `crates/loader/src/services/xapu_queue.rs` | Recovered the tagged xapu.dll command/result FIFO with transactional enqueue and bounded counts. Test: services::xapu_queue::tests and runtime_file_types wave41. |
 | `crates/loader/src/services/xasync.rs` | Recovered offline native completion against current queue signaling. Test: runtime_file_types wave14; broader async changes still require review. |
 | `crates/loader/src/services/xaudio2.rs` | Pending source and contract review; no recovery or verification claim. |
 | `crates/loader/src/services/xaudio2_audio.rs` | Pending source and contract review; no recovery or verification claim. |

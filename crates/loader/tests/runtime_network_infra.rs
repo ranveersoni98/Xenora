@@ -25,6 +25,7 @@ const IMPORTS: &[(&str, &str)] = &[
     ("iphlpapi.dll", "GetExtendedUdpTable"),
     ("iphlpapi.dll", "FreeMibTable"),
     ("iphlpapi.dll", "GetIpAddrTable"),
+    ("iphlpapi.dll", "InitializeUnicastIpAddressEntry"),
     ("iphlpapi.dll", "GetAdapterIndex"),
     ("iphlpapi.dll", "GetFriendlyIfIndex"),
     ("iphlpapi.dll", "GetNumberOfInterfaces"),
@@ -650,6 +651,21 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         vec![127, 0, 0, 1]
     );
     assert_eq!(g.u16_at(OUT + 0x80 + 26), 1, "MIB_IPADDR_PRIMARY row type");
+
+    // Unicast-row initialization uses the documented x64 layout and defaults.
+    let row_init = OUT + 0x900;
+    g.memory.write_bytes(row_init, &[0xaa; 80]).unwrap();
+    assert_eq!(g.call("InitializeUnicastIpAddressEntry", &[row_init]), 0);
+    assert_eq!(g.u64_at(row_init), 0, "address union is zeroed");
+    assert_eq!(g.u64_at(row_init + 32), 0, "interface LUID is zeroed");
+    assert_eq!(g.u32_at(row_init + 40), 0, "interface index is zeroed");
+    assert_eq!(g.u32_at(row_init + 44), 16, "prefix origin unchanged");
+    assert_eq!(g.u32_at(row_init + 48), 16, "suffix origin unchanged");
+    assert_eq!(g.u32_at(row_init + 52), u32::MAX);
+    assert_eq!(g.u32_at(row_init + 56), u32::MAX);
+    assert_eq!(g.memory.read_u8(row_init + 60).unwrap(), 0xff);
+    assert_eq!(g.memory.read_u8(row_init + 61).unwrap(), 0);
+    assert_eq!(g.u64_at(row_init + 72), 0, "timestamp is zeroed");
 
     // Legacy interface queries expose the same one-interface machine.
     wide(

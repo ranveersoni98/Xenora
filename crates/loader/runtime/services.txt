@@ -9063,6 +9063,13 @@ service iphlpapi.dll GetIpAddrTable(table: ptr, size: ptr, sorted: u32) -> u32
     ref iphlpapi.h GetIpAddrTable
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
+service iphlpapi.dll InitializeUnicastIpAddressEntry(row: ptr) -> void
+    handler initialize_unicast_ip_address_entry
+    status implemented
+    fails guest fault on unwritable row memory
+    ref netioapi.h InitializeUnicastIpAddressEntry
+    test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
+
 service iphlpapi.dll GetAdapterIndex(name: ptr, index: ptr) -> u32
     handler get_adapter_index
     status partial

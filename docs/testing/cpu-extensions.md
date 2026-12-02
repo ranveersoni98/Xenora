@@ -261,6 +261,48 @@ identified the XINUSE case. The implementation was corrected to the permitted
 conservative policy, and the regression test covers all masks under the three
 allowed XCR0 values.
 
+## Checked guest-memory transfers for extended state
+
+The `ExtendedState` guest-memory adapters use the normal checked
+`GuestMemory` boundary. `fxsave_guest` validates alignment and the full
+modeled canonical span, then writes bytes 0–415 in one checked operation
+without requiring read permission. Reserved bytes 416–463 and the
+software-owned tail 464–511 remain untouched under the existing synthetic
+codec policy. `fxrstor_guest` reads bytes 0–415 into a local image and
+restores the codec only after successful access and invalid-MXCSR checks.
+The YMM upper halves are preserved by both legacy operations.
+
+`xrstor_guest` first validates the 64-byte-aligned base, XCR0 and the
+standard header (bytes 512–535). It then reads only selected, present x87,
+XMM and YMM payloads, plus MXCSR whenever SSE or AVX is selected. An absent
+selected component initializes without reading its payload, and an
+unselected component is left unchanged. Intel SDM Vol. 1 §13.13 permits
+implementations to access additional bytes of selected components even
+when initializing them; the model adopts the documented minimal-access
+policy. It never reads a skipped component merely to reconstruct a whole
+image. Invalid header, MXCSR, alignment, canonical address, overflow or
+memory access leaves the state unchanged. The checked memory boundary
+retains normal guest access errors. Hardware fault precedence and exact
+access granularity outside the modeled fields are unresolved.
+
+On Apple M1 Max at base `098efeb4`, twelve independent integration tests
+exercise write-only legacy save, read-only restore, mapped and unmapped
+unused tails, split-region success and late access errors, header validation
+even for a zero mask, selected/unselected/initial components and mandatory
+MXCSR, canonical-span crossing and address overflow. Together with the
+existing eight image-codec and fourteen x87-stack tests, the final native
+run passed 34 tests, with zero failures or ignored tests. A separately
+filtered software demand-backed memory unit test also passed, checking
+legacy data and a preserved software tail across two pages. Two independent
+public-source reviews found no concrete issue in the implemented adapters.
+This test does not execute Metal or any x86 guest instruction.
+
+Actual guest dispatch and per-thread CPU state wiring remain pending.
+XSAVE guest saving also remains pending because disjoint selected writes
+need a checked scatter operation with sparse allocation preflight to
+preserve the synthetic transactional policy. The byte-area XSAVE codec is
+already tested; no capability bit is promoted by the new adapters.
+
 ## Isolated x87 stack and exact conversions
 
 The `cpu::x87_stack` model extends the same `ExtendedState`. It handles

@@ -18,6 +18,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The macOS app can run MetalFX temporal upscaling on Xenora's own animated test scene (File > Open MetalFX Temporal Fixture). The scene is rendered at a reduced resolution with jitter and supplies real depth and motion vectors computed from its own motion. A versioned input contract refuses frames with missing depth or motion vectors, wrong sizes or formats, out-of-range jitter or unsupported scale ratios before MetalFX is called. MetalFX history is reset on the first frame, a new session, size changes, recreated render targets, camera cuts and scaling mode changes. Measurement showed that MetalFX takes the opposite of the renderer's jitter, so Xenora negates it. On a local Apple M1 Max with Metal validation, 29 new tests passed with none skipped. Scaling 128 × 128 to 256 × 256, temporal output after 32 frames differed from a supersampled reference by a mean of 0.049 against 0.114 for bilinear; genuine motion vectors gave 0.099 under a panning camera against 0.221 with zero vectors. The Guest Presentation window still cannot use temporal scaling, because guest frames carry color only. Independent acceptance is pending (#2448).
+
 - Add Wave32 Local Data Share reads and writes of two separately addressed
   64-bit words. Both offset scales and equal-offset behavior passed synthetic
   tests against the CPU references and native Metal readback on an Apple M1

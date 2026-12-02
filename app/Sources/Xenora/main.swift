@@ -944,6 +944,9 @@ struct XenoraApp: App {
                         openWindow(id: LiveGuestDisplayView.windowID)
                     }
                     .keyboardShortcut("g", modifiers: [.command, .shift])
+                    Button("Open MetalFX Temporal Fixture") {
+                        openWindow(id: TemporalFixtureView.windowID)
+                    }
                 }
                 CommandGroup(after: .toolbar) {
                     Toggle("Show Metal HUD", isOn: Bindable(app.hud).enabled)
@@ -955,6 +958,11 @@ struct XenoraApp: App {
             LiveGuestDisplayView(graphics: app.graphics, capabilities: app.capabilities)
         }
         .defaultSize(width: 900, height: 720)
+
+        Window("MetalFX Temporal Fixture", id: TemporalFixtureView.windowID) {
+            TemporalFixtureView(capabilities: app.capabilities)
+        }
+        .defaultSize(width: 960, height: 720)
     }
 }
 

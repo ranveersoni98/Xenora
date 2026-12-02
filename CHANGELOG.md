@@ -18,6 +18,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Execute FXSAVE/FXSAVE64 and FXRSTOR/FXRSTOR64 in the interpreter and ARM64 DBT using the checked state-image transfers and live per-thread x87/SIMD state. FNINIT clears the x87 environment and retains register payloads. CPU capability bits remain withheld pending acceptance; XSAVE-family dispatch remains separate (#2570).
+
 - Add Wave32 Local Data Share reads and writes of two separately addressed
   64-bit words. Both offset scales and equal-offset behavior passed synthetic
   tests against the CPU references and native Metal readback on an Apple M1

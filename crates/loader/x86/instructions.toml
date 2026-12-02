@@ -261,6 +261,8 @@ shufps = { ref = "sdm SHUFPS" }
 shufpd = { ref = "sdm SHUFPD" }
 pinsrw = { ref = "sdm PINSRW" }
 pextrw = { ref = "sdm PEXTRW" }
+fxsave = { faults = true, ref = "sdm FXSAVE" }
+fxrstor = { faults = true, ref = "sdm FXRSTOR" }
 ldmxcsr = { ref = "sdm LDMXCSR" }
 lfence = { ref = "sdm LFENCE" }
 mfence = { ref = "sdm MFENCE" }
@@ -3244,6 +3246,26 @@ imm = "ub"
 src = "x"
 register_only = true
 
+# FXSAVE and FXRSTOR have a fixed memory image size. Effective REX.W is
+# decoded separately to select the instruction/data pointer layout in long mode.
+[[form]]
+op = "fxsave"
+map = "0f"
+opcode = 0xAE
+digit = 0
+enc = "rm"
+size = "n"
+memory_only = true
+
+[[form]]
+op = "fxrstor"
+map = "0f"
+opcode = 0xAE
+digit = 1
+enc = "rm"
+size = "n"
+memory_only = true
+
 [[form]]
 op = "ldmxcsr"
 map = "0f"
@@ -3303,7 +3325,7 @@ size = "n"
 memory_only = true
 
 # The fences are the register forms of digits 5 to 7; the r/m field is ignored.
-# The memory forms of those digits (the XSAVE family and CLFLUSH) are not
+# The memory forms of those digits (XRSTOR, XSAVEOPT and CLFLUSH) are not
 # declared.
 [[form]]
 op = "lfence"

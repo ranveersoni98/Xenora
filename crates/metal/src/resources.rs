@@ -895,7 +895,33 @@ pub struct HeapTexture {
     texture: Option<SendSync<Retained<ProtocolObject<dyn MTLTexture>>>>,
 }
 
+pub(crate) struct ResidentSample<'a> {
+    pub texture: &'a ProtocolObject<dyn MTLTexture>,
+    pub residency: Retained<ProtocolObject<dyn MTLResidencySet>>,
+}
+
 impl HeapTexture {
+    pub(crate) fn sample_on(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+    ) -> Result<ResidentSample<'_>, MetalError> {
+        let state = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
+        if !std::ptr::eq(Retained::as_ptr(&state.device.0), device) {
+            return Err(MetalError::new(
+                "device mismatch",
+                "texture heap belongs to a different Metal device",
+            ));
+        }
+        let texture = self
+            .texture
+            .as_ref()
+            .ok_or_else(|| MetalError::new("use-after-release", "heap texture was released"))?;
+        Ok(ResidentSample {
+            texture: &texture.0,
+            residency: state.residency_set.0.clone(),
+        })
+    }
+
     #[must_use]
     pub const fn id(&self) -> HeapResourceId {
         self.id

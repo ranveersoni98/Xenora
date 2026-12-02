@@ -213,7 +213,7 @@ fn metal_runs_the_existing_two_queue_guest_fence_fixture() {
 }
 
 // Exercise the production hosted adapter, not an integration-test draw callback.
-fn check_exported_bc1_frame(backend: &str) {
+fn exported_texture_frame(backend: &str, fixture: &str, guest_path: &str) -> Vec<u8> {
     let scratch = Scratch::new();
     let images = scratch.0.join("images");
     let build = Command::new("sh")
@@ -223,7 +223,7 @@ fn check_exported_bc1_frame(backend: &str) {
         .unwrap();
     assert_exit(&build, 0);
     let frame = scratch.0.join("frame.rgba");
-    let run = runner(&images.join("guest-textured-bc1-export-O1.exe"))
+    let run = runner(&images.join(fixture))
         .args([
             "--graphics-backend",
             backend,
@@ -233,7 +233,7 @@ fn check_exported_bc1_frame(backend: &str) {
             "--wall-seconds",
             "15",
             "--export-guest-file",
-            r"C:\bc1-frame.rgba",
+            guest_path,
         ])
         .arg(&frame)
         .output()
@@ -243,7 +243,16 @@ fn check_exported_bc1_frame(backend: &str) {
         &run,
         &format!("trace graphics backend={backend} frames=1 last_draws=1 width=8 height=8"),
     );
-    assert_eq!(fs::read(frame).unwrap(), [0, 255, 0, 255].repeat(64));
+    fs::read(frame).unwrap()
+}
+
+fn check_exported_bc1_frame(backend: &str) {
+    let frame = exported_texture_frame(
+        backend,
+        "guest-textured-bc1-export-O1.exe",
+        r"C:\bc1-frame.rgba",
+    );
+    assert_eq!(frame, [0, 255, 0, 255].repeat(64));
 }
 
 #[test]
@@ -255,4 +264,33 @@ fn reference_exports_the_guest_bc1_frame() {
 #[ignore = "requires native Metal and BC texture support"]
 fn metal_exports_the_guest_bc1_frame() {
     check_exported_bc1_frame("metal");
+}
+
+fn check_exported_mirror_frame(backend: &str) {
+    let frame = exported_texture_frame(
+        backend,
+        "guest-textured-mirror-O1.exe",
+        r"C:\mirror-frame.rgba",
+    );
+    // Point samples across one mirrored U period select 0,0,1,1,1,1,0,0.
+    // With MIRROR_ONCE on V, the first six rows select the bottom texels.
+    let top = [10, 10, 20, 20, 20, 20, 10, 10];
+    let bottom = [30, 30, 40, 40, 40, 40, 30, 30];
+    let expected: Vec<u8> = [bottom, bottom, bottom, bottom, bottom, bottom, top, top]
+        .into_iter()
+        .flatten()
+        .flat_map(|r| [r, 0, 0, 255])
+        .collect();
+    assert_eq!(frame, expected);
+}
+
+#[test]
+fn reference_exports_the_guest_mirror_frame() {
+    check_exported_mirror_frame("reference");
+}
+
+#[test]
+#[ignore = "requires a native Metal device"]
+fn metal_exports_the_guest_mirror_frame() {
+    check_exported_mirror_frame("metal");
 }

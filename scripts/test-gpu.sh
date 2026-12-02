@@ -86,6 +86,11 @@ timeout 30s cargo test --locked -p xenora-acceptance --test v9_scalar_immediate_
 
 
 
+# Checked-in binary32 rounding fixture against the directed IEEE replay (#2583).
+cargo test --locked -p xenora-acceptance --test v9_rounding_fixture --no-run
+timeout 30s cargo test --locked -p xenora-acceptance --test v9_rounding_fixture -- \
+    --ignored --nocapture --test-threads=1
+
 # Checked-in VOP1 conversion fixtures against the documented conversion rules (#2578).
 cargo test --locked -p xenora-acceptance --test v9_convert_fixtures --no-run
 timeout 30s cargo test --locked -p xenora-acceptance --test v9_convert_fixtures -- \

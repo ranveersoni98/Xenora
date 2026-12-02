@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1522 |
+| Canonical services | 1523 |
 | Typed registry services | 1079 |
-| Manual code registrations | 443 |
+| Manual code registrations | 444 |
 | Canonical libraries | 39 |
 | Implemented | 337 |
-| Partial | 1178 |
+| Partial | 1179 |
 | Stub | 7 |
 | Data-import services | 20 |
 | Aliases of every kind | 1186 |
@@ -58,7 +58,7 @@ independent acceptance or compatibility claims.
 | <code>wintypes.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>ws2_32.dll</code> | <code>windows-networking</code> | 68 | 3 | 65 | 0 | 7 | 61 | 0 | 6 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 2 | 2 | 0 | 0 | 0 | 2 | 0 | 0 |
-| <code>xenora_com_objects.dll</code> | <code>xenora-fixture</code> | 22 | 0 | 22 | 0 | 0 | 22 | 0 | 0 |
+| <code>xenora_com_objects.dll</code> | <code>xenora-fixture</code> | 23 | 0 | 23 | 0 | 0 | 23 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 20 | 2 | 0 | 22 | 0 | 0 | 0 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 34 | 0 | 34 | 0 | 34 | 0 | 0 | 0 |
 | <code>xenora_msvcp140_vtables.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |

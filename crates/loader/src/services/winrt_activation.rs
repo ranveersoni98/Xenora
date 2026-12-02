@@ -109,19 +109,26 @@ fn activation_factory(
         return Ok(REGDB_E_CLASSNOTREG);
     }
     let requested = read_guid(context.memory, iid)?;
-    let unknown = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
-    let (kind, data) = if requested == com_ext::IID_BUFFER_FACTORY {
-        (Kind::BufferFactory, Data::BufferFactory)
-    } else if requested == com_ext::IID_ACTIVATION_FACTORY || requested == unknown {
-        (Kind::ActivationFactory, Data::ActivationFactory)
-    } else {
-        return Ok(E_NOINTERFACE);
-    };
-    let object = com_ext::create_object(context.state, context.memory, kind, data)?;
+    let object = com_ext::create_object(
+        context.state,
+        context.memory,
+        Kind::ActivationFactory,
+        Data::ActivationFactory,
+    )?;
     if object == 0 {
         return Ok(E_OUTOFMEMORY);
     }
-    write_object(context.memory, output, object)?;
+    let Some(pointer) =
+        com_ext::interface_pointer(context.state, context.memory, object, &requested)?
+    else {
+        let _ = com_ext::release_object(context.state, context.memory, object)?;
+        return Ok(E_NOINTERFACE);
+    };
+    if pointer == 0 {
+        let _ = com_ext::release_object(context.state, context.memory, object)?;
+        return Ok(E_OUTOFMEMORY);
+    }
+    write_object(context.memory, output, pointer)?;
     Ok(S_OK)
 }
 

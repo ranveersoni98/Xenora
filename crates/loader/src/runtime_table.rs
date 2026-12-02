@@ -11466,9 +11466,9 @@ pub static SERVICES: [ServiceMetadata; 1079] = [
         result: "i32",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Buffer registration, or E_NOINTERFACE outside IActivationFactory/IBufferFactory; cross-interface QueryInterface between factory views is not modelled",
+        failure: "E_POINTER for null output, CO_E_NOTINITIALIZED before RoInitialize, REGDB_E_CLASSNOTREG outside the explicit Buffer registration, or E_NOINTERFACE outside the interfaces implemented by the agile factory object",
         reference: "roapi.h RoGetActivationFactory",
-        tests: &["runtime_winrt_activation::winrt_activation_registers_buffer_class_and_lifetime"],
+        tests: &["runtime_winrt_activation::buffer_factory_views_and_byte_access_share_object_lifetime"],
     },
     ServiceMetadata {
         library: "wintypes.dll",

@@ -14,7 +14,7 @@ use crate::dbt_cache::{
     CacheBenchmarkSnapshot, CacheError, CacheIdentity, CachedTranslation,
     PersistentTranslationCache,
 };
-use crate::jit::{JitError, JitMemory};
+use crate::jit::{JitBlock, JitBranchSite, JitError, JitMemory};
 use crate::memory::{GuestMemory, MemoryPermissions};
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment, decode};
 use crate::x86_exec;
@@ -322,6 +322,8 @@ struct LinkTarget {
     start: u64,
     /// Host address of the block's first instruction after the prologue.
     body: u64,
+    native_block: Option<JitBlock>,
+    body_word: usize,
 }
 
 /// One static successor of a block: the guest address control reaches and the
@@ -330,6 +332,7 @@ struct LinkTarget {
 struct LinkSlot {
     target: u64,
     rip: u64,
+    branch_site: Option<JitBranchSite>,
 }
 
 const TARGET_EPOCH_OFFSET: u32 = std::mem::offset_of!(LinkTarget, verified_epoch) as u32;
@@ -342,6 +345,8 @@ struct BlockLinks {
     target: LinkTarget,
     /// A block has at most two static successors, both sides of a `Jcc`.
     slots: [LinkSlot; 2],
+    native_branch_publication: bool,
+    branch_word: Option<usize>,
 }
 
 /// Owner of every [`BlockLinks`]. Emitted code embeds their host addresses and
@@ -358,7 +363,7 @@ struct LinkArena {
 const LINK_CHUNK: usize = 64;
 
 impl LinkArena {
-    fn allocate(&mut self, start: u64) -> *mut BlockLinks {
+    fn allocate(&mut self, start: u64, native_branch_publication: bool) -> *mut BlockLinks {
         if self.chunks.is_empty() || self.used == LINK_CHUNK {
             let chunk: Box<[BlockLinks]> = (0..LINK_CHUNK)
                 .map(|_| BlockLinks {
@@ -366,11 +371,15 @@ impl LinkArena {
                         verified_epoch: RETIRED_EPOCH,
                         start: 0,
                         body: 0,
+                        native_block: None,
+                        body_word: 0,
                     },
                     slots: [
-                        LinkSlot { target: 0, rip: 0 },
-                        LinkSlot { target: 0, rip: 0 },
+                        LinkSlot { target: 0, rip: 0, branch_site: None },
+                        LinkSlot { target: 0, rip: 0, branch_site: None },
                     ],
+                    native_branch_publication: false,
+                    branch_word: None,
                 })
                 .collect();
             self.chunks.push(Box::into_raw(chunk));
@@ -382,6 +391,7 @@ impl LinkArena {
         unsafe {
             let links = chunk.cast::<BlockLinks>().add(self.used);
             (*links).target.start = start;
+            (*links).native_branch_publication = native_branch_publication;
             self.used += 1;
             links
         }
@@ -500,7 +510,10 @@ impl CachedBlock {
 /// of a relative `JMP` or `CALL`, both sides of a `Jcc`) ends with an exit
 /// stub. The stub may jump straight to the translated block of that successor
 /// instead of returning to the dispatcher. Links are words in host data
-/// memory, read by the stub; emitted code is never rewritten.
+/// memory, read by the stub. By default emitted code is never rewritten.
+/// The opt-in native-publication constructor reserves a NOP before the
+/// indirect jump for single-successor blocks. It can publish a direct branch
+/// only at dispatcher boundaries, after all the same runtime guards.
 ///
 /// The stub follows a link only when all of these hold:
 ///
@@ -547,6 +560,8 @@ pub struct DbtEngine {
     /// Caller's direct-linking preference. Optional hot-block profiling
     /// overrides it temporarily so every block reaches the dispatcher.
     linking: bool,
+    native_branch_publication: bool,
+    native_branch_publications: usize,
     hot_profiler: HotBlockProfiler,
     services: HashMap<u64, HostServiceFn>,
     pub import_registry: Option<crate::imports::ImportRegistry>,
@@ -581,6 +596,8 @@ impl DbtEngine {
             code_end: 0,
             code_pages: CodePages::default(),
             linking: true,
+            native_branch_publication: false,
+            native_branch_publications: 0,
             hot_profiler: HotBlockProfiler::default(),
             services: HashMap::new(),
             import_registry: None,
@@ -593,6 +610,19 @@ impl DbtEngine {
             cache_identity: None,
             last_persistent_cache_error: None,
         })
+    }
+
+    /// Experimental native branch publication for single-successor blocks.
+    /// The default constructor retains the existing indirect-link path.
+    pub fn new_with_native_branch_publication(capacity: usize) -> Result<Self, JitError> {
+        let mut engine = Self::new(capacity)?;
+        engine.native_branch_publication = true;
+        Ok(engine)
+    }
+
+    /// Count successful native branch publications (including retargets).
+    pub fn native_branch_publications(&self) -> usize {
+        self.native_branch_publications
     }
 
     /// Enable or disable direct block linking; it is enabled by default.
@@ -1039,6 +1069,25 @@ impl DbtEngine {
             }
             let target = std::ptr::addr_of!((*selected.links).target) as u64;
             if (*slot).target != target {
+                if let Some(site) = (&mut (*slot).branch_site).as_mut() {
+                    // The dispatcher exclusively owns this engine and no
+                    // translated code is executing. Publish before changing
+                    // the data target, so its epoch and direct branch always
+                    // refer to the same translation.
+                    let target_record = &(*selected.links).target;
+                    let published = match target_record.native_block {
+                        Some(block) => self.jit.link_branch(site, block, target_record.body_word),
+                        None => Err(JitError::InvalidCodeHandle),
+                    };
+                    if published.is_ok() {
+                        self.native_branch_publications += 1;
+                    } else if self.jit.unlink_branch(site).is_err() {
+                        // A failed unlink must never make a stale direct
+                        // branch reachable under a newly verified target.
+                        (*slot).target = 0;
+                        return;
+                    }
+                }
                 (*slot).target = target;
                 self.link_metrics.links_installed += 1;
             }
@@ -1234,7 +1283,7 @@ impl DbtEngine {
         // selected only when less than a full block of budget is left. Every
         // full block can be a target, whatever its own last instruction.
         let links = if block_limit == MAX_BLOCK_INSTRUCTIONS {
-            self.links.allocate(start_rip)
+            self.links.allocate(start_rip, self.native_branch_publication)
         } else {
             std::ptr::null_mut()
         };
@@ -1259,10 +1308,25 @@ impl DbtEngine {
 
         let native_bytes = asm.instructions().len() * 4;
         let publish_started = self.profiling.then(Instant::now);
-        let emitted = self
-            .jit
-            .emit_block(asm.instructions())
-            .map_err(|_| ExitReason::JitCacheExhausted)?;
+        let emitted = if self.native_branch_publication && !links.is_null() {
+            // SAFETY: this freshly allocated record has no published target.
+            let records = unsafe { &mut *links };
+            let block = if let Some(word) = records.branch_word {
+                let (block, [site]) = self.jit.emit_linkable_block(asm.instructions(), [word])
+                    .map_err(|_| ExitReason::JitCacheExhausted)?;
+                records.slots[0].branch_site = Some(site);
+                block
+            } else {
+                let (block, []) = self.jit.emit_linkable_block::<0>(asm.instructions(), [])
+                    .map_err(|_| ExitReason::JitCacheExhausted)?;
+                block
+            };
+            records.target.native_block = Some(block);
+            records.target.body_word = body;
+            self.jit.entry_ptr(block).map_err(|_| ExitReason::JitCacheExhausted)?
+        } else {
+            self.jit.emit_block(asm.instructions()).map_err(|_| ExitReason::JitCacheExhausted)?
+        };
         if let Some(started) = publish_started {
             self.profile.jit_publish_ns += started.elapsed().as_nanos();
         }
@@ -1537,6 +1601,13 @@ fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: 
     asm.ldr_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
     asm.add_imm_64(X13, X13, 1);
     asm.str_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
+    // The reserved NOP is reachable only after the existing RIP, epoch and
+    // budget guards. Unpublished or unlinked sites use the old indirect path.
+    // Conditional two-successor blocks keep that path in this first stage.
+    if links.native_branch_publication && successors.len() == 1 {
+        links.branch_word = Some(asm.current_offset());
+        asm.nop();
+    }
     asm.ldr_uoff_64(X13, X12, TARGET_BODY_OFFSET);
     asm.br(X13);
     let exit = asm.current_offset();
@@ -6131,6 +6202,42 @@ mod tests {
         code.push(rel8(next, head));
         code.push(0xF4);
         code
+    }
+
+    #[test]
+    fn wave89_native_branch_publication_obeys_exact_budget_and_rewrite() {
+        let code = [0xEB, 0xFE]; // jmp to self
+        let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
+        let mut engine = DbtEngine::new_with_native_branch_publication(256 * 1024).unwrap();
+        let mut memory = link_memory(&code, rwx);
+        for budget in [256, 17, 16, 1, 513] {
+            let actual = engine.run(&mut link_cpu(), &mut memory, budget);
+            assert_eq!(outcome(actual, &memory), interpreted(&code, rwx, budget));
+        }
+        assert!(engine.native_branch_publications() > 0);
+        assert!(engine.link_metrics.links_followed > 0);
+        memory.write_bytes(ENTRY, &[0xF4]).unwrap();
+        let actual = engine.run(&mut link_cpu(), &mut memory, 256);
+        assert_eq!(outcome(actual, &memory), interpreted(&[0xF4, 0xFE], rwx, 256));
+        assert!(engine.link_metrics.targets_retired > 0);
+    }
+
+    #[test]
+    fn wave89_native_branch_retargets_after_guest_source_changes() {
+        let rwx = MemoryPermissions::READ_WRITE_EXECUTE;
+        // jmp +0; add rax, K; jmp back to the entry.
+        let mut code = [0xEB, 0x00, 0x48, 0x83, 0xC0, 1, 0xEB, 0xF8];
+        let mut engine = DbtEngine::new_with_native_branch_publication(256 * 1024).unwrap();
+        let mut memory = link_memory(&code, rwx);
+        for value in [1, 5, 2] {
+            code[5] = value;
+            memory.write_bytes(ENTRY + 5, &[value]).unwrap();
+            let before = engine.native_branch_publications();
+            let actual = engine.run(&mut link_cpu(), &mut memory, 300);
+            assert_eq!(outcome(actual, &memory), interpreted(&code, rwx, 300));
+            assert!(engine.native_branch_publications() > before);
+        }
+        assert!(engine.link_metrics.targets_retired >= 2);
     }
 
     #[test]

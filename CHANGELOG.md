@@ -169,6 +169,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Correct the AVX2 registry for 256-bit VMOVNTDQA aligned loads and the fixed 128-bit VINSERTI128 memory source. Six new dual-engine known-answer tests cover widths, lane selection and fault behavior. Existing negative expectations and workspace validation remain pending (#2500).
+
 - Restore the registered EXE TLS cleanup callback before normal CRT exit handlers.
 
 - Restore MSVC ios_base cleanup and wide stream state bindings to existing handlers.

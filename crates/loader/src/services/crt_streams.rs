@@ -538,6 +538,85 @@ pub(super) fn print_to_wide_buffer(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn print_to_wide_secure(
+    memory: &mut GuestMemory,
+    options: u64,
+    buffer: u64,
+    count: u64,
+    maximum: Option<u64>,
+    format: u64,
+    locale: u64,
+    arguments: u64,
+) -> Outcome<i32> {
+    if maximum == Some(0) && buffer == 0 && count == 0 {
+        return Ok(Ok(0));
+    }
+
+    if buffer == 0 || count == 0 {
+        return Ok(Err(Failed(-1, EINVAL)));
+    }
+
+    if format == 0 {
+        memory.write_u16(buffer, 0).map_err(fault)?;
+        return Ok(Err(Failed(-1, EINVAL)));
+    }
+
+    if options & !KNOWN_OPTIONS != 0 || locale != 0 {
+        return Err(RUNTIME_LIMIT);
+    }
+
+    let template = wide_format_string(memory, format)?;
+    let mut source = WideVaList {
+        memory,
+        next: arguments,
+    };
+
+    let floats = crt_format::Floats {
+        three_digit_exponents: options & LEGACY_THREE_DIGIT_EXPONENTS != 0,
+        standard_rounding: options & STANDARD_ROUNDING != 0,
+    };
+
+    let mut units = match super::crt_wformat::wformat(&template, &mut source, floats) {
+        Ok(units) => units,
+        Err(crt_format::FormatError::Invalid) => {
+            memory.write_u16(buffer, 0).map_err(fault)?;
+            return Ok(Err(Failed(-1, EINVAL)));
+        }
+        Err(crt_format::FormatError::Unsupported | crt_format::FormatError::TooLong) => {
+            return Err(RUNTIME_LIMIT);
+        }
+        Err(crt_format::FormatError::Fault(error)) => {
+            return Err(fault(error));
+        }
+    };
+
+    let len = units.len() as u64;
+
+    let truncation_allowed = maximum.is_some_and(|max| max == u64::MAX || max < count);
+
+    if len >= count && !truncation_allowed {
+        memory.write_u16(buffer, 0).map_err(fault)?;
+        return Ok(Err(Failed(-1, ERANGE)));
+    }
+
+    let capacity = maximum.unwrap_or(u64::MAX).min(count - 1);
+
+    let truncated = len > capacity;
+
+    units.truncate(capacity.min(len) as usize);
+    units.push(0);
+
+    let mut stored = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        stored.extend(unit.to_le_bytes());
+    }
+
+    memory.write_bytes(buffer, &stored).map_err(fault)?;
+
+    Ok(Ok(if truncated { -1 } else { len as i32 }))
+}
+
 pub(super) fn print_to_buffer(
     memory: &mut GuestMemory,
     options: u64,
@@ -2132,6 +2211,87 @@ impl StandardStreams {
             .map_err(|errno| Failed(0, errno)))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_msvc_file(
+        &mut self,
+        memory: &mut GuestMemory,
+        drive: &mut ObjectState,
+        name: u64,
+        flags: u32,
+        protection: u32,
+        wide: bool,
+        default_binary: bool,
+    ) -> Outcome<u64> {
+        const IN: u32 = 0x01;
+        const OUT: u32 = 0x02;
+        const ATE: u32 = 0x04;
+        const APP: u32 = 0x08;
+        const TRUNC: u32 = 0x10;
+        const BINARY: u32 = 0x20;
+
+        if name == 0 {
+            return Ok(Err(Failed(0, EINVAL)));
+        }
+
+        // Only unrestricted sharing is currently supported.
+        if protection != 0x40 || flags & !0x3F != 0 {
+            return Err(RUNTIME_LIMIT);
+        }
+
+        let access = flags & !(ATE | BINARY);
+
+        let mut mode = match access {
+            x if x == IN => b"r".to_vec(),
+            x if x == OUT || x == OUT | TRUNC => b"w".to_vec(),
+            x if x == IN | OUT => b"r+".to_vec(),
+            x if x == IN | OUT | TRUNC => b"w+".to_vec(),
+            x if x == APP || x == OUT | APP => b"a".to_vec(),
+            x if x == IN | APP || x == IN | OUT | APP => b"a+".to_vec(),
+            _ => return Ok(Err(Failed(0, EINVAL))),
+        };
+
+        if flags & BINARY != 0 {
+            mode.push(b'b');
+        }
+
+        let path = if wide {
+            let Some(Some(path)) = self.drive_name_wide_resolved(memory, name)? else {
+                return Ok(Err(Failed(0, EINVAL)));
+            };
+            path
+        } else {
+            let bytes = c_string(memory, name, MAX_NAME + 1).map_err(fault)?;
+
+            if bytes.len() as u64 > MAX_NAME {
+                return Ok(Err(Failed(0, EINVAL)));
+            }
+
+            let Some(path) = self.resolve_path(&bytes) else {
+                return Ok(Err(Failed(0, EINVAL)));
+            };
+
+            path
+        };
+
+        let file = match self
+            .opened
+            .open(memory, drive, path.as_bytes(), &mode, default_binary)
+        {
+            Ok(file) => file,
+            Err(errno) => return Ok(Err(Failed(0, errno))),
+        };
+
+        if flags & ATE != 0 {
+            if let Err(errno) = self.opened.seek(drive, file, 0, 2) {
+                // Attempt cleanup while preserving the original seek error.
+                let _ = self.close(memory, drive, file)?;
+                return Ok(Err(Failed(0, errno)));
+            }
+        }
+
+        Ok(Ok(file))
+    }
+
     /// `tmpfile`: a stream open for reading and writing in binary, deleted
     /// when it closes.
     pub(super) fn open_temporary(
@@ -2566,6 +2726,68 @@ impl StandardStreams {
 
     /// `fputwc`: one wide character to a stream, or `WEOF`. The conversion
     /// is the C locale's: the byte of the character, nothing above 255.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn print_wide(
+        &mut self,
+        memory: &GuestMemory,
+        drive: &mut ObjectState,
+        options: u64,
+        file: u64,
+        format: u64,
+        locale: u64,
+        arguments: u64,
+    ) -> Outcome<i32> {
+        if file == 0 || format == 0 {
+            return Ok(Err(Failed(-1, EINVAL)));
+        }
+
+        let known =
+            KNOWN_OPTIONS & !(LEGACY_VSPRINTF_NULL_TERMINATION | STANDARD_SNPRINTF_BEHAVIOR);
+
+        if options & !known != 0 || locale != 0 {
+            return Err(RUNTIME_LIMIT);
+        }
+
+        self.writable(file)?;
+
+        let template = wide_format_string(memory, format)?;
+        let mut source = WideVaList {
+            memory,
+            next: arguments,
+        };
+
+        let floats = crt_format::Floats {
+            three_digit_exponents: options & LEGACY_THREE_DIGIT_EXPONENTS != 0,
+            standard_rounding: options & STANDARD_ROUNDING != 0,
+        };
+
+        let units = match super::crt_wformat::wformat(&template, &mut source, floats) {
+            Ok(units) => units,
+            Err(crt_format::FormatError::Invalid) => {
+                return Ok(Err(Failed(-1, EINVAL)));
+            }
+            Err(crt_format::FormatError::Unsupported | crt_format::FormatError::TooLong) => {
+                return Err(RUNTIME_LIMIT);
+            }
+            Err(crt_format::FormatError::Fault(error)) => {
+                return Err(fault(error));
+            }
+        };
+
+        let count = units.len() as i32;
+
+        for unit in units {
+            match self.write_wide_unit(drive, u32::from(unit), file)? {
+                Ok(_) => {}
+                Err(Failed(_, errno)) => {
+                    return Ok(Err(Failed(-1, errno)));
+                }
+            }
+        }
+
+        Ok(Ok(count))
+    }
+
     pub(super) fn write_wide_unit(
         &mut self,
         drive: &mut ObjectState,
@@ -2788,6 +3010,7 @@ impl StandardStreams {
         drive: &mut ObjectState,
         name: u64,
         output: u64,
+        size64: bool,
     ) -> Outcome<i32> {
         let Some(Some(path)) = self.drive_name_wide_resolved(memory, name)? else {
             return Ok(Err(Failed(-1, EINVAL)));
@@ -2811,7 +3034,7 @@ impl StandardStreams {
         if !present {
             return Ok(Err(Failed(-1, ENOENT)));
         }
-        let mut block = [0u8; 48];
+        let mut block = [0u8; 56];
         let readonly = drive.drive_is_readonly(&path);
         let mut mode: u16 = if directory { 0x4000 } else { 0x8000 } | 0x100;
         if !readonly {
@@ -2819,11 +3042,19 @@ impl StandardStreams {
         }
         block[6..8].copy_from_slice(&mode.to_le_bytes());
         block[8..10].copy_from_slice(&1i16.to_le_bytes()); // st_nlink
-        block[20..24].copy_from_slice(&(size as u32).to_le_bytes());
-        for slot in [24, 32, 40] {
+        let (length, times) = if size64 {
+            block[24..32].copy_from_slice(&size.to_le_bytes());
+            (56, [32, 40, 48])
+        } else {
+            block[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+            (48, [24, 32, 40])
+        };
+        for slot in times {
             block[slot..slot + 8].copy_from_slice(&(-1i64).to_le_bytes());
         }
-        memory.write_bytes(output, &block).map_err(fault)?;
+        memory
+            .write_bytes(output, &block[..length])
+            .map_err(fault)?;
         Ok(Ok(0))
     }
 

@@ -22,6 +22,8 @@ Xbox hardware agreement or game compatibility.
 | Area | Current status | Evidence and limits |
 | --- | --- | --- |
 | AMD FidelityFX public SDK research | Research only | `docs/research/fidelityfx-metal.md` records a pinned public-revision license and Metal-equivalence reading. No AMD implementation source, shader or asset was copied. |
+| MetalFX spatial upscaling in the Guest Presentation window | Implemented, presentation-only | Optional and off by default. Apple's MetalFX spatial scaler enlarges guest frames for display, with capability checks and visible fallback to bilinear filtering. It does not reduce guest rendering work. Native Metal tests passed locally on Apple M1 Max with API and GPU validation. See `docs/app/metalfx-presentation.md`. |
+| MetalFX temporal upscaling, frame interpolation and denoising | Detected, not used | The app detects device support through MetalFX's own queries. No Xenora renderer supplies the depth, motion and jitter inputs these require. |
 | FidelityFX temporal upscaling or frame generation | Unsupported | No Xenora implementation exists. The default binary-only SDK license and exact-file MIT-list requirements mean every future use requires file-level license review before copying or adaptation. |
 
 ## Ray tracing support technology

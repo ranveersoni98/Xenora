@@ -887,6 +887,49 @@ fn xenora_create_root_signature(
     Ok(ok())
 }
 
+/// Create a root signature from a standalone RTS0 payload. The guest ABI is
+/// `(device, payloadAddress, payloadBytes, ppRootSignature)`. The payload must
+/// be 4-byte aligned, whole DWORDs and at most the codec's bounded 64 KiB;
+/// unsupported binding forms fail explicitly instead of being ignored.
+fn xenora_create_root_signature_rts0(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let device = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let address = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
+    let length = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
+    let out = args.get(3, memory).map_err(ExitReason::MemoryFault)?;
+    if out == 0
+        || !writable_out(memory, out)
+        || address == 0
+        || !address.is_multiple_of(4)
+        || !(24..=64 * 1024).contains(&length)
+        || !length.is_multiple_of(4)
+    {
+        return Ok(invalid_arg());
+    }
+    let length = length as usize;
+    let mut payload = vec![0u8; length];
+    if memory.read_bytes(address, &mut payload).is_err() {
+        return Ok(invalid_arg());
+    }
+    let mut graphics = lock_graphics(state)?;
+    let root_signature = match with_handle(
+        device,
+        memory,
+        GraphicsError::InvalidDeviceHandle,
+        |handle| graphics.create_root_signature_rts0(handle, &payload),
+    ) {
+        Ok(root_signature) => root_signature,
+        Err(error) => return Ok(binding_hresult(&error)),
+    };
+    if memory.write_u64(out, root_signature.to_u64()).is_err() {
+        return Ok(invalid_arg());
+    }
+    Ok(ok())
+}
+
 /// Bind at most one descriptor heap of each type to a command list. A heap
 /// handle of zero means that no heap of that type is bound.
 fn xenora_set_descriptor_heaps(
@@ -1450,6 +1493,10 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         xenora_create_sampler_from_desc
     );
     export!("XenoraCreateRootSignature", xenora_create_root_signature);
+    export!(
+        "XenoraCreateRootSignatureRts0",
+        xenora_create_root_signature_rts0
+    );
     export!("XenoraSetDescriptorHeaps", xenora_set_descriptor_heaps);
     export!(
         "XenoraSetGraphicsRootSignature",
@@ -1727,6 +1774,107 @@ mod tests {
             );
             xenora_create_descriptor_heap(state, &args, memory)
         });
+    }
+
+    fn textured_rts0_payload() -> Vec<u8> {
+        use crate::root_signature_codec::{Binding, Parameter, Range, RootSignature};
+        let table = |kind| Parameter {
+            visibility: 5,
+            binding: Binding::Table(vec![Range {
+                kind,
+                count: 1,
+                register: 0,
+                space: 0,
+                flags: 0,
+                offset: 0,
+            }]),
+        };
+        RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![table(0), table(3)],
+        }
+        .encode_rts0()
+        .expect("valid test RTS0 payload")
+    }
+
+    #[test]
+    fn rts0_root_signature_creation_validates_payload_and_reaches_runtime() {
+        let state = state();
+        let mut memory = memory();
+        let device = create_device_handle(&state, &mut memory);
+        let payload = textured_rts0_payload();
+        let payload_address = HANDLE_SLOT + 0x200;
+        memory
+            .write_bytes(payload_address, &payload)
+            .expect("payload bytes");
+        let out = HANDLE_SLOT + 0x40;
+        let args = Win64Args {
+            rcx: device,
+            rdx: payload_address,
+            r8: payload.len() as u64,
+            r9: out,
+            rsp: 0,
+        };
+        assert_eq!(
+            xenora_create_root_signature_rts0(&state, &args, &mut memory)
+                .expect("service call succeeds"),
+            ok()
+        );
+        assert_ne!(memory.read_u64(out).expect("root signature handle"), 0);
+
+        let before = live_objects(&state);
+        for (address, length) in [
+            (payload_address + 1, payload.len() as u64),
+            (payload_address, 20),
+            (payload_address, payload.len() as u64 + 4),
+        ] {
+            let args = Win64Args {
+                rcx: device,
+                rdx: address,
+                r8: length,
+                r9: out,
+                rsp: 0,
+            };
+            assert_eq!(
+                xenora_create_root_signature_rts0(&state, &args, &mut memory)
+                    .expect("service call succeeds"),
+                E_INVALIDARG_HRESULT,
+                "address {address:#x}, length {length}"
+            );
+        }
+
+        use crate::root_signature_codec::{Binding, Parameter, RootSignature};
+        let constants = RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![Parameter {
+                visibility: 0,
+                binding: Binding::Constants {
+                    register: 0,
+                    space: 0,
+                    count: 1,
+                },
+            }],
+        }
+        .encode_rts0()
+        .expect("valid constants RTS0 payload");
+        memory
+            .write_bytes(payload_address, &constants)
+            .expect("constants payload bytes");
+        let args = Win64Args {
+            rcx: device,
+            rdx: payload_address,
+            r8: constants.len() as u64,
+            r9: out,
+            rsp: 0,
+        };
+        assert_eq!(
+            xenora_create_root_signature_rts0(&state, &args, &mut memory)
+                .expect("service call succeeds"),
+            E_INVALIDARG_HRESULT
+        );
+        assert_eq!(live_objects(&state), before, "rejections allocated objects");
     }
 
     #[test]
@@ -2710,15 +2858,20 @@ mod tests {
                 .expect("service call succeeds"),
             ok()
         );
+        let rts0 = textured_rts0_payload();
+        let rts0_address = HANDLE_SLOT + 0x200;
+        memory
+            .write_bytes(rts0_address, &rts0)
+            .expect("RTS0 payload bytes");
         let root_args = Win64Args {
             rcx: device,
-            rdx: 0,
-            r8: 1,
+            rdx: rts0_address,
+            r8: rts0.len() as u64,
             r9: HANDLE_SLOT + 72,
             rsp: 0,
         };
         assert_eq!(
-            xenora_create_root_signature(&state, &root_args, &mut memory)
+            xenora_create_root_signature_rts0(&state, &root_args, &mut memory)
                 .expect("service call succeeds"),
             ok()
         );

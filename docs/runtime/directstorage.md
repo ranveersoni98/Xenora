@@ -86,10 +86,12 @@ submission, explicit submission, cancellation masks, status reuse, error-record
 reset, independent event waiters, atomic validation failures, aligned compressed
 file reads, unaligned plain file reads, zlib, raw DEFLATE primitives already
 covered by archive tests, raw LZ4, LZ4 frames, multi-megabyte memory copies,
-staging limits and output byte budgets. Independent LZ4 frame vectors were
-produced by the reference `lz4` command-line program, while their plaintext is
-recreated arithmetically in the tests. Local execution evidence is recorded in
-CLAIM-DSTORAGE-HOST-M1.
+staging limits and output byte budgets. A focused churn suite also performs
+10,000 queue create/close cycles and 10,000 submit/process memory-request
+cycles, then verifies that no queue entry, pending source byte or pending output
+byte remains. Independent LZ4 frame vectors were produced by the reference
+`lz4` command-line program, while their plaintext is recreated arithmetically
+in the tests. Local execution evidence is recorded in CLAIM-DSTORAGE-HOST-M1.
 
 Remaining unsupported contracts are guest COM/API registration, authentic
 Xbox `IDStorage*X` interface layout, GPU buffer or texture destinations,

@@ -328,7 +328,7 @@ fn sockaddr_ipv4(memory: &GuestMemory, address: u64) -> Outcome<(u32, u16)> {
     Ok((u32::from_be_bytes(raw), port))
 }
 
-/// GetAddrInfoW resolves numeric IPv4 and localhost into guest-owned serialized results.
+/// GetAddrInfoW resolves numeric IPv4/IPv6 and localhost into guest-owned serialized results.
 pub(crate) fn get_addr_info_w(
     context: &mut ServiceContext<'_>,
     node: u64,
@@ -343,27 +343,40 @@ pub(crate) fn get_addr_info_w(
     if node == 0 && service == 0 {
         return Ok(WSAHOST_NOT_FOUND);
     }
+    let mut hint_family = 0;
+    let mut socktype = 0;
     if hints != 0 {
-        let family = context.memory.read_u32(hints + 4).map_err(fault)?;
-        if family != 0 && family != 2 {
+        hint_family = context.memory.read_u32(hints + 4).map_err(fault)?;
+        if ![0, 2, 23].contains(&hint_family) {
             return Ok(WSAEAFNOSUPPORT);
         }
-        let socktype = context.memory.read_u32(hints + 8).map_err(fault)?;
+        socktype = context.memory.read_u32(hints + 8).map_err(fault)?;
         if socktype > 3 {
             return Ok(WSATYPE_NOT_FOUND);
         }
     }
     let node_units = read_wide(context.memory, node, 256)?;
-    let loopback = u32::from_be_bytes([127, 0, 0, 1]);
-    let address = if node == 0 {
-        loopback
-    } else if let Some(address) = parse_ipv4(&node_units) {
-        address
-    } else if String::from_utf16(&node_units)
+    let localhost = String::from_utf16(&node_units)
         .map(|name| name.eq_ignore_ascii_case("localhost"))
-        .unwrap_or(false)
-    {
-        loopback
+        .unwrap_or(false);
+    let ipv4 = parse_ipv4(&node_units);
+    let ipv6 = parse_ipv6_exact(&node_units);
+    let (family, address4, address6): (u32, u32, [u8; 16]) = if node == 0 || localhost {
+        if hint_family == 23 {
+            (23, 0, Ipv6Addr::LOCALHOST.octets())
+        } else {
+            (2, u32::from_be_bytes([127, 0, 0, 1]), [0; 16])
+        }
+    } else if let Some(address) = ipv4 {
+        if hint_family == 23 {
+            return Ok(WSAHOST_NOT_FOUND);
+        }
+        (2, address, [0; 16])
+    } else if let Some(address) = ipv6 {
+        if hint_family == 2 {
+            return Ok(WSAHOST_NOT_FOUND);
+        }
+        (23, 0, address)
     } else {
         return Ok(WSAHOST_NOT_FOUND);
     };
@@ -375,21 +388,24 @@ pub(crate) fn get_addr_info_w(
     } else {
         return Ok(WSATYPE_NOT_FOUND);
     };
-    let Some(allocation) = allocate(context.state, context.memory, 128) else {
+    let Some(allocation) = allocate(context.state, context.memory, 160) else {
         return Ok(WSAEINVAL);
     };
     let addrinfo = allocation;
     let sockaddr = allocation + 48;
-    let canon = allocation + 64;
-    let host = ipv4_units(address);
-    write_wide(context.memory, canon, &host)?;
-    let mut packed = [0u8; 48];
-    packed[4..8].copy_from_slice(&2u32.to_le_bytes());
-    let socktype = if hints == 0 {
-        0
+    let canon = allocation + 80;
+    let host_units = if family == 2 {
+        ipv4_units(address4)
     } else {
-        context.memory.read_u32(hints + 8).unwrap_or(0)
+        Ipv6Addr::from(address6)
+            .to_string()
+            .encode_utf16()
+            .collect()
     };
+    write_wide(context.memory, canon, &host_units)?;
+    let sockaddr_len = if family == 2 { 16u64 } else { 28u64 };
+    let mut packed = [0u8; 48];
+    packed[4..8].copy_from_slice(&family.to_le_bytes());
     packed[8..12].copy_from_slice(&socktype.to_le_bytes());
     let protocol = if socktype == 0 {
         0
@@ -399,17 +415,21 @@ pub(crate) fn get_addr_info_w(
         17u32
     };
     packed[12..16].copy_from_slice(&protocol.to_le_bytes());
-    packed[16..24].copy_from_slice(&16u64.to_le_bytes());
+    packed[16..24].copy_from_slice(&sockaddr_len.to_le_bytes());
     packed[24..32].copy_from_slice(&canon.to_le_bytes());
     packed[32..40].copy_from_slice(&sockaddr.to_le_bytes());
     context
         .memory
         .write_bytes(addrinfo, &packed)
         .map_err(fault)?;
-    let mut sa = [0u8; 16];
-    sa[..2].copy_from_slice(&2u16.to_le_bytes());
+    let mut sa = [0u8; 28];
+    sa[..2].copy_from_slice(&(family as u16).to_le_bytes());
     sa[2..4].copy_from_slice(&port.to_be_bytes());
-    sa[4..8].copy_from_slice(&address.to_be_bytes());
+    if family == 2 {
+        sa[4..8].copy_from_slice(&address4.to_be_bytes());
+    } else {
+        sa[8..24].copy_from_slice(&address6);
+    }
     context.memory.write_bytes(sockaddr, &sa).map_err(fault)?;
     context.memory.write_u64(result, addrinfo).map_err(fault)?;
     Ok(0)
@@ -438,13 +458,26 @@ pub(crate) fn get_name_info_w(
     if sockaddr == 0 || sockaddr_len < 16 {
         return Ok(WSAEINVAL);
     }
-    let (address, port) = sockaddr_ipv4(context.memory, sockaddr)?;
+    let family = context.memory.read_u16(sockaddr).map_err(fault)?;
+    let port = u16::from_be(context.memory.read_u16(sockaddr + 2).map_err(fault)?);
+    let host_units: Vec<u16> = if family == 2 {
+        let (address, _) = sockaddr_ipv4(context.memory, sockaddr)?;
+        ipv4_units(address)
+    } else if family == 23 && sockaddr_len >= 28 {
+        let mut raw = [0; 16];
+        context
+            .memory
+            .read_bytes(sockaddr + 8, &mut raw)
+            .map_err(fault)?;
+        Ipv6Addr::from(raw).to_string().encode_utf16().collect()
+    } else {
+        return Ok(WSAEAFNOSUPPORT);
+    };
     if host != 0 {
-        let units = ipv4_units(address);
-        if host_len as usize <= units.len() {
+        if host_len as usize <= host_units.len() {
             return Ok(WSAEINVAL);
         }
-        write_wide(context.memory, host, &units)?;
+        write_wide(context.memory, host, &host_units)?;
     }
     if service != 0 {
         let units: Vec<_> = port.to_string().encode_utf16().collect();

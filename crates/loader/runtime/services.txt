@@ -8910,7 +8910,7 @@ service oleaut32.dll VariantCopyInd(output: ptr, input: ptr) -> i32
 service ws2_32.dll GetAddrInfoW(node: ptr, service: ptr, hints: ptr, result: ptr) -> u32
     handler get_addr_info_w
     status partial
-    fails WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4 and localhost are resolved in Xenora's loopback-only network
+    fails WSAEINVAL, WSAHOST_NOT_FOUND, WSATYPE_NOT_FOUND, or WSAEAFNOSUPPORT; only numeric IPv4/IPv6 and localhost are resolved in Xenora's loopback-only network
     ref ws2tcpip.h GetAddrInfoW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 
@@ -8924,7 +8924,7 @@ service ws2_32.dll FreeAddrInfoW(address: ptr) -> void
 service ws2_32.dll GetNameInfoW(sockaddr: ptr, sockaddr_len: u32, host: ptr, host_len: u32, service: ptr, service_len: u32, flags: u32) -> u32
     handler get_name_info_w
     status partial
-    fails WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent
+    fails WSAEINVAL for malformed input or insufficient output capacity; symbolic DNS and service-name lookup are intentionally absent; numeric IPv4 and IPv6 sockaddr forms are supported
     ref ws2tcpip.h GetNameInfoW
     test runtime_network_infra::network_ipv4_conversion_addrinfo_and_tables_are_serialized
 

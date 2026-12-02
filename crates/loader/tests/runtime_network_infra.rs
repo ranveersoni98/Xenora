@@ -71,6 +71,35 @@ fn network_ipv4_conversion_addrinfo_and_tables_are_serialized() {
         g.call("RtlIpv6StringToAddressW", &[TEXT, OUT + 0x20, OUT + 0x30]),
         0xC000_000D
     );
+    // Numeric IPv6 getaddrinfo serializes AF_INET6 and sockaddr_in6.
+    g.memory.write_bytes(OUT + 0x200, &[0; 48]).unwrap();
+    g.memory.write_u32(OUT + 0x204, 23).unwrap();
+    wide(&mut g, TEXT, "::1");
+    wide(&mut g, TEXT + 0x20, "443");
+    assert_eq!(
+        g.call(
+            "GetAddrInfoW",
+            &[TEXT, TEXT + 0x20, OUT + 0x200, OUT + 0x10]
+        ),
+        0
+    );
+    let ai6 = g.u64_at(OUT + 0x10);
+    assert_eq!(g.u32_at(ai6 + 4), 23);
+    assert_eq!(g.u64_at(ai6 + 16), 28);
+    let sa6 = g.u64_at(ai6 + 32);
+    assert_eq!(g.u16_at(sa6), 23);
+    assert_eq!(g.u16_at(sa6 + 2), 443u16.to_be());
+    assert_eq!(g.memory.read_u8(sa6 + 23).unwrap(), 1);
+    assert_eq!(
+        g.call(
+            "GetNameInfoW",
+            &[sa6, 28, TEXT + 0x1c0, 64, TEXT + 0x240, 32, 0]
+        ),
+        0
+    );
+    assert_eq!(read_wide(&g, TEXT + 0x1c0), "::1");
+    assert_eq!(read_wide(&g, TEXT + 0x240), "443");
+    g.call("FreeAddrInfoW", &[ai6]);
     // Numeric getaddrinfo result: AF_INET, sockaddr length and network-order port/address.
     wide(&mut g, TEXT, "127.0.0.1");
     wide(&mut g, TEXT + 0x20, "443");

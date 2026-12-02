@@ -625,6 +625,18 @@ fn stream_zero_bytes(
     memory.write_bytes(base + offset, &vec![0; len]).is_ok()
 }
 
+fn stream_rewind(state: &ServicesState, stream: u64) -> bool {
+    let mut ext = ext(state);
+    let Some(object) = ext.objects.get_mut(&stream) else {
+        return false;
+    };
+    let Data::Stream { position, .. } = &mut object.data else {
+        return false;
+    };
+    *position = 0;
+    true
+}
+
 pub(super) fn addref_object(state: &ServicesState, address: u64) -> Outcome<bool> {
     let mut ext = ext(state);
     if !ext.objects.contains_key(&address) {
@@ -885,6 +897,40 @@ pub(crate) fn co_marshal_interface(
         let _ = release_object(context.state, context.memory, canonical);
     }
     Ok(result)
+}
+
+/// CoMarshalInterThreadInterfaceInStream creates a stream, writes one normal
+/// in-process marshal record and rewinds it for the receiving thread.
+pub(crate) fn co_marshal_inter_thread_interface_in_stream(
+    context: &mut ServiceContext<'_>,
+    iid_address: u64,
+    object: u64,
+    output: u64,
+) -> Outcome<i32> {
+    if output == 0 {
+        return Ok(E_POINTER);
+    }
+    context.memory.write_u64(output, 0).map_err(fault)?;
+    let created = create_stream_on_hglobal(context, 0, true, output)?;
+    if created != S_OK {
+        return Ok(created);
+    }
+    let stream = context.memory.read_u64(output).map_err(fault)?;
+    let result = co_marshal_interface(
+        context,
+        stream,
+        iid_address,
+        object,
+        MSHCTX_INPROC,
+        0,
+        MSHLFLAGS_NORMAL,
+    )?;
+    if result != S_OK || !stream_rewind(context.state, stream) {
+        let _ = release_object(context.state, context.memory, stream);
+        context.memory.write_u64(output, 0).map_err(fault)?;
+        return Ok(if result == S_OK { E_INVALIDARG } else { result });
+    }
+    Ok(S_OK)
 }
 
 /// CoUnmarshalInterface consumes one normal in-proc marshal reference without

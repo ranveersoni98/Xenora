@@ -12711,6 +12711,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CoMarshalInterThreadInterfaceInStream"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CoMarshalInterface"
     },
     {
@@ -27457,7 +27467,7 @@
   "summary": {
     "aliases": 1192,
     "api_set_aliases": 975,
-    "canonical_services": 1534,
+    "canonical_services": 1535,
     "data_import_services": 20,
     "duplicate_registrations": 0,
     "implemented": 342,
@@ -27465,11 +27475,11 @@
     "libraries": 39,
     "manual_services": 444,
     "ordinal_aliases": 35,
-    "partial": 1185,
+    "partial": 1186,
     "structural_consistency_findings": 6,
     "stub": 7,
-    "typed_registry_entries": 1090,
-    "typed_services": 1090,
+    "typed_registry_entries": 1091,
+    "typed_services": 1091,
     "wanted_imports": null,
     "wanted_missing": null
   },

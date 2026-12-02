@@ -18,6 +18,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CreateStreamOnHGlobal"),
     (COM, "CoCreateFreeThreadedMarshaler"),
     (COM, "CoMarshalInterface"),
+    (COM, "CoMarshalInterThreadInterfaceInStream"),
     (COM, "CoUnmarshalInterface"),
     (COM, "CoGetInterfaceAndReleaseStream"),
     (COM, "CoReleaseMarshalData"),
@@ -248,6 +249,35 @@ fn inproc_marshaling_round_trips_host_objects_and_releases_streams() {
         CO_E_NOT_SUPPORTED
     );
     assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
+    guest.call("CoUninitialize", &[]);
+}
+
+#[test]
+fn interthread_marshal_helper_creates_rewound_stream() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    guest.memory.write_bytes(IID, &iid_stream()).unwrap();
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK);
+    let object = create_stream(&mut guest);
+    assert_eq!(
+        guest.call("CoMarshalInterThreadInterfaceInStream", &[IID, object, OUT]),
+        S_OK
+    );
+    let marshal_stream = guest.u64_at(OUT);
+    assert_ne!(marshal_stream, 0);
+    assert_ne!(marshal_stream, object);
+    // The helper rewinds the stream, so the unmarshal helper can consume the
+    // record immediately and then releases only the marshal stream object.
+    assert_eq!(
+        guest.call(
+            "CoGetInterfaceAndReleaseStream",
+            &[marshal_stream, IID, OUT]
+        ),
+        S_OK
+    );
+    assert_eq!(guest.u64_at(OUT), object);
+    assert!(guest.memory.read_u64(marshal_stream).is_err());
+    assert_eq!(invoke(&mut guest, RELEASE, object, 0, 0, 0), 1);
+    assert_eq!(invoke(&mut guest, RELEASE, object, 0, 0, 0), 0);
     guest.call("CoUninitialize", &[]);
 }
 

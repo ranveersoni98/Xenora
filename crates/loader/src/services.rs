@@ -2616,15 +2616,16 @@ pub(crate) mod handlers {
     pub(crate) use super::oleauto::{
         sys_add_ref_string, sys_alloc_string, sys_alloc_string_byte_len, sys_alloc_string_len,
         sys_free_string, sys_realloc_string, sys_realloc_string_len, sys_release_string,
-        sys_string_byte_len, sys_string_len, variant_change_type, variant_clear, variant_copy, variant_copy_ind,
-        variant_init,
+        sys_string_byte_len, sys_string_len, variant_change_type, variant_clear, variant_copy,
+        variant_copy_ind, variant_init,
     };
 
     // Extended COM infrastructure services.
     pub(crate) use super::com_ext::{
         co_create_free_threaded_marshaler, co_decrement_mta_usage, co_get_apartment_type,
-        co_get_interface_and_release_stream, co_increment_mta_usage, co_marshal_interface,
-        co_release_marshal_data, co_unmarshal_interface, co_wait_for_multiple_handles, create_stream_on_hglobal,
+        co_get_interface_and_release_stream, co_increment_mta_usage,
+        co_marshal_inter_thread_interface_in_stream, co_marshal_interface, co_release_marshal_data,
+        co_unmarshal_interface, co_wait_for_multiple_handles, create_stream_on_hglobal,
         ro_get_agile_reference,
     };
 
@@ -2643,7 +2644,8 @@ pub(crate) mod handlers {
         windows_duplicate_string, windows_get_string_len, windows_get_string_raw_buffer,
         windows_is_string_empty, windows_preallocate_string_buffer, windows_promote_string_buffer,
         windows_replace_string, windows_string_has_embedded_null, windows_substring,
-        windows_substring_with_specified_length, windows_trim_string_end, windows_trim_string_start,
+        windows_substring_with_specified_length, windows_trim_string_end,
+        windows_trim_string_start,
     };
 
     /// The XInput controller-state services; ordinal 100 stays handwritten.

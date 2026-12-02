@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1090] = [
+pub static SERVICES: [ServiceMetadata; 1091] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11450,12 +11450,23 @@ pub static SERVICES: [ServiceMetadata; 1090] = [
     },
     ServiceMetadata {
         library: "combase.dll",
+        symbol: "CoMarshalInterThreadInterfaceInStream",
+        parameters: &[Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "stream", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "CO_E_NOT_SUPPORTED outside Xenora's bounded in-process marshal model or E_NOINTERFACE for unsupported interfaces; wire/table marshaling is unsupported",
+        reference: "combaseapi.h CoMarshalInterThreadInterfaceInStream",
+        tests: &["runtime_com_extensions::interthread_marshal_helper_creates_rewound_stream"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
         symbol: "CoUnmarshalInterface",
         parameters: &[Parameter { name: "stream", kind: "ptr" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }],
         result: "i32",
         status: ServiceStatus::Partial,
         aliases: &[],
-        failure: "E_INVALIDARG for malformed or foreign in-process marshal records and E_NOINTERFACE when the target lacks the requested interface; cross-apartment/wire unmarshaling is unsupported",
+        failure: "E_INVALIDARG for malformed, consumed or foreign in-process marshal records and E_NOINTERFACE when the target lacks the requested interface; cross-apartment/wire unmarshaling is unsupported",
         reference: "combaseapi.h CoUnmarshalInterface",
         tests: &["runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams"],
     },
@@ -21315,6 +21326,16 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a5 = call.u32(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_marshal_interface(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoMarshalInterThreadInterfaceInStream", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_marshal_inter_thread_interface_in_stream(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

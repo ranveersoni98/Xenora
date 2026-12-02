@@ -34,9 +34,13 @@ struct GraphicsCapabilitiesTests {
                 == "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)")
     }
 
-    @Test func appleFamiliesMatchSupportsFamily() {
+    @Test func appleFamiliesMatchSupportsFamily() throws {
+        // `MTLGPUFamilyApple11 = 1011` in MTLDevice.h of the macOS 27.2 SDK. The
+        // macOS 26 SDK that CI builds with has no `.apple11` constant, so the
+        // value is spelled out. The other families use Apple's named constants.
+        let apple11 = try #require(MTLGPUFamily(rawValue: 1011))
         let expected = [MTLGPUFamily.apple1, .apple2, .apple3, .apple4, .apple5, .apple6, .apple7,
-                        .apple8, .apple9, .apple10, .apple11]
+                        .apple8, .apple9, .apple10, apple11]
             .filter { device.supportsFamily($0) }
             .map { $0.rawValue - 1000 }
         #expect(capabilities.appleGPUFamilies == expected)

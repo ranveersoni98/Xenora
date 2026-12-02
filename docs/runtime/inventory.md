@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 1528 |
-| Typed registry services | 1084 |
+| Canonical services | 1531 |
+| Typed registry services | 1087 |
 | Manual code registrations | 444 |
 | Canonical libraries | 39 |
-| Implemented | 339 |
+| Implemented | 342 |
 | Partial | 1182 |
 | Stub | 7 |
 | Data-import services | 20 |
-| Aliases of every kind | 1186 |
-| API-set aliases | 969 |
+| Aliases of every kind | 1192 |
+| API-set aliases | 975 |
 | Ordinal aliases | 35 |
 | Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
@@ -36,7 +36,7 @@ independent acceptance or compatibility claims.
 | <code>api-ms-win-core-psm-appnotify-l1-1-1.dll</code> | <code>windows-system</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>api-ms-win-crt-private-l1-1-0.dll</code> | <code>c-runtime</code> | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | <code>bcrypt.dll</code> | <code>other</code> | 10 | 10 | 0 | 0 | 4 | 6 | 0 | 0 |
-| <code>combase.dll</code> | <code>other</code> | 51 | 51 | 0 | 0 | 21 | 30 | 0 | 0 |
+| <code>combase.dll</code> | <code>other</code> | 54 | 54 | 0 | 0 | 24 | 30 | 0 | 0 |
 | <code>iphlpapi.dll</code> | <code>other</code> | 6 | 6 | 0 | 0 | 4 | 2 | 0 | 0 |
 | <code>kernel32.dll</code> | <code>windows-system</code> | 372 | 319 | 53 | 0 | 20 | 345 | 7 | 4 |
 | <code>libgcc_s_seh-1.dll</code> | <code>c++-support</code> | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
@@ -78,7 +78,7 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 969 |
+| API-set | 975 |
 | Ordinal | 35 |
 | Other module | 182 |
 

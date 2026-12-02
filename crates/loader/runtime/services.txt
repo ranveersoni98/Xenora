@@ -8520,6 +8520,33 @@ service combase.dll WindowsConcatString(first: handle, second: handle, new_strin
     ref winstring.h WindowsConcatString
     test runtime_winrt_strings::winrt_string_concatenation_comparison_and_trimming_use_utf16_units
 
+service combase.dll WindowsSubstring(string: handle, start_index: u32, new_string: ptr) -> i32
+    handler windows_substring
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output or unknown non-null string, E_BOUNDS beyond the end, or E_OUTOFMEMORY when allocation fails
+    ref winstring.h WindowsSubstring
+    test runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units
+
+service combase.dll WindowsSubstringWithSpecifiedLength(string: handle, start_index: u32, length: u32, new_string: ptr) -> i32
+    handler windows_substring_with_specified_length
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output or u32 arithmetic overflow, E_BOUNDS outside the source range, or E_OUTOFMEMORY when allocation fails
+    ref winstring.h WindowsSubstringWithSpecifiedLength
+    test runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units
+
+service combase.dll WindowsReplaceString(string: handle, string_replaced: handle, string_replace_with: handle, new_string: ptr) -> i32
+    handler windows_replace_string
+    status implemented
+    alias api-ms-win-core-winrt-string-l1-1-0.dll
+    alias api-ms-win-core-winrt-string-l1-1-1.dll
+    fails E_INVALIDARG for a null output, empty replacement key or u32 length overflow, or E_OUTOFMEMORY when allocation fails; occurrences are exact non-overlapping UTF-16 sequences
+    ref winstring.h WindowsReplaceString
+    test runtime_winrt_strings::winrt_substrings_and_replacements_use_utf16_units
+
 service combase.dll WindowsPreallocateStringBuffer(length: u32, characters: ptr, buffer: ptr) -> i32
     handler windows_preallocate_string_buffer
     status partial

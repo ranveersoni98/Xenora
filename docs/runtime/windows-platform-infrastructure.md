@@ -10,8 +10,8 @@ sessions or arbitrary platform classes available.
 
 The HSTRING surface covers creation, fast-pass references, deletion,
 duplication, length and raw-buffer queries, emptiness and embedded-NUL checks,
-ordinal comparison, concatenation, preallocated buffers, promotion and both
-trim operations. Strings and buffers live in guest memory owned by Xenora.
+ordinal comparison, concatenation, suffix/ranged substrings, exact-sequence
+replacement, preallocated buffers, promotion and both trim operations. Strings and buffers live in guest memory owned by Xenora.
 NULL represents the empty string, fast-pass references do not take ownership,
 and promotion enforces the contracted terminator and length. Regression tests
 cover embedded NULs, reference lifetime, malformed buffers, failed promotion

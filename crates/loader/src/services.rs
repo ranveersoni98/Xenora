@@ -2642,7 +2642,8 @@ pub(crate) mod handlers {
         windows_create_string_reference, windows_delete_string, windows_delete_string_buffer,
         windows_duplicate_string, windows_get_string_len, windows_get_string_raw_buffer,
         windows_is_string_empty, windows_preallocate_string_buffer, windows_promote_string_buffer,
-        windows_string_has_embedded_null, windows_trim_string_end, windows_trim_string_start,
+        windows_replace_string, windows_string_has_embedded_null, windows_substring,
+        windows_substring_with_specified_length, windows_trim_string_end, windows_trim_string_start,
     };
 
     /// The XInput controller-state services; ordinal 100 stays handwritten.

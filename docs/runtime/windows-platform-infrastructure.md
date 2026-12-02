@@ -77,7 +77,7 @@ IPv4 text conversion parses and formats network-order addresses and ports.
 DNS, IPv6 and service-name lookup are intentionally absent. `GetNameInfoW` is
 numeric-only. Xenora exposes one software loopback adapter, stable synthetic
 interface LUID/GUID data, one loopback IPv4 table row and a process-local UDP
-owner-PID table. `GetAdaptersAddresses` currently omits prefix/DNS
+owner-PID table. `GetAdaptersAddresses` currently omits DNS
 substructures. No external route or network hardware is claimed.
 
 ## Eventing, UUIDs and OLE Automation

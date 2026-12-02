@@ -16,8 +16,10 @@ use xenora_isa::{
     BUFFER_ATOMIC_ADD, BUFFER_ATOMIC_CMPSWAP, BUFFER_LOAD_DWORDX2, BUFFER_LOAD_DWORDX4,
     BUFFER_STORE_DWORDX2, BUFFER_STORE_DWORDX4, EXP, FLAT_LOAD_DWORD, FLAT_LOAD_DWORDX4,
     FLAT_STORE_DWORD, FLAT_STORE_DWORDX4, GLOBAL_LOAD_DWORD, GLOBAL_LOAD_DWORDX4,
-    GLOBAL_STORE_DWORD, GLOBAL_STORE_DWORDX4, S_WAITCNT_VSCNT, V_INTERP_P1_F32, V_INTERP_P2_F32,
-    V_MOV_B32, VCC_LO,
+    GLOBAL_STORE_DWORD, GLOBAL_STORE_DWORDX4, S_WAITCNT_VSCNT, SCRATCH_LOAD_DWORD,
+    SCRATCH_LOAD_DWORDX2, SCRATCH_LOAD_DWORDX3, SCRATCH_LOAD_DWORDX4, SCRATCH_STORE_DWORD,
+    SCRATCH_STORE_DWORDX2, SCRATCH_STORE_DWORDX3, SCRATCH_STORE_DWORDX4, V_INTERP_P1_F32,
+    V_INTERP_P2_F32, V_MOV_B32, VCC_LO,
 };
 
 use xenora_isa::meta::{EncodingFamily, SRC_DPP8, SRC_DPP8_FI, SRC_DPP16};
@@ -397,21 +399,74 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             return Ok((instruction, len));
         }
     }
+    for (opcode, load, dwords) in [
+        (SCRATCH_LOAD_DWORD, true, 1_u8),
+        (SCRATCH_LOAD_DWORDX2, true, 2),
+        (SCRATCH_LOAD_DWORDX3, true, 3),
+        (SCRATCH_LOAD_DWORDX4, true, 4),
+        (SCRATCH_STORE_DWORD, false, 1),
+        (SCRATCH_STORE_DWORDX2, false, 2),
+        (SCRATCH_STORE_DWORDX3, false, 3),
+        (SCRATCH_STORE_DWORDX4, false, 4),
+    ] {
+        if opcode.matches(first) {
+            let len = opcode.byte_len();
+            let second = word(bytes, len)?;
+            let mnemonic = match (load, dwords) {
+                (true, 1) => "scratch_load_dword",
+                (true, 2) => "scratch_load_dwordx2",
+                (true, 3) => "scratch_load_dwordx3",
+                (true, _) => "scratch_load_dwordx4",
+                (false, 1) => "scratch_store_dword",
+                (false, 2) => "scratch_store_dwordx2",
+                (false, 3) => "scratch_store_dwordx3",
+                (false, _) => "scratch_store_dwordx4",
+            };
+            let (data, addr) = scratch_operands(first, second, mnemonic, load, dwords)?;
+            let instruction = match (load, dwords) {
+                (true, 1) => Instruction::ScratchLoadDword { data, addr },
+                (true, 2) => Instruction::ScratchLoadDwordx2 { data, addr },
+                (true, 3) => Instruction::ScratchLoadDwordx3 { data, addr },
+                (true, _) => Instruction::ScratchLoadDwordx4 { data, addr },
+                (false, 1) => Instruction::ScratchStoreDword { data, addr },
+                (false, 2) => Instruction::ScratchStoreDwordx2 { data, addr },
+                (false, 3) => Instruction::ScratchStoreDwordx3 { data, addr },
+                (false, _) => Instruction::ScratchStoreDwordx4 { data, addr },
+            };
+            return Ok((instruction, len));
+        }
+    }
     if EXP.matches(first) {
         let len = EXP.byte_len();
         let sources = word(bytes, len)?.to_le_bytes();
-        // RDNA 2 ISA Table 56. Match all operand and reserved bits, including
-        // the four enable bits, compression, DONE and valid-mask flags.
-        let target = match first & 0x03ff_ffff {
-            0x08cf => ExportTarget::Position0,
-            0x020f => ExportTarget::Parameter0,
-            0x180f => ExportTarget::RenderTarget0,
-            _ => {
-                return Err(unsupported(
-                    "exp",
-                    "expected full uncompressed POS0 done, PARAM0, or MRT0 done vm",
-                ));
+        // RDNA 2 ISA Table 56. Match the four enable bits, compression,
+        // reserved bits and the bounded target/DONE/VM combinations. DONE is
+        // meaningful on pixel color exports: earlier MRT exports clear it and
+        // the final export sets it.
+        let enable = first & 0xf;
+        let target_index = ((first >> 4) & 0x3f) as u8;
+        let compressed = first & (1 << 10) != 0;
+        let done = first & (1 << 11) != 0;
+        let valid_mask = first & (1 << 12) != 0;
+        let reserved = first & 0x03ff_e000 != 0;
+        let target = if enable != 0xf || compressed || reserved {
+            None
+        } else {
+            match target_index {
+                0..=3 if valid_mask => Some(ExportTarget::RenderTarget {
+                    index: target_index,
+                    done,
+                }),
+                12 if done && !valid_mask => Some(ExportTarget::Position0),
+                32..=39 if !done && !valid_mask => Some(ExportTarget::Parameter(target_index - 32)),
+                _ => None,
             }
+        };
+        let Some(target) = target else {
+            return Err(unsupported(
+                "exp",
+                "expected full uncompressed POS0 done, PARAM0-7, or MRT0-3 vm with DONE on the final export",
+            ));
         };
         return Ok((Instruction::Export { target, sources }, len));
     }
@@ -492,6 +547,27 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
                     dmask,
                 },
                 ImageSampleOp::ImageSampleL => Instruction::ImageSampleL {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
+                ImageSampleOp::ImageSampleB => Instruction::ImageSampleB {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
+                ImageSampleOp::ImageSampleD => Instruction::ImageSampleD {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
+                ImageSampleOp::ImageGather4 => Instruction::ImageGather4 {
                     dst,
                     coord,
                     resource,
@@ -721,6 +797,12 @@ fn decode_gfx1030(bytes: &[u8], offset: usize) -> Result<(Instruction, u8), Deco
             }
             OperandRule::Sop1Sgpr if dst > 105 => {
                 return Err(unsupported(mnemonic, "expected a normal SGPR destination"));
+            }
+            OperandRule::Sop1Sgpr if matches!(first as u8, 106 | 107) => {
+                return Err(unsupported(
+                    mnemonic,
+                    "VCC halves are not supported unary sources",
+                ));
             }
             OperandRule::Sop1SaveExec if dst > 105 => {
                 // Guide 5.3, printed page 33: an out-of-range destination leaves
@@ -1018,6 +1100,12 @@ fn image_sample_operands(
             "resource-information queries require dmask:0xf in the bounded contract",
         ));
     }
+    if op == ImageSampleOp::ImageGather4 && !dmask.is_power_of_two() {
+        return Err(unsupported(
+            mnemonic,
+            "gather4 requires exactly one DMASK component bit",
+        ));
+    }
     // In word 1: bits 0..7 are VADDR, 8..15 VDATA, 16..20 SRSRC (>> 2) and
     // 21..25 SSAMP (>> 2). The reserved bits 26..29 and the A16/D16 flags must
     // be clear.
@@ -1039,18 +1127,29 @@ fn image_sample_operands(
         ));
     }
 
-    // One destination VGPR per DMASK-selected component.
-    let components = u16::from(dmask.count_ones() as u8);
+    // One destination VGPR per DMASK-selected component, except gather4 which
+    // always returns the four texels of its 2x2 footprint.
+    let components = if op == ImageSampleOp::ImageGather4 {
+        4
+    } else {
+        u16::from(dmask.count_ones() as u8)
+    };
     if u16::from(dst) + components - 1 > 255 {
         return Err(unsupported(mnemonic, "destination span exceeds v255"));
     }
-    // The address tuple is (u, v) for LZ and (u, v, lod) for L.
+    // The address tuple is (u, v) for LZ and GATHER4, (u, v, lod) for L,
+    // (bias, u, v) for B and six derivative/coordinate words for D.
     let address_components: u16 = match op {
         ImageSampleOp::ImageGetResInfo => 1,
-        ImageSampleOp::ImageSampleLz | ImageSampleOp::ImageLoad | ImageSampleOp::ImageStore => 2,
+        ImageSampleOp::ImageSampleLz
+        | ImageSampleOp::ImageGather4
+        | ImageSampleOp::ImageLoad
+        | ImageSampleOp::ImageStore => 2,
         ImageSampleOp::ImageSampleL
+        | ImageSampleOp::ImageSampleB
         | ImageSampleOp::ImageLoadMip
         | ImageSampleOp::ImageStoreMip => 3,
+        ImageSampleOp::ImageSampleD => 6,
     };
     if u16::from(coord) + address_components - 1 > 255 {
         return Err(unsupported(mnemonic, "coordinate tuple exceeds v255"));
@@ -1235,6 +1334,53 @@ fn flat_operands(
         return Err(unsupported(
             mnemonic,
             "address pair exceeds the register file",
+        ));
+    }
+    Ok((data, addr))
+}
+
+/// SCRATCH operand validation for the bounded synthetic subset: zero immediate
+/// offset, null SADDR (so the VGPR supplies the private-memory offset), no
+/// cache-control bits and no LDS aperture.
+fn scratch_operands(
+    first: u32,
+    second: u32,
+    mnemonic: &'static str,
+    load: bool,
+    dwords: u8,
+) -> Result<(u8, u8), DecodeErrorKind> {
+    if first & 0x0003_3fff != 0 {
+        return Err(unsupported(
+            mnemonic,
+            "expected zero offset with cache-control and LDS bits clear",
+        ));
+    }
+    let bytes = second.to_le_bytes();
+    let addr = bytes[0];
+    let data_field = bytes[1];
+    let saddr = bytes[2];
+    let vdst = bytes[3];
+    if saddr != 0x7d {
+        return Err(unsupported(mnemonic, "expected a null scalar address"));
+    }
+    let data = if load {
+        if data_field != 0 {
+            return Err(unsupported(mnemonic, "load encodes a nonzero data field"));
+        }
+        vdst
+    } else {
+        if vdst != 0 {
+            return Err(unsupported(
+                mnemonic,
+                "store encodes a nonzero destination field",
+            ));
+        }
+        data_field
+    };
+    if usize::from(data) + usize::from(dwords) > 256 {
+        return Err(unsupported(
+            mnemonic,
+            "consecutive VGPR range exceeds the register file",
         ));
     }
     Ok((data, addr))
@@ -1958,7 +2104,7 @@ fn vop3_ldexp_f16(
     ))
 }
 
-const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 30] = [
+const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 38] = [
     ("BUFFER_LOAD_UBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_SBYTE", EncodingFamily::Mubuf),
     ("BUFFER_LOAD_USHORT", EncodingFamily::Mubuf),
@@ -1975,6 +2121,14 @@ const HANDWRITTEN_FORMS: [(&str, EncodingFamily); 30] = [
     ("GLOBAL_LOAD_DWORDX4", EncodingFamily::Global),
     ("GLOBAL_STORE_DWORD", EncodingFamily::Global),
     ("GLOBAL_STORE_DWORDX4", EncodingFamily::Global),
+    ("SCRATCH_LOAD_DWORD", EncodingFamily::Scratch),
+    ("SCRATCH_LOAD_DWORDX2", EncodingFamily::Scratch),
+    ("SCRATCH_LOAD_DWORDX3", EncodingFamily::Scratch),
+    ("SCRATCH_LOAD_DWORDX4", EncodingFamily::Scratch),
+    ("SCRATCH_STORE_DWORD", EncodingFamily::Scratch),
+    ("SCRATCH_STORE_DWORDX2", EncodingFamily::Scratch),
+    ("SCRATCH_STORE_DWORDX3", EncodingFamily::Scratch),
+    ("SCRATCH_STORE_DWORDX4", EncodingFamily::Scratch),
     ("EXP", EncodingFamily::Exp),
     ("S_BUFFER_LOAD_DWORD", EncodingFamily::Smem),
     ("S_BUFFER_LOAD_DWORDX2", EncodingFamily::Smem),

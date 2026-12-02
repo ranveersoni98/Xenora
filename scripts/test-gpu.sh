@@ -24,6 +24,11 @@ cargo test --locked -p xenora-metal --features gpu-tests --test masked_float_red
 timeout 30s cargo test --locked -p xenora-metal --features gpu-tests --test masked_float_reductions -- \
     --nocapture --test-threads=1
 
+# Translated pixel sampling: packed channels, dependent reads and explicit mip levels.
+cargo test --locked -p xenora-metal --features gpu-tests --test pixel_sample_mask --test pixel_sample_lod --no-run
+timeout 30s cargo test --locked -p xenora-metal --features gpu-tests --test pixel_sample_mask --test pixel_sample_lod -- \
+    --include-ignored --nocapture --test-threads=1
+
 # Direct and hosted point-sampler address modes, including border colours.
 cargo test --locked -p xenora-metal --test sampler_address_modes --no-run
 timeout 30s cargo test --locked -p xenora-metal --test sampler_address_modes -- \

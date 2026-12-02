@@ -18,6 +18,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CreateStreamOnHGlobal"),
     (COM, "CoCreateFreeThreadedMarshaler"),
     (COM, "CoMarshalInterface"),
+    (COM, "CoUnmarshalInterface"),
     (COM, "CoGetInterfaceAndReleaseStream"),
     (COM, "CoReleaseMarshalData"),
     (COM, "RoGetAgileReference"),
@@ -219,6 +220,27 @@ fn inproc_marshaling_round_trips_host_objects_and_releases_streams() {
     assert_eq!(guest.u64_at(OUT), stream);
     assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
     assert!(guest.memory.read_u64(stream).is_err());
+
+    // CoUnmarshalInterface consumes the normal marshal reference but leaves the
+    // stream object itself under the caller's ownership.
+    let stream = create_stream(&mut guest);
+    assert_eq!(
+        guest.call("CoMarshalInterface", &[stream, IID, stream, 3, 0, 0]),
+        S_OK
+    );
+    assert_eq!(
+        guest.call("CoUnmarshalInterface", &[stream, IID, OUT]),
+        S_OK
+    );
+    assert_eq!(guest.u64_at(OUT), stream);
+    // Normal marshal data is one-shot. A second unmarshal must fail rather
+    // than manufacturing another reference to the same object.
+    assert_eq!(
+        guest.call("CoUnmarshalInterface", &[stream, IID, OUT]),
+        E_INVALIDARG
+    );
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 1);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
 
     let stream = create_stream(&mut guest);
     assert_eq!(

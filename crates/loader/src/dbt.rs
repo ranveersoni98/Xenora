@@ -346,7 +346,7 @@ struct BlockLinks {
     /// A block has at most two static successors, both sides of a `Jcc`.
     slots: [LinkSlot; 2],
     native_branch_publication: bool,
-    branch_word: Option<usize>,
+    branch_words: [Option<usize>; 2],
 }
 
 /// Owner of every [`BlockLinks`]. Emitted code embeds their host addresses and
@@ -379,7 +379,7 @@ impl LinkArena {
                         LinkSlot { target: 0, rip: 0, branch_site: None },
                     ],
                     native_branch_publication: false,
-                    branch_word: None,
+                    branch_words: [None; 2],
                 })
                 .collect();
             self.chunks.push(Box::into_raw(chunk));
@@ -511,8 +511,8 @@ impl CachedBlock {
 /// stub. The stub may jump straight to the translated block of that successor
 /// instead of returning to the dispatcher. Links are words in host data
 /// memory, read by the stub. By default emitted code is never rewritten.
-/// The opt-in native-publication constructor reserves a NOP before the
-/// indirect jump for single-successor blocks. It can publish a direct branch
+/// The opt-in native-publication constructor reserves a NOP for each static
+/// successor before the indirect jump. It can publish a direct branch
 /// only at dispatcher boundaries, after all the same runtime guards.
 ///
 /// The stub follows a link only when all of these hold:
@@ -612,7 +612,7 @@ impl DbtEngine {
         })
     }
 
-    /// Experimental native branch publication for single-successor blocks.
+    /// Experimental native branch publication for static successors.
     /// The default constructor retains the existing indirect-link path.
     pub fn new_with_native_branch_publication(capacity: usize) -> Result<Self, JitError> {
         let mut engine = Self::new(capacity)?;
@@ -1311,15 +1311,29 @@ impl DbtEngine {
         let emitted = if self.native_branch_publication && !links.is_null() {
             // SAFETY: this freshly allocated record has no published target.
             let records = unsafe { &mut *links };
-            let block = if let Some(word) = records.branch_word {
-                let (block, [site]) = self.jit.emit_linkable_block(asm.instructions(), [word])
-                    .map_err(|_| ExitReason::JitCacheExhausted)?;
-                records.slots[0].branch_site = Some(site);
-                block
-            } else {
-                let (block, []) = self.jit.emit_linkable_block::<0>(asm.instructions(), [])
-                    .map_err(|_| ExitReason::JitCacheExhausted)?;
-                block
+            let block = match records.branch_words {
+                [Some(first), Some(second)] => {
+                    let (block, [a, b]) = self.jit
+                        .emit_linkable_block(asm.instructions(), [first, second])
+                        .map_err(|_| ExitReason::JitCacheExhausted)?;
+                    records.slots[0].branch_site = Some(a);
+                    records.slots[1].branch_site = Some(b);
+                    block
+                }
+                [Some(word), None] => {
+                    let (block, [site]) = self.jit
+                        .emit_linkable_block(asm.instructions(), [word])
+                        .map_err(|_| ExitReason::JitCacheExhausted)?;
+                    records.slots[0].branch_site = Some(site);
+                    block
+                }
+                [None, None] => {
+                    let (block, []) = self.jit
+                        .emit_linkable_block::<0>(asm.instructions(), [])
+                        .map_err(|_| ExitReason::JitCacheExhausted)?;
+                    block
+                }
+                [None, Some(_)] => return Err(ExitReason::JitCacheExhausted),
             };
             records.target.native_block = Some(block);
             records.target.body_word = body;
@@ -1601,12 +1615,33 @@ fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: 
     asm.ldr_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
     asm.add_imm_64(X13, X13, 1);
     asm.str_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
-    // The reserved NOP is reachable only after the existing RIP, epoch and
-    // budget guards. Unpublished or unlinked sites use the old indirect path.
-    // Conditional two-successor blocks keep that path in this first stage.
-    if links.native_branch_publication && successors.len() == 1 {
-        links.branch_word = Some(asm.current_offset());
-        asm.nop();
+    // All patch sites are reached only after the shared RIP, epoch and
+    // budget guards. Select the same successor as X11 above. A NOP in either
+    // slot falls through (or jumps over the other slot) to the indirect path.
+    if links.native_branch_publication {
+        match successors {
+            [_] => {
+                links.branch_words[0] = Some(asm.current_offset());
+                asm.nop();
+            }
+            [first, _] => {
+                asm.load_imm_64(X10, *first);
+                asm.cmp_reg_64(X9, X10);
+                let second = asm.current_offset();
+                asm.b_cond(Condition::Ne, 0);
+                links.branch_words[0] = Some(asm.current_offset());
+                asm.nop();
+                let skip_second = asm.current_offset();
+                asm.b(0);
+                let second_word = asm.current_offset();
+                asm.patch_b_cond(second, Condition::Ne, second_word as i32 - second as i32);
+                links.branch_words[1] = Some(second_word);
+                asm.nop();
+                let fallback = asm.current_offset();
+                asm.patch_b(skip_second, fallback as i32 - skip_second as i32);
+            }
+            _ => {}
+        }
     }
     asm.ldr_uoff_64(X13, X12, TARGET_BODY_OFFSET);
     asm.br(X13);
@@ -6220,6 +6255,73 @@ mod tests {
         let actual = engine.run(&mut link_cpu(), &mut memory, 256);
         assert_eq!(outcome(actual, &memory), interpreted(&[0xF4, 0xFE], rwx, 256));
         assert!(engine.link_metrics.targets_retired > 0);
+    }
+
+    // XOR EAX,1; JNZ taken; ADD EBX,2; JMP entry;
+    // taken: ADD EBX,3; JMP entry. Both successors execute repeatedly.
+    const WAVE89B_CONDITIONAL: [u8; 15] = [
+        0x83, 0xF0, 1, 0x75, 5, 0x83, 0xC3, 2, 0xEB, 0xF6,
+        0x83, 0xC3, 3, 0xEB, 0xF1,
+    ];
+
+    fn wave89b_published_words(engine: &DbtEngine) -> [u32; 2] {
+        let cached = engine.block_cache.get(&ENTRY).unwrap();
+        assert!(!cached.links.is_null());
+        // SAFETY: engine owns this live link record; no guest is executing.
+        let records = unsafe { &*cached.links };
+        std::array::from_fn(|index| {
+            let word = records.branch_words[index].unwrap();
+            assert!(records.slots[index].branch_site.is_some());
+            assert_ne!(records.slots[index].target, 0);
+            assert!(word < cached.native_bytes / 4);
+            // SAFETY: reserved instruction is within the live emitted block.
+            let instruction = unsafe { cached.code.add(word * 4).cast::<u32>().read_unaligned() };
+            assert_eq!(instruction & 0xFC00_0000, 0x1400_0000);
+            instruction
+        })
+    }
+
+    #[test]
+    fn wave89b_conditional_native_branches_match_interpreter_at_every_budget() {
+        let code = WAVE89B_CONDITIONAL;
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut engine = DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap();
+        let mut memory = link_memory(&code, permissions);
+        let warm = engine.run(&mut link_cpu(), &mut memory, 256);
+        assert_eq!(outcome(warm, &memory), interpreted(&code, permissions, 256));
+        let _ = wave89b_published_words(&engine);
+        for budget in 0..=80 {
+            let actual = engine.run(&mut link_cpu(), &mut memory, budget);
+            assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, budget), "budget {budget}");
+        }
+        let before = engine.link_metrics.links_followed;
+        engine.set_block_linking(false);
+        let actual = engine.run(&mut link_cpu(), &mut memory, 256);
+        assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, 256));
+        assert_eq!(engine.link_metrics.links_followed, before);
+    }
+
+    #[test]
+    fn wave89b_conditional_successors_retarget_independently() {
+        let mut code = WAVE89B_CONDITIONAL;
+        let permissions = MemoryPermissions::READ_WRITE_EXECUTE;
+        let mut engine = DbtEngine::new_with_native_branch_publication(1024 * 1024).unwrap();
+        let mut memory = link_memory(&code, permissions);
+        let actual = engine.run(&mut link_cpu(), &mut memory, 256);
+        assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, 256));
+        let mut previous = wave89b_published_words(&engine);
+        // The taken edge is slot zero; the fallthrough edge is slot one.
+        for (offset, value, slot) in [(12usize, 9u8, 0usize), (7, 5, 1)] {
+            code[offset] = value;
+            memory.write_bytes(ENTRY + offset as u64, &[value]).unwrap();
+            let actual = engine.run(&mut link_cpu(), &mut memory, 256);
+            assert_eq!(outcome(actual, &memory), interpreted(&code, permissions, 256));
+            let current = wave89b_published_words(&engine);
+            assert_ne!(current[slot], previous[slot]);
+            assert_eq!(current[1-slot], previous[1-slot]);
+            previous = current;
+        }
+        assert!(engine.link_metrics.targets_retired >= 2);
     }
 
     #[test]

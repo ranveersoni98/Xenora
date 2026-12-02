@@ -40,6 +40,7 @@ class ServiceRecord:
     before: str = ""
     provider: str = ""
     callback: bool = False
+    module_service: bool = False
 
     @property
     def key(self) -> str:
@@ -65,7 +66,7 @@ class RuntimeInventory:
 
 
 _SERVICE_HEAD = re.compile(
-    r"^(service|callback)\s+(\S+)\s+(\S+)\((.*)\)\s*->\s*(\S+)\s*$"
+    r"^(service|callback|module_service)\s+(\S+)\s+(\S+)\((.*)\)\s*->\s*(\S+)\s*$"
 )
 _DATA_HEAD = re.compile(r"^data\s+(\S+)\s+(\S+)\s*$")
 
@@ -118,7 +119,7 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith(("service ", "callback ")):
+        if line.startswith(("service ", "callback ", "module_service ")):
             match = _SERVICE_HEAD.match(line)
             if not match:
                 raise ValueError(f"bad service header: {line}")
@@ -132,6 +133,7 @@ def parse_services_text(text: str) -> list[ServiceRecord]:
                 handler="",
                 status="",
                 callback=kind == "callback",
+                module_service=kind == "module_service",
             )
             services.append(current)
             seen_fields.clear()
@@ -223,6 +225,7 @@ def build_runtime_inventory(root: Path) -> RuntimeInventory:
         "docs/runtime/services.md counts are generated; this tool re-parses services.txt.",
         "A before field records a catalogue pre-handler hook; the Rust generator owns hook validation.",
         "The callback flag records a callback-task service declared by the catalogue.",
+        "The module_service flag records a service carrying its own import registry context.",
     ]
     return RuntimeInventory(
         service_count=len(services),

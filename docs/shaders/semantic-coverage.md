@@ -15,7 +15,7 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 
 | Family | Identified | Encoding-validated | Declared | Decoder-supported | IR | MSL | Reference-verified | Metal-verified | Unsupported operand variants |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| DS | 123 | 53 | 53 | 53 | 53 | 53 | 6 | 6 | 0 |
+| DS | 123 | 53 | 53 | 53 | 53 | 53 | 29 | 29 | 0 |
 | EXP | 1 | 0 | 0 | 1 | 1 | 1 | 0 | 0 | 0 |
 | FLAT | 54 | 4 | 0 | 4 | 4 | 4 | 4 | 4 | 0 |
 | GLOBAL | 57 | 4 | 0 | 4 | 4 | 4 | 4 | 4 | 0 |
@@ -36,7 +36,7 @@ acceptance remain outside the verified count. All results concern synthetic fixt
 | VOP3P | 29 | 25 | 25 | 25 | 25 | 25 | 20 | 20 | 14 |
 | VOP3SDST | 10 | 3 | 3 | 3 | 3 | 3 | 0 | 0 | 10 |
 | VOPC | 190 | 44 | 60 | 60 | 60 | 60 | 0 | 0 | 10 |
-| **Total** | 1465 | 500 | 475 | 519 | 519 | 519 | 166 | 166 | 116 |
+| **Total** | 1465 | 500 | 475 | 519 | 519 | 519 | 189 | 189 | 116 |
 
 ## Unsupported operand variants
 

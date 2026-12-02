@@ -76,6 +76,12 @@ pub(super) struct AsyncOperations {
 }
 
 impl AsyncOperations {
+    pub(super) fn active_runtime_resources(&self) -> usize {
+        self.ops.values()
+            .filter(|op| op.result.is_none() || op.provider != 0)
+            .count()
+    }
+
     /// Process exit ends every operation the dead process tracked: the
     /// guest memory the blocks live in dies with it, so nothing here can
     /// ever complete again.
@@ -173,6 +179,12 @@ fn xasync_begin_start(
         Ok(queue) => queue,
         Err(error) => return Ok(CallbackStart::Return(error)),
     };
+    {
+        let ops = state.xasync_ops.lock().expect("XAsync operation table");
+        if ops.ops.contains_key(&block) {
+            return Ok(CallbackStart::Return(E_INVALIDARG));
+        }
+    }
     let data = write_provider_data(memory, block, 0, 0, context)?;
     {
         let mut ops = state.xasync_ops.lock().expect("XAsync operation table");

@@ -98,6 +98,14 @@ fn pool_worker_finished(worker: &PoolWorker) -> bool {
 }
 
 impl QueueHandles {
+    pub(super) fn active_runtime_resources(&self) -> usize {
+        let pending: usize = self.pending.values().map(|queue| queue.len()).sum();
+        let workers = self.pool_workers.iter()
+            .filter(|worker| !worker.finished && !pool_worker_finished(worker))
+            .count();
+        self.queues.len().saturating_add(pending).saturating_add(workers)
+    }
+
     /// Task-queue handles the guest has open.
     pub(super) fn open_count(&self) -> usize {
         self.queues.len()

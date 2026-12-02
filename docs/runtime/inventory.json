@@ -34,6 +34,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoCreateInstanceEx",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoCreateInstanceEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoInitializeEx",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -524,6 +534,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "DebugBreak",
+      "kind": "name",
+      "library": "api-ms-win-core-debug-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "DebugBreak"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "IsDebuggerPresent",
       "kind": "name",
       "library": "api-ms-win-core-debug-l1-1-0.dll",
@@ -619,6 +639,16 @@
       "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
       "status": "implemented",
       "symbol": "OutputDebugStringW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RaiseException",
+      "kind": "name",
+      "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RaiseException"
     },
     {
       "api_set": true,
@@ -1734,6 +1764,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetComputerNameW",
+      "kind": "name",
+      "library": "api-ms-win-core-kernel32-legacy-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetComputerNameW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetStartupInfoA",
       "kind": "name",
       "library": "api-ms-win-core-kernel32-legacy-l1-1-0.dll",
@@ -2779,6 +2819,16 @@
       "library": "api-ms-win-core-localization-l1-2-0.dll",
       "status": "partial",
       "symbol": "FormatMessageA"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "FormatMessageW",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "FormatMessageW"
     },
     {
       "api_set": true,
@@ -4144,6 +4194,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateSemaphoreA",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-ansi-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateSemaphoreA"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "CreateSemaphoreExA",
       "kind": "name",
       "library": "api-ms-win-core-synch-ansi-l1-1-0.dll",
@@ -4349,6 +4409,16 @@
       "library": "api-ms-win-core-synch-l1-1-0.dll",
       "status": "partial",
       "symbol": "LeaveCriticalSection"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "OpenSemaphoreW",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "OpenSemaphoreW"
     },
     {
       "api_set": true,
@@ -11351,6 +11421,20 @@
         "source": "manual",
         "status": "partial",
         "symbol": "UnregisterAppConstrainedChangeNotification"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "wcschr"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "implemented",
+        "symbol": "wcsstr"
       }
     ],
     "conflicting_resolution_keys": [],
@@ -11778,6 +11862,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "UnregisterAppConstrainedChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "wcschr"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "wcsstr"
     },
     {
       "data_import": false,
@@ -25761,18 +25865,18 @@
     }
   ],
   "summary": {
-    "aliases": 1132,
-    "api_set_aliases": 915,
-    "canonical_services": 1426,
+    "aliases": 1139,
+    "api_set_aliases": 922,
+    "canonical_services": 1428,
     "data_import_services": 20,
     "duplicate_registrations": 0,
-    "implemented": 292,
+    "implemented": 294,
     "implicit_status_services": 19,
-    "libraries": 32,
-    "manual_services": 419,
+    "libraries": 33,
+    "manual_services": 421,
     "ordinal_aliases": 35,
     "partial": 1127,
-    "structural_consistency_findings": 4,
+    "structural_consistency_findings": 6,
     "stub": 7,
     "typed_registry_entries": 1007,
     "typed_services": 1007,

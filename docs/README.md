@@ -81,6 +81,7 @@ retired prototype's fixture and coverage record is in
 - [Vertical acceptance](testing/acceptance.md) — Original guest workloads for milestones V1 to V8, their evidence records and blocked cases.
 - [AMD RDNA2 desktop GPU (gfx1030) form acceptance](testing/shader-form-acceptance.md) — Independence, command, log and promotion rules for fixture-verified instruction forms.
 - [Engineering progress](progress.md) — Verification commands, metric definitions, and open release gates.
+- [Compiled SIMD guests and CPU feature discovery](testing/cpu-extensions.md) — Dual-engine PE witnesses, state preservation and the current instruction and capability gaps.
 - [CPU test runtime and shard selection](testing/cpu-coverage.md) — Measured CPU gate cost and deterministic test-target shards.
 - [Test inventory comparison](testing/test-inventory.md) — Detect missing or newly ignored Cargo tests across commits.
 - [Static import gap re-probe](diagnostics/import-audit/reprobe.md) — Group current registry bindings from a saved snapshot by the frozen audit's startup clusters, without guest execution.

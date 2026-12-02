@@ -877,7 +877,15 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
                     return self.release_resident_references(_teb, memory);
                 }
                 if let Some(modules) = self.catalog.get() {
-                    for &base in &self.bases {
+                    for &base in &self.initialized {
+                        modules
+                            .set_dynamic_phase(base, crate::services::modules::ModulePhase::Ready);
+                    }
+                    for &base in self
+                        .bases
+                        .iter()
+                        .filter(|base| !self.initialized.contains(base))
+                    {
                         modules
                             .set_dynamic_phase(base, crate::services::modules::ModulePhase::Ready);
                     }
@@ -980,23 +988,38 @@ fn detach_calls_with_reserved(
     base: u64,
     dll_main_reserved: u64,
 ) -> VecDeque<InitializerCall> {
+    let mut calls = catalog
+        .get()
+        .and_then(|modules| modules.detach_init(base))
+        .map(|init| notification_calls(base, 0, &init))
+        .unwrap_or_default();
+    for call in &mut calls {
+        if call.dll_main {
+            call.args[2] = dll_main_reserved;
+        }
+    }
+    calls
+}
+
+pub(crate) fn notification_calls(
+    base: u64,
+    reason: u64,
+    init: &crate::services::modules::DetachInit,
+) -> VecDeque<InitializerCall> {
     let mut calls = VecDeque::new();
-    if let Some(init) = catalog.get().and_then(|modules| modules.detach_init(base)) {
-        for entry in init.tls_callbacks {
-            calls.push_back(InitializerCall {
-                entry,
-                // PE/COFF specifies the TLS callback Reserved argument as zero.
-                args: [base, 0, 0, 0],
-                dll_main: false,
-            });
-        }
-        if init.dll_main != 0 {
-            calls.push_back(InitializerCall {
-                entry: init.dll_main,
-                args: [base, 0, dll_main_reserved, 0],
-                dll_main: true,
-            });
-        }
+    for &entry in &init.tls_callbacks {
+        calls.push_back(InitializerCall {
+            entry,
+            args: [base, reason, 0, 0],
+            dll_main: false,
+        });
+    }
+    if init.dll_main != 0 {
+        calls.push_back(InitializerCall {
+            entry: init.dll_main,
+            args: [base, reason, 0, 0],
+            dll_main: true,
+        });
     }
     calls
 }

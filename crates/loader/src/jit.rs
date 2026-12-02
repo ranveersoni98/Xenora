@@ -6,6 +6,11 @@
 
 use std::fmt;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const NOP: u32 = 0xD503_201F;
+const B: u32 = 0x1400_0000;
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "C" {
     fn pthread_jit_write_protect_np(enabled: i32);
@@ -19,6 +24,10 @@ pub enum JitError {
     AllocationFailed(i32),
     CapacityExceeded,
     ProtectionFailed,
+    InvalidCodeHandle,
+    InvalidBranchSite,
+    BranchOutOfRange,
+    UnexpectedInstruction,
 }
 
 impl fmt::Display for JitError {
@@ -27,17 +36,47 @@ impl fmt::Display for JitError {
             Self::AllocationFailed(err) => write!(f, "mmap MAP_JIT failed with errno {err}"),
             Self::CapacityExceeded => write!(f, "JIT code cache capacity exceeded"),
             Self::ProtectionFailed => write!(f, "failed to alter JIT memory protection"),
+            Self::InvalidCodeHandle => write!(f, "invalid, foreign or stale JIT code handle"),
+            Self::InvalidBranchSite => write!(f, "invalid JIT branch site"),
+            Self::BranchOutOfRange => write!(f, "JIT direct branch target out of range"),
+            Self::UnexpectedInstruction => write!(f, "unexpected instruction at JIT branch site"),
         }
     }
 }
 
 impl std::error::Error for JitError {}
 
+/// An emitted, nonempty block in one generation of a JIT allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JitBlock {
+    epoch: u64,
+    offset: usize,
+    len: usize,
+}
+
+/// A unique patch site reserved as an ARM64 NOP during block emission.
+/// The unlinked instruction falls through to the block's existing exit path.
+#[derive(Debug, PartialEq, Eq)]
+pub struct JitBranchSite {
+    epoch: u64,
+    offset: usize,
+    current_word: u32,
+}
+
+fn next_epoch() -> u64 {
+    NEXT_EPOCH
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |epoch| {
+            epoch.checked_add(1)
+        })
+        .expect("JIT allocation epoch exhausted")
+}
+
 /// W^X-compliant JIT code buffer on macOS ARM64.
 pub struct JitMemory {
     ptr: NonNull<u8>,
     capacity: usize,
     used: usize,
+    epoch: u64,
 }
 
 // JitMemory manages thread-independent JIT code memory (functions can be invoked across threads)
@@ -75,6 +114,7 @@ impl JitMemory {
             ptr: NonNull::new(ptr as *mut u8).unwrap(),
             capacity: aligned_capacity,
             used: 0,
+            epoch: next_epoch(),
         })
     }
 
@@ -122,10 +162,138 @@ impl JitMemory {
         Ok(dst_ptr as *const u8)
     }
 
-    /// Clear the JIT cache buffer for reuse.
+    /// Emit a nonempty block with explicitly reserved direct-branch sites.
+    /// Each site must be an existing NOP, with strictly increasing word indices.
+    /// Pass an empty site array to emit a block that is only a branch target.
+    /// Return site handles inline so a short block needs no extra allocation.
+    pub fn emit_linkable_block<const N: usize>(
+        &mut self,
+        instructions: &[u32],
+        branch_word_indices: [usize; N],
+    ) -> Result<(JitBlock, [JitBranchSite; N]), JitError> {
+        if instructions.is_empty() {
+            return Err(JitError::InvalidCodeHandle);
+        }
+        if branch_word_indices
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+            || branch_word_indices
+                .iter()
+                .any(|&index| instructions.get(index) != Some(&NOP))
+        {
+            return Err(JitError::InvalidBranchSite);
+        }
+        let len = emit_len(self.used, instructions.len(), self.capacity)?;
+        let block = JitBlock {
+            epoch: self.epoch,
+            offset: self.used,
+            len,
+        };
+        let sites = branch_word_indices.map(|index| JitBranchSite {
+            epoch: self.epoch,
+            offset: self.used + index * 4,
+            current_word: NOP,
+        });
+        self.emit_block(instructions)?;
+        Ok((block, sites))
+    }
+
+    /// Return a validated block entry. Invoking the resulting pointer remains unsafe.
+    pub fn entry_ptr(&self, block: JitBlock) -> Result<*const u8, JitError> {
+        self.validate_span(block.epoch, block.offset, block.len)?;
+        Ok(unsafe { self.ptr.as_ptr().add(block.offset) })
+    }
+
+    /// Link a reserved site to the designated instruction within an emitted block.
+    /// The target word index is relative to the block start.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure no thread is executing or can enter this allocation
+    /// during the patch. The writer must not be in a nested JIT write-protection
+    /// scope, because protection is per thread. Synchronize with any other
+    /// execution threads before permitting them to reenter. The source and
+    /// target must obey compatible calling conventions. Guest-code validation
+    /// and link lifetime management remain the caller's responsibility.
+    pub unsafe fn link_branch(
+        &mut self,
+        site: &mut JitBranchSite,
+        target: JitBlock,
+        target_word_index: usize,
+    ) -> Result<(), JitError> {
+        self.validate_span(target.epoch, target.offset, target.len)?;
+        self.validate_span(site.epoch, site.offset, 4)?;
+        // The validated span bounds multiplication and addition after this check.
+        if target_word_index >= target.len / 4 {
+            return Err(JitError::InvalidCodeHandle);
+        }
+        let target_offset = target.offset + target_word_index * 4;
+        let word = encode_direct_branch(site.offset, target_offset)?;
+        self.patch_branch(site, word)
+    }
+
+    /// Restore the NOP and its original fallthrough path.
+    ///
+    /// # Safety
+    ///
+    /// The same quiescence, writer-thread and publication requirements as
+    /// [`Self::link_branch`] apply.
+    pub unsafe fn unlink_branch(&mut self, site: &mut JitBranchSite) -> Result<(), JitError> {
+        self.validate_span(site.epoch, site.offset, 4)?;
+        self.patch_branch(site, NOP)
+    }
+
+    fn validate_span(&self, epoch: u64, offset: usize, len: usize) -> Result<(), JitError> {
+        if epoch != self.epoch
+            || !offset.is_multiple_of(4)
+            || len == 0
+            || !len.is_multiple_of(4)
+            || offset.checked_add(len).is_none_or(|end| end > self.used)
+        {
+            return Err(JitError::InvalidCodeHandle);
+        }
+        Ok(())
+    }
+
+    fn patch_branch(&mut self, site: &mut JitBranchSite, word: u32) -> Result<(), JitError> {
+        let ptr = unsafe { self.ptr.as_ptr().add(site.offset).cast::<u32>() };
+        if unsafe { ptr.read() } != site.current_word {
+            return Err(JitError::UnexpectedInstruction);
+        }
+        if word != site.current_word {
+            unsafe {
+                // The caller guarantees quiescence. No fallible operations occur
+                // between changing the thread protection and restoring it.
+                pthread_jit_write_protect_np(0);
+                ptr.write(word);
+                sys_dcache_flush(ptr.cast(), 4);
+                sys_icache_invalidate(ptr.cast(), 4);
+                pthread_jit_write_protect_np(1);
+            }
+            site.current_word = word;
+        }
+        Ok(())
+    }
+
+    /// Clear the JIT cache buffer for reuse, invalidating all typed handles.
+    /// Callers must ensure old raw entry pointers cannot be entered after reuse.
     pub fn clear(&mut self) {
+        self.epoch = next_epoch();
         self.used = 0;
     }
+}
+
+/// ARM A64 B uses a signed 26-bit word displacement relative to the instruction.
+/// The byte displacement range is -128 MiB through +128 MiB minus four bytes.
+fn encode_direct_branch(site: usize, target: usize) -> Result<u32, JitError> {
+    if !site.is_multiple_of(4) || !target.is_multiple_of(4) {
+        return Err(JitError::InvalidBranchSite);
+    }
+    let displacement = (target as i128 - site as i128) / 4;
+    if !(-(1 << 25)..(1 << 25)).contains(&displacement) {
+        return Err(JitError::BranchOutOfRange);
+    }
+    Ok(B | (displacement as u32 & 0x03FF_FFFF))
 }
 
 /// Round `capacity` up to a whole number of pages, rejecting an invalid page size
@@ -219,5 +387,158 @@ mod tests {
             Err(JitError::CapacityExceeded)
         );
         assert_eq!(jit.used(), jit.capacity());
+    }
+
+    #[test]
+    fn direct_branch_encoding_checks_alignment_and_signed_range() {
+        // A64 B imm26 sign-extends its word displacement relative to this PC.
+        let limit = 128 * 1024 * 1024;
+        assert_eq!(encode_direct_branch(0, 4), Ok(0x1400_0001));
+        assert_eq!(encode_direct_branch(4, 0), Ok(0x17FF_FFFF));
+        assert_eq!(encode_direct_branch(0, limit - 4), Ok(0x15FF_FFFF));
+        assert_eq!(encode_direct_branch(limit, 0), Ok(0x1600_0000));
+        assert_eq!(
+            encode_direct_branch(0, limit),
+            Err(JitError::BranchOutOfRange)
+        );
+        assert_eq!(
+            encode_direct_branch(limit + 4, 0),
+            Err(JitError::BranchOutOfRange)
+        );
+        assert_eq!(encode_direct_branch(1, 4), Err(JitError::InvalidBranchSite));
+        assert_eq!(encode_direct_branch(4, 3), Err(JitError::InvalidBranchSite));
+    }
+
+    #[test]
+    fn reserves_only_distinct_emitted_nops_and_validates_handles() {
+        const RET: u32 = 0xD65F_03C0;
+        let mut jit = JitMemory::new(4096).unwrap();
+        let mut other = JitMemory::new(4096).unwrap();
+        for indices in [[1], [2], [usize::MAX]] {
+            assert_eq!(
+                jit.emit_linkable_block(&[NOP, RET], indices),
+                Err(JitError::InvalidBranchSite)
+            );
+            assert_eq!(jit.used(), 0);
+        }
+        assert_eq!(
+            jit.emit_linkable_block(&[NOP, RET], [0, 0]),
+            Err(JitError::InvalidBranchSite)
+        );
+        assert_eq!(jit.used(), 0);
+        assert_eq!(
+            jit.emit_linkable_block(&[], []),
+            Err(JitError::InvalidCodeHandle)
+        );
+        let (block, mut sites) = jit.emit_linkable_block(&[NOP, RET], [0]).unwrap();
+        let (foreign, mut foreign_sites) = other.emit_linkable_block(&[NOP, RET], [0]).unwrap();
+        let site = &mut sites[0];
+        // Neither allocation has executing threads.
+        unsafe {
+            assert_eq!(
+                jit.link_branch(site, foreign, 0),
+                Err(JitError::InvalidCodeHandle)
+            );
+            assert_eq!(
+                jit.link_branch(&mut foreign_sites[0], block, 0),
+                Err(JitError::InvalidCodeHandle)
+            );
+            assert_eq!(
+                jit.link_branch(site, JitBlock { offset: 1, ..block }, 0),
+                Err(JitError::InvalidCodeHandle)
+            );
+            assert_eq!(
+                jit.link_branch(
+                    site,
+                    JitBlock {
+                        offset: jit.used(),
+                        ..block
+                    },
+                    0
+                ),
+                Err(JitError::InvalidCodeHandle)
+            );
+            assert_eq!(
+                jit.link_branch(
+                    site,
+                    JitBlock {
+                        len: usize::MAX - 3,
+                        ..block
+                    },
+                    0
+                ),
+                Err(JitError::InvalidCodeHandle)
+            );
+            for index in [block.len / 4, usize::MAX] {
+                assert_eq!(
+                    jit.link_branch(site, block, index),
+                    Err(JitError::InvalidCodeHandle)
+                );
+            }
+            assert_eq!(
+                jit.unlink_branch(&mut JitBranchSite {
+                    epoch: block.epoch,
+                    offset: 1,
+                    current_word: NOP
+                }),
+                Err(JitError::InvalidCodeHandle)
+            );
+            assert_eq!(
+                jit.unlink_branch(&mut JitBranchSite {
+                    epoch: block.epoch,
+                    offset: 4,
+                    current_word: NOP
+                }),
+                Err(JitError::UnexpectedInstruction)
+            );
+        }
+        assert_eq!(jit.entry_ptr(foreign), Err(JitError::InvalidCodeHandle));
+        assert_eq!(site.current_word, NOP);
+        jit.clear();
+        let (replacement, _) = jit.emit_linkable_block(&[NOP, RET], []).unwrap();
+        assert_eq!(replacement.offset, block.offset);
+        assert_eq!(jit.entry_ptr(block), Err(JitError::InvalidCodeHandle));
+        unsafe {
+            assert_eq!(
+                jit.link_branch(site, replacement, 0),
+                Err(JitError::InvalidCodeHandle)
+            );
+            assert_eq!(jit.unlink_branch(site), Err(JitError::InvalidCodeHandle));
+        }
+    }
+
+    #[test]
+    fn native_link_relink_and_unlink_publish_only_reserved_words() {
+        // Original leaf functions with a shared C ABI, using only W0 and LR.
+        const MOV_W0_1: u32 = 0x5280_0020;
+        const MOV_W0_2: u32 = 0x5280_0040;
+        const MOV_W0_3: u32 = 0x5280_0060;
+        const RET: u32 = 0xD65F_03C0;
+        let mut jit = JitMemory::new(4096).unwrap();
+        let (backward, _) = jit.emit_linkable_block(&[MOV_W0_2, RET], []).unwrap();
+        let (source, mut sites) = jit.emit_linkable_block(&[NOP, MOV_W0_1, RET], [0]).unwrap();
+        // The target's normal entry returns 1; its separate interior entry returns 3.
+        let (forward, _) = jit
+            .emit_linkable_block(&[MOV_W0_1, RET, MOV_W0_3, RET], [])
+            .unwrap();
+        let entry = jit.entry_ptr(source).unwrap();
+        // Each call returns before the next patch. The test owns the allocation,
+        // all three entries have the same ABI, and no other thread can enter it.
+        unsafe {
+            let run: extern "C" fn() -> u32 = std::mem::transmute(entry);
+            let run_forward: extern "C" fn() -> u32 =
+                std::mem::transmute(jit.entry_ptr(forward).unwrap());
+            assert_eq!(run(), 1);
+            assert_eq!(run_forward(), 1);
+            jit.link_branch(&mut sites[0], forward, 2).unwrap();
+            assert_eq!(run(), 3);
+            jit.link_branch(&mut sites[0], backward, 0).unwrap();
+            assert_eq!(run(), 2);
+            jit.unlink_branch(&mut sites[0]).unwrap();
+            assert_eq!(run(), 1);
+            assert_eq!(entry.cast::<u32>().read(), NOP);
+            assert_eq!(entry.cast::<u32>().add(1).read(), MOV_W0_1);
+            assert_eq!(entry.cast::<u32>().add(2).read(), RET);
+        }
     }
 }

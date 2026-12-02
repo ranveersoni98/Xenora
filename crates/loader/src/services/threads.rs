@@ -147,7 +147,73 @@ pub(crate) struct GuestThread {
     allocations: Vec<u64>,
     /// Set by ExitThread and TerminateThread.
     pub(crate) exit: Option<u32>,
+    pub(crate) clean_exit: bool,
+    pub(crate) attach_cutoff: Option<u64>,
+    pub(crate) notification: Option<ThreadNotification>,
     fls_cleanup_started: bool,
+}
+
+/// A DLL callback sequence running in the actual guest thread.
+pub(crate) struct ThreadNotification {
+    pub(crate) calls: VecDeque<crate::module_runtime::InitializerCall>,
+    pub(crate) saved: CpuState,
+    pub(crate) exit: Option<u32>,
+    stack: u64,
+}
+
+impl ThreadNotification {
+    pub(crate) fn new(
+        cpu: &CpuState,
+        calls: VecDeque<crate::module_runtime::InitializerCall>,
+        exit: Option<u32>,
+    ) -> Result<Self, ExitReason> {
+        // Keep the interrupted routine's frame intact. The callback gets its
+        // own 32-byte home area and a return address at 8 modulo 16.
+        let stack = (cpu.get(Register::Rsp) & !15)
+            .checked_sub(40)
+            .ok_or(ExitReason::ServiceAbiViolation)?;
+        Ok(Self {
+            calls,
+            saved: cpu.clone(),
+            exit,
+            stack,
+        })
+    }
+
+    pub(crate) fn next(
+        &mut self,
+        cpu: &mut CpuState,
+        memory: &mut GuestMemory,
+    ) -> Result<bool, ExitReason> {
+        let Some(call) = self.calls.pop_front() else {
+            *cpu = self.saved.clone();
+            return Ok(false);
+        };
+        memory
+            .check_write(self.stack, 40)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_u64(self.stack, crate::tls::TLS_CALLBACK_RETURN)
+            .map_err(ExitReason::MemoryFault)?;
+        *cpu = self.saved.clone();
+        cpu.set(Register::Rsp, self.stack);
+        cpu.set(Register::Rcx, call.args[0]);
+        cpu.set(Register::Rdx, call.args[1]);
+        cpu.set(Register::R8, call.args[2]);
+        cpu.set(Register::R9, call.args[3]);
+        cpu.rip = call.entry;
+        Ok(true)
+    }
+
+    pub(crate) fn valid_return(&self, cpu: &CpuState) -> bool {
+        use Register::{R12, R13, R14, R15, Rbp, Rbx, Rdi, Rsi, Rsp};
+        cpu.get(Rsp) == self.stack + 8
+            && cpu.gs_base == self.saved.gs_base
+            && [R12, R13, R14, R15, Rbp, Rbx, Rdi, Rsi]
+                .into_iter()
+                .all(|reg| cpu.get(reg) == self.saved.get(reg))
+            && cpu.xmm[6..] == self.saved.xmm[6..]
+    }
 }
 
 struct FlsThreadExit {
@@ -287,9 +353,11 @@ pub(crate) struct ThreadTable {
     /// Main thread wait of a run that stopped on its budget, and the context
     /// that continues it.
     continued: Option<(CpuState, Pending)>,
+    continued_notification: Option<(CpuState, ThreadNotification)>,
     slots: BTreeSet<u64>,
     last_id: u32,
     sequence: u64,
+    module_catalog: super::modules::ModuleCatalog,
 }
 
 impl ThreadTable {
@@ -459,6 +527,13 @@ impl ServicesState {
         Ok(arrays.into_iter().collect())
     }
 
+    pub(super) fn set_thread_module_catalog(&self, catalog: super::modules::ModuleCatalog) {
+        self.threads
+            .lock()
+            .expect("guest thread table")
+            .module_catalog = catalog;
+    }
+
     /// Adopt the calling context as the main guest thread.
     pub(crate) fn attach_scheduler(
         &self,
@@ -469,6 +544,18 @@ impl ServicesState {
         if self.hooks.attached.swap(true, Ordering::SeqCst) {
             return Err(ExitReason::ServiceAbiViolation);
         }
+        let notification = match table.continued_notification.take() {
+            Some((context, notification)) if context == *main => Some(notification),
+            Some(_) => {
+                // The caller replaced a budget-stopped continuation. Its
+                // callback cannot resume without the published CPU context.
+                if let Some(modules) = table.module_catalog.get() {
+                    modules.end_thread_notification();
+                }
+                None
+            }
+            None => None,
+        };
         // IDs are never reused, even by a later run.
         table.last_id = table.last_id.max(self.thread_id);
         table.threads.insert(
@@ -491,6 +578,9 @@ impl ServicesState {
                 slot: None,
                 allocations: Vec::new(),
                 exit: None,
+                clean_exit: false,
+                attach_cutoff: None,
+                notification,
                 fls_cleanup_started: false,
             },
         );
@@ -520,6 +610,18 @@ impl ServicesState {
             let wait = table.waits.remove(&context.gs_base);
             table.continued = wait.map(|wait| (context.clone(), wait));
         }
+        table.continued_notification = continues.and_then(|context| {
+            table
+                .threads
+                .get_mut(&self.thread_id)
+                .and_then(|thread| thread.notification.take())
+                .map(|notification| (context.clone(), notification))
+        });
+        if table.continued_notification.is_none()
+            && let Some(modules) = table.module_catalog.get()
+        {
+            modules.end_thread_notification();
+        }
         table.threads.clear();
         table.queue.clear();
         table.waits.clear();
@@ -547,8 +649,12 @@ impl ServicesState {
                 .ok_or(ExitReason::IllegalInstruction(0xFE))?;
             let thread = table.threads.get_mut(&id).expect("thread found above");
             // Cleanup belongs to workers and runs at most once per worker.
+            if thread.notification.is_some() {
+                return Err(ExitReason::ServiceAbiViolation);
+            }
             if thread.slot.is_none() || thread.fls_cleanup_started {
                 thread.exit = Some(code);
+                thread.clean_exit = true;
                 return Err(ExitReason::GuestThreadExited);
             }
             thread.fls_cleanup_started = true;
@@ -581,6 +687,7 @@ impl ServicesState {
             return ExitReason::IllegalInstruction(0xFE);
         };
         thread.exit = Some(code);
+        thread.clean_exit = true;
         ExitReason::GuestThreadExited
     }
 
@@ -879,6 +986,10 @@ impl ServicesState {
         );
         table.slots.insert(slot);
         table.last_id = id;
+        let attach_cutoff = table
+            .module_catalog
+            .get()
+            .map(|modules| modules.ready_epoch());
         table.threads.insert(
             id,
             GuestThread {
@@ -892,6 +1003,9 @@ impl ServicesState {
                 slot: Some(slot),
                 allocations,
                 exit: None,
+                clean_exit: false,
+                attach_cutoff,
+                notification: None,
                 fls_cleanup_started: false,
             },
         );

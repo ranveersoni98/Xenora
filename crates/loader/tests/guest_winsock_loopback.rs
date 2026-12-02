@@ -160,7 +160,6 @@ fn socket_iocp_quantum_64() {
 }
 
 #[test]
-#[ignore = "pending Win64 WSASocketW DWORD argument-width correction"]
 fn wsasocket_udp_quantum_1() {
     run_guest(
         "winsock-wsasocket-udp-witness.exe",
@@ -170,7 +169,6 @@ fn wsasocket_udp_quantum_1() {
 }
 
 #[test]
-#[ignore = "pending Win64 WSASocketW DWORD argument-width correction"]
 fn wsasocket_udp_quantum_64() {
     run_guest(
         "winsock-wsasocket-udp-witness.exe",

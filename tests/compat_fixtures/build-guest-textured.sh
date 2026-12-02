@@ -144,6 +144,7 @@ for level in O0 O1 O2 Os; do
 done
 build guest-textured-bc1-O1 O1 GATE_BC1
 build guest-textured-bc1-export-O1 O1 GATE_BC1_EXPORT
+build guest-textured-mirror-O1 O1 GATE_MIRROR_EXPORT
 build guest-textured-index16-O1 O1 GATE_INDEX16
 build guest-textured-index32-O2 O2 GATE_INDEX32
 # Control: an import nobody provides. The loader must refuse the image before

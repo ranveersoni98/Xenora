@@ -43,6 +43,12 @@ typedef unsigned int u32;
 
 #ifdef GATE_BC1_EXPORT
 #define GATE_BC1
+#define FRAME_EXPORT_PATH "C:\\bc1-frame.rgba"
+#elif defined(GATE_MIRROR_EXPORT)
+#define FRAME_EXPORT_PATH "C:\\mirror-frame.rgba"
+#endif
+
+#ifdef FRAME_EXPORT_PATH
 IMPORT u64 CreateFileA(const char *, u32, u32, void *, u32, u32, u64);
 IMPORT int WriteFile(u64, const void *, u32, u32 *, void *);
 IMPORT int CloseHandle(u64);
@@ -126,9 +132,16 @@ IMPORT void XenoraNoSuchService(void);
 // The sampler filter and address modes. Point sampling keeps the sampled
 // colour exactly one of the two texture columns. The filter is
 // D3D12_FILTER_MIN_MAG_MIP_POINT and the address mode is
-// D3D12_TEXTURE_ADDRESS_MODE_CLAMP, the only pair the runtime accepts.
+// D3D12_TEXTURE_ADDRESS_MODE_CLAMP except in the mirror export variant.
 #define SAMPLER_FILTER_POINT 0
 #define SAMPLER_ADDRESS_CLAMP 3
+#ifdef GATE_MIRROR_EXPORT
+#define SAMPLE_U 2 /* MIRROR */
+#define SAMPLE_V 5 /* MIRROR_ONCE */
+#else
+#define SAMPLE_U SAMPLER_ADDRESS_CLAMP
+#define SAMPLE_V SAMPLER_ADDRESS_CLAMP
+#endif
 
 // The root parameter indices of the two descriptor tables.
 #define ROOT_SRV 0
@@ -173,6 +186,9 @@ __declspec(allocate(".gate")) struct guest_textured_result guest_textured_result
 // One little-endian BC1 block. Endpoints are red and green. Only texel
 // (1,2), sampled at UV (0.25,0.5), selects the green endpoint.
 static unsigned char texture_pixels[TEXTURE_BYTES] = {0x00,0xf8,0xe0,0x07,0,0,4,0};
+#elif defined(GATE_MIRROR_EXPORT)
+// Distinct red bytes identify both row and column after addressing.
+static unsigned char texture_pixels[TEXTURE_BYTES] = {10,0,0,255, 20,0,0,255, 30,0,0,255, 40,0,0,255};
 #else
 // The texture pixels: column 0 is red, column 1 is blue, and both rows of a
 // column hold the same colour so that the sampled result does not depend on
@@ -189,7 +205,12 @@ static unsigned char texture_pixels[TEXTURE_BYTES] = {
 // those first three records form a degenerate triangle, so even an indexed
 // UV fetch cannot produce a blue frame when positions are fetched in order.
 static float scene[][VERTEX_FLOATS] = {
-#if defined(GATE_INDEX16) || defined(GATE_INDEX32)
+#if defined(GATE_MIRROR_EXPORT)
+    // Across the viewport U runs 2..4; from top to bottom V runs -2..0.
+    {-1.0f,-1.0f,0.5f,1.0f, 2.0f,0.0f,0.0f,0.0f},
+    { 3.0f,-1.0f,0.5f,1.0f, 6.0f,0.0f,0.0f,0.0f},
+    {-1.0f, 3.0f,0.5f,1.0f, 2.0f,-4.0f,0.0f,0.0f},
+#elif defined(GATE_INDEX16) || defined(GATE_INDEX32)
     {-1.0f, -1.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
     {-1.0f, -1.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
     {-1.0f, -1.0f, 0.5f, 1.0f, 0.25f, 0.5f, 0.0f, 0.0f},
@@ -311,7 +332,7 @@ static u32 run(void) {
                                        TEXTURE_FORMAT);
     outcome.create_sampler =
         XenoraCreateSampler(device_handle, outcome.sampler_heap, 0, SAMPLER_FILTER_POINT,
-                            SAMPLER_ADDRESS_CLAMP, SAMPLER_ADDRESS_CLAMP, SAMPLER_ADDRESS_CLAMP);
+                            SAMPLE_U, SAMPLE_V, SAMPLER_ADDRESS_CLAMP);
     outcome.create_root_signature =
         XenoraCreateRootSignature(device_handle, ROOT_SRV, ROOT_SAMPLER, &outcome.root_signature);
 
@@ -407,9 +428,9 @@ static u32 run(void) {
     guest_textured_result.checks = failed ? failed - 1u : 6u;
     if (failed)
         return failed;
-#ifdef GATE_BC1_EXPORT
+#ifdef FRAME_EXPORT_PATH
     // Copy the bytes actually read by the guest, not a reference image.
-    u64 file = CreateFileA("C:\\bc1-frame.rgba", 0x40000000u, 0, 0, 2, 0x80, 0);
+    u64 file = CreateFileA(FRAME_EXPORT_PATH, 0x40000000u, 0, 0, 2, 0x80, 0);
     if (file == ~(u64)0)
         return 7;
     u32 written = 0;

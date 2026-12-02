@@ -233,6 +233,18 @@ enum Insn {
         addr: u8,
         dwords: u8,
     },
+    /// SCRATCH private-memory load at a per-lane byte offset.
+    ScratchLoad {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
+    /// SCRATCH private-memory store at a per-lane byte offset.
+    ScratchStore {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
     WaitRead,
     WaitWrite,
     /// SMEM `s_buffer_load_dword`, `_x2` or `_x4` from the synthetic input
@@ -250,8 +262,34 @@ enum Insn {
     Ds(u8, u8, u8, u8, u16, u8),
     /// `s_barrier`: the bounded workgroup is one wave, so execution is already synchronized.
     Barrier,
+    /// MIMG 2D integer-coordinate image load into `dst..` with one VGPR per
+    /// DMASK component; the mip is zero or read from `coord + 2`.
+    ImageLoad {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+        explicit_mip: bool,
+    },
+    /// MIMG 2D integer-coordinate typed image store from consecutive VGPRs.
+    ImageStore {
+        data: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+        explicit_mip: bool,
+    },
+    /// MIMG 2D resource-information query writing width, height, depth and
+    /// mip count to four consecutive VGPRs.
+    ImageGetResInfo {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        dmask: u8,
+    },
     /// MIMG 2D image sample into `dst..` with one VGPR per DMASK component;
-    /// the LOD is level zero or read from `coord + 2` (`explicit_lod`).
+    /// the LOD is level zero or read from the address tuple (`explicit_lod`).
+    /// `biased` is the bounded IMAGE_SAMPLE_B tuple order (bias, u, v).
     ImageSample {
         dst: u8,
         coord: u8,
@@ -259,6 +297,25 @@ enum Insn {
         sampler: u8,
         dmask: u8,
         explicit_lod: bool,
+        biased: bool,
+    },
+    /// MIMG 2D image sample with user derivatives. The bounded oracle derives
+    /// an exact integer mip from the maximum scaled derivative component.
+    ImageSampleD {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
+    },
+    /// MIMG 2D gather of one component from four texels; unlike ordinary
+    /// samples the result is always four consecutive VGPRs.
+    ImageGather4 {
+        dst: u8,
+        coord: u8,
+        resource: u8,
+        sampler: u8,
+        dmask: u8,
     },
     End,
 }
@@ -285,9 +342,15 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
         )
     });
     if flat_mode
-        && program
-            .iter()
-            .any(|(_, insn)| matches!(insn, Insn::ImageSample { .. }))
+        && program.iter().any(|(_, insn)| {
+            matches!(
+                insn,
+                Insn::ImageSample { .. }
+                    | Insn::ImageLoad { .. }
+                    | Insn::ImageStore { .. }
+                    | Insn::ImageGetResInfo { .. }
+            )
+        })
     {
         return Err("flat and image memory cannot be mixed".to_string());
     }
@@ -338,6 +401,7 @@ struct Lane {
     pending_write: bool,
     /// Old/read values of one outstanding returning DS instruction.
     pending_ds: PendingDsValue,
+    scratch: [u8; 64],
     store_executed: bool,
     /// A lane-local failure; the lane stops executing.
     error: Option<String>,
@@ -468,6 +532,8 @@ impl WriteProof {
                     | Insn::Store { .. }
                     | Insn::FlatLoad { .. }
                     | Insn::FlatStore { .. }
+                    | Insn::ScratchLoad { .. }
+                    | Insn::ScratchStore { .. }
                     | Insn::AtomicAdd { .. }
                     | Insn::AtomicCmpSwap { .. }
             )
@@ -497,6 +563,11 @@ impl WriteProof {
             Insn::FlatStore { addr, dwords, .. } => {
                 return self.prove_flat(addr, dwords, true, offset);
             }
+            Insn::ScratchLoad { data, dwords, .. } => {
+                self.clear(data, usize::from(dwords));
+                return Ok(());
+            }
+            Insn::ScratchStore { .. } => return Ok(()),
             Insn::AtomicAdd {
                 data,
                 index,
@@ -521,8 +592,18 @@ impl WriteProof {
                 self.clear(dst, if shape == 3 { 2 } else { 1 });
                 return Ok(());
             }
-            Insn::ImageSample { dst, dmask, .. } => {
+            Insn::ImageSample { dst, dmask, .. }
+            | Insn::ImageSampleD { dst, dmask, .. }
+            | Insn::ImageLoad { dst, dmask, .. } => {
                 self.clear(dst, dmask.count_ones() as usize);
+                return Ok(());
+            }
+            Insn::ImageGather4 { dst, .. } => {
+                self.clear(dst, 4);
+                return Ok(());
+            }
+            Insn::ImageGetResInfo { dst, .. } => {
+                self.clear(dst, 4);
                 return Ok(());
             }
             Insn::VSwap(dst, src) => {
@@ -624,6 +705,7 @@ fn run_wave(
                 pending_read: None,
                 pending_write: false,
                 pending_ds: None,
+                scratch: [0; 64],
                 store_executed: false,
                 error: None,
             }
@@ -637,6 +719,7 @@ fn run_wave(
     let mut vcc_lane_derived = false;
     // One-wave synthetic workgroup: 256 dword slots, zero-initialized.
     let mut lds = [0_u32; 256];
+    let mut image_words = None::<Vec<u32>>;
     let mut pc = 0usize;
 
     let mut fuel = 1_000_000usize;
@@ -720,6 +803,8 @@ fn run_wave(
                     | Insn::WaitWrite
                     | Insn::WaitScalar
                     | Insn::ImageSample { .. }
+                    | Insn::ImageLoad { .. }
+                    | Insn::ImageStore { .. }
                     | Insn::Ds(..)
                     | Insn::Barrier
             )
@@ -1365,6 +1450,107 @@ fn run_wave(
                 }
                 Ok(None)
             }
+            Insn::ImageGetResInfo {
+                dst,
+                coord,
+                resource,
+                dmask,
+            } => {
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                image_get_resinfo(
+                    &mut lanes,
+                    &sgpr,
+                    execution_mask,
+                    (dst, coord, resource, dmask),
+                    offset,
+                )
+                .map(|()| None)
+            }
+            Insn::ImageStore {
+                data,
+                coord,
+                resource,
+                dmask,
+                explicit_mip,
+            } => {
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                if image_words.is_none() {
+                    image_words = Some(buffer.to_vec());
+                }
+                image_store(
+                    &mut lanes,
+                    &sgpr,
+                    execution_mask,
+                    image_words.as_mut().expect("image overlay initialized"),
+                    (data, coord, resource, dmask, explicit_mip),
+                    offset,
+                )
+                .map(|()| None)
+            }
+            Insn::ImageLoad {
+                dst,
+                coord,
+                resource,
+                dmask,
+                explicit_mip,
+            } => {
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                image_load(
+                    &mut lanes,
+                    &sgpr,
+                    execution_mask,
+                    image_words.as_deref().unwrap_or(buffer),
+                    (dst, coord, resource, dmask, explicit_mip),
+                    offset,
+                )
+                .map(|()| None)
+            }
+            Insn::ImageGather4 {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            } => {
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                image_gather4(
+                    &mut lanes,
+                    &sgpr,
+                    execution_mask,
+                    buffer,
+                    (dst, coord, resource, sampler, dmask),
+                    offset,
+                )
+                .map(|()| None)
+            }
+            Insn::ImageSampleD {
+                dst,
+                coord,
+                resource,
+                sampler,
+                dmask,
+            } => {
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                image_sample_d(
+                    &mut lanes,
+                    &sgpr,
+                    execution_mask,
+                    buffer,
+                    (dst, coord, resource, sampler, dmask),
+                    offset,
+                )
+                .map(|()| None)
+            }
             Insn::ImageSample {
                 dst,
                 coord,
@@ -1372,6 +1558,7 @@ fn run_wave(
                 sampler,
                 dmask,
                 explicit_lod,
+                biased,
             } => {
                 if let Some(error) = first_error(&lanes) {
                     return Err(error);
@@ -1381,7 +1568,7 @@ fn run_wave(
                     &sgpr,
                     execution_mask,
                     buffer,
-                    (dst, coord, resource, sampler, dmask, explicit_lod),
+                    (dst, coord, resource, sampler, dmask, explicit_lod, biased),
                     offset,
                 )
                 .map(|()| None)
@@ -1474,6 +1661,265 @@ fn sample_texel(
     Ok(word.to_le_bytes())
 }
 
+/// Validate the independent interpreter's bounded linear RGBA8 2D resource
+/// descriptor and return `(width, height, base word, mip count)`.
+fn image_resource(
+    sgpr: &[Option<u32>; 128],
+    resource: u8,
+    offset: usize,
+) -> Result<(usize, usize, usize, u32), String> {
+    let r = resource_words(sgpr, resource, 8, offset)?;
+    if r[4..].iter().any(|&word| word != 0) {
+        return Err(format!(
+            "{offset:#x}: nonzero 256-bit resource extension words"
+        ));
+    }
+    let ty = (r[3] >> 28) & 0xf;
+    let format = (r[1] >> 20) & 0x1ff;
+    let width1 = (r[1] >> 30) | ((r[2] & 0x3fff) << 2);
+    let height1 = (r[2] >> 14) & 0xffff;
+    if width1 & 0xc000 != 0 || height1 & 0xc000 != 0 {
+        return Err(format!(
+            "{offset:#x}: resource width or height sets a reserved high bit"
+        ));
+    }
+    if ty != 9 {
+        return Err(format!(
+            "{offset:#x}: resource descriptor is not a 2D image"
+        ));
+    }
+    if format != 56 {
+        return Err(format!(
+            "{offset:#x}: resource descriptor is not RGBA8 unorm"
+        ));
+    }
+    if (r[3] >> 20) & 0x1f != 0 {
+        return Err(format!("{offset:#x}: resource swizzle mode is not linear"));
+    }
+    if (r[1] >> 8) & 0xfff != 0 {
+        return Err(format!("{offset:#x}: resource minimum LOD is nonzero"));
+    }
+    let base_level = (r[3] >> 12) & 0xf;
+    let last_level = (r[3] >> 16) & 0xf;
+    if last_level < base_level {
+        return Err(format!(
+            "{offset:#x}: resource last level is below base level"
+        ));
+    }
+    if (r[2] >> 31) & 1 != 1 || (r[3] & 0xfff) != 0xfac || base_level != 0 {
+        return Err(format!(
+            "{offset:#x}: unsupported resource level or channel select"
+        ));
+    }
+    let base = ((r[0] as u64) | (u64::from(r[1] & 0xff) << 32)) << 8;
+    Ok((
+        width1 as usize + 1,
+        height1 as usize + 1,
+        base as usize / 4,
+        last_level - base_level + 1,
+    ))
+}
+
+/// Execute one resource-information query for the whole wave. The bounded
+/// contract writes zero in every result lane whose mip selector is outside the
+/// descriptor; valid 2D queries have depth one.
+fn image_get_resinfo(
+    lanes: &mut [Lane],
+    sgpr: &[Option<u32>; 128],
+    exec: u32,
+    (dst, coord, resource, dmask): (u8, u8, u8, u8),
+    offset: usize,
+) -> Result<(), String> {
+    if dmask != 0xf {
+        return Err(format!(
+            "{offset:#x}: resource-information query requires dmask:0xf"
+        ));
+    }
+    if dst > 252 {
+        return Err(format!(
+            "{offset:#x}: resource-information destination span exceeds the register file"
+        ));
+    }
+    let (width, height, _base, mips) = image_resource(sgpr, resource, offset)?;
+    let mut writes = Vec::new();
+    for (lane_index, lane) in lanes.iter().enumerate() {
+        if exec & (1 << lane_index) == 0 {
+            continue;
+        }
+        let mip = read_vgpr(lane, coord, offset)?;
+        let valid = mip < mips;
+        let level_width = if valid {
+            (width >> mip).max(1) as u32
+        } else {
+            0
+        };
+        let level_height = if valid {
+            (height >> mip).max(1) as u32
+        } else {
+            0
+        };
+        let values = [
+            level_width,
+            level_height,
+            u32::from(valid),
+            if valid { mips } else { 0 },
+        ];
+        for (component, value) in values.into_iter().enumerate() {
+            writes.push((lane_index, dst + component as u8, value));
+        }
+    }
+    for (lane_index, slot, value) in writes {
+        let lane = &mut lanes[lane_index];
+        check_destination(slot, lane.pending_read, lane.pending_ds, offset)?;
+        lane.vgpr[usize::from(slot)] = Some(value);
+    }
+    Ok(())
+}
+
+/// Independent integer texel fetch. The source words index texels directly:
+/// negative two's-complement bit patterns are large unsigned coordinates and
+/// every out-of-range coordinate or mip deterministically reads zero. The
+/// calculation deliberately uses mip-extent arithmetic rather than sharing the
+/// production reference's byte-slice helper.
+#[allow(clippy::too_many_arguments)]
+fn load_texel(
+    wave: &[u32],
+    base_word: usize,
+    width: usize,
+    height: usize,
+    mips: u32,
+    mip: u32,
+    x: u32,
+    y: u32,
+) -> Result<Option<[u8; 4]>, String> {
+    if mip >= mips {
+        return Ok(None);
+    }
+    let w = (width >> mip).max(1);
+    let h = (height >> mip).max(1);
+    if x as usize >= w || y as usize >= h {
+        return Ok(None);
+    }
+    let mut offset = base_word;
+    for level in 0..mip {
+        offset += (width >> level).max(1) * (height >> level).max(1);
+    }
+    let word = wave
+        .get(offset + y as usize * w + x as usize)
+        .ok_or_else(|| "texture data outside the input buffer".to_string())?;
+    Ok(Some(word.to_le_bytes()))
+}
+
+/// Execute one MIMG integer-coordinate image load for the whole wave.
+fn image_load(
+    lanes: &mut [Lane],
+    sgpr: &[Option<u32>; 128],
+    exec: u32,
+    buffer: &[u32],
+    (dst, coord, resource, dmask, explicit_mip): (u8, u8, u8, u8, bool),
+    offset: usize,
+) -> Result<(), String> {
+    let (width, height, base, mips) = image_resource(sgpr, resource, offset)?;
+    if lanes.iter().any(|lane| lane.pending_write) {
+        return Err(format!("{offset:#x}: image load before the store wait"));
+    }
+    for (lane_index, lane) in lanes.iter_mut().enumerate() {
+        if exec & (1 << lane_index) == 0 {
+            continue;
+        }
+        let x = read_vgpr(lane, coord, offset)?;
+        let y = read_vgpr(lane, coord + 1, offset)?;
+        let mip = if explicit_mip {
+            read_vgpr(lane, coord + 2, offset)?
+        } else {
+            0
+        };
+        let texel = load_texel(buffer, base, width, height, mips, mip, x, y)?;
+        let mut slot = dst;
+        for component in 0..4u8 {
+            if dmask & (1 << component) == 0 {
+                continue;
+            }
+            check_destination(slot, lane.pending_read, lane.pending_ds, offset)?;
+            lane.vgpr[usize::from(slot)] = Some(texel.map_or(0, |texel| {
+                (f32::from(texel[usize::from(component)]) / 255.0).to_bits()
+            }));
+            slot += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Execute one typed RGBA8 image store for the whole wave. The input floats
+/// are clamped, scaled by 255 and rounded to nearest-even. Out-of-range lanes
+/// and non-finite data are hard failures rather than dropped writes.
+fn image_store(
+    lanes: &mut [Lane],
+    sgpr: &[Option<u32>; 128],
+    exec: u32,
+    words: &mut [u32],
+    (data, coord, resource, dmask, explicit_mip): (u8, u8, u8, u8, bool),
+    offset: usize,
+) -> Result<(), String> {
+    let (width, height, base, mips) = image_resource(sgpr, resource, offset)?;
+    let mut pending = Vec::new();
+    for (lane_index, lane) in lanes.iter().enumerate() {
+        if exec & (1 << lane_index) == 0 {
+            continue;
+        }
+        let x = read_vgpr(lane, coord, offset)?;
+        let y = read_vgpr(lane, coord + 1, offset)?;
+        let mip = if explicit_mip {
+            read_vgpr(lane, coord + 2, offset)?
+        } else {
+            0
+        };
+        if mip >= mips {
+            return Err(format!(
+                "{offset:#x}: typed image store mip outside the resource"
+            ));
+        }
+        let w = (width >> mip).max(1);
+        let h = (height >> mip).max(1);
+        if x as usize >= w || y as usize >= h {
+            return Err(format!(
+                "{offset:#x}: typed image store coordinate outside the resource"
+            ));
+        }
+        let mut texel = [0u8; 4];
+        let mut slot = data;
+        for component in 0..4u8 {
+            if dmask & (1 << component) == 0 {
+                continue;
+            }
+            let bits = read_vgpr(lane, slot, offset)?;
+            let value = f32::from_bits(bits);
+            if !value.is_finite() {
+                return Err(format!("{offset:#x}: typed image store data is non-finite"));
+            }
+            texel[usize::from(component)] = (value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+            slot += 1;
+        }
+        pending.push((lane_index, mip, x as usize, y as usize, texel, w));
+    }
+    for (lane_index, mip, x, y, texel, w) in pending {
+        let mut word_index = base;
+        for level in 0..mip {
+            word_index += (width >> level).max(1) * (height >> level).max(1);
+        }
+        let index = word_index + y * w + x;
+        let word = words
+            .get_mut(index)
+            .ok_or_else(|| format!("{offset:#x}: texture data outside the input buffer"))?;
+        // DMASK controls which source VGPRs are read, not which memory
+        // channels survive: the public RDNA 2 text defines a whole-element
+        // write with zero fill for components absent from the DMASK stream.
+        *word = u32::from_le_bytes(texel);
+        lanes[lane_index].pending_write = true;
+    }
+    Ok(())
+}
+
 /// Execute one MIMG image sample for the whole wave, writing one VGPR per
 /// DMASK-selected component of each active lane. Descriptor validation follows
 /// guide Tables 45 and 46 directly from the SGPR words.
@@ -1483,7 +1929,7 @@ fn image_sample(
     sgpr: &[Option<u32>; 128],
     exec: u32,
     buffer: &[u32],
-    (dst, coord, resource, sampler, dmask, explicit_lod): (u8, u8, u8, u8, u8, bool),
+    (dst, coord, resource, sampler, dmask, explicit_lod, biased): (u8, u8, u8, u8, u8, bool, bool),
     offset: usize,
 ) -> Result<(), String> {
     let r = resource_words(sgpr, resource, 8, offset)?;
@@ -1547,14 +1993,49 @@ fn image_sample(
     let base = ((r[0] as u64) | (u64::from(r[1] & 0xff) << 32)) << 8;
     let base = base as usize;
     let mips = last_level - base_level + 1;
+    if biased {
+        let mut uniform_coordinates = None;
+        for (lane_index, lane) in lanes.iter().enumerate() {
+            if exec & (1 << lane_index) == 0 {
+                continue;
+            }
+            let coordinates = (
+                read_vgpr(lane, coord + 1, offset)?,
+                read_vgpr(lane, coord + 2, offset)?,
+            );
+            if let Some(expected) = uniform_coordinates {
+                if coordinates != expected {
+                    return Err(format!(
+                        "{offset:#x}: biased image sample coordinates are not wave-uniform"
+                    ));
+                }
+            } else {
+                uniform_coordinates = Some(coordinates);
+            }
+        }
+    }
     for (lane_index, lane) in lanes.iter_mut().enumerate() {
         if exec & (1 << lane_index) == 0 {
             continue;
         }
-        let u = read_vgpr(lane, coord, offset)?;
-        let v = read_vgpr(lane, coord + 1, offset)?;
+        let (u, v) = if biased {
+            (
+                read_vgpr(lane, coord + 1, offset)?,
+                read_vgpr(lane, coord + 2, offset)?,
+            )
+        } else {
+            (
+                read_vgpr(lane, coord, offset)?,
+                read_vgpr(lane, coord + 1, offset)?,
+            )
+        };
         let mip = if explicit_lod {
-            let lod = f32::from_bits(read_vgpr(lane, coord + 2, offset)?);
+            let lod_bits = if biased {
+                read_vgpr(lane, coord, offset)?
+            } else {
+                read_vgpr(lane, coord + 2, offset)?
+            };
+            let lod = f32::from_bits(lod_bits);
             if !lod.is_finite() || lod < 0.0 || lod.fract() != 0.0 || lod as u32 >= mips {
                 return Err(format!(
                     "{offset:#x}: explicit LOD is not a representable integer mip level"
@@ -1574,6 +2055,167 @@ fn image_sample(
             lane.vgpr[usize::from(slot)] =
                 Some((f32::from(texel[usize::from(component)]) / 255.0).to_bits());
             slot += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Execute one explicit-derivative sample. The oracle independently evaluates
+/// Xenora's bounded power-of-two maximum-footprint contract with binary32
+/// arithmetic and integer exponent inspection.
+#[allow(clippy::too_many_arguments)]
+fn image_sample_d(
+    lanes: &mut [Lane],
+    sgpr: &[Option<u32>; 128],
+    exec: u32,
+    buffer: &[u32],
+    (dst, coord, resource, sampler, dmask): (u8, u8, u8, u8, u8),
+    offset: usize,
+) -> Result<(), String> {
+    let (width, height, base_word, mips) = image_resource(sgpr, resource, offset)?;
+    let r = resource_words(sgpr, resource, 8, offset)?;
+    let s = resource_words(sgpr, sampler, 4, offset)?;
+    let last_level = (r[3] >> 16) & 0xf;
+    let clamp = (s[0] & 0x3f) == 0x12 && (s[0] >> 6) & 0x7 == 2;
+    let point = ((s[2] >> 20) & 0xf) == 0 && (s[2] >> 24) & 0x3 == 0;
+    let mip_filter = (s[2] >> 26) & 0x3 == 1;
+    let bias = (s[2] & 0xfff) == 0 && (s[2] >> 12) & 0x3 == 0;
+    let min_lod = s[1] & 0xfff;
+    let max_lod = (s[1] >> 12) & 0xfff;
+    if !clamp || !point || !mip_filter || !bias || min_lod != 0 || max_lod < last_level << 8 {
+        return Err(format!(
+            "{offset:#x}: sampler is not point filtering with clamp addressing and an explicit mip level"
+        ));
+    }
+    if lanes.iter().any(|lane| lane.pending_write) {
+        return Err(format!("{offset:#x}: image sample before the store wait"));
+    }
+    for (lane_index, lane) in lanes.iter_mut().enumerate() {
+        if exec & (1 << lane_index) == 0 {
+            continue;
+        }
+        let derivatives = [
+            read_vgpr(lane, coord, offset)?,
+            read_vgpr(lane, coord + 1, offset)?,
+            read_vgpr(lane, coord + 2, offset)?,
+            read_vgpr(lane, coord + 3, offset)?,
+        ];
+        if derivatives
+            .iter()
+            .any(|bits| !f32::from_bits(*bits).is_finite())
+        {
+            return Err(format!(
+                "{offset:#x}: explicit derivative sample has a non-finite derivative"
+            ));
+        }
+        let width_f = width as f32;
+        let height_f = height as f32;
+        let x0 = f32::from_bits(derivatives[0]).abs() * width_f;
+        let y0 = f32::from_bits(derivatives[1]).abs() * height_f;
+        let x1 = f32::from_bits(derivatives[2]).abs() * width_f;
+        let y1 = f32::from_bits(derivatives[3]).abs() * height_f;
+        let footprint = x0.max(y0).max(x1).max(y1).to_bits();
+        if footprint & 0x8000_0000 != 0
+            || footprint & 0x7f80_0000 == 0x7f80_0000
+            || footprint & 0x7fff_ffff == 0
+            || footprint & 0x007f_ffff != 0
+        {
+            return Err(format!(
+                "{offset:#x}: derivative footprint is not a positive exact power of two"
+            ));
+        }
+        let exponent = ((footprint >> 23) & 0xff) as i32 - 127;
+        let mip = if exponent < 0 { 0 } else { exponent as u32 };
+        if mip >= mips {
+            return Err(format!(
+                "{offset:#x}: derivative-selected mip outside the resource"
+            ));
+        }
+        let texel = sample_texel(
+            buffer,
+            base_word * 4,
+            width,
+            height,
+            mip,
+            read_vgpr(lane, coord + 4, offset)?,
+            read_vgpr(lane, coord + 5, offset)?,
+        )?;
+        let mut slot = dst;
+        for component in 0..4u8 {
+            if dmask & (1 << component) == 0 {
+                continue;
+            }
+            check_destination(slot, lane.pending_read, lane.pending_ds, offset)?;
+            lane.vgpr[usize::from(slot)] =
+                Some((f32::from(texel[usize::from(component)]) / 255.0).to_bits());
+            slot += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Execute one single-component 2x2 gather. The independent oracle uses the
+/// documented Metal ordering `(-,+)`, `(+,+)`, `(+,-)`, `(-,-)` and computes
+/// each neighbor with its own truncating nearest-sample arithmetic rather than
+/// sharing the production byte-slice helper.
+#[allow(clippy::too_many_arguments)]
+fn image_gather4(
+    lanes: &mut [Lane],
+    sgpr: &[Option<u32>; 128],
+    exec: u32,
+    buffer: &[u32],
+    (dst, coord, resource, sampler, dmask): (u8, u8, u8, u8, u8),
+    offset: usize,
+) -> Result<(), String> {
+    let (width, height, base_word, _mips) = image_resource(sgpr, resource, offset)?;
+    let s = resource_words(sgpr, sampler, 4, offset)?;
+    let r = resource_words(sgpr, resource, 8, offset)?;
+    let last_level = (r[3] >> 16) & 0xf;
+    let clamp = (s[0] & 0x3f) == 0x12 && (s[0] >> 6) & 0x7 == 2;
+    let point = ((s[2] >> 20) & 0xf) == 0 && (s[2] >> 24) & 0x3 == 0;
+    let mip_filter = (s[2] >> 26) & 0x3 == 1;
+    let bias = (s[2] & 0xfff) == 0 && (s[2] >> 12) & 0x3 == 0;
+    let min_lod = s[1] & 0xfff;
+    let max_lod = (s[1] >> 12) & 0xfff;
+    if !clamp || !point || !mip_filter || !bias || min_lod != 0 || max_lod < last_level << 8 {
+        return Err(format!(
+            "{offset:#x}: sampler is not point filtering with clamp addressing and an explicit mip level"
+        ));
+    }
+    if lanes.iter().any(|lane| lane.pending_write) {
+        return Err(format!("{offset:#x}: image gather before the store wait"));
+    }
+    let du = 0.5 / width as f32;
+    let dv = 0.5 / height as f32;
+    let component = usize::try_from(dmask.trailing_zeros()).unwrap();
+    for (lane_index, lane) in lanes.iter_mut().enumerate() {
+        if exec & (1 << lane_index) == 0 {
+            continue;
+        }
+        let u = f32::from_bits(read_vgpr(lane, coord, offset)?);
+        let v = f32::from_bits(read_vgpr(lane, coord + 1, offset)?);
+        if !u.is_finite() || !v.is_finite() {
+            return Err(format!("{offset:#x}: non-finite gather coordinates"));
+        }
+        let positions = [
+            (u - du, v + dv),
+            (u + du, v + dv),
+            (u + du, v - dv),
+            (u - du, v - dv),
+        ];
+        for (index, (x, y)) in positions.into_iter().enumerate() {
+            let texel = sample_texel(
+                buffer,
+                base_word * 4,
+                width,
+                height,
+                0,
+                x.to_bits(),
+                y.to_bits(),
+            )?;
+            let slot = dst + index as u8;
+            check_destination(slot, lane.pending_read, lane.pending_ds, offset)?;
+            lane.vgpr[usize::from(slot)] = Some((f32::from(texel[component]) / 255.0).to_bits());
         }
     }
     Ok(())
@@ -2454,6 +3096,63 @@ fn lane_step(
             }
             return Ok(());
         }
+        Insn::ScratchLoad { data, addr, dwords } => {
+            if data == 0 || lane.pending_read.is_some() {
+                return Err(format!("{offset:#x}: invalid or overlapping scratch load"));
+            }
+            if lane.pending_write {
+                return Err(format!("{offset:#x}: scratch load before the store wait"));
+            }
+            for component in 0..dwords {
+                check_destination(data + component, pending_read, lane.pending_ds, offset)?;
+            }
+            let byte = u64::from(read_vgpr(lane, addr, offset)?);
+            let width_bytes = u64::from(dwords) * 4;
+            let in_range = byte + width_bytes <= 64;
+            let mut values = [0; 4];
+            if in_range {
+                for component in 0..u64::from(dwords) {
+                    let base = (byte + component * 4) as usize;
+                    values[component as usize] = u32::from_le_bytes([
+                        lane.scratch[base],
+                        lane.scratch[base + 1],
+                        lane.scratch[base + 2],
+                        lane.scratch[base + 3],
+                    ]);
+                }
+            }
+            lane.pending_read = Some(PendingRead {
+                base: data,
+                width: match dwords {
+                    2 => LoadWidth::Dwordx2,
+                    3 => LoadWidth::Dwordx3,
+                    4 => LoadWidth::Dwordx4,
+                    _ => LoadWidth::Dword,
+                },
+                values,
+            });
+            return Ok(());
+        }
+        Insn::ScratchStore { data, addr, dwords } => {
+            if lane.pending_read.is_some() {
+                return Err(format!("{offset:#x}: scratch store before the load wait"));
+            }
+            let byte = u64::from(read_vgpr(lane, addr, offset)?);
+            let width_bytes = u64::from(dwords) * 4;
+            let in_range = byte + width_bytes <= 64;
+            let mut values = Vec::new();
+            for component in 0..dwords {
+                values.push(read_vgpr(lane, data + component, offset)?);
+            }
+            if in_range {
+                for (component, value) in values.into_iter().enumerate() {
+                    let base = (byte + component as u64 * 4) as usize;
+                    lane.scratch[base..base + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            lane.pending_write = true;
+            return Ok(());
+        }
         Insn::FlatLoad { data, addr, dwords } => {
             if data == 0 || lane.pending_read.is_some() {
                 return Err(format!("{offset:#x}: invalid or overlapping load"));
@@ -2530,7 +3229,7 @@ fn lane_step(
         Insn::WaitRead => {
             if let Some(pending) = lane.pending_read.take() {
                 match pending.width {
-                    LoadWidth::Dwordx2 | LoadWidth::Dwordx4 => {
+                    LoadWidth::Dwordx2 | LoadWidth::Dwordx3 | LoadWidth::Dwordx4 => {
                         for component in 0..pending.width.span() {
                             lane.vgpr[usize::from(pending.base + component)] =
                                 Some(pending.values[usize::from(component)]);
@@ -3820,6 +4519,46 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             return Ok((insn, 8));
         }
     }
+    // SCRATCH (SEG 1) dword, dwordx2 and dwordx4 loads and stores: zero
+    // immediate offset, null SADDR, cache-control bits clear and no LDS route.
+    if first & 0xfc00_0000 == 0xdc00_0000 && first & 0xc000 == 0x4000 {
+        if first & 0x0003_3fff != 0 {
+            return Err(fail("scratch operand outside the synthetic space"));
+        }
+        let op = (first >> 18) & 0x7f;
+        let (load, dwords) = match op {
+            12 => (true, 1_u8),
+            13 => (true, 2),
+            15 => (true, 3),
+            14 => (true, 4),
+            28 => (false, 1),
+            29 => (false, 2),
+            31 => (false, 3),
+            30 => (false, 4),
+            _ => return Err(fail("unsupported scratch opcode")),
+        };
+        let second = word(code, offset + 4)?;
+        let bytes = second.to_le_bytes();
+        let (addr, data_field, saddr, vdst) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+        if saddr != 0x7d {
+            return Err(fail("scratch scalar address is not null"));
+        }
+        if load && data_field != 0 || !load && vdst != 0 {
+            return Err(fail("malformed scratch memory operands"));
+        }
+        let data = if load { vdst } else { data_field };
+        if usize::from(data) + usize::from(dwords) > 256 {
+            return Err(fail("scratch register range exceeds the file"));
+        }
+        return Ok((
+            if load {
+                Insn::ScratchLoad { data, addr, dwords }
+            } else {
+                Insn::ScratchStore { data, addr, dwords }
+            },
+            8,
+        ));
+    }
     // FLAT (SEG 0) and GLOBAL (SEG 2) dword and dwordx4 loads and stores:
     // zero immediate offset, null SADDR, every cache-control bit clear.
     if first & 0xfc00_0000 == 0xdc00_0000 {
@@ -4486,7 +5225,11 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         if dst > 105 {
             return Err(fail("unsupported SOP1 destination"));
         }
-        let (src, len) = scalar_source(code, offset, first as u8)?;
+        let selector = first as u8;
+        if matches!(selector, 106 | 107) {
+            return Err(fail("VCC is outside the unary integer source domain"));
+        }
+        let (src, len) = scalar_source(code, offset, selector)?;
         return Ok((Insn::SUnary(sop1_op, dst, src), len));
     }
     // The twelve SAVEEXEC and WREXEC forms share the SOP1 encoding. Guide
@@ -4718,45 +5461,139 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         return Ok((Insn::Barrier, 4));
     }
     // MIMG (guide 8.2 and 13.9 Table 100, printed page 277): byte 3 (bits
-    // 24-31) carries the ENCODING 0b111100 with the opcode's high bit and SLC
-    // clear. Only the two explicit-LOD sample forms are accepted.
-    if first >> 24 == 0xf0 {
+    // 24-31) carries the ENCODING 0b111100, opcode bit 6 and SLC clear. Only
+    // the bounded typed, query, explicit-LOD sample and gather forms are accepted.
+    if (first >> 24) & 0xfe == 0xf0 {
         let opcode = ((first & 1) << 7) | ((first >> 18) & 0x7f);
-        let explicit_lod = match opcode {
-            36 => true,
-            39 => false,
+        enum MimgKind {
+            Load { explicit_mip: bool },
+            Store { explicit_mip: bool },
+            ResInfo,
+            Sample { explicit_lod: bool, biased: bool },
+            SampleD,
+            Gather4,
+        }
+        let kind = match opcode {
+            0 => MimgKind::Load {
+                explicit_mip: false,
+            },
+            1 => MimgKind::Load { explicit_mip: true },
+            8 => MimgKind::Store {
+                explicit_mip: false,
+            },
+            9 => MimgKind::Store { explicit_mip: true },
+            14 => MimgKind::ResInfo,
+            36 => MimgKind::Sample {
+                explicit_lod: true,
+                biased: false,
+            },
+            34 => MimgKind::SampleD,
+            37 => MimgKind::Sample {
+                explicit_lod: true,
+                biased: true,
+            },
+            39 => MimgKind::Sample {
+                explicit_lod: false,
+                biased: false,
+            },
+            64 => MimgKind::Gather4,
             _ => return Err(fail("unsupported MIMG opcode")),
         };
-        // Non-NSA, DIM 2D, DLC/UNORM/GLC/DA/R128/TFE/LWE and the reserved bit
-        // clear, DMASK nonzero.
-        if first & 0x0203_f0fe != 0x8 || (first >> 8) & 0xf == 0 {
+        let typed = matches!(
+            kind,
+            MimgKind::Load { .. } | MimgKind::Store { .. } | MimgKind::ResInfo
+        );
+        // Non-NSA, DIM 2D, DLC/GLC/DA/R128/TFE/LWE and the reserved bit clear,
+        // DMASK nonzero. Samples use normalized addresses; typed integer texel
+        // operations require the UNORM encoding bit.
+        let expected = if typed { 0x1008 } else { 0x8 };
+        let dmask_bits = ((first >> 8) & 0xf) as u8;
+        if first & 0x0203_f0fe != expected
+            || dmask_bits == 0
+            || (matches!(kind, MimgKind::ResInfo) && dmask_bits != 0xf)
+            || (matches!(kind, MimgKind::Gather4) && !dmask_bits.is_power_of_two())
+        {
             return Err(fail("unsupported MIMG encoding or data mask"));
         }
         let second = word(code, offset + 4).map_err(|_| fail("truncated MIMG"))?;
         if second & 0xfc00_0000 != 0 {
             return Err(fail("unsupported MIMG A16/D16"));
         }
-        let dmask = ((first >> 8) & 0xf) as u8;
+        let dmask = dmask_bits;
         let coord = (second & 0xff) as u8;
         let dst = ((second >> 8) & 0xff) as u8;
         let resource = (((second >> 16) & 0x1f) * 4) as u8;
         let sampler = (((second >> 21) & 0x1f) * 4) as u8;
-        if resource > 98 || sampler > 102 {
+        if resource > 98 || (!typed && sampler > 102) || (typed && sampler != 0) {
             return Err(fail("unsupported MIMG descriptor registers"));
         }
-        let components = u16::from(dmask.count_ones() as u8);
-        let address = if explicit_lod { 3 } else { 2 };
+        let components = if matches!(kind, MimgKind::Gather4) {
+            4
+        } else {
+            u16::from(dmask.count_ones() as u8)
+        };
+        let address = match kind {
+            MimgKind::Load { explicit_mip } if explicit_mip => 3,
+            MimgKind::Load { .. } => 2,
+            MimgKind::Store { explicit_mip } if explicit_mip => 3,
+            MimgKind::Store { .. } => 2,
+            MimgKind::ResInfo => 1,
+            MimgKind::Gather4 => 2,
+            MimgKind::SampleD => 6,
+            MimgKind::Sample { explicit_lod, .. } if explicit_lod => 3,
+            MimgKind::Sample { .. } => 2,
+        };
         if u16::from(dst) + components - 1 > 255 || u16::from(coord) + address - 1 > 255 {
             return Err(fail("unsupported MIMG register span"));
         }
         return Ok((
-            Insn::ImageSample {
-                dst,
-                coord,
-                resource,
-                sampler,
-                dmask,
-                explicit_lod,
+            match kind {
+                MimgKind::Load { explicit_mip } => Insn::ImageLoad {
+                    dst,
+                    coord,
+                    resource,
+                    dmask,
+                    explicit_mip,
+                },
+                MimgKind::Store { explicit_mip } => Insn::ImageStore {
+                    data: dst,
+                    coord,
+                    resource,
+                    dmask,
+                    explicit_mip,
+                },
+                MimgKind::ResInfo => Insn::ImageGetResInfo {
+                    dst,
+                    coord,
+                    resource,
+                    dmask,
+                },
+                MimgKind::SampleD => Insn::ImageSampleD {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
+                MimgKind::Gather4 => Insn::ImageGather4 {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                },
+                MimgKind::Sample {
+                    explicit_lod,
+                    biased,
+                } => Insn::ImageSample {
+                    dst,
+                    coord,
+                    resource,
+                    sampler,
+                    dmask,
+                    explicit_lod,
+                    biased,
+                },
             },
             8,
         ));
@@ -5462,6 +6299,7 @@ enum LoadWidth {
     S16,
     Dword,
     Dwordx2,
+    Dwordx3,
     Dwordx4,
 }
 
@@ -5470,6 +6308,7 @@ impl LoadWidth {
     fn span(self) -> u8 {
         match self {
             LoadWidth::Dwordx2 => 2,
+            LoadWidth::Dwordx3 => 3,
             LoadWidth::Dwordx4 => 4,
             _ => 1,
         }
@@ -5515,7 +6354,7 @@ fn load_part(width: LoadWidth, word: u32) -> u32 {
                 low
             }
         }
-        LoadWidth::Dword | LoadWidth::Dwordx2 | LoadWidth::Dwordx4 => word,
+        LoadWidth::Dword | LoadWidth::Dwordx2 | LoadWidth::Dwordx3 | LoadWidth::Dwordx4 => word,
     }
 }
 

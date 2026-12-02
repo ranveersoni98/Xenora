@@ -302,12 +302,10 @@ fn refused(name: &str, code: &[u8], rcx: u64) {
 
 #[test]
 fn current_extended_state_instruction_gaps() {
+    // Both FXSAVE/FXRSTOR pointer formats now have independent positive and
+    // fault tests in cpu_fxstate_execution. The XSAVE family remains refused.
     for (name, code) in [
-        ("fxsave", &[0x0f, 0xae, 0x01][..]),
-        ("fxsave64", &[0x48, 0x0f, 0xae, 0x01]),
-        ("fxrstor", &[0x0f, 0xae, 0x09]),
-        ("fxrstor64", &[0x48, 0x0f, 0xae, 0x09]),
-        ("xsave", &[0x0f, 0xae, 0x21]),
+        ("xsave", &[0x0f, 0xae, 0x21][..]),
         ("xsave64", &[0x48, 0x0f, 0xae, 0x21]),
         ("xrstor", &[0x0f, 0xae, 0x29]),
         ("xrstor64", &[0x48, 0x0f, 0xae, 0x29]),

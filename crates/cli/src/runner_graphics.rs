@@ -16,6 +16,7 @@ use xenora_loader::graphics::{
     SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
 };
 use xenora_metal::NativeCompute;
+use xenora_metal::frame::MetalFrameBackend;
 use xenora_metal::sampler::MetalSampler;
 use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
 use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
@@ -114,6 +115,7 @@ fn install_metal_backend(
         });
         Ok(adapter)
     })?;
+    graphics.set_frame_backend(MetalFrameBackend::new(&gpu)?)?;
     let flat_gpu = Arc::clone(&gpu);
     let flat_profile = profile.clone();
     graphics.set_metal_backend(move |vertices, (width, height), clear| {

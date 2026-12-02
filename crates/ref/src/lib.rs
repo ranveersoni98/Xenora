@@ -6597,7 +6597,6 @@ fn execute_wave(
                         x,
                         y,
                         components,
-                        dmask,
                     )
                     .map_err(|detail| error(offset, descriptor_detail(detail)))?;
                     pending_write[lane] = true;

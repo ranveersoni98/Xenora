@@ -2644,7 +2644,8 @@ fault word at `[[buffer(2)]]`. Generated MSL sets the fault when an active
 lane uses an out-of-range coordinate or mip or non-finite store data; a
 nonzero fault makes the dispatch an error. In-range finite components follow
 Xenora's documented clamp/scale/round-to-nearest-even RGBA8 contract. Partial
-DMASK stores preserve unselected channels through a read-modify-write merge,
+DMASK selects which source VGPRs are read, while unselected channels are
+zero-filled in the whole texel write as the public RDNA 2 text specifies,
 with simultaneous same-texel stores outside the deterministic verified domain.
 A typed store requires `s_waitcnt_vscnt null, 0` before dependent typed reads
 or termination; the compiler emits a texture-memory barrier at that point.

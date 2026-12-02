@@ -156,8 +156,10 @@ cache/control modifiers remain unsupported and are refused.
 RGBA8 unorm 2D T# scope, without a sampler. VDATA supplies one consecutive
 VGPR per DMASK-selected component in R, G, B, A order. VADDR is `(x, y)` for
 `IMAGE_STORE` and `(x, y, mip)` for `IMAGE_STORE_MIP`; coordinates and mip are
-raw integer words. DMASK 1-15 is supported. Unselected channels preserve the
-existing texel value.
+raw integer words. DMASK 1-15 is supported and selects only which source VGPRs
+are read. The public RDNA 2 text defines typed image writes as whole-element
+writes: components absent from the DMASK stream are zero-filled rather than
+preserving the old texel value.
 
 The public RDNA 2 text available to Xenora does not define the exact normalized
 conversion rounding or the result of an out-of-range typed store. Xenora uses
@@ -176,9 +178,9 @@ order. The fixtures therefore use unique in-range texel coordinates.
 
 The generated MSL binds the texture as `texture2d<float, access::read_write>`.
 It checks active-lane coordinates, mip and finite source bits before writing
-and reports violations through a fault word at `[[buffer(2)]]`. For a partial
-DMASK it reads the old texel and writes back a channelwise merge; this is
-equivalent only inside the unique-texel domain above. Normalized writes use a
+and reports violations through a fault word at `[[buffer(2)]]`. A partial
+DMASK writes zero for every unselected channel, matching the documented
+whole-element write rule inside the unique-texel domain above. Normalized writes use a
 canonically quantized value in the lower half of the target byte interval, so
 Metal's final normalized-write conversion reproduces Xenora's round-to-nearest-even
 byte whether the device conversion truncates or rounds to nearest. The backend
@@ -187,7 +189,7 @@ input T# against the bound texture, allocates no sampler, and refuses the
 dispatch if the fault word is nonzero.
 
 Three assembled fixtures cover base-level full-DMASK stores, explicit-mip
-stores and a partial DMASK 5 store whose green and alpha channels must survive.
+stores and a partial DMASK 5 store whose green and alpha channels must be zero.
 They use one-level 8x8 and two-level 8x8/4x4 textures, compare compiler,
 production-reference, second-interpreter and native-Metal readback results,
 and include an out-of-range native fault test. Stores in other formats,

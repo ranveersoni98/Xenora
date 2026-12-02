@@ -2946,3 +2946,28 @@ fn mubuf_rejects_overlapping_output_memory_writes() {
         })
     ));
 }
+
+#[test]
+fn scratch_private_fixture_compiles_to_thread_private_memory() {
+    let code = include_bytes!("../../../fixtures/rdna2/scratch-private.bin");
+    let compiled = compile(Architecture::Gfx1030, code).unwrap();
+    assert_eq!(
+        compiled.compute_output,
+        Some(ComputeOutputMemory::LaneLocal)
+    );
+    assert!(
+        compiled.msl.contains("thread uchar xenora_scratch[64]"),
+        "{}",
+        compiled.msl
+    );
+    assert!(
+        compiled.ir.contains("scratch.store.u32 private"),
+        "{}",
+        compiled.ir
+    );
+    assert!(
+        compiled.msl.contains("uint(xenora_scratch"),
+        "{}",
+        compiled.msl
+    );
+}

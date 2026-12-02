@@ -170,6 +170,20 @@ pub enum Op {
         addr: u8,
         dwords: u8,
     },
+    /// SCRATCH read of `dwords` consecutive dwords at the per-lane 32-bit
+    /// private-memory byte offset in `addr`.
+    ScratchLoad {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
+    /// SCRATCH write of `dwords` consecutive dwords at the per-lane 32-bit
+    /// private-memory byte offset in `addr`.
+    ScratchStore {
+        data: u8,
+        addr: u8,
+        dwords: u8,
+    },
     WaitRead,
     WaitWrite,
     /// SMEM `S_BUFFER_LOAD_DWORD`, `_X2` and `_X4` into consecutive SGPRs.
@@ -2989,6 +3003,49 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                 };
                 (op, 8)
             }
+            // SCRATCH loads and stores (guide 9.5 and 12.18.2): zero
+            // immediate offset, null SADDR 0x7d, no cache-control or LDS bits.
+            // The bounded implementable subset covers naturally endian-defined
+            // dword widths; byte/short and x3 forms remain unsupported.
+            [
+                0,
+                0x40,
+                opcode @ (0x30 | 0x34 | 0x38 | 0x70 | 0x74 | 0x78),
+                0xdc,
+                addr,
+                data,
+                0x7d,
+                vdst,
+                ..,
+            ] => {
+                let load = matches!(opcode, 0x30 | 0x34 | 0x38);
+                let dwords = match opcode {
+                    0x34 | 0x74 => 2,
+                    0x38 | 0x78 => 4,
+                    _ => 1,
+                };
+                if load && *data != 0 || !load && *vdst != 0 {
+                    return Err(error(offset, "malformed scratch memory operands"));
+                }
+                let data = if load { *vdst } else { *data };
+                if usize::from(data) + dwords > 256 {
+                    return Err(error(offset, "scratch register range exceeds the file"));
+                }
+                let op = if load {
+                    Op::ScratchLoad {
+                        data,
+                        addr: *addr,
+                        dwords: dwords as u8,
+                    }
+                } else {
+                    Op::ScratchStore {
+                        data,
+                        addr: *addr,
+                        dwords: dwords as u8,
+                    }
+                };
+                (op, 8)
+            }
             // FLAT/GLOBAL loads and stores (guide 13.1.x): zero immediate
             // offset, null SADDR 0x7d, no cache-control or LDS bits. SEG=0 is
             // flat and SEG=2 global; both share the synthetic flat space.
@@ -4569,6 +4626,8 @@ impl OutputProof {
                     | Op::Store { .. }
                     | Op::FlatLoad { .. }
                     | Op::FlatStore { .. }
+                    | Op::ScratchLoad { .. }
+                    | Op::ScratchStore { .. }
                     | Op::AtomicAdd { .. }
                     | Op::AtomicCmpSwap { .. }
             )
@@ -4593,6 +4652,13 @@ impl OutputProof {
             }
             Op::FlatStore { addr, dwords, .. } => {
                 return self.prove_flat(addr, dwords, true, offset);
+            }
+            Op::ScratchLoad { data, dwords, .. } => {
+                self.clear(data, usize::from(dwords));
+                return Ok(());
+            }
+            Op::ScratchStore { .. } => {
+                return Ok(());
             }
             Op::AtomicAdd {
                 data,
@@ -4732,6 +4798,9 @@ fn execute_wave(
     // The bounded synthetic workgroup has one 1024-byte LDS allocation,
     // zero-initialized before the wave starts.
     let mut lds = [0_u32; 256];
+    // Xenora's bounded scratch allocation is 64 zero-initialized private bytes
+    // per work-item. It is thread memory, so lanes never share or alias it.
+    let mut scratch = vec![[0_u8; 64]; lanes];
     // Typed-image stores mutate an overlay of the descriptor backing bytes so a
     // completed store can be observed by a later typed load in the same wave.
     let mut image_texture = None::<Vec<u8>>;
@@ -4803,6 +4872,8 @@ fn execute_wave(
                     | Op::Store { .. }
                     | Op::FlatLoad { .. }
                     | Op::FlatStore { .. }
+                    | Op::ScratchLoad { .. }
+                    | Op::ScratchStore { .. }
                     | Op::AtomicAdd { .. }
                     | Op::AtomicCmpSwap { .. }
                     | Op::ScalarLoad { .. }
@@ -5209,6 +5280,77 @@ fn execute_wave(
                     }
                 }
                 pending_read = Some(PendingVmem { writes });
+            }
+            Op::ScratchLoad {
+                data: dst,
+                addr,
+                dwords,
+            } => {
+                if dst == 0 || pending_read.is_some() {
+                    return Err(error(
+                        offset,
+                        "invalid scratch load destination or overlapping load",
+                    ));
+                }
+                if pending_write.iter().any(|pending| *pending) {
+                    return Err(error(offset, "scratch load before the store wait"));
+                }
+                for component in 0..dwords {
+                    if pending_ds_return.as_ref().is_some_and(|returned| {
+                        returned.iter().flatten().any(|(first, _, second)| {
+                            *first == dst + component
+                                || second.is_some_and(|(register, _)| register == dst + component)
+                        })
+                    }) {
+                        return Err(error(offset, "VGPR writes pending a data-share wait"));
+                    }
+                }
+                let width_bytes = u64::from(dwords) * 4;
+                let mut writes = Vec::new();
+                for (lane, lane_memory) in scratch.iter().enumerate().take(lanes) {
+                    let byte = u64::from(read(lane, addr)?);
+                    let in_range = byte + width_bytes <= 64;
+                    for component in 0..u64::from(dwords) {
+                        let value = if in_range {
+                            let base = (byte + component * 4) as usize;
+                            u32::from_le_bytes([
+                                lane_memory[base],
+                                lane_memory[base + 1],
+                                lane_memory[base + 2],
+                                lane_memory[base + 3],
+                            ])
+                        } else {
+                            0
+                        };
+                        writes.push((lane, dst + component as u8, value));
+                    }
+                }
+                pending_read = Some(PendingVmem { writes });
+            }
+            Op::ScratchStore {
+                data: src,
+                addr,
+                dwords,
+            } => {
+                if pending_read.is_some() {
+                    return Err(error(offset, "scratch store before the load wait"));
+                }
+                let width_bytes = u64::from(dwords) * 4;
+                for lane in 0..lanes {
+                    let byte = u64::from(read(lane, addr)?);
+                    let in_range = byte + width_bytes <= 64;
+                    let mut values = Vec::new();
+                    for component in 0..dwords {
+                        values.push(read(lane, src + component)?);
+                    }
+                    if in_range {
+                        for (component, value) in values.into_iter().enumerate() {
+                            let base = (byte + component as u64 * 4) as usize;
+                            scratch[lane][base..base + 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    pending_write[lane] = true;
+                }
             }
             Op::FlatLoad {
                 data: dst,

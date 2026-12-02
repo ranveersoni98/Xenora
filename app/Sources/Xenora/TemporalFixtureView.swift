@@ -19,6 +19,7 @@ import SwiftUI
 /// What the fixture window shows about its last frames.
 struct TemporalFixtureReport: Equatable, Sendable {
     var plan: PresentationScalingPlan?
+    var comparing = false
     /// History resets so far, and the reasons for the latest one.
     var historyResets = 0
     var lastResetReasons: [TemporalHistoryReset] = []
@@ -61,7 +62,13 @@ final class TemporalFixtureModel {
     /// refining a still image.
     var paused = false
     /// Presents a generated frame between each pair of rendered frames.
-    var interpolation = false
+    var interpolation = false {
+        didSet { if interpolation && comparison { comparison = false } }
+    }
+    /// Shows the raw input beside the applied scaling result.
+    var comparison = false {
+        didSet { if comparison && interpolation { interpolation = false } }
+    }
     private(set) var report = TemporalFixtureReport()
     /// Read and cleared by the renderer at its next frame.
     @ObservationIgnored var cutRequested = false
@@ -104,6 +111,7 @@ final class TemporalFixturePresenter {
     private let renderer: TemporalFixtureRenderer
     private let presentPipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
+    private let nearestSampler: MTLSamplerState?
     private let interpolationAvailability: FeatureAvailability
     private var temporalStage: MetalFXTemporalStage?
     private var spatialStage: MetalFXSpatialStage?
@@ -157,19 +165,39 @@ final class TemporalFixturePresenter {
             throw TemporalFixtureViewError.presentPipeline("no sampler")
         }
         self.sampler = sampler
+        samplerDescriptor.minFilter = .nearest
+        samplerDescriptor.magFilter = .nearest
+        self.nearestSampler = device.makeSamplerState(descriptor: samplerDescriptor)
         interpolationAvailability = FrameInterpolationSupport.availability(device: device)
         report.interpolationAvailability = interpolationAvailability
     }
 
     func draw(in view: MTKView, model: TemporalFixtureModel) {
-        let output = PixelSize(width: Int(view.drawableSize.width), height: Int(view.drawableSize.height))
-        guard !output.isEmpty,
-              let render = UpscalingQuality.renderSize(forOutput: output, ratio: model.quality.outputToRenderRatio),
+        guard let width = Int(exactly: view.drawableSize.width.rounded(.towardZero)),
+              let height = Int(exactly: view.drawableSize.height.rounded(.towardZero)) else { return }
+        let drawableSize = PixelSize(width: width, height: height)
+        guard !drawableSize.isEmpty,
               let drawable = view.currentDrawable,
               let pass = view.currentRenderPassDescriptor else { return }
+        let comparison: TemporalComparisonLayout?
+        if model.comparison {
+            let size = PixelSize(width: drawable.texture.width, height: drawable.texture.height)
+            guard let layout = TemporalComparisonLayout(drawable: size) else {
+                report.comparing = false
+                report.plan = nil
+                report.error = "The comparison requires two nonempty drawable panels."
+                model.publish(report)
+                return
+            }
+            comparison = layout
+        } else {
+            comparison = nil
+        }
+        let output = comparison?.panelSize ?? drawableSize
+        guard let render = UpscalingQuality.renderSize(forOutput: output, ratio: model.quality.outputToRenderRatio) else { return }
         let now = CACurrentMediaTime()
 
-        let interpolating = model.interpolation && interpolationAvailability.isAvailable
+        let interpolating = comparison == nil && model.interpolation && interpolationAvailability.isAvailable
         if interpolating != wasInterpolating { switchInterpolation(on: interpolating) }
         let history = interpolating ? outputHistory : nil
         var step = pacer.next(interpolating: interpolating, hasPreviousFrame: history?.hasFrame(at: output) ?? false)
@@ -218,6 +246,7 @@ final class TemporalFixturePresenter {
         let jitter = plan.path == .metalFXTemporal ? TemporalJitterSequence.offset(jitterIndex) : .zero
 
         var source: MTLTexture?
+        var raw: MTLTexture?
         do {
             if targets?.size != render {
                 // MetalFX needs only shader reads on its inputs on the GPUs
@@ -226,6 +255,7 @@ final class TemporalFixturePresenter {
             }
             guard let targets else { return }
             try renderer.encode(frame, previous: previousFrame, jitter: jitter, into: targets, commandBuffer: commandBuffer)
+            raw = targets.color
             switch plan.path {
             case .metalFXTemporal:
                 source = try encodeTemporal(targets: targets, output: output, jitter: jitter, cut: cut, commandBuffer: commandBuffer)
@@ -277,9 +307,25 @@ final class TemporalFixturePresenter {
         lastRenderTime = now
 
         let presentBuffer = renderedCommitted ? queue.makeCommandBuffer() : commandBuffer
+        var comparisonPresented = false
         if let shown, let presentBuffer {
             presentBuffer.label = renderedCommitted ? "Xenora temporal fixture presentation" : commandBuffer.label
-            if encodePresentation(of: shown, pass: pass, commandBuffer: presentBuffer) {
+            let encoded: Bool
+            if let comparison {
+                if let raw, let nearestSampler {
+                    encoded = TemporalComparisonPresentation.encode(
+                        raw: raw, applied: shown, layout: comparison, pipeline: presentPipeline,
+                        nearestSampler: nearestSampler, linearSampler: sampler, pass: pass,
+                        commandBuffer: presentBuffer)
+                } else {
+                    // A new raw frame and nearest sampler are required.
+                    encoded = false
+                }
+            } else {
+                encoded = encodePresentation(of: shown, pass: pass, commandBuffer: presentBuffer)
+            }
+            if encoded {
+                comparisonPresented = comparison != nil
                 // A generated frame is on screen now; the rendered frame
                 // follows at the next refresh.
                 if step == .renderAndPresentGenerated {
@@ -298,12 +344,25 @@ final class TemporalFixturePresenter {
             commandBuffer.commit()
         }
 
-        previousFrame = frame
-        jitterIndex += 1
-        if !model.paused { sceneIndex += 1 }
-        report.plan = plan
+        // If comparison rendering failed before new scene targets were
+        // encoded, leave the scene at its previous frame. The original full
+        // presentation mode retains its established behavior.
+        if comparison == nil || raw != nil {
+            previousFrame = frame
+            jitterIndex += 1
+            if !model.paused { sceneIndex += 1 }
+        }
         report.scalerCreations = (temporalStage?.scalerCreations ?? 0) + (spatialStage?.scalerCreations ?? 0)
-        count(step, at: now, model: model)
+        if comparison != nil && !comparisonPresented {
+            report.comparing = false
+            report.plan = nil
+            if report.error == nil { report.error = "Could not encode the two comparison panels." }
+            model.publish(report)
+        } else {
+            report.plan = plan
+            report.comparing = comparisonPresented
+            count(step, at: now, model: model)
+        }
     }
 
     @available(macOS 26.0, *)
@@ -578,12 +637,28 @@ struct TemporalFixtureView: View {
                 ContentUnavailableView("The fixture cannot run", systemImage: "exclamationmark.triangle",
                                        description: Text(surfaceError))
             } else {
+                if model.comparison { comparisonLabels }
                 TemporalFixtureSurface(model: model, capabilities: capabilities) { surfaceError = $0 }
             }
             Divider()
             TemporalFixtureStatus(report: model.report, temporal: capabilities?.temporalScaling)
         }
         .frame(minWidth: 480, minHeight: 360)
+    }
+
+    private var comparisonLabels: some View {
+        let plan = model.report.comparing ? model.report.plan : nil
+        let applied = plan.map {
+            $0.path == .conventional ? "Bilinear \($0.input) → \($0.output)" : $0.summary
+        }
+        return HStack(spacing: 0) {
+            Text(verbatim: plan.map { "Raw input \($0.input) (nearest)" } ?? "Raw input (nearest)")
+                .frame(maxWidth: .infinity)
+            Text(verbatim: applied.map { "Applied: \($0)" } ?? "Applied scaling")
+                .frame(maxWidth: .infinity)
+        }
+        .font(.caption.monospacedDigit())
+        .padding(.vertical, 6)
     }
 
     private var controls: some View {
@@ -606,6 +681,8 @@ struct TemporalFixtureView: View {
                 .disabled(model.report.interpolationAvailability?.isAvailable != true)
                 .help(model.report.interpolationAvailability?.reason
                     ?? "Present a MetalFX-generated frame between each pair of rendered frames.")
+            Toggle("Compare scaling", isOn: $model.comparison)
+                .help("Show the same authored frame's raw color (nearest) beside its applied scaling result.")
             Button("Camera Cut") { model.requestCut() }
                 .help("Switch scenes and reset temporal and interpolation history.")
             Spacer()

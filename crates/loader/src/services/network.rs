@@ -16,6 +16,9 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_DEV_NOT_EXIST: u32 = 55;
+const ERROR_NO_DATA: u32 = 232;
+const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const WSAEINVAL: u32 = 10022;
@@ -31,9 +34,14 @@ const LOOPBACK_GUID: [u8; 16] = [
     0x51, 0x37, 0x71, 0x58, 0x90, 0x74, 0x4e, 0x41, 0xa0, 0x58, 0x6c, 0x6f, 0x6f, 0x70, 0x00, 0x01,
 ];
 const ADAPTER_SIZE: usize = 448;
+const MIB_IFROW_SIZE: usize = 860;
+const MIB_IFTABLE_SIZE: usize = 4 + MIB_IFROW_SIZE;
+const IF_ADMIN_STATUS_UP: u32 = 1;
+const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
 const IF_MAX_STRING_SIZE: usize = 256;
 const LOOPBACK_NAME: &str = "loopback";
 const LOOPBACK_ALIAS: &str = "Xenora loopback";
+const LOOPBACK_DEVICE_NAME: &str = "\\DEVICE\\TCPIP_{58713751-7490-414E-A058-6C6F6F700001}";
 
 fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
@@ -261,6 +269,11 @@ fn parse_ipv4_legacy_prefix(units: &[u16], strict: bool) -> Option<LegacyIpv4> {
     })
 }
 
+pub(super) fn parse_ipv4_legacy_exact(units: &[u16]) -> Option<[u8; 4]> {
+    let parsed = parse_ipv4_legacy_prefix(units, false)?;
+    (parsed.terminator == units.len()).then(|| parsed.network.to_be_bytes())
+}
+
 fn write_ipv4_network(memory: &mut GuestMemory, address: u64, network: u32) -> Outcome<()> {
     memory
         .write_u32(address, u32::from_le_bytes(network.to_be_bytes()))
@@ -323,6 +336,150 @@ fn parse_ipv6_exact(units: &[u16]) -> Option<[u8; 16]> {
         .map(|address| address.octets())
 }
 
+fn hex_nibble(nibble: u8) -> u8 {
+    match nibble {
+        0..=9 => b'0' + nibble,
+        _ => b'A' + nibble - 10,
+    }
+}
+
+fn format_eui48(bytes: &[u8; 6]) -> [u8; 17] {
+    let mut text = [0u8; 17];
+    for (index, byte) in bytes.iter().enumerate() {
+        let at = index * 3;
+        text[at] = hex_nibble(byte >> 4);
+        text[at + 1] = hex_nibble(byte & 0xf);
+        if index != 5 {
+            text[at + 2] = b'-';
+        }
+    }
+    text
+}
+
+fn write_ethernet_text(
+    memory: &mut GuestMemory,
+    output: u64,
+    text: &[u8; 17],
+    wide: bool,
+) -> Outcome<()> {
+    if wide {
+        for (index, byte) in text.iter().enumerate() {
+            memory
+                .write_u16(output + 2 * index as u64, u16::from(*byte))
+                .map_err(fault)?;
+        }
+        memory.write_u16(output + 34, 0).map_err(fault)
+    } else {
+        memory.write_bytes(output, text).map_err(fault)?;
+        memory.write_u8(output + 17, 0).map_err(fault)
+    }
+}
+
+/// RtlEthernetAddressToStringA/W format an EUI-48 address in uppercase dash notation.
+fn rtl_ethernet_address_to_string_impl(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+    wide: u32,
+) -> Outcome<u64> {
+    let mut bytes = [0u8; 6];
+    context
+        .memory
+        .read_bytes(address, &mut bytes)
+        .map_err(fault)?;
+    let text = format_eui48(&bytes);
+    write_ethernet_text(context.memory, output, &text, wide != 0)?;
+    Ok(output + if wide != 0 { 34 } else { 17 })
+}
+
+pub(crate) fn rtl_ethernet_address_to_string_a(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    rtl_ethernet_address_to_string_impl(context, address, output, 0)
+}
+
+pub(crate) fn rtl_ethernet_address_to_string_w(
+    context: &mut ServiceContext<'_>,
+    address: u64,
+    output: u64,
+) -> Outcome<u64> {
+    rtl_ethernet_address_to_string_impl(context, address, output, 1)
+}
+
+fn parse_eui48_units(units: &[u16]) -> Option<[u8; 6]> {
+    if units.len() != 17 {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let at = index * 3;
+        if index != 5 && units[at + 2] != u16::from(b'-') {
+            return None;
+        }
+        let high = char::from_u32(u32::from(units[at]))?.to_digit(16)?;
+        let low = char::from_u32(u32::from(units[at + 1]))?.to_digit(16)?;
+        *byte = ((high << 4) | low) as u8;
+    }
+    Some(bytes)
+}
+
+/// RtlEthernetStringToAddressA/W parse the first complete dash-notation EUI-48 prefix.
+fn rtl_ethernet_string_to_address_impl(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    terminator: u64,
+    address: u64,
+    wide: u32,
+) -> Outcome<u32> {
+    if text == 0 || terminator == 0 || address == 0 {
+        return Ok(STATUS_INVALID_PARAMETER);
+    }
+    let mut units = Vec::with_capacity(17);
+    for index in 0..17u64 {
+        let unit = if wide != 0 {
+            context.memory.read_u16(text + 2 * index).map_err(fault)?
+        } else {
+            u16::from(context.memory.read_u8(text + index).map_err(fault)?)
+        };
+        if unit == 0 {
+            context.memory.write_u64(terminator, text).map_err(fault)?;
+            return Ok(STATUS_INVALID_PARAMETER);
+        }
+        units.push(unit);
+    }
+    let Some(bytes) = parse_eui48_units(&units) else {
+        context.memory.write_u64(terminator, text).map_err(fault)?;
+        return Ok(STATUS_INVALID_PARAMETER);
+    };
+    context.memory.write_bytes(address, &bytes).map_err(fault)?;
+    let width = if wide != 0 { 2 } else { 1 };
+    context
+        .memory
+        .write_u64(terminator, text + 17 * width)
+        .map_err(fault)?;
+    Ok(STATUS_SUCCESS)
+}
+
+pub(crate) fn rtl_ethernet_string_to_address_a(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    terminator: u64,
+    address: u64,
+) -> Outcome<u32> {
+    rtl_ethernet_string_to_address_impl(context, text, terminator, address, 0)
+}
+
+pub(crate) fn rtl_ethernet_string_to_address_w(
+    context: &mut ServiceContext<'_>,
+    text: u64,
+    terminator: u64,
+    address: u64,
+) -> Outcome<u32> {
+    rtl_ethernet_string_to_address_impl(context, text, terminator, address, 1)
+}
+
 fn ipv6_scoped_port_text(bytes: [u8; 16], scope: u32, port: u16) -> String {
     let address_text = format_ipv6_windows(bytes);
     let scope_host = u32::from_be(scope);
@@ -341,6 +498,16 @@ fn ipv6_scoped_port_text(bytes: [u8; 16], scope: u32, port: u16) -> String {
 
 fn narrow_units(bytes: &[u8]) -> Vec<u16> {
     bytes.iter().map(|byte| u16::from(*byte)).collect()
+}
+
+fn parse_ipv6_prefix(units: &[u16]) -> Option<([u8; 16], usize)> {
+    let mut best = None;
+    for len in 1..=units.len() {
+        if let Some(bytes) = parse_ipv6_exact(&units[..len]) {
+            best = Some((bytes, len));
+        }
+    }
+    best
 }
 
 /// RtlIpv6AddressToStringW writes compressed IPv6 text and answers the terminator.
@@ -362,7 +529,7 @@ pub(crate) fn rtl_ipv6_address_to_string_w(
     Ok(output + 2 * units.len() as u64)
 }
 
-fn format_ipv6_windows(bytes: [u8; 16]) -> String {
+pub(super) fn format_ipv6_windows(bytes: [u8; 16]) -> String {
     let segments: Vec<u16> = bytes
         .as_chunks::<2>()
         .0
@@ -425,11 +592,12 @@ pub(crate) fn rtl_ipv6_string_to_address_w(
         return Ok(STATUS_INVALID_PARAMETER);
     }
     let units = read_wide(context.memory, input, 46)?;
-    let end = input + 2 * units.len() as u64;
-    context.memory.write_u64(terminator, end).map_err(fault)?;
-    let Some(bytes) = parse_ipv6_exact(&units) else {
+    let Some((bytes, consumed)) = parse_ipv6_prefix(&units) else {
+        context.memory.write_u64(terminator, input).map_err(fault)?;
         return Ok(STATUS_INVALID_PARAMETER);
     };
+    let end = input + 2 * consumed as u64;
+    context.memory.write_u64(terminator, end).map_err(fault)?;
     context.memory.write_bytes(address, &bytes).map_err(fault)?;
     Ok(STATUS_SUCCESS)
 }
@@ -585,12 +753,13 @@ pub(crate) fn rtl_ipv6_string_to_address_a(
         return Ok(STATUS_INVALID_PARAMETER);
     }
     let bytes = read_narrow(context.memory, input, 46)?;
-    let end = input + bytes.len() as u64;
-    context.memory.write_u64(terminator, end).map_err(fault)?;
     let units = narrow_units(&bytes);
-    let Some(address_bytes) = parse_ipv6_exact(&units) else {
+    let Some((address_bytes, consumed)) = parse_ipv6_prefix(&units) else {
+        context.memory.write_u64(terminator, input).map_err(fault)?;
         return Ok(STATUS_INVALID_PARAMETER);
     };
+    let end = input + consumed as u64;
+    context.memory.write_u64(terminator, end).map_err(fault)?;
     context
         .memory
         .write_bytes(address, &address_bytes)
@@ -1142,6 +1311,26 @@ pub(crate) fn convert_interface_guid_to_luid(
 }
 
 /// GetIpAddrTable serializes the one loopback IPv4 row.
+/// GetIpNetTable honestly reports an empty ARP/neighbor table on the loopback-only machine.
+pub(crate) fn get_ip_net_table(
+    context: &mut ServiceContext<'_>,
+    table: u64,
+    size: u64,
+    _sort: u32,
+) -> Outcome<u32> {
+    if size == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let capacity = context.memory.read_u32(size).map_err(fault)?;
+    const REQUIRED: u32 = 4;
+    if table == 0 || capacity < REQUIRED {
+        context.memory.write_u32(size, REQUIRED).map_err(fault)?;
+        return Ok(ERROR_INSUFFICIENT_BUFFER);
+    }
+    context.memory.write_u32(table, 0).map_err(fault)?;
+    Ok(ERROR_NO_DATA)
+}
+
 pub(crate) fn get_ip_addr_table(
     context: &mut ServiceContext<'_>,
     table: u64,
@@ -1179,6 +1368,223 @@ pub(crate) fn get_ip_addr_table(
     context
         .memory
         .write_bytes(table, &packed[..required])
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+fn loopback_if_row() -> Vec<u8> {
+    let mut row = vec![0u8; MIB_IFROW_SIZE];
+    let name = LOOPBACK_DEVICE_NAME;
+    for (index, unit) in name.encode_utf16().enumerate() {
+        row[2 * index..2 * index + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let put32 = |row: &mut [u8], offset: usize, value: u32| {
+        row[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put32(&mut row, 512, LOOPBACK_INDEX);
+    put32(&mut row, 516, IF_TYPE_SOFTWARE_LOOPBACK);
+    put32(&mut row, 520, 65_535);
+    // Speed and physical address are not meaningful for the synthetic adapter.
+    put32(&mut row, 540, IF_ADMIN_STATUS_UP);
+    put32(&mut row, 544, IF_OPER_STATUS_OPERATIONAL);
+    let description = LOOPBACK_ALIAS.as_bytes();
+    put32(&mut row, 600, description.len() as u32);
+    row[604..604 + description.len()].copy_from_slice(description);
+    row
+}
+
+/// InitializeUnicastIpAddressEntry writes the documented default MIB row.
+pub(crate) fn initialize_unicast_ip_address_entry(
+    context: &mut ServiceContext<'_>,
+    row: u64,
+) -> Outcome<()> {
+    // x64 MIB_UNICASTIPADDRESS_ROW is 80 bytes: SOCKADDR_INET occupies 28,
+    // padding precedes the eight-byte interface LUID, and the creation timestamp
+    // finishes at offset 79.
+    let mut bytes = [0u8; 80];
+    bytes[44..48].copy_from_slice(&16u32.to_le_bytes()); // IpPrefixOriginUnchanged
+    bytes[48..52].copy_from_slice(&16u32.to_le_bytes()); // IpSuffixOriginUnchanged
+    bytes[52..56].copy_from_slice(&u32::MAX.to_le_bytes()); // infinite valid lifetime
+    bytes[56..60].copy_from_slice(&u32::MAX.to_le_bytes()); // infinite preferred lifetime
+    bytes[60] = 0xff; // illegal prefix-length sentinel
+    context.memory.write_bytes(row, &bytes).map_err(fault)
+}
+
+fn valid_guid_text(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+    for (index, byte) in bytes[1..37].iter().enumerate() {
+        let hyphen = matches!(index, 8 | 13 | 18 | 23);
+        if hyphen {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_bounded_wide_text(
+    memory: &GuestMemory,
+    address: u64,
+    maximum: usize,
+) -> Outcome<Option<String>> {
+    let mut units = Vec::new();
+    for index in 0..maximum {
+        let unit = memory.read_u16(address + 2 * index as u64).map_err(fault)?;
+        if unit == 0 {
+            return Ok(String::from_utf16(&units).ok());
+        }
+        units.push(unit);
+    }
+    Ok(None)
+}
+
+/// GetAdapterIndex resolves the canonical device name of Xenora's one loopback adapter.
+pub(crate) fn get_adapter_index(
+    context: &mut ServiceContext<'_>,
+    name: u64,
+    index_out: u64,
+) -> Outcome<u32> {
+    if name == 0 || index_out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let Some(text) = read_bounded_wide_text(context.memory, name, 128)? else {
+        return Ok(ERROR_INVALID_PARAMETER);
+    };
+    let prefix = r"\DEVICE\TCPIP_";
+    if !text.starts_with(prefix) {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let guid = &text[prefix.len()..];
+    if !valid_guid_text(guid) {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if !text.eq_ignore_ascii_case(LOOPBACK_DEVICE_NAME) {
+        return Ok(ERROR_DEV_NOT_EXIST);
+    }
+    context
+        .memory
+        .write_u32(index_out, LOOPBACK_INDEX)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// GetFriendlyIfIndex returns the backward-compatible lower 24 interface-index bits.
+pub(crate) fn get_friendly_if_index(_context: &mut ServiceContext<'_>, index: u32) -> Outcome<u32> {
+    Ok(index & 0x00ff_ffff)
+}
+
+/// GetNumberOfInterfaces reports Xenora's one loopback interface.
+pub(crate) fn get_number_of_interfaces(
+    context: &mut ServiceContext<'_>,
+    count: u64,
+) -> Outcome<u32> {
+    if count == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    context.memory.write_u32(count, 1).map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+fn loopback_route_result(
+    out: u64,
+    matches: bool,
+    context: &mut ServiceContext<'_>,
+) -> Outcome<u32> {
+    if out == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if !matches {
+        return Ok(ERROR_NOT_FOUND);
+    }
+    context
+        .memory
+        .write_u32(out, LOOPBACK_INDEX)
+        .map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// GetBestInterface selects the only IPv4 route existing in Xenora: exact loopback.
+pub(crate) fn get_best_interface(
+    context: &mut ServiceContext<'_>,
+    destination: u32,
+    out: u64,
+) -> Outcome<u32> {
+    let loopback = destination == u32::from_le_bytes([127, 0, 0, 1]);
+    loopback_route_result(out, loopback, context)
+}
+
+/// GetBestInterfaceEx selects the loopback interface for exact IPv4/IPv6 loopback destinations.
+pub(crate) fn get_best_interface_ex(
+    context: &mut ServiceContext<'_>,
+    destination: u64,
+    out: u64,
+) -> Outcome<u32> {
+    if destination == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let family = context.memory.read_u16(destination).map_err(fault)?;
+    let matches = match family {
+        2 => {
+            let mut bytes = [0; 4];
+            context
+                .memory
+                .read_bytes(destination + 4, &mut bytes)
+                .map_err(fault)?;
+            bytes == [127, 0, 0, 1]
+        }
+        23 => {
+            let mut bytes = [0; 16];
+            context
+                .memory
+                .read_bytes(destination + 8, &mut bytes)
+                .map_err(fault)?;
+            bytes == Ipv6Addr::LOCALHOST.octets()
+        }
+        _ => return Ok(ERROR_INVALID_PARAMETER),
+    };
+    loopback_route_result(out, matches, context)
+}
+
+/// GetIfTable serializes the one-row MIB-II interface table.
+pub(crate) fn get_if_table(
+    context: &mut ServiceContext<'_>,
+    table: u64,
+    size: u64,
+    sorted: u32,
+) -> Outcome<u32> {
+    let _ = sorted;
+    if size == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    let required = MIB_IFTABLE_SIZE as u32;
+    if table == 0 || context.memory.read_u32(size).map_err(fault)? < required {
+        context.memory.write_u32(size, required).map_err(fault)?;
+        return Ok(ERROR_INSUFFICIENT_BUFFER);
+    }
+    let mut image = vec![0u8; MIB_IFTABLE_SIZE];
+    image[..4].copy_from_slice(&1u32.to_le_bytes());
+    image[4..].copy_from_slice(&loopback_if_row());
+    context.memory.write_bytes(table, &image).map_err(fault)?;
+    Ok(ERROR_SUCCESS)
+}
+
+/// GetIfEntry fills the MIB-II row for the loopback interface index.
+pub(crate) fn get_if_entry(context: &mut ServiceContext<'_>, row: u64) -> Outcome<u32> {
+    if row == 0 {
+        return Ok(ERROR_INVALID_PARAMETER);
+    }
+    if context.memory.read_u32(row + 512).map_err(fault)? != LOOPBACK_INDEX {
+        return Ok(ERROR_FILE_NOT_FOUND);
+    }
+    context
+        .memory
+        .write_bytes(row, &loopback_if_row())
         .map_err(fault)?;
     Ok(ERROR_SUCCESS)
 }

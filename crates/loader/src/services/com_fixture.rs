@@ -533,3 +533,24 @@ pub fn register_extensions(registry: &mut ImportRegistry, state: &Arc<ServicesSt
     automation::register(registry);
     winrt::register(registry, state);
 }
+
+
+// Only the original, explicitly enabled COM fixture is used for the runtime
+// provider acceptance test. No commercial class is mapped to this object.
+#[cfg(test)]
+pub(super) fn runtime_test_acquire(
+    state: &ServicesState, memory: &mut GuestMemory, teb: u64,
+    clsid: [u8;16], iid: [u8;16],
+) -> Result<Option<u64>, ExitReason> {
+    retire_inactive(state, memory)?;
+    let Some(apartment) = state.com().identity(teb) else { return Ok(None); };
+    let mut fixture = state.com_fixture.lock().expect("COM fixture");
+    let Some(&class) = fixture.classes.get(&clsid) else { return Ok(None); };
+    if !supports(Kind::Object, class, &iid) { return Ok(None); }
+    let address = fixture.allocate(memory, Kind::Object, class, apartment)?;
+    Ok((address != 0).then_some(address))
+}
+#[cfg(test)]
+pub(super) fn runtime_test_live(state: &ServicesState) -> usize {
+    state.com_fixture.lock().expect("COM fixture").objects.len()
+}

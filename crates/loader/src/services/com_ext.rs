@@ -780,6 +780,8 @@ pub(crate) fn co_wait_for_multiple_handles(
     if count == 0 {
         return Ok(RPC_E_NO_SYNC);
     }
+    // Validate the output before consuming a waitable.
+    context.memory.check_write(index_out, 4).map_err(fault)?;
     let all = u32::from(flags & 1 != 0);
     let result = super::events::wait_for_multiple(
         context.state,
@@ -1640,4 +1642,35 @@ pub(super) fn register_file_stream202(r:&mut ImportRegistry,s:&Arc<ServicesState
         let obj=match allocate_object(&st,m,Kind::Stream,Data::Stream{base,capacity:cap,size:data.len() as u64,position:0,release_memory:true}){Ok(v) if v!=0=>v,Ok(_)=>{m.release_heap_allocation(PROCESS_HEAP,base);return Ok(0x8007000e);},Err(e)=>{m.release_heap_allocation(PROCESS_HEAP,base);return Err(e);}};
         ext(&st).readonly202.insert(obj);m.write_u64(a.r8,obj).map_err(fault)?;Ok(0)
     });
+}
+
+#[cfg(test)]
+mod phoenix_com_v2_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    #[test]
+    fn invalid_wait_output_does_not_consume_auto_reset_event() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        let teb = 0x300010000;
+        // CREATE_EVENT_INITIAL_SET, without CREATE_EVENT_MANUAL_RESET.
+        let handle = super::super::events::create_event_ex_typed(
+            &state, teb, 0, 0, 2, 0x001f0003,
+        ).unwrap();
+        assert_ne!(handle, 0);
+        memory.write_u64(0x10000, handle).unwrap();
+        let mut context = ServiceContext { state: &state, teb, memory: &mut memory };
+        let result = co_wait_for_multiple_handles(&mut context, 0, 0, 1, 0x10000, 0x20000);
+        assert!(matches!(result, Err(ExitReason::MemoryFault(_))));
+        assert!(matches!(co_wait_for_multiple_handles(
+            &mut context, 0, 0, 1, 0x10000, 0x10008,
+        ), Ok(S_OK)));
+        assert_eq!(context.memory.read_u32(0x10008).unwrap(), 0);
+        assert!(matches!(co_wait_for_multiple_handles(
+            &mut context, 0, 0, 1, 0x10000, 0x10008,
+        ), Ok(RPC_S_CALLPENDING)));
+    }
 }

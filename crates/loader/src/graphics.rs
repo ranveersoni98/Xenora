@@ -1858,8 +1858,9 @@ impl GraphicsContext {
         if !cmd_list.is_recording {
             return Err(GraphicsError::CommandListNotRecording);
         }
-        if !self.resources.contains_key(&resource) {
-            return Err(GraphicsError::InvalidResourceHandle);
+        let res = self.resources.get(&resource).ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported("barrier resource belongs to another device"));
         }
         cmd_list.commands.push(GraphicsCommand::ResourceBarrier {
             resource,
@@ -1883,10 +1884,11 @@ impl GraphicsContext {
         if !cmd_list.is_recording {
             return Err(GraphicsError::CommandListNotRecording);
         }
-        if let Some(target) = color_target
-            && !self.resources.contains_key(&target)
-        {
-            return Err(GraphicsError::InvalidResourceHandle);
+        if let Some(target) = color_target {
+            let res = self.resources.get(&target).ok_or(GraphicsError::InvalidResourceHandle)?;
+            if res.device != cmd_list.device {
+                return Err(GraphicsError::Unsupported("render target belongs to another device"));
+            }
         }
         cmd_list.commands.push(GraphicsCommand::SetRenderTargets {
             color_target,
@@ -2030,6 +2032,9 @@ impl GraphicsContext {
             .resources
             .get(&resource)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported("vertex buffer belongs to another device"));
+        }
         if res.desc.dimension != ResourceDimension::Buffer {
             return Err(GraphicsError::InvalidDescriptor);
         }
@@ -2075,6 +2080,9 @@ impl GraphicsContext {
             .resources
             .get(&src)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if dst_res.device != cmd_list.device || src_res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported("copy buffers belong to another device"));
+        }
         if dst_res.desc.dimension != ResourceDimension::Buffer
             || src_res.desc.dimension != ResourceDimension::Buffer
         {
@@ -2249,6 +2257,9 @@ impl GraphicsContext {
             .resources
             .get(&resource)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.device != cmd_list.device {
+            return Err(GraphicsError::Unsupported("index buffer belongs to another device"));
+        }
         if res.desc.dimension != ResourceDimension::Buffer
             || !offset.is_multiple_of(format.size())
             || offset > res.data.len()
@@ -3207,6 +3218,46 @@ impl GraphicsContext {
         )
     }
 
+    // PHOENIX XII: batch submission preflight. No GPU or guest-memory mutation.
+    fn preflight_command_submission(
+        &self, queue: GraphicsHandle, list: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        let queue = self.queues.get(&queue).ok_or(GraphicsError::InvalidQueueHandle)?;
+        let cmd = self.command_lists.get(&list).ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if queue.device != cmd.device {
+            return Err(GraphicsError::Unsupported("command list belongs to another device"));
+        }
+        if queue.list_type != cmd.list_type || cmd.list_type == CommandListType::Bundle {
+            return Err(GraphicsError::Unsupported("command list type incompatible with queue"));
+        }
+        if cmd.is_recording { return Err(GraphicsError::CommandListNotRecording); }
+        if cmd.commands.is_empty() { return Err(GraphicsError::EmptyCommandList); }
+        if self.queues.values().any(|q| q.in_flight.iter().any(|s| s.list == list)) {
+            return Err(GraphicsError::SubmissionFailed);
+        }
+        Ok(())
+    }
+
+    /// Synchronous bounded batch. Validate the whole list array before any work.
+    /// Backend errors can occur after earlier lists have completed; do not roll
+    /// back or replay completed work. Duplicate lists are outside this subset.
+    pub fn execute_command_lists(
+        &mut self, queue: GraphicsHandle, lists: &[GraphicsHandle], memory: &GuestMemory,
+    ) -> Result<(), GraphicsError> {
+        if lists.len() > 64 {
+            return Err(GraphicsError::Unsupported("more than 64 command lists per submission"));
+        }
+        if !self.queues.contains_key(&queue) { return Err(GraphicsError::InvalidQueueHandle); }
+        for (index, &list) in lists.iter().enumerate() {
+            self.preflight_command_submission(queue, list)?;
+            if lists[..index].contains(&list) {
+                return Err(GraphicsError::Unsupported("duplicate list in synchronous batch"));
+            }
+        }
+        for &list in lists { self.execute_command_list(queue, list, memory)?; }
+        Ok(())
+    }
+
     /// Internal execution state machine.
     fn execute_command_list_internal(
         &mut self,
@@ -3221,31 +3272,7 @@ impl GraphicsContext {
             Some(arc) => Some(arc.as_ref()),
             None => None,
         };
-        if !self.queues.contains_key(&queue) {
-            return Err(GraphicsError::InvalidQueueHandle);
-        }
-        let cmd_list = self
-            .command_lists
-            .get(&list)
-            .ok_or(GraphicsError::InvalidCommandListHandle)?;
-
-        if cmd_list.is_recording {
-            return Err(GraphicsError::CommandListNotRecording);
-        }
-        if cmd_list.commands.is_empty() {
-            return Err(GraphicsError::EmptyCommandList);
-        }
-        // A failed execution leaves in-flight ownership attributed to the
-        // list. Re-running it would duplicate whatever partial work the
-        // backend performed before it returned the error.
-        if self.queues.values().any(|queue| {
-            queue
-                .in_flight
-                .iter()
-                .any(|submission| submission.list == list)
-        }) {
-            return Err(GraphicsError::SubmissionFailed);
-        }
+        self.preflight_command_submission(queue, list)?;
 
         self.apply_queue_waits(queue, backend_id)?;
         let cmd_list = self.command_lists.get(&list).unwrap();
@@ -4707,5 +4734,97 @@ mod tests {
                 assert!(matches!(pixel[0], 10 | 20 | 30 | 40), "{pixel:?}");
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_xii_submission_tests {
+    use super::*;
+
+    fn list(g: &mut GraphicsContext, d: GraphicsHandle, ty: CommandListType,
+            extent: usize, close: bool) -> GraphicsHandle {
+        let a = g.create_command_allocator(d, ty).unwrap();
+        let l = g.create_command_list(d, a, ty).unwrap();
+        g.cmd_set_viewport(l, extent, extent).unwrap();
+        if close { g.close_command_list(l).unwrap(); }
+        l
+    }
+
+    #[test]
+    fn phoenix_xii_rejects_later_invalid_list_before_submission() {
+        let mut g = GraphicsContext::new();
+        let m = GuestMemory::new();
+        let d = g.create_device().unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let good = list(&mut g, d, CommandListType::Direct, 2, true);
+        let open = list(&mut g, d, CommandListType::Direct, 3, false);
+        assert!(g.execute_command_lists(q, &[good, open], &m).is_err());
+        assert!(g.execute_command_lists(q, &[good, good], &m).is_err());
+        assert!(g.execute_command_lists(q, &[good, GraphicsHandle::NULL], &m).is_err());
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+        assert_eq!(g.last_presentation.lock().unwrap().frame_index, 0);
+        g.close_command_list(open).unwrap();
+        g.execute_command_lists(q, &[good, open], &m).unwrap();
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 2);
+        let frame = g.last_presentation.lock().unwrap();
+        assert_eq!(frame.frame_index, 2);
+        assert_eq!((frame.width, frame.height), (3, 3));
+        // A viewport-only list is not evidence of a rendered/presented frame.
+        assert_eq!(frame.draw_count, 0);
+    }
+
+    #[test]
+    fn phoenix_xii_rejects_cross_device_and_queue_type() {
+        let mut g = GraphicsContext::new();
+        let m = GuestMemory::new();
+        let d = g.create_device().unwrap();
+        let other = g.create_device().unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let foreign = list(&mut g, other, CommandListType::Direct, 2, true);
+        let wrong = list(&mut g, d, CommandListType::Copy, 2, true);
+        assert!(g.execute_command_list(q, foreign, &m).is_err());
+        assert!(g.execute_command_list(q, wrong, &m).is_err());
+        assert_eq!(g.queue_retired_submissions(q).unwrap(), 0);
+        assert!(g.queue_in_flight_resources(q).unwrap().is_empty());
+    }
+}
+
+
+// PHOENIX XII: resource ownership at recording time.
+#[cfg(test)]
+mod phoenix_xii_resource_tests {
+    use super::*;
+
+    fn buffer(g: &mut GraphicsContext, device: GraphicsHandle) -> GraphicsHandle {
+        g.create_committed_resource(device, ResourceDesc {
+            dimension: ResourceDimension::Buffer, width: 64, height: 1,
+            depth_or_array_size: 1, mip_levels: 1, format_rgba8: false,
+        }, ResourceStates::COMMON, None).unwrap()
+    }
+    #[test]
+    fn phoenix_xii_foreign_resources_rejected_without_recording() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let foreign_device = g.create_device().unwrap();
+        let own = buffer(&mut g, device);
+        let foreign = buffer(&mut g, foreign_device);
+        let target = g.create_committed_resource(foreign_device, ResourceDesc {
+            dimension: ResourceDimension::Texture2D, width: 2, height: 2,
+            depth_or_array_size: 1, mip_levels: 1, format_rgba8: true,
+        }, ResourceStates::COMMON, None).unwrap();
+        let allocator = g.create_command_allocator(device, CommandListType::Direct).unwrap();
+        let list = g.create_command_list(device, allocator, CommandListType::Direct).unwrap();
+        assert!(g.cmd_resource_barrier(list, foreign, ResourceStates::COMMON,
+                ResourceStates::COPY_DEST).is_err());
+        assert!(g.cmd_set_render_targets(list, Some(target), [0,0,0,255]).is_err());
+        assert!(g.cmd_copy_buffer_region(list, own, 0, foreign, 0, 4).is_err());
+        assert!(g.cmd_copy_buffer_region(list, foreign, 0, own, 0, 4).is_err());
+        assert!(g.cmd_set_vertex_buffer(list, foreign, 0, 16).is_err());
+        assert!(g.cmd_set_index_buffer(list, foreign, 0, 57).is_err());
+        assert!(g.command_lists[&list].commands.is_empty());
+        g.cmd_set_vertex_buffer(list, own, 0, 16).unwrap();
+        g.cmd_set_index_buffer(list, own, 0, 57).unwrap();
+        assert_eq!(g.command_lists[&list].commands.len(), 2);
     }
 }

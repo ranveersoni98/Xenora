@@ -957,8 +957,11 @@ fn run_program(
     if let Some(graphics::Backend::Metal) = options.graphics_backend {
         graphics::install_metal(&state)
             .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
+        graphics::install_phoenix_fixture_dxil(&state, &bytes)
+            .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
     }
 
+    let phoenix_window_capture = phoenix_window_capture::Capture::start(&state);
     let packaged = !companions.is_empty();
     let mut entered = false;
     let mut left_entry = false;
@@ -1065,6 +1068,7 @@ fn run_program(
             result.execution
         })
     };
+    drop(phoenix_window_capture);
     // Whatever the program wrote is shown, however the run ended. From here
     // the deadline no longer writes it.
     let _turn = finishing.lock();
@@ -1081,6 +1085,13 @@ fn run_program(
     stdout.write_all(&state.standard_output())?;
     stdout.flush()?;
     std::io::stderr().write_all(&state.standard_error())?;
+    if entered
+        && (!packaged || left_entry)
+        && execution.is_ok()
+        && graphics::native_draw_completed(&state)
+    {
+        reporter.stage(Stage::NativeGuestDrawCompleted);
+    }
     if options.trace && options.graphics_backend.is_some() {
         graphics::trace(&state);
     }
@@ -1555,5 +1566,82 @@ mod tests {
         ] {
             assert_eq!(parse_sha256(wrong), None, "{wrong:?}");
         }
+    }
+}
+
+
+// PHOENIX_PE_WINDOW_V1: opt-in host-only, bounded latest-draw transport.
+mod phoenix_window_capture {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use xenora_loader::{ServicesState, graphics::{FramePresentation, GraphicsBackendId}};
+
+    pub(super) struct Capture {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Capture {
+        pub(super) fn start(state: &ServicesState) -> Option<Self> {
+            let directory = PathBuf::from(std::env::var_os("XENORA_HOST_FRAME_CAPTURE_DIR")?);
+            if !directory.is_absolute() || !directory.is_dir() { return None; }
+            let presentation = Arc::clone(&state.graphics.lock().ok()?.last_presentation);
+            let stop = Arc::new(AtomicBool::new(false));
+            let signal = Arc::clone(&stop);
+            let thread = thread::Builder::new().name("xenora-frame-capture".into()).spawn(move || {
+                let mut last = 0;
+                loop {
+                    if let Err(error) = capture(&presentation, &directory, &mut last) {
+                        eprintln!("[phoenix-window] capture stopped: {error}");
+                        break;
+                    }
+                    if signal.load(Ordering::Acquire) { break; }
+                    thread::sleep(Duration::from_millis(33));
+                }
+            }).ok()?;
+            Some(Self { stop, thread: Some(thread) })
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        }
+    }
+
+    fn capture(source: &Mutex<FramePresentation>, dir: &Path, last: &mut u64) -> std::io::Result<()> {
+        let frame = {
+            let Ok(frame) = source.lock() else { return Ok(()); };
+            if frame.frame_index <= *last || frame.draw_count == 0
+                || frame.backend != Some(GraphicsBackendId::MetalNative)
+                || frame.width == 0 || frame.height == 0
+                || frame.width > 4096 || frame.height > 4096 { return Ok(()); }
+            let size = frame.width.checked_mul(frame.height).and_then(|n| n.checked_mul(4));
+            if size != Some(frame.pixels.len()) || frame.pixels.len() > 16 * 1024 * 1024 {
+                return Ok(());
+            }
+            frame.clone()
+        };
+        let temp = dir.join("frame.pending");
+        let final_path = dir.join("frame.rgba");
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(b"XFW1")?;
+            file.write_all(&frame.frame_index.to_le_bytes())?;
+            file.write_all(&(frame.width as u32).to_le_bytes())?;
+            file.write_all(&(frame.height as u32).to_le_bytes())?;
+            file.write_all(&frame.pixels)?;
+            drop(file);
+            std::fs::rename(&temp, &final_path)?;
+            Ok(())
+        })();
+        if result.is_err() { let _ = std::fs::remove_file(&temp); }
+        result?;
+        *last = frame.frame_index;
+        Ok(())
     }
 }

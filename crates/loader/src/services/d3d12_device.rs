@@ -515,22 +515,35 @@ fn command_method(
             })
         }
         ("QueueExecute", Kind::Queue) => {
-            // Void API: do not report success for unsupported or failed work.
-            if a.rdx as u32 == 0 {
-                return Ok(0);
-            }
-            if a.rdx as u32 != 1 || a.r8 == 0 {
+            // PHOENIX XII: bounded ExecuteCommandLists; no work before all
+            // guest object references and the complete array are validated.
+            let count = a.rdx as u32 as usize;
+            if count == 0 { return Ok(0); }
+            let trace = std::env::var_os("XENORA_GRAPHICS_TRACE").is_some();
+            if count > 64 || a.r8 == 0 || !m.can_read(a.r8, count * 8) {
+                if trace { eprintln!("[graphics-submit] rejected invalid list array count={count}"); }
                 return Err(FAULT);
             }
-            let ptr = m.read_u64(a.r8).map_err(ExitReason::MemoryFault)?;
-            let Some(list) = o.0.get(&ptr) else {
-                return Err(FAULT);
-            };
-            if list.kind != Kind::List {
+            let mut lists = Vec::with_capacity(count);
+            for index in 0..count {
+                let at = a.r8.checked_add(index as u64 * 8).ok_or(FAULT)?;
+                let ptr = m.read_u64(at).map_err(ExitReason::MemoryFault)?;
+                let Some(list) = o.0.get(&ptr) else {
+                    if trace { eprintln!("[graphics-submit] invalid list at index={index}"); }
+                    return Err(FAULT);
+                };
+                if list.kind != Kind::List {
+                    if trace { eprintln!("[graphics-submit] wrong object type at index={index}"); }
+                    return Err(FAULT);
+                }
+                lists.push(list.handle);
+            }
+            if trace { eprintln!("[graphics-submit] queue={:#x} lists={count}", obj.handle.to_u64()); }
+            if let Err(error) = g.execute_command_lists(obj.handle, &lists, m) {
+                if trace { eprintln!("[graphics-submit] failed: {error:?}"); }
                 return Err(FAULT);
             }
-            g.execute_command_list(obj.handle, list.handle, m)
-                .map_err(|_| FAULT)?;
+            if trace { eprintln!("[graphics-submit] completed lists={count}"); }
             Ok(0)
         }
         ("QueueSignal", Kind::Queue) => {

@@ -118,6 +118,10 @@ pub(crate) struct Com {
     /// The apartment of each initialized guest thread, keyed by TEB.
     apartments: BTreeMap<u64, Apartment>,
     next_membership: u64,
+    // A usage cookie holds the process MTA independently of explicit members.
+    held_mta216: Option<ApartmentIdentity>,
+    mta_cookies216: BTreeSet<u64>,
+    mta_serial216: u64,
     /// The private heap the task allocator hands blocks out of. It is separate
     /// from the process heap so that a block freed with the wrong free cannot
     /// appear to succeed.
@@ -134,14 +138,18 @@ impl Com {
         self.apartments
             .get(&teb)
             .map(|apartment| u8::from(!apartment.single_threaded))
+            .or_else(|| self.held_mta216.map(|_| 1))
     }
 
     pub(super) fn identity(&self, teb: u64) -> Option<ApartmentIdentity> {
         self.apartments
             .get(&teb)
             .map(|apartment| apartment.identity)
+            .or(self.held_mta216)
     }
 
+    // Membership-specific call context remains explicit-only; the cookie
+    // does not create an authenticated client or impersonation context.
     pub(super) fn membership(&self, teb: u64) -> Option<(ApartmentIdentity, u64)> {
         self.apartments
             .get(&teb)
@@ -161,7 +169,45 @@ impl Com {
         self.apartments
             .values()
             .map(|apartment| apartment.identity)
+            .chain(self.held_mta216)
             .collect()
+    }
+
+    pub(super) fn increment_mta216(
+        &mut self, memory: &mut GuestMemory, output: u64,
+    ) -> Outcome<i32> {
+        memory.check_write(output, 8).map_err(fault)?;
+        memory.write_u64(output, 0).map_err(fault)?;
+        if self.mta_cookies216.len() >= 65536 {
+            return Ok(0x8007_000eu32 as i32);
+        }
+        let serial = self.mta_serial216.checked_add(4).ok_or(NOT_MODELLED)?;
+        let cookie = 0xC0A0_0000_0000_0000u64.checked_add(serial).ok_or(NOT_MODELLED)?;
+        let existing = self.held_mta216.or_else(|| self.apartments.values()
+            .find(|a| !a.single_threaded).map(|a| a.identity));
+        let (identity, generation) = match existing {
+            Some(identity) => (identity, self.next_membership),
+            None => {
+                let generation = self.next_membership.checked_add(1).ok_or(NOT_MODELLED)?;
+                (ApartmentIdentity(generation), generation)
+            }
+        };
+        memory.write_u64(output, cookie).map_err(fault)?;
+        self.mta_serial216 = serial;
+        self.next_membership = generation;
+        self.held_mta216 = Some(identity);
+        self.mta_cookies216.insert(cookie);
+        Ok(S_OK)
+    }
+
+    pub(super) fn decrement_mta216(&mut self, cookie: u64) -> bool {
+        if !self.mta_cookies216.remove(&cookie) {
+            return false;
+        }
+        if self.mta_cookies216.is_empty() {
+            self.held_mta216 = None;
+        }
+        true
     }
 
     fn initialize(&mut self, teb: u64, single_threaded: bool) -> Outcome<i32> {
@@ -176,12 +222,11 @@ impl Com {
         let identity = if single_threaded {
             ApartmentIdentity(membership)
         } else {
-            self.apartments
+            self.held_mta216.or_else(|| self.apartments
                 .values()
                 .find(|apartment| !apartment.single_threaded)
-                .map_or(ApartmentIdentity(membership), |apartment| {
-                    apartment.identity
-                })
+                .map(|apartment| apartment.identity))
+                .unwrap_or(ApartmentIdentity(membership))
         };
         self.next_membership = membership;
         self.apartments.insert(
@@ -440,6 +485,10 @@ pub(crate) fn co_create_instance(
         .memory
         .read_bytes(iid, &mut interface)
         .map_err(fault)?;
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        eprintln!("[com-activate] clsid={} iid={} context={class_context:#x} outer={outer:#x} teb={:#x}",
+            format_guid(&class), format_guid(&interface), context.teb);
+    }
     if let Some(result) = super::wasapi::activate(
         context.state,
         context.memory,
@@ -467,6 +516,10 @@ pub(crate) fn co_create_instance(
         return Ok(result);
     }
     // An outer object is refused only after a class is found.
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        eprintln!("[com-activate] class-not-registered clsid={} iid={}",
+            format_guid(&class), format_guid(&interface));
+    }
     Ok(REGDB_E_CLASSNOTREG)
 }
 

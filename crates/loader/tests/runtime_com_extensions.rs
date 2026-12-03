@@ -12,6 +12,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
+    (COM, "CoCreateInstance"),
     (COM, "CoIncrementMTAUsage"),
     (COM, "CoDecrementMTAUsage"),
     (COM, "CoWaitForMultipleHandles"),
@@ -366,4 +367,42 @@ fn com_extension_rejects_foreign_objects_without_fabricating_marshaling() {
     assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 1);
     assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
     guest.call("CoUninitialize", &[]);
+}
+
+
+#[test]
+fn phoenix216_implicit_mta_activation_lifetime() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    let class = SCRATCH + 0x300;
+    let iid = SCRATCH + 0x320;
+    let object = OUT + 0x28;
+    let args = [class, 0, 1, iid, object];
+    guest.memory.write_bytes(class, &[0x7b; 16]).unwrap();
+    guest.memory.write_bytes(iid, &guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46])).unwrap();
+    assert_eq!(guest.call("CoCreateInstance", &args), CO_E_NOTINITIALIZED);
+    assert_eq!(guest.call("CoIncrementMTAUsage", &[OUT + 0x10]), S_OK);
+    let first = guest.u64_at(OUT + 0x10);
+    assert_eq!(guest.call("CoIncrementMTAUsage", &[OUT + 0x18]), S_OK);
+    let second = guest.u64_at(OUT + 0x18);
+    assert_ne!(first, second);
+    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), S_OK);
+    assert_eq!((guest.u32_at(OUT), guest.u32_at(OUT + 8)), (1, 1));
+    // Cookie participation never registers an unknown class or grants trust.
+    guest.memory.write_u64(object, 0x1234).unwrap();
+    assert_eq!(guest.call("CoCreateInstance", &args), 0x8004_0154);
+    assert_eq!(guest.u64_at(object), 0);
+    guest.call("CoUninitialize", &[]); // no explicit reference to release
+    assert_eq!(guest.call("CoDecrementMTAUsage", &[first]), S_OK);
+    assert_eq!(guest.call("CoDecrementMTAUsage", &[first]), E_INVALIDARG);
+    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), S_OK);
+    // Joining explicitly shares the live MTA and reports no implicit qualifier.
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK);
+    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), S_OK);
+    assert_eq!(guest.u32_at(OUT + 8), 0);
+    guest.call("CoUninitialize", &[]);
+    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), S_OK);
+    assert_eq!(guest.u32_at(OUT + 8), 1);
+    assert_eq!(guest.call("CoDecrementMTAUsage", &[second]), S_OK);
+    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), CO_E_NOTINITIALIZED);
+    assert_eq!(guest.call("CoCreateInstance", &args), CO_E_NOTINITIALIZED);
 }

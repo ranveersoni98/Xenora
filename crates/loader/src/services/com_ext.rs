@@ -164,9 +164,6 @@ pub(crate) struct ComExt {
     heap: Option<u64>,
     objects: BTreeMap<u64, Object>,
     aliases: BTreeMap<u64, BTreeSet<u64>>,
-    mta_cookies: BTreeMap<u64, u32>,
-    next_cookie: u64,
-    mta_users: u32,
 }
 
 fn ext(state: &ServicesState) -> std::sync::MutexGuard<'_, ComExt> {
@@ -718,7 +715,7 @@ fn unmarshal_record(bytes: &[u8]) -> Option<(u64, [u8; 16])> {
     Some((object, iid))
 }
 
-/// CoGetApartmentType reports the explicit apartment of the current thread.
+/// Report explicit apartments and the bounded cookie-backed implicit MTA.
 pub(crate) fn co_get_apartment_type(
     context: &mut ServiceContext<'_>,
     apt_type: u64,
@@ -727,14 +724,20 @@ pub(crate) fn co_get_apartment_type(
     if apt_type == 0 || qualifier == 0 {
         return Ok(E_INVALIDARG);
     }
-    let Some(apartment) = context.state.com().apartment_type(context.teb) else {
-        return Ok(CO_E_NOTINITIALIZED);
+    let (apartment, qualifier_value) = {
+        let com = context.state.com();
+        let Some(apartment) = com.apartment_type(context.teb) else {
+            return Ok(CO_E_NOTINITIALIZED);
+        };
+        (apartment, u32::from(com.membership(context.teb).is_none()))
     };
+    context.memory.check_write(apt_type, 4).map_err(fault)?;
+    context.memory.check_write(qualifier, 4).map_err(fault)?;
     context
         .memory
         .write_u32(apt_type, apartment as u32)
         .map_err(fault)?;
-    context.memory.write_u32(qualifier, 0).map_err(fault)?;
+    context.memory.write_u32(qualifier, qualifier_value).map_err(fault)?;
     Ok(S_OK)
 }
 
@@ -746,17 +749,7 @@ pub(crate) fn co_increment_mta_usage(
     if cookie_out == 0 {
         return Ok(E_POINTER);
     }
-    let mut ext = ext(context.state);
-    ext.next_cookie = ext.next_cookie.checked_add(4).unwrap_or(4);
-    let cookie = 0xC0A0_0000_0000_0000 + ext.next_cookie;
-    ext.mta_cookies.insert(cookie, 1);
-    ext.mta_users = ext.mta_users.saturating_add(1);
-    drop(ext);
-    context
-        .memory
-        .write_u64(cookie_out, cookie)
-        .map_err(fault)?;
-    Ok(S_OK)
+    context.state.com().increment_mta216(context.memory, cookie_out)
 }
 
 /// CoDecrementMTAUsage consumes exactly one live cookie.
@@ -764,11 +757,11 @@ pub(crate) fn co_decrement_mta_usage(
     context: &mut ServiceContext<'_>,
     cookie: u64,
 ) -> Outcome<i32> {
-    let mut ext = ext(context.state);
-    if ext.mta_cookies.remove(&cookie).is_none() {
+    let removed = context.state.com().decrement_mta216(cookie);
+    if !removed {
         return Ok(E_INVALIDARG);
     }
-    ext.mta_users = ext.mta_users.saturating_sub(1);
+    super::com_fixture::retire_inactive(context.state, context.memory)?;
     Ok(S_OK)
 }
 

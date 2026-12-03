@@ -2002,6 +2002,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 
     // PHOENIX II: Wave 111 OLE ordinal recovery
     registry.try_ordinal_alias("oleaut32.dll", "SysAllocString", 2).expect("OLE ordinal 2");
+    registry.try_ordinal_alias("oleaut32.dll", "SysAllocStringLen", 4).expect("OLE ordinal 4");
     registry.try_ordinal_alias("oleaut32.dll", "SysFreeString", 6).expect("OLE ordinal 6");
     registry.try_ordinal_alias("oleaut32.dll", "SysStringLen", 7).expect("OLE ordinal 7");
     registry.try_ordinal_alias("oleaut32.dll", "VariantInit", 8).expect("OLE ordinal 8");
@@ -2230,6 +2231,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     win32_compat_batch212::register(registry, &state);
     win32_compat_batch213::register(registry, &state);
     win32_compat_batch210::register(registry, &state);
+    modules::finalize_catalog214(registry);
 }
 
 // msvcp_win.dll is the Windows-shipped import name for the same documented

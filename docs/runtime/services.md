@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1150 |
+| Services with a declared ABI | 1151 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1135 |
-| Unique handler implementations | 1057 |
+| Generated adapters | 1136 |
+| Unique handler implementations | 1060 |
 | Implemented | 295 |
-| Partial | 849 |
-| Stub | 6 |
-| Conformance-tested through guest dispatch | 1150 |
-| API-set aliases (not services) | 963 |
+| Partial | 851 |
+| Stub | 5 |
+| Conformance-tested through guest dispatch | 1151 |
+| API-set aliases (not services) | 965 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -963,7 +963,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!CreateNamedPipeA` | `(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64` | partial | with the invalid handle value and ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for unknown access, mode or instance counts, ERROR_ACCESS_DENIED for a duplicate first instance, and ERROR_NOT_SUPPORTED for duplex access or a second instance |
 | `kernel32.dll!WaitNamedPipeW` | `(name: ptr, timeout: u32) -> bool32` | partial | 0 with ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for a null name and ERROR_FILE_NOT_FOUND when no server instance exists; a synchronous machine cannot wait for a future instance |
 | `kernel32.dll!SetNamedPipeHandleState` | `(handle: ptr, mode: ptr, max_collection: ptr, collect_timeout: ptr) -> bool32` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe, ERROR_INVALID_PARAMETER for unknown mode bits, and ERROR_NOT_SUPPORTED for client-only collection parameters |
-| `kernel32.dll!UnhandledExceptionFilter` | `(exception_pointers: ptr) -> u64` | stub | never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act |
+| `kernel32.dll!UnhandledExceptionFilter` | `(exception_pointers: ptr) -> u64` | partial | invalid exception storage faults; registered application filters are explicitly unsupported here; the non-debugged headless path selects EXCEPTION_EXECUTE_HANDLER |
 | `kernel32.dll!CreateFileMappingW` | `(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_INVALID_HANDLE for invalid handles, ERROR_ACCESS_DENIED when file access is insufficient, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the anonymous backing budget or handle space |
 | `kernel32.dll!CreateFileMappingA` | `(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_INVALID_HANDLE for invalid handles, ERROR_ACCESS_DENIED when file access is insufficient, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the anonymous backing budget or handle space |
 | `kernel32.dll!MapViewOfFile` | `(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_INVALID_PARAMETER for unaligned offsets or out-of-range sizes, ERROR_ACCESS_DENIED for incompatible access, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed |
@@ -1075,6 +1075,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CoUnmarshalInterface` | `(stream: ptr, iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for malformed, consumed or foreign in-process marshal records and E_NOINTERFACE when the target lacks the requested interface; cross-apartment/wire unmarshaling is unsupported |
 | `combase.dll!CoGetInterfaceAndReleaseStream` | `(stream: ptr, iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for malformed data and releases the stream even on failure; only Xenora in-proc marshal records are supported |
 | `combase.dll!CoReleaseMarshalData` | `(stream: ptr) -> i32` | partial | E_INVALIDARG for malformed or foreign marshal data; only Xenora in-proc marshal records are supported |
+| `combase.dll!CoDisconnectObject` | `(object: ptr, reserved: u32) -> i32` | partial | E_INVALIDARG for a null object, nonzero reserved value or foreign/unknown object and CO_E_NOTINITIALIZED before COM initialization; recognizes only Xenora-owned in-process objects and currently has zero remote-process connections to remove |
 | `combase.dll!RoGetAgileReference` | `(options: u32, iid: ptr, object: ptr, agile_reference: ptr) -> i32` | partial | E_POINTER for a null output, E_INVALIDARG for bad options or foreign objects, E_NOINTERFACE for an unsupported interface; INoMarshal and platform proxy behavior are not modelled |
 | `combase.dll!RoInitialize` | `(model: u32) -> i32` | implemented | E_INVALIDARG for an unknown RO_INIT_TYPE or RPC_E_CHANGED_MODE for the opposite model |
 | `combase.dll!RoUninitialize` | `() -> void` | implemented | never; unmatched calls are ignored as documented for balanced-use infrastructure |

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add bounded `CoDisconnectObject` coverage for initialized threads and recognized Xenora-owned in-process objects. Success is only the truthful deletion of today's empty remote-process connection set; in-process marshal records remain valid, foreign/provider objects are rejected, and no OBJREF/ORPC/NDR or remote-client disconnection is implemented.
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

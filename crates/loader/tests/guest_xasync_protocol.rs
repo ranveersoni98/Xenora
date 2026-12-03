@@ -62,6 +62,22 @@ fn xasync_cancel_aborts_before_the_work_runs() {
     );
 }
 
+#[test]
+fn xasync_no_payload_cleans_up_after_completion() {
+    assert_eq!(
+        run_variant(include_bytes!("../../../fixtures/pe/xasync-protocol-no-payload.exe")),
+        ExitReason::ProcessExit(0)
+    );
+}
+
+#[test]
+fn xasync_failed_result_still_cleans_up() {
+    assert_eq!(
+        run_variant(include_bytes!("../../../fixtures/pe/xasync-protocol-result-error.exe")),
+        ExitReason::ProcessExit(0)
+    );
+}
+
 /// The process-queue variant: a block with no queue of its own schedules
 /// through the process queue the caller set, and the whole protocol
 /// round-trips identically.

@@ -1,0 +1,10 @@
+LIBRARY xgameruntime.dll
+EXPORTS
+ XTaskQueueCreate
+ XTaskQueueSubmitCallback
+ XTaskQueueCloseHandle
+ XTaskQueueTerminate
+ XAsyncBegin
+ XAsyncSchedule
+ XAsyncComplete
+ XAsyncGetStatus

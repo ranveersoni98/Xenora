@@ -8,7 +8,7 @@ The last recorded local trace stops at 186,281,459 guest entry steps. It request
 2. **Establish the runtime initialization boundary.** Verify public `XGameRuntimeInitialize` and `XGameRuntimeInitializeWithOptions` exports against an authorized image or an independently authored fixture. The opt-in synthetic service is a limited fixture model, not evidence of a real GDK DLL.
 3. **Verify dependency load order, TLS, failure rollback and HRESULT propagation.** Existing synthetic PE tests cover some loader behavior; the supplied runtime's full dependency graph remains unknown.
 4. **Establish a real runtime version source for an authorized runtime image.** The opt-in synthetic `XSystemGetRuntimeInfo` path now returns two zero versions with a guest-verified 16-byte return layout. It is callable before initialization. A real service version remains unknown, and inventing one would mislead the guest.
-5. **Extend asynchronous queue modes and cleanup.** The current XAsync provider path has partial queue coverage and operations not retrieved do not run cleanup.
+5. **Extend asynchronous queue modes and remaining cleanup.** Canceled, failed and payload-free operations now invoke provider cleanup; a failed result retrieval does too. A successful payload-bearing operation still retains its provider context until result retrieval, and queue dispatch coverage remains partial.
 6. **Continue D3D12 and platform-service ABI research after a startup trace reaches those imports.** The current checkpoint does not rank these above the load failure.
 
 ## Measurements

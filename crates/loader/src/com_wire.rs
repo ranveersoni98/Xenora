@@ -51,6 +51,8 @@ const TYPE_BYTE_ARRAY: u8 = 5;
 const TYPE_WIDE_STRING: u8 = 6;
 const TYPE_U32_ARRAY: u8 = 7;
 const TYPE_U64_ARRAY: u8 = 8;
+const TYPE_I32: u8 = 9;
+const TYPE_I64: u8 = 10;
 
 /// Result type used by the wire value codec.
 pub type WireCodecResult<T> = Result<T, WireCodecError>;
@@ -128,8 +130,12 @@ impl WireDirection {
 pub enum WireValue {
     /// An HRESULT stored as its exact 32-bit bit pattern.
     HResult(i32),
+    /// Signed 32-bit integer.
+    I32(i32),
     /// Unsigned 32-bit integer.
     U32(u32),
+    /// Signed 64-bit integer.
+    I64(i64),
     /// Unsigned 64-bit integer.
     U64(u64),
     /// Raw 16-byte Windows in-memory GUID representation.
@@ -149,7 +155,9 @@ impl WireValue {
     const fn type_byte(&self) -> u8 {
         match self {
             Self::HResult(_) => TYPE_HRESULT,
+            Self::I32(_) => TYPE_I32,
             Self::U32(_) => TYPE_U32,
+            Self::I64(_) => TYPE_I64,
             Self::U64(_) => TYPE_U64,
             Self::Guid(_) => TYPE_GUID,
             Self::ByteArray(_) => TYPE_BYTE_ARRAY,
@@ -162,7 +170,9 @@ impl WireValue {
     const fn type_name(&self) -> &'static str {
         match self {
             Self::HResult(_) => "HRESULT",
+            Self::I32(_) => "i32",
             Self::U32(_) => "u32",
+            Self::I64(_) => "i64",
             Self::U64(_) => "u64",
             Self::Guid(_) => "GUID",
             Self::ByteArray(_) => "byte array",
@@ -174,8 +184,8 @@ impl WireValue {
 
     fn payload_len(&self) -> usize {
         match self {
-            Self::HResult(_) | Self::U32(_) => 4,
-            Self::U64(_) => 8,
+            Self::HResult(_) | Self::I32(_) | Self::U32(_) => 4,
+            Self::I64(_) | Self::U64(_) => 8,
             Self::Guid(_) => 16,
             Self::ByteArray(bytes) => bytes.len(),
             Self::WideString(text) => text.encode_utf16().count() * 2,
@@ -199,7 +209,9 @@ impl WireValue {
     fn write_payload(&self, output: &mut Vec<u8>) {
         match self {
             Self::HResult(value) => output.extend_from_slice(&value.to_le_bytes()),
+            Self::I32(value) => output.extend_from_slice(&value.to_le_bytes()),
             Self::U32(value) => output.extend_from_slice(&value.to_le_bytes()),
+            Self::I64(value) => output.extend_from_slice(&value.to_le_bytes()),
             Self::U64(value) => output.extend_from_slice(&value.to_le_bytes()),
             Self::Guid(bytes) => output.extend_from_slice(bytes),
             Self::ByteArray(bytes) => output.extend_from_slice(bytes),
@@ -321,7 +333,13 @@ fn decode_value(type_byte: u8, payload: &[u8]) -> WireCodecResult<WireValue> {
         TYPE_HRESULT if payload.len() == 4 => Ok(WireValue::HResult(i32::from_le_bytes(
             payload.try_into().expect("validated HRESULT"),
         ))),
+        TYPE_I32 if payload.len() == 4 => Ok(WireValue::I32(i32::from_le_bytes(
+            payload.try_into().expect("validated i32"),
+        ))),
         TYPE_U32 if payload.len() == 4 => Ok(WireValue::U32(u32_at(payload))),
+        TYPE_I64 if payload.len() == 8 => Ok(WireValue::I64(i64::from_le_bytes(
+            payload.try_into().expect("validated i64"),
+        ))),
         TYPE_U64 if payload.len() == 8 => Ok(WireValue::U64(u64_at(payload))),
         TYPE_GUID if payload.len() == 16 => {
             Ok(WireValue::Guid(payload.try_into().expect("validated GUID")))
@@ -370,9 +388,9 @@ fn decode_value(type_byte: u8, payload: &[u8]) -> WireCodecResult<WireValue> {
                     .collect(),
             ))
         }
-        TYPE_HRESULT | TYPE_U32 | TYPE_U64 | TYPE_GUID => Err(WireCodecError::Malformed(
-            "fixed-width scalar length mismatch",
-        )),
+        TYPE_HRESULT | TYPE_I32 | TYPE_U32 | TYPE_I64 | TYPE_U64 | TYPE_GUID => Err(
+            WireCodecError::Malformed("fixed-width scalar length mismatch"),
+        ),
         _ => Err(WireCodecError::Malformed("unknown value type")),
     }
 }

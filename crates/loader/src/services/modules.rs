@@ -1184,6 +1184,29 @@ pub fn rtl_pc_to_file_header(
     Ok(base.unwrap_or(0))
 }
 
+/// Decode the documented MODULEINFO metadata from a registered mapped image.
+/// No data-file handles, built-in identities or unregistered addresses enter here.
+fn dynamic_module_information(memory: &GuestMemory, base: u64, size: u32) -> Option<MainImage> {
+    let read16 = |offset: u64| {
+        if offset.checked_add(2)? > u64::from(size) { return None; }
+        memory.read_u16(base.checked_add(offset)?).ok()
+    };
+    let read32 = |offset: u64| {
+        if offset.checked_add(4)? > u64::from(size) { return None; }
+        memory.read_u32(base.checked_add(offset)?).ok()
+    };
+    if read16(0)? != 0x5a4d { return None; }
+    let nt = u64::from(read32(0x3c)?);
+    if nt < 0x40 || read32(nt)? != 0x0000_4550 { return None; }
+    if read16(nt + 4)? != 0x8664 || read16(nt + 20)? < 64 { return None; }
+    let optional = nt + 24;
+    if read16(optional)? != 0x20b || read32(optional + 56)? != size { return None; }
+    let rva = read32(optional + 16)?;
+    if rva >= size { return None; }
+    let entry_point = if rva == 0 { 0 } else { base.checked_add(u64::from(rva))? };
+    Some(MainImage { base, size, entry_point })
+}
+
 fn module_information(
     context: &mut ServiceContext<'_>,
     registry: &ModuleServiceContext,
@@ -1201,7 +1224,14 @@ fn module_information(
     if process != CURRENT_PROCESS {
         return fail(ERROR_INVALID_HANDLE);
     }
-    let image = memory.main_image.filter(|image| image.base == handle);
+    let image = memory.main_image.filter(|image| image.base == handle).or_else(|| {
+        let dynamic = modules.dynamic.lock().expect("dynamic module catalog");
+        let module = &dynamic.modules[*dynamic.by_base.get(&handle)?];
+        // Only registered executable images with a readable PE32+ header.
+        // The catalog bounds remain authoritative; do not trust arbitrary
+        // addresses supplied in guest header fields.
+        dynamic_module_information(memory, module.base, module.size)
+    });
     let Some(MainImage {
         base,
         size: image_size,
@@ -3531,5 +3561,67 @@ mod phoenix_xvii_batch02_module_tests {
         let mut bytes = [0; 4];
         ctx.memory.read_bytes(0x10ffc, &mut bytes).unwrap();
         assert_eq!(bytes, [0x5a; 4]);
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_xvii_batch06_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    fn setup() -> (Arc<ServicesState>, ImportRegistry, GuestMemory) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        super::super::register_standard_services(&mut registry, state.clone());
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        registry.module_catalog.register_dynamic_module(DynamicModuleRegistration {
+            name: "metadata-probe.dll".to_owned(), base: 0x20000, size: 4096,
+            exports: None, detach: None, batch_members: Vec::new(),
+        }).unwrap();
+        memory.write_u16(0x20000, 0x5a4d).unwrap();
+        memory.write_u32(0x2003c, 0x80).unwrap();
+        memory.write_u32(0x20080, 0x0000_4550).unwrap();
+        memory.write_u16(0x20084, 0x8664).unwrap();
+        memory.write_u16(0x20094, 0xf0).unwrap();
+        memory.write_u16(0x20098, 0x20b).unwrap();
+        memory.write_u32(0x200a8, 0x300).unwrap();
+        memory.write_u32(0x200d0, 4096).unwrap();
+        (state, registry, memory)
+    }
+
+    #[test]
+    fn phoenix_xvii_batch06_dynamic_module_metadata() {
+        let (state, registry, mut memory) = setup();
+        let modules = ModuleServiceContext::new(&registry);
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 24), Ok(true));
+        assert_eq!(ctx.memory.read_u64(0x10000), Ok(0x20000));
+        assert_eq!(ctx.memory.read_u32(0x10008), Ok(4096));
+        assert_eq!(ctx.memory.read_u64(0x10010), Ok(0x20300));
+        ctx.memory.write_u32(0x200a8, 0).unwrap();
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 24), Ok(true));
+        assert_eq!(ctx.memory.read_u64(0x10010), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch06_rejects_invalid_metadata_without_output() {
+        let (state, registry, mut memory) = setup();
+        let modules = ModuleServiceContext::new(&registry);
+        memory.write_bytes(0x10000, &[0x5a;24]).unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x21000, 0x10000, 24), Ok(false));
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 23), Ok(false));
+        ctx.memory.write_u32(0x200a8, 4096).unwrap();
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 24), Ok(false));
+        ctx.memory.write_u32(0x200a8, 0x300).unwrap();
+        ctx.memory.write_u32(0x200d0, 8192).unwrap();
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 24), Ok(false));
+        let mut bytes = [0;24];
+        ctx.memory.read_bytes(0x10000, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x5a;24]);
     }
 }

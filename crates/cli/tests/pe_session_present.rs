@@ -65,6 +65,10 @@ struct Session {
 
 impl Session {
     fn start(name: &str) -> Self {
+        Self::start_with_args(name, &[])
+    }
+
+    fn start_with_args(name: &str, extra: &[&str]) -> Self {
         let guest = fixture(name);
         let pin = sha256(&guest);
         let mut child = Command::new(EXECUTABLE)
@@ -72,6 +76,7 @@ impl Session {
             .arg("--pe")
             .arg(&guest)
             .args(["--sha256", &pin, "--present"])
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -165,6 +170,58 @@ impl Session {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+#[test]
+fn gdk_lifecycle_guest_presents_an_exact_native_metal_frame() {
+    let mut session = Session::start_with_args(
+        "authored-session-gdk",
+        &[
+            "--gdk-runtime",
+            "synthetic",
+            "--graphics-backend",
+            "metal",
+            "--deterministic-clock",
+        ],
+    );
+    session.read_magic();
+    assert_eq!(session.read_message(), Message::Ready);
+    session.send(0);
+    let (sequence, width, height, _, digest, rgba) = frame(session.read_message());
+    assert_eq!((sequence, width, height), (1, 4, 3));
+    assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&rgba)));
+    let pixels: Vec<u32> = rgba
+        .chunks_exact(4)
+        .map(|pixel| u32::from_le_bytes(pixel.try_into().unwrap()))
+        .collect();
+    assert_eq!(pixels.len(), 12);
+    for (index, &pixel) in pixels.iter().enumerate() {
+        assert_eq!(
+            pixel,
+            if index % 4 == 0 {
+                0xff0000ff
+            } else {
+                0xff3c0100
+            }
+        );
+    }
+    session.close_input();
+    assert_eq!(session.read_message(), Message::Done { frames: 1 });
+    assert!(session.finish().success());
+}
+
+#[test]
+fn gdk_guest_requires_explicit_runtime_selection() {
+    let output = Command::new(EXECUTABLE)
+        .arg("--experimental")
+        .arg("--pe")
+        .arg(fixture("authored-session-gdk"))
+        .arg("--present")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("xgameruntime.dll"));
 }
 
 fn frame(message: Message) -> (u64, u32, u32, u64, [u8; 32], Vec<u8>) {

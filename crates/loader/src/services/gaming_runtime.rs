@@ -3,12 +3,70 @@
 //! Opt-in synthetic single-library Gaming Runtime lifecycle.
 use super::ServicesState;
 use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::module_store::ProvisionedModuleStore;
 use std::sync::{Arc, Mutex};
 
 const ACTIVE_OBJECTS: u64 = 0x8924_0105;
 const VERSION_MISMATCH: u64 = 0x8924_0102;
 const OPTIONS_NOT_SUPPORTED: u64 = 0x8924_010a;
 const INVALID_ARGUMENT: u64 = 0x8007_0057;
+
+/// Explicit source of guest Gaming Runtime exports. The provisioned mode
+/// never substitutes synthetic lifecycle or version handlers for image code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuntimeBackend {
+    #[default]
+    None,
+    Synthetic,
+    ProvisionedImage,
+}
+
+impl RuntimeBackend {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "synthetic" => Some(Self::Synthetic),
+            "image" => Some(Self::ProvisionedImage),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Synthetic => "synthetic",
+            Self::ProvisionedImage => "image",
+        }
+    }
+}
+
+/// Select exactly one runtime backend after validating provisioned snapshots.
+/// An image still runs through ordinary guest module loading and its own
+/// exports. This function does not authenticate, patch, or emulate that image.
+pub fn select_runtime_backend(
+    registry: &mut ImportRegistry,
+    state: Arc<ServicesState>,
+    store: &ProvisionedModuleStore,
+    backend: RuntimeBackend,
+) -> Result<(), &'static str> {
+    let image = store.is_runtime_image("xgameruntime.dll");
+    let occupied = store.get("xgameruntime.dll").is_some();
+    match backend {
+        RuntimeBackend::None if !occupied => Ok(()),
+        RuntimeBackend::None => Err("a Gaming Runtime image requires --gdk-runtime image"),
+        RuntimeBackend::Synthetic if !occupied => {
+            register_synthetic_lifecycle(registry, state);
+            Ok(())
+        }
+        RuntimeBackend::Synthetic => {
+            Err("synthetic Gaming Runtime cannot share a provisioned xgameruntime.dll")
+        }
+        RuntimeBackend::ProvisionedImage if image => Ok(()),
+        RuntimeBackend::ProvisionedImage => {
+            Err("--gdk-runtime image requires --runtime-image xgameruntime.dll=<path>")
+        }
+    }
+}
 
 /// Host-declared version of an independently authored synthetic interface.
 /// This is Xenora's fixture contract, NOT a private GDK wire structure.
@@ -157,6 +215,56 @@ fn register_lifecycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_backend_selection_does_not_invent_image_exports() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let store = ProvisionedModuleStore::new();
+        let mut registry = ImportRegistry::new();
+        assert!(
+            select_runtime_backend(
+                &mut registry,
+                Arc::clone(&state),
+                &store,
+                RuntimeBackend::None
+            )
+            .is_ok()
+        );
+        assert!(
+            registry
+                .binding("xgameruntime.dll", "XGameRuntimeInitialize")
+                .is_none()
+        );
+        assert!(
+            select_runtime_backend(
+                &mut registry,
+                Arc::clone(&state),
+                &store,
+                RuntimeBackend::ProvisionedImage
+            )
+            .is_err()
+        );
+        assert!(
+            registry
+                .binding("xgameruntime.dll", "XGameRuntimeInitialize")
+                .is_none()
+        );
+        assert!(
+            select_runtime_backend(&mut registry, state, &store, RuntimeBackend::Synthetic).is_ok()
+        );
+        assert!(
+            registry
+                .binding("xgameruntime.dll", "XGameRuntimeInitialize")
+                .is_some()
+        );
+        assert!(
+            registry
+                .binding("xgameruntime.dll", "XSystemGetRuntimeInfo")
+                .is_some()
+        );
+    }
 
     fn version(name: &str, version: u32) -> SyntheticInterfaceVersion<'_> {
         SyntheticInterfaceVersion { name, version }

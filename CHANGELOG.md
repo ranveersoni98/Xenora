@@ -6,6 +6,10 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add explicit Gaming Runtime backend selection to hosted runs and authored PE sessions. The default leaves lifecycle imports unresolved; `synthetic` registers the bounded default-options lifecycle and truthful zero runtime versions, while hosted `image` mode requires an identity-checked provisioned `xgameruntime.dll` and does not inject synthetic exports. An authored PE fixture now initializes the synthetic runtime, renders and presents exact RGBA8 pixels through native Metal, then uninitializes. Add `scripts/gdk-compat.sh` for user-supplied executables with pinned snapshots and local diagnostic logs. Local authored tests do not establish execution of a real Gaming Runtime image or Xbox title.
+
+- Use the native ARM64 Win64 linker resolver when building the authored Scarlett lifecycle fixture, so its test no longer depends on a Rust toolchain path that may not contain `rust-lld`.
+
 - Add scheduler-backed `SerializedThreadPool` task-queue ports. Queued callbacks start on guest worker threads one at a time per port; a nested submission waits for the active callback to return. The scheduler now ignores a queued callback's ready time while that port has an active worker, allowing sleeping guest threads to advance the clock. An authored PE fixture checks nested order, non-main-thread execution, XAsync provider/completion callbacks and synchronous queue termination on serialized and ordinary ThreadPool ports at quanta 64, 1024 and 1,000,000. Immediate dispatch and delayed ordinary ThreadPool callbacks remain unsupported.
 
 - Complete the bounded XAsync provider's terminal cleanup for canceled, failed and payload-free operations, and run cleanup after a failed payload retrieval. Completion now checks that an operation exists before reading its guest callback address and reserves callback scheduling before publishing a terminal result. Authored PE variants verify one cleanup after cancellation, no-payload completion and failed result retrieval. Payload-bearing operations that are never retrieved still retain provider context; wider queue dispatch modes remain separate work.

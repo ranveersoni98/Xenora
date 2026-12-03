@@ -44,6 +44,28 @@ renderer. `--graphics-backend metal` uses the native offscreen Metal
 adapter and surfaces backend failures. Both backends report the same RGBA8
 format and use the same session protocol.
 
+`--gdk-runtime synthetic` opts an authored guest into Xenora's limited
+Gaming Runtime fixture services. The default, `none`, leaves the public
+Gaming Runtime lifecycle imports unresolved. The fixture
+`authored-session-gdk.exe` calls `XSystemGetRuntimeInfo` before and after
+initialization, initializes with documented default options, renders through
+the native Metal backend, presents a frame and uninitializes at shutdown.
+The two runtime versions are zero because no installed Gaming Runtime service
+is represented. The session worker does not accept a real runtime image.
+This is an authored PE regression, not evidence that a Microsoft runtime image
+or an Xbox game executes.
+
+For a separate compatibility run against a user-supplied executable, use
+`scripts/gdk-compat.sh --pe PATH --gdk-runtime synthetic`. The harness pins
+the executable snapshot by SHA-256, enables startup diagnostics and writes
+`summary.txt`, `stdout.log` and `stderr.log` under ignored `artifacts/`.
+`--gdk-runtime image --runtime-image PATH` selects an identity-checked,
+explicitly supplied `xgameruntime.dll` snapshot for dynamic module loading.
+The image's own guest exports are used; Xenora does not substitute synthetic
+lifecycle or version responses in that mode. `--package PATH` can be repeated
+for independently supplied companion modules. These options do not bypass
+authentication, package, licensing or entitlement checks.
+
 The same command can read lines from a terminal. Each line contains one
 unsigned 32-bit decimal input followed by a newline. Closing stdin sends
 Stop. The launcher writes `ready` after startup, a numbered `frame` line

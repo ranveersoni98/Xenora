@@ -1037,6 +1037,11 @@ fn module_file_name(
     } else {
         capacity as usize - 1
     };
+    // Validate the whole destination, including its terminator, before writing.
+    let byte_count = (copied + 1) * width as usize;
+    if memory.check_write(buffer, byte_count).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
     for (index, unit) in units.iter().take(copied).enumerate() {
         let at = buffer + index as u64 * width;
         if wide {
@@ -3502,5 +3507,29 @@ mod phoenix_shell_delay_tests {
         assert_eq!(m.read_u64(base+0x340).unwrap(),0x380);
         assert_eq!(phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x320).unwrap(),Some(target));
         assert_eq!(catalog.references.lock().unwrap().counts.get(&PHOENIX_SHELL32_HANDLE),Some(&1));
+    }
+}
+
+#[cfg(test)]
+mod phoenix_xvii_batch02_module_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    #[test]
+    fn phoenix_xvii_batch02_module_name_fault_does_not_write_prefix() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.set_program_arguments(&["c:\\probe.exe"]).unwrap();
+        let mut registry = ImportRegistry::new();
+        super::super::register_standard_services(&mut registry, state.clone());
+        let modules = ModuleServiceContext::new(&registry);
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_bytes(0x10ffc, &[0x5a; 4]).unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(module_file_name(&mut ctx, &modules, 0, 0x10ffc, 64, false), Ok(0));
+        let mut bytes = [0; 4];
+        ctx.memory.read_bytes(0x10ffc, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x5a; 4]);
     }
 }

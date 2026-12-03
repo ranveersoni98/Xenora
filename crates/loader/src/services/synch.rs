@@ -286,6 +286,12 @@ pub(super) fn initialize_section(
     Ok(true)
 }
 
+/// Preflight the observable fields before changing host ownership or recursion.
+fn preflight_section_mirror(memory: &GuestMemory, address: u64) -> Result<(), ExitReason> {
+    let start = address.checked_add(CS_LOCK_COUNT).ok_or_else(|| fault(MemoryError::Overflow))?;
+    memory.check_write(start, 16).map_err(fault)
+}
+
 /// Acquire for `teb`. Returns false when another guest thread owns it.
 pub(super) fn enter_section(
     state: &ServicesState,
@@ -301,6 +307,7 @@ pub(super) fn enter_section(
         Some(_) if section.recursion >= i32::MAX as u32 => return unsupported(),
         _ => {}
     }
+    preflight_section_mirror(memory, address)?;
     section.owner = Some(teb);
     section.recursion += 1;
     mirror_section(memory, address, section, thread_id)?;
@@ -319,6 +326,7 @@ pub(super) fn leave_section(
     if section.owner != Some(teb) {
         return unsupported();
     }
+    preflight_section_mirror(memory, address)?;
     section.recursion -= 1;
     if section.recursion == 0 {
         section.owner = None;
@@ -1058,6 +1066,10 @@ pub(super) fn init_once_execute_once(
     if synch.init_once_pending.len() >= MAX_PENDING_INIT_ONCE {
         return unsupported();
     }
+    memory.fetch_instruction_byte(initializer).map_err(fault)?;
+    if context != 0 {
+        memory.check_write(context, 8).map_err(fault)?;
+    }
     memory.write_u64(scratch, 0).map_err(fault)?;
     memory.write_u64(once, INIT_ONCE_PENDING).map_err(fault)?;
     synch.init_once_pending.insert(once, teb);
@@ -1364,4 +1376,44 @@ pub(super) fn phoenix_destroy_private_type_names(
         if !memory.release_heap_allocation(heap, node) { return unsupported(); }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod phoenix_xvii_batch02_synch_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    #[test]
+    fn phoenix_xvii_batch02_section_fault_preserves_ownership() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        assert!(initialize_section(&state, &mut memory, 0x10000, 0).unwrap());
+        // A separate guest memory is deliberately missing the mirrored cell.
+        // The service must not change its ownership record on the failed write.
+        let mut missing = GuestMemory::new();
+        assert!(enter_section(&state, &mut missing, 0x10000, 1).is_err());
+        assert!(enter_section(&state, &mut memory, 0x10000, 2).unwrap());
+        assert!(leave_section(&state, &mut missing, 0x10000, 2).is_err());
+        assert!(!enter_section(&state, &mut memory, 0x10000, 1).unwrap());
+        leave_section(&state, &mut memory, 0x10000, 2).unwrap();
+        assert!(enter_section(&state, &mut memory, 0x10000, 1).unwrap());
+    }
+
+    #[test]
+    fn phoenix_xvii_batch02_init_once_preflight_does_not_publish_pending() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map_region_with_data(0x20000, 1, MemoryPermissions::READ_EXECUTE, &[0xc3]).unwrap();
+        assert!(init_once_execute_once(&state, &mut memory, 1, 0x10008, 0x10000, 0x20000, 0, 0x30000).is_err());
+        assert_eq!(memory.read_u64(0x10000), Ok(0));
+        assert!(state.synch.lock().unwrap().init_once_pending.is_empty());
+        assert!(init_once_execute_once(&state, &mut memory, 1, 0x10008, 0x10000, 0x30000, 0, 0).is_err());
+        assert_eq!(memory.read_u64(0x10000), Ok(0));
+        assert!(state.synch.lock().unwrap().init_once_pending.is_empty());
+        assert!(matches!(init_once_execute_once(&state, &mut memory, 1, 0x10008, 0x10000, 0x20000, 0, 0x10010), Ok(CallbackStart::Call { .. })));
+        assert_eq!(memory.read_u64(0x10000), Ok(INIT_ONCE_PENDING));
+    }
 }

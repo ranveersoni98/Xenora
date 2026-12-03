@@ -64,6 +64,7 @@ mod cxx_abi;
 mod d3d12_xs_fixture;
 mod d3d_root_blob;
 mod d3d12_device;
+mod dxgi;
 mod datetime;
 mod dstorage_identity;
 mod environment;
@@ -507,6 +508,7 @@ pub struct ServicesState {
     /// child process shares the one machine-wide filesystem with its parent
     /// while every other piece of process state is its own.
     objects: Arc<Mutex<ObjectState>>,
+    windows: Arc<Mutex<user32::WindowState>>,
     provisioned_modules: Mutex<Option<Arc<crate::module_store::ProvisionedModuleStore>>>,
     last_errors: Mutex<BTreeMap<u64, u32>>,
     error_mode: Mutex<u32>,
@@ -872,6 +874,7 @@ impl ServicesState {
             winsock_changed: Condvar::new(),
             threadpool: Mutex::default(),
             next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
+            windows: Arc::default(),
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             wasapi: Mutex::default(),
             xaudio2: Mutex::default(),
@@ -1428,7 +1431,8 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     gameinput_v0::register(registry, &state);
     d3d12_xs_fixture::register(registry, &state);
     d3d_root_blob::register(registry);
-    d3d12_device::register(registry, &state);
+    let d3d_objects = d3d12_device::register_objects(registry, &state);
+    dxgi::register(registry, &state, &d3d_objects);
     xg_linear_computer::register(registry);
     bvh_fixture_bridge::register(registry);
     if registry

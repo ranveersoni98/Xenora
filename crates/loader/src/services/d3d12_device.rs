@@ -3,22 +3,25 @@
 use super::ServicesState;
 use crate::cpu::ExitReason;
 use crate::graphics::{
-    CommandListType, GraphicsHandle, ResourceDesc, ResourceDimension, ResourceStates,
+    CommandListType, ConstantBufferViewDesc, CpuDescriptorHandle, GpuDescriptorHandle,
+    GraphicsError, GraphicsHandle, MAX_TEXTURE_DIMENSION, ResourceDesc, ResourceDimension,
+    ResourceStates, SamplerDesc, ShaderResourceViewDesc, SrvDimension, TextureFormat,
+    UnorderedAccessViewDesc,
 };
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, PROCESS_HEAP};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-const DLL: &str = "d3d12.dll";
-const PRIVATE: &str = "xenora_d3d12_com.dll";
-const INVALID: u64 = 0x8007_0057;
-const NO_INTERFACE: u64 = 0x8000_4002;
-const OUT_OF_MEMORY: u64 = 0x8007_000e;
-const UNSUPPORTED: u64 = 0x887a_0004;
-const FAULT: ExitReason = ExitReason::IllegalInstruction(0xfe);
-const UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
-const DEVICE: [u8; 16] = [
+pub(super) const DLL: &str = "d3d12.dll";
+pub(super) const PRIVATE: &str = "xenora_d3d12_com.dll";
+pub(super) const INVALID: u64 = 0x8007_0057;
+pub(super) const NO_INTERFACE: u64 = 0x8000_4002;
+pub(super) const OUT_OF_MEMORY: u64 = 0x8007_000e;
+pub(super) const UNSUPPORTED: u64 = 0x887a_0004;
+pub(super) const FAULT: ExitReason = ExitReason::IllegalInstruction(0xfe);
+pub(super) const UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+pub(super) const DEVICE: [u8; 16] = [
     0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7,
 ];
 const QUEUE: [u8; 16] = [
@@ -34,7 +37,7 @@ const FENCE: [u8; 16] = [
     0xcf, 0x3d, 0x75, 0x0a, 0xd8, 0xc4, 0x91, 0x4b, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76,
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Device,
     Queue,
     Allocator,
@@ -42,10 +45,35 @@ enum Kind {
     Fence,
     Resource,
     RtvHeap,
+    ViewHeap,
     EmptyRoot,
+    RootSignature,
     DxilPipeline,
+    DxgiFactory,
+    DxgiAdapter,
+    DxgiSwapChain,
 }
 impl Kind {
+    fn supports_iid(self, iid: &[u8; 16]) -> bool {
+        if *iid == UNKNOWN {
+            return true;
+        }
+        match self {
+            Self::Device => *iid == DEVICE,
+            Self::Queue => *iid == QUEUE,
+            Self::Allocator => *iid == ALLOCATOR,
+            Self::List => *iid == LIST,
+            Self::Fence => *iid == FENCE,
+            Self::Resource => *iid == RESOURCE,
+            Self::RtvHeap | Self::ViewHeap => *iid == RTV_HEAP,
+            Self::EmptyRoot | Self::RootSignature => *iid == EMPTY_ROOT,
+            Self::DxilPipeline => *iid == DXIL_PIPELINE,
+            Self::DxgiFactory => super::dxgi::is_factory_iid(iid),
+            Self::DxgiAdapter => super::dxgi::is_adapter_iid(iid),
+            Self::DxgiSwapChain => super::dxgi::is_swapchain_iid(iid),
+        }
+    }
+
     fn iid(self) -> [u8; 16] {
         match self {
             Self::Device => DEVICE,
@@ -54,30 +82,36 @@ impl Kind {
             Self::List => LIST,
             Self::Fence => FENCE,
             Self::Resource => RESOURCE,
-            Self::RtvHeap => RTV_HEAP,
-            Self::EmptyRoot => EMPTY_ROOT,
+            Self::RtvHeap | Self::ViewHeap => RTV_HEAP,
+            Self::EmptyRoot | Self::RootSignature => EMPTY_ROOT,
             Self::DxilPipeline => DXIL_PIPELINE,
+            Self::DxgiFactory => super::dxgi::IID_DXGI_FACTORY4,
+            Self::DxgiAdapter => super::dxgi::IID_DXGI_ADAPTER3,
+            Self::DxgiSwapChain => super::dxgi::IID_DXGI_SWAP_CHAIN3,
         }
     }
 }
-const RESOURCE: [u8; 16] = [
+pub(super) const RESOURCE: [u8; 16] = [
     0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad,
 ];
 const GENERIC_READ: u32 = 0xac3;
 const MAX_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
-struct ResourceInfo {
-    bytes: usize,
-    upload: Option<u64>,
-    dimension: ResourceDimension,
-    initial_state: u32,
-    maps: u32,
+pub(super) struct ResourceInfo {
+    pub(super) bytes: usize,
+    pub(super) upload: Option<u64>,
+    pub(super) dimension: ResourceDimension,
+    pub(super) initial_state: u32,
+    pub(super) flags: u32,
+    pub(super) device_ptr: u64,
+    pub(super) maps: u32,
 }
 const RTV_HEAP: [u8; 16] = [
     0x1d, 0x47, 0xfb, 0x8e, 0x6c, 0x61, 0x49, 0x4f, 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51,
 ];
 const RTV_INCREMENT: u64 = 32;
 struct RtvInfo {
+    heap_type: u32,
     base: u64,
     slots: Vec<Option<(u64, GraphicsHandle)>>,
 }
@@ -87,18 +121,24 @@ const EMPTY_ROOT: [u8; 16] = [
 const DXIL_PIPELINE: [u8; 16] = [
     0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c, 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45,
 ];
-struct Object {
-    kind: Kind,
-    references: u32,
-    handle: GraphicsHandle,
-    parent: Option<u64>,
-    resource: Option<ResourceInfo>,
+pub(super) struct Object {
+    pub(super) kind: Kind,
+    pub(super) references: u32,
+    pub(super) handle: GraphicsHandle,
+    pub(super) parent: Option<u64>,
+    pub(super) resource: Option<ResourceInfo>,
     rtv: Option<RtvInfo>,
     dxil_pipeline: Option<u32>,
+    dxil_mode: bool,
+    pub(super) dxgi: Option<super::dxgi::DxgiObject>,
 }
 #[derive(Default)]
-struct Objects(BTreeMap<u64, Object>, u64);
-fn read_iid(memory: &GuestMemory, at: u64) -> Result<Option<[u8; 16]>, ExitReason> {
+pub(super) struct Objects(
+    pub(super) BTreeMap<u64, Object>,
+    pub(super) u64,
+    pub(super) Vec<u64>,
+);
+pub(super) fn read_iid(memory: &GuestMemory, at: u64) -> Result<Option<[u8; 16]>, ExitReason> {
     if at == 0 {
         return Ok(None);
     }
@@ -108,7 +148,7 @@ fn read_iid(memory: &GuestMemory, at: u64) -> Result<Option<[u8; 16]>, ExitReaso
         .map_err(ExitReason::MemoryFault)?;
     Ok(Some(iid))
 }
-fn allocate(
+pub(super) fn allocate(
     memory: &mut GuestMemory,
     objects: &mut Objects,
     kind: Kind,
@@ -116,7 +156,7 @@ fn allocate(
     parent: Option<u64>,
     vtable: &[u64],
 ) -> Result<Option<u64>, ExitReason> {
-    if objects.0.len() >= 128 {
+    if objects.0.len() >= 512 {
         return Ok(None);
     }
     let Ok(at) = memory.map_heap_allocation(PROCESS_HEAP, 8 + vtable.len() * 8) else {
@@ -147,6 +187,8 @@ fn allocate(
             resource: None,
             rtv: None,
             dxil_pipeline: None,
+            dxil_mode: false,
+            dxgi: None,
         },
     );
     if let Some(parent) = parent {
@@ -175,7 +217,7 @@ fn query(
     let Some(object) = objects.0.get_mut(&args.rcx) else {
         return Ok(INVALID);
     };
-    if iid != UNKNOWN && iid != object.kind.iid() {
+    if !object.kind.supports_iid(&iid) {
         return Ok(NO_INTERFACE);
     }
     let Some(next) = object.references.checked_add(1) else {
@@ -187,7 +229,7 @@ fn query(
         .map_err(ExitReason::MemoryFault)?;
     Ok(0)
 }
-fn add_ref(objects: &Mutex<Objects>, at: u64) -> u64 {
+pub(super) fn add_ref(objects: &Mutex<Objects>, at: u64) -> u64 {
     let mut objects = objects.lock().unwrap();
     let Some(object) = objects.0.get_mut(&at) else {
         return 0;
@@ -197,56 +239,87 @@ fn add_ref(objects: &Mutex<Objects>, at: u64) -> u64 {
     }
     u64::from(object.references)
 }
-fn release(
+pub(super) fn release(
     objects: &Mutex<Objects>,
     state: &ServicesState,
     memory: &mut GuestMemory,
-    mut at: u64,
+    at: u64,
 ) -> Result<u64, ExitReason> {
-    let mut objects = objects.lock().unwrap();
-    let mut graphics = state.graphics.lock().unwrap();
-    let mut first = true;
-    loop {
-        let Some(object) = objects.0.get_mut(&at) else {
-            return if first { Ok(0) } else { Err(FAULT) };
-        };
-        if object.references > 1 {
-            object.references -= 1;
-            return Ok(if first {
-                u64::from(object.references)
-            } else {
-                0
-            });
-        }
-        match object.kind {
-            Kind::Device => graphics.destroy_device(object.handle),
-            Kind::Queue => graphics.destroy_command_queue(object.handle),
-            Kind::Allocator => graphics.destroy_command_allocator(object.handle),
-            Kind::List => graphics.destroy_command_list(object.handle),
-            Kind::Fence => graphics.destroy_fence(object.handle),
-            Kind::Resource => graphics.destroy_resource(object.handle),
-            Kind::RtvHeap | Kind::EmptyRoot | Kind::DxilPipeline => Ok(()),
-        }
-        .map_err(|_| FAULT)?;
-        let parent = object.parent;
-        let backing = object.resource.as_ref().and_then(|r| r.upload);
-        objects.0.remove(&at);
-        if let Some(backing) = backing {
-            if !memory.release_heap_allocation(PROCESS_HEAP, backing) {
+    let mut ready_events = Vec::new();
+    let result = {
+        let mut objects = objects.lock().unwrap();
+        let mut graphics = state.graphics.lock().unwrap();
+        let mut queue = VecDeque::from([at]);
+        let mut first = true;
+        let mut first_remaining = 0u64;
+        while let Some(cur) = queue.pop_front() {
+            let Some(object) = objects.0.get_mut(&cur) else {
+                if first {
+                    first_remaining = 0;
+                    break;
+                }
+                return Err(FAULT);
+            };
+            if object.references > 1 {
+                object.references -= 1;
+                if first {
+                    first_remaining = u64::from(object.references);
+                }
+                first = false;
+                continue;
+            }
+            first = false;
+            match object.kind {
+                Kind::Device => graphics.destroy_device(object.handle),
+                Kind::Queue => graphics.destroy_command_queue(object.handle),
+                Kind::Allocator => graphics.destroy_command_allocator(object.handle),
+                Kind::List => graphics.destroy_command_list(object.handle),
+                Kind::Fence => {
+                    if let Ok(mut ready) = graphics.poll_ready_fence_events() {
+                        ready_events.append(&mut ready);
+                    }
+                    graphics.destroy_fence(object.handle)
+                }
+                Kind::Resource => graphics.destroy_resource(object.handle),
+                Kind::ViewHeap => graphics.destroy_descriptor_heap(object.handle),
+                Kind::RootSignature => graphics.destroy_root_signature(object.handle),
+                Kind::RtvHeap | Kind::EmptyRoot | Kind::DxilPipeline | Kind::DxgiFactory | Kind::DxgiAdapter => {
+                    Ok(())
+                }
+                Kind::DxgiSwapChain => {
+                    let Some(super::dxgi::DxgiObject::SwapChain(sc)) = &object.dxgi else {
+                        return Err(FAULT);
+                    };
+                    let sc_id = sc.id;
+                    for &buf_ptr in &sc.buffer_ptrs {
+                        queue.push_back(buf_ptr);
+                    }
+                    queue.push_back(sc.queue_ptr);
+                    graphics.destroy_swapchain(sc_id).map(|_| ())
+                }
+            }
+            .map_err(|_| FAULT)?;
+            let parent = object.parent;
+            let backing = object.resource.as_ref().and_then(|r| r.upload);
+            objects.0.remove(&cur);
+            if let Some(backing) = backing
+                && !memory.release_heap_allocation(PROCESS_HEAP, backing)
+            {
                 return Err(FAULT);
             }
-        }
-        if !memory.release_heap_allocation(PROCESS_HEAP, at) {
-            return Err(FAULT);
-        }
-        match parent {
-            Some(p) => {
-                at = p;
-                first = false;
+            if !memory.release_heap_allocation(PROCESS_HEAP, cur) {
+                return Err(FAULT);
             }
-            None => return Ok(0),
+            if let Some(p) = parent {
+                queue.push_back(p);
+            }
         }
+        Ok(first_remaining)
+    };
+    for ev in ready_events {
+        super::events::signal_event_handle(state, ev);
     }
+    result
 }
 
 fn create_device(
@@ -267,7 +340,17 @@ fn create_device(
             .write_u64(args.r9, 0)
             .map_err(ExitReason::MemoryFault)?;
     }
-    if args.rcx != 0 || args.rdx as u32 != 0xb000 {
+    let valid_level = matches!(args.rdx as u32, 0xb000 | 0xb100 | 0xc000 | 0xc100);
+    if !valid_level {
+        return Ok(UNSUPPORTED);
+    }
+    let valid_adapter = if args.rcx == 0 {
+        true
+    } else {
+        let o = objects.lock().unwrap();
+        o.0.get(&args.rcx).is_some_and(|obj| obj.kind == Kind::DxgiAdapter)
+    };
+    if !valid_adapter {
         return Ok(UNSUPPORTED);
     }
     if iid != DEVICE {
@@ -476,6 +559,201 @@ fn new_fence(
         }
     }
 }
+fn map_graphics_sync_error(err: GraphicsError) -> u64 {
+    match err {
+        GraphicsError::FenceLimitExceeded => OUT_OF_MEMORY,
+        GraphicsError::Unsupported(_) => UNSUPPORTED,
+        _ => INVALID,
+    }
+}
+
+fn fence_set_event(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+) -> Result<u64, ExitReason> {
+    if a.rdx == u64::MAX {
+        return Ok(UNSUPPORTED);
+    }
+    if a.r8 == 0 {
+        let handle = {
+            let o = objects.lock().unwrap();
+            let Some(obj) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
+                return Err(FAULT);
+            };
+            obj.handle
+        };
+        let wait_result = state.graphics.lock().unwrap().wait_for_fence(
+            handle,
+            a.rdx,
+            std::time::Duration::from_secs(1),
+        );
+        let ready = state
+            .graphics
+            .lock()
+            .unwrap()
+            .poll_ready_fence_events()
+            .unwrap_or_default();
+        for ev in ready {
+            super::events::signal_event_handle(state, ev);
+        }
+        return Ok(match wait_result {
+            Ok(()) => 0,
+            Err(err) => map_graphics_sync_error(err),
+        });
+    }
+    if !super::events::validate_event_handle(state, a.r8) {
+        return Ok(INVALID);
+    }
+    let mut ready_events = Vec::new();
+    let result = {
+        let o = objects.lock().unwrap();
+        let Some(obj) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Fence) else {
+            return Err(FAULT);
+        };
+        let mut g = state.graphics.lock().unwrap();
+        match g.set_fence_event_on_completion(obj.handle, a.rdx, a.r8) {
+            Ok(immediate) => {
+                if immediate {
+                    ready_events.push(a.r8);
+                }
+                if let Ok(mut polled) = g.poll_ready_fence_events() {
+                    ready_events.append(&mut polled);
+                }
+                0
+            }
+            Err(err) => map_graphics_sync_error(err),
+        }
+    };
+    for ev in ready_events {
+        super::events::signal_event_handle(state, ev);
+    }
+    Ok(result)
+}
+
+fn list_resource_barrier(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &GuestMemory,
+) -> Result<u64, ExitReason> {
+    let count = a.rdx as u32 as usize;
+    if count == 0 || count > 64 || a.r8 == 0 || !m.can_read(a.r8, count * 32) {
+        return Err(FAULT);
+    }
+    #[derive(Clone, Copy)]
+    enum ParsedBarrier {
+        Transition {
+            resource: GraphicsHandle,
+            before: ResourceStates,
+            after: ResourceStates,
+        },
+        Uav {
+            resource: Option<GraphicsHandle>,
+        },
+    }
+    let o = objects.lock().unwrap();
+    let list = o
+        .0
+        .get(&a.rcx)
+        .filter(|x| x.kind == Kind::List)
+        .ok_or(FAULT)?;
+    let alloc = o
+        .0
+        .get(&list.parent.ok_or(FAULT)?)
+        .filter(|x| x.kind == Kind::Allocator)
+        .ok_or(FAULT)?;
+    let device_ptr = alloc.parent.ok_or(FAULT)?;
+    let device_obj = o
+        .0
+        .get(&device_ptr)
+        .filter(|x| x.kind == Kind::Device)
+        .ok_or(FAULT)?;
+    let g = state.graphics.lock().unwrap();
+    let mut parsed = Vec::with_capacity(count);
+    for index in 0..count {
+        let addr = a.r8.checked_add((index * 32) as u64).ok_or(FAULT)?;
+        let mut raw = [0u8; 32];
+        m.read_bytes(addr, &mut raw)
+            .map_err(ExitReason::MemoryFault)?;
+        let barrier_type = read32(&raw, 0);
+        let flags = read32(&raw, 4);
+        if !matches!(flags, 0..=2) {
+            return Err(FAULT);
+        }
+        match barrier_type {
+            0 => {
+                let res_ptr = read64(&raw, 8);
+                let subresource = read32(&raw, 16);
+                let before = read32(&raw, 20);
+                let after = read32(&raw, 24);
+                if before == after {
+                    return Err(FAULT);
+                }
+                let res = o
+                    .0
+                    .get(&res_ptr)
+                    .filter(|x| x.kind == Kind::Resource)
+                    .ok_or(FAULT)?;
+                if res.parent != Some(device_ptr)
+                    && g.resource_device(res.handle) != Ok(device_obj.handle)
+                {
+                    return Err(FAULT);
+                }
+                if subresource != u32::MAX && subresource != 0 {
+                    // Subresource 0 and ALL_SUBRESOURCES are always accepted; higher mip slices require Valid range.
+                    let mips = g.resource_mip_levels(res.handle).map_err(|_| FAULT)?;
+                    if subresource >= mips {
+                        return Err(FAULT);
+                    }
+                }
+                parsed.push(ParsedBarrier::Transition {
+                    resource: res.handle,
+                    before: ResourceStates(before),
+                    after: ResourceStates(after),
+                });
+            }
+            2 => {
+                let res_ptr = read64(&raw, 8);
+                let resource = if res_ptr == 0 {
+                    None
+                } else {
+                    let res = o
+                        .0
+                        .get(&res_ptr)
+                        .filter(|x| x.kind == Kind::Resource)
+                        .ok_or(FAULT)?;
+                    if res.parent != Some(device_ptr)
+                        && g.resource_device(res.handle) != Ok(device_obj.handle)
+                    {
+                        return Err(FAULT);
+                    }
+                    Some(res.handle)
+                };
+                parsed.push(ParsedBarrier::Uav { resource });
+            }
+            _ => return Err(FAULT),
+        }
+    }
+    drop(g);
+    let mut g = state.graphics.lock().unwrap();
+    for barrier in parsed {
+        match barrier {
+            ParsedBarrier::Transition {
+                resource,
+                before,
+                after,
+            } => g
+                .cmd_resource_barrier(list.handle, resource, before, after)
+                .map_err(|_| FAULT)?,
+            ParsedBarrier::Uav { resource } => {
+                g.cmd_uav_barrier(list.handle, resource).map_err(|_| FAULT)?
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn command_method(
     name: &str,
     state: &ServicesState,
@@ -483,94 +761,162 @@ fn command_method(
     a: &Win64Args,
     m: &GuestMemory,
 ) -> Result<u64, ExitReason> {
-    let o = objects.lock().unwrap();
-    let Some(obj) = o.0.get(&a.rcx) else {
-        return Err(FAULT);
-    };
-    let mut g = state.graphics.lock().unwrap();
-    match (name, obj.kind) {
-        ("AllocatorReset", Kind::Allocator) => {
-            Ok(if g.reset_command_allocator(obj.handle).is_ok() {
+    if name == "FenceSetEvent" {
+        return fence_set_event(state, objects, a);
+    }
+    if name == "ListResourceBarrier" {
+        return list_resource_barrier(state, objects, a, m);
+    }
+    let mut ready_events = Vec::new();
+    let result = {
+        let mut o = objects.lock().unwrap();
+        let Some(obj) = o.0.get(&a.rcx) else {
+            return Err(FAULT);
+        };
+        let mut g = state.graphics.lock().unwrap();
+        match (name, obj.kind) {
+            ("AllocatorReset", Kind::Allocator) => {
+                Ok(if g.reset_command_allocator(obj.handle).is_ok() {
+                    0
+                } else {
+                    INVALID
+                })
+            }
+            ("ListClose", Kind::List) => Ok(if g.close_command_list(obj.handle).is_ok() {
                 0
             } else {
                 INVALID
-            })
-        }
-        ("ListClose", Kind::List) => Ok(if g.close_command_list(obj.handle).is_ok() {
-            0
-        } else {
-            INVALID
-        }),
-        ("ListReset", Kind::List) => {
-            if a.r8 != 0 || obj.parent != Some(a.rdx) {
-                return Ok(UNSUPPORTED);
-            }
-            let Some(alloc) = o.0.get(&a.rdx) else {
-                return Ok(INVALID);
-            };
-            Ok(if g.reset_command_list(obj.handle, alloc.handle).is_ok() {
-                0
-            } else {
-                INVALID
-            })
-        }
-        ("QueueExecute", Kind::Queue) => {
-            // PHOENIX XII: bounded ExecuteCommandLists; no work before all
-            // guest object references and the complete array are validated.
-            let count = a.rdx as u32 as usize;
-            if count == 0 { return Ok(0); }
-            let trace = std::env::var_os("XENORA_GRAPHICS_TRACE").is_some();
-            if count > 64 || a.r8 == 0 || !m.can_read(a.r8, count * 8) {
-                if trace { eprintln!("[graphics-submit] rejected invalid list array count={count}"); }
-                return Err(FAULT);
-            }
-            let mut lists = Vec::with_capacity(count);
-            for index in 0..count {
-                let at = a.r8.checked_add(index as u64 * 8).ok_or(FAULT)?;
-                let ptr = m.read_u64(at).map_err(ExitReason::MemoryFault)?;
-                let Some(list) = o.0.get(&ptr) else {
-                    if trace { eprintln!("[graphics-submit] invalid list at index={index}"); }
-                    return Err(FAULT);
+            }),
+            ("ListReset", Kind::List) => {
+                if a.r8 != 0 || obj.parent != Some(a.rdx) {
+                    return Ok(UNSUPPORTED);
+                }
+                let Some(alloc_handle) = o.0.get(&a.rdx).map(|x| x.handle) else {
+                    return Ok(INVALID);
                 };
-                if list.kind != Kind::List {
-                    if trace { eprintln!("[graphics-submit] wrong object type at index={index}"); }
+                let list_handle = obj.handle;
+                if g.reset_command_list(list_handle, alloc_handle).is_ok() {
+                    if let Some(list_obj) = o.0.get_mut(&a.rcx) {
+                        list_obj.dxil_mode = false;
+                    }
+                    Ok(0)
+                } else {
+                    Ok(INVALID)
+                }
+            }
+            ("QueueExecute", Kind::Queue) => {
+                // PHOENIX XII: bounded ExecuteCommandLists; no work before all
+                // guest object references and the complete array are validated.
+                let count = a.rdx as u32 as usize;
+                if count == 0 {
+                    return Ok(0);
+                }
+                let trace = std::env::var_os("XENORA_GRAPHICS_TRACE").is_some();
+                if count > 64 || a.r8 == 0 || !m.can_read(a.r8, count * 8) {
+                    if trace {
+                        eprintln!("[graphics-submit] rejected invalid list array count={count}");
+                    }
                     return Err(FAULT);
                 }
-                lists.push(list.handle);
+                let mut lists = Vec::with_capacity(count);
+                for index in 0..count {
+                    let at = a.r8.checked_add(index as u64 * 8).ok_or(FAULT)?;
+                    let ptr = m.read_u64(at).map_err(ExitReason::MemoryFault)?;
+                    let Some(list) = o.0.get(&ptr) else {
+                        if trace {
+                            eprintln!("[graphics-submit] invalid list at index={index}");
+                        }
+                        return Err(FAULT);
+                    };
+                    if list.kind != Kind::List {
+                        if trace {
+                            eprintln!("[graphics-submit] wrong object type at index={index}");
+                        }
+                        return Err(FAULT);
+                    }
+                    lists.push(list.handle);
+                }
+                if trace {
+                    eprintln!(
+                        "[graphics-submit] queue={:#x} lists={count}",
+                        obj.handle.to_u64()
+                    );
+                }
+                if let Err(error) = g.execute_command_lists(obj.handle, &lists, m) {
+                    if trace {
+                        eprintln!("[graphics-submit] failed: {error:?}");
+                    }
+                    return Err(FAULT);
+                }
+                if let Ok(mut ready) = g.poll_ready_fence_events() {
+                    ready_events.append(&mut ready);
+                }
+                if trace {
+                    eprintln!("[graphics-submit] completed lists={count}");
+                }
+                Ok(0)
             }
-            if trace { eprintln!("[graphics-submit] queue={:#x} lists={count}", obj.handle.to_u64()); }
-            if let Err(error) = g.execute_command_lists(obj.handle, &lists, m) {
-                if trace { eprintln!("[graphics-submit] failed: {error:?}"); }
-                return Err(FAULT);
+            ("QueueWait", Kind::Queue) => {
+                let Some(f) = o.0.get(&a.rdx) else {
+                    return Ok(INVALID);
+                };
+                if f.kind != Kind::Fence {
+                    return Ok(INVALID);
+                }
+                match g.queue_wait(obj.handle, f.handle, a.r8) {
+                    Ok(()) => Ok(0),
+                    Err(err) => Ok(map_graphics_sync_error(err)),
+                }
             }
-            if trace { eprintln!("[graphics-submit] completed lists={count}"); }
-            Ok(0)
+            ("QueueSignal", Kind::Queue) => {
+                let Some(f) = o.0.get(&a.rdx) else {
+                    return Ok(INVALID);
+                };
+                if f.kind != Kind::Fence {
+                    return Ok(INVALID);
+                }
+                match g.queue_signal(obj.handle, f.handle, a.r8) {
+                    Ok(()) => {
+                        if let Ok(mut ready) = g.poll_ready_fence_events() {
+                            ready_events.append(&mut ready);
+                        }
+                        Ok(0)
+                    }
+                    Err(GraphicsError::Unsupported(_)) | Err(_) => Ok(INVALID),
+                }
+            }
+            ("FenceCompleted", Kind::Fence) => {
+                let value = g.fence_completed_value(obj.handle).map_err(|_| FAULT)?;
+                if let Ok(mut ready) = g.poll_ready_fence_events() {
+                    ready_events.append(&mut ready);
+                }
+                Ok(value)
+            }
+            ("FenceSignal", Kind::Fence) => match g.fence_signal(obj.handle, a.rdx) {
+                Ok(()) => {
+                    if let Ok(mut ready) = g.poll_ready_fence_events() {
+                        ready_events.append(&mut ready);
+                    }
+                    Ok(0)
+                }
+                Err(err) => Ok(map_graphics_sync_error(err)),
+            },
+            _ => Err(FAULT),
         }
-        ("QueueSignal", Kind::Queue) => {
-            let Some(f) = o.0.get(&a.rdx) else {
-                return Ok(INVALID);
-            };
-            if f.kind != Kind::Fence {
-                return Ok(INVALID);
-            }
-            Ok(if g.queue_signal(obj.handle, f.handle, a.r8).is_ok() {
-                0
-            } else {
-                INVALID
-            })
-        }
-        ("FenceCompleted", Kind::Fence) => g.fence_completed_value(obj.handle).map_err(|_| FAULT),
-        _ => Err(FAULT),
+    }?;
+    for ev in ready_events {
+        super::events::signal_event_handle(state, ev);
     }
+    Ok(result)
 }
 
-fn read32(data: &[u8], offset: usize) -> u32 {
+pub(super) fn read32(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
 }
-fn read64(data: &[u8], offset: usize) -> u64 {
+pub(super) fn read64(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
-fn read16(data: &[u8], offset: usize) -> u16 {
+pub(super) fn read16(data: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap())
 }
 
@@ -617,39 +963,57 @@ fn new_resource(
     let height = read32(&raw, 24);
     let depth = read16(&raw, 28);
     let mips = read16(&raw, 30);
+    let actual_mips = if mips == 0 { 1 } else { mips };
     let format = read32(&raw, 32);
     let layout = read32(&raw, 44);
     let flags = read32(&raw, 48);
     if !matches!(read64(&raw, 8), 0 | 65536)
         || depth != 1
-        || mips != 1
+        || !(1..=12).contains(&actual_mips)
         || read32(&raw, 36) != 1
         || read32(&raw, 40) != 0
     {
         return Ok(UNSUPPORTED);
     }
-    let (dimension, bytes, rgba8) = match read32(&raw, 0) {
-        1 if width > 0 && height == 1 && format == 0 && layout == 1 && flags == 0 => {
+    let (dimension, bytes, rgba8, tex_format) = match read32(&raw, 0) {
+        1 if width > 0
+            && height == 1
+            && actual_mips == 1
+            && format == 0
+            && layout == 1
+            && matches!(flags, 0 | 4) =>
+        {
             if (heap_type == 2 && initial != GENERIC_READ)
-                || (heap_type == 1 && !matches!(initial, 0 | 1 | 2 | 0x400 | 0x800))
+                || (heap_type == 1
+                    && !matches!(initial, 0 | 1 | 2 | 8 | 0x40 | 0x80 | 0x400 | 0x800))
             {
                 return Ok(UNSUPPORTED);
             }
-            (ResourceDimension::Buffer, width, false)
+            (ResourceDimension::Buffer, width, false, None)
         }
         3 if heap_type == 1
             && (1..=4096).contains(&width)
             && (1..=4096).contains(&height)
-            && format == 28
+            && matches!(format, 28 | 29 | 71 | 87 | 91 | 40 | 45)
             && layout == 0
-            && flags == 1
-            && initial == 4 =>
+            && flags & !7 == 0
+            && matches!(initial, 0 | 4 | 8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x400 | 0x800) =>
         {
-            (
-                ResourceDimension::Texture2D,
-                width * u64::from(height) * 4,
-                true,
-            )
+            let max_dim = width.max(u64::from(height));
+            if (1u64 << (actual_mips - 1)) > max_dim {
+                return Ok(UNSUPPORTED);
+            }
+            if let Some(tf) = TextureFormat::from_dxgi(format) {
+                let sz = tf.level_offset(width as u32, height, u32::from(actual_mips));
+                (ResourceDimension::Texture2D, sz as u64, format == 28, Some(tf))
+            } else {
+                (
+                    ResourceDimension::Texture2D,
+                    width * u64::from(height) * 4,
+                    matches!(format, 28 | 29 | 87 | 91),
+                    None,
+                )
+            }
         }
         _ => return Ok(UNSUPPORTED),
     };
@@ -675,7 +1039,7 @@ fn new_resource(
         o.0.values()
             .filter_map(|x| x.resource.as_ref().map(|r| r.bytes))
             .sum();
-    if total.saturating_add(bytes) > MAX_TOTAL_RESOURCE_BYTES || o.0.len() >= 128 {
+    if total.saturating_add(bytes) > MAX_TOTAL_RESOURCE_BYTES || o.0.len() >= 512 {
         return Ok(OUT_OF_MEMORY);
     }
     let backing = if heap_type == 2 {
@@ -691,11 +1055,28 @@ fn new_resource(
         width,
         height,
         depth_or_array_size: depth,
-        mip_levels: mips,
+        mip_levels: actual_mips,
         format_rgba8: rgba8,
     };
     let mut g = state.graphics.lock().unwrap();
-    let h = match g.create_committed_resource(dev, desc, ResourceStates(initial), backing) {
+    let use_tex_mips = tex_format.is_some()
+        && (actual_mips > 1
+            || (width <= u64::from(MAX_TEXTURE_DIMENSION)
+                && height <= MAX_TEXTURE_DIMENSION));
+    let created = if use_tex_mips {
+        g.create_committed_texture2d_mips(
+            dev,
+            width as u32,
+            height,
+            u32::from(actual_mips),
+            format,
+            ResourceStates(initial),
+            backing,
+        )
+    } else {
+        g.create_committed_resource(dev, desc, ResourceStates(initial), backing)
+    };
+    let h = match created {
         Ok(h) => h,
         Err(_) => {
             if let Some(at) = backing {
@@ -711,6 +1092,8 @@ fn new_resource(
                 upload: backing,
                 dimension,
                 initial_state: initial,
+                flags,
+                device_ptr: a.rcx,
                 maps: 0,
             });
             m.write_u64(out, ptr).map_err(ExitReason::MemoryFault)?;
@@ -718,10 +1101,10 @@ fn new_resource(
         }
         result => {
             g.destroy_resource(h).map_err(|_| FAULT)?;
-            if let Some(at) = backing {
-                if !m.release_heap_allocation(PROCESS_HEAP, at) {
-                    return Err(FAULT);
-                }
+            if let Some(at) = backing
+                && !m.release_heap_allocation(PROCESS_HEAP, at)
+            {
+                return Err(FAULT);
             }
             match result {
                 Err(e) => Err(e),
@@ -836,6 +1219,7 @@ fn list_copy_buffer(
 }
 
 fn new_rtv_heap(
+    state: &ServicesState,
     objects: &Mutex<Objects>,
     vt: &[u64],
     a: &Win64Args,
@@ -855,10 +1239,22 @@ fn new_rtv_heap(
     let mut d = [0u8; 16];
     m.read_bytes(a.rdx, &mut d)
         .map_err(ExitReason::MemoryFault)?;
+    let heap_type = read32(&d, 0);
     let count = read32(&d, 4);
-    // D3D12_DESCRIPTOR_HEAP_TYPE_RTV; CPU-only, single node.
-    if read32(&d, 0) != 2 || !(1..=64).contains(&count) || read32(&d, 8) != 0 || read32(&d, 12) > 1
-    {
+    let flags = read32(&d, 8);
+    let node_mask = read32(&d, 12);
+    if !(1..=64).contains(&count) || node_mask > 1 {
+        return Ok(UNSUPPORTED);
+    }
+    if matches!(heap_type, 2 | 3) {
+        if flags != 0 {
+            return Ok(UNSUPPORTED);
+        }
+    } else if matches!(heap_type, 0 | 1) {
+        if flags > 1 {
+            return Ok(UNSUPPORTED);
+        }
+    } else {
         return Ok(UNSUPPORTED);
     }
     let mut o = objects.lock().unwrap();
@@ -870,6 +1266,26 @@ fn new_rtv_heap(
     }
     if dev.references == u32::MAX {
         return Ok(OUT_OF_MEMORY);
+    }
+    let dev_handle = dev.handle;
+    if matches!(heap_type, 0 | 1) {
+        let mut g = state.graphics.lock().unwrap();
+        let Ok(h) = g.create_com_descriptor_heap(dev_handle, heap_type, count, flags == 1) else {
+            return Ok(UNSUPPORTED);
+        };
+        match allocate(m, &mut o, Kind::ViewHeap, h, Some(a.rcx), vt) {
+            Ok(Some(ptr)) => {
+                m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
+                return Ok(0);
+            }
+            result => {
+                g.destroy_descriptor_heap(h).map_err(|_| FAULT)?;
+                return match result {
+                    Err(e) => Err(e),
+                    _ => Ok(OUT_OF_MEMORY),
+                };
+            }
+        }
     }
     // Opaque, monotonically assigned CPU descriptor tokens, not guest pointers.
     let Some(base) =
@@ -894,6 +1310,7 @@ fn new_rtv_heap(
     };
     o.1 = next;
     o.0.get_mut(&ptr).unwrap().rtv = Some(RtvInfo {
+        heap_type,
         base,
         slots: vec![None; count as usize],
     });
@@ -910,6 +1327,39 @@ fn rtv_slot(o: &Objects, token: u64) -> Option<(u64, usize)> {
         let i = usize::try_from(delta / RTV_INCREMENT).ok()?;
         (i < heap.slots.len()).then_some((ptr, i))
     })
+}
+fn resolve_upload_buffer(
+    o: &Objects,
+    device: u64,
+    va: u64,
+    size: usize,
+) -> Option<(GraphicsHandle, usize)> {
+    o.0.values().find_map(|res| {
+        let info = res.resource.as_ref()?;
+        let base = info.upload?;
+        let off = usize::try_from(va.checked_sub(base)?).ok()?;
+        (info.device_ptr == device
+            && info.dimension == ResourceDimension::Buffer
+            && off.checked_add(size).is_some_and(|end| end <= info.bytes))
+        .then_some((res.handle, off))
+    })
+}
+fn decode_view_heap_slot(
+    o: &Objects,
+    device: u64,
+    cpu_addr: u64,
+) -> Option<(GraphicsHandle, u32)> {
+    let heap_id = (cpu_addr >> 32) as u32;
+    let offset = cpu_addr as u32;
+    if heap_id == 0 || !offset.is_multiple_of(RTV_INCREMENT as u32) {
+        return None;
+    }
+    let idx = offset / (RTV_INCREMENT as u32);
+    o.0.values()
+        .find(|obj| {
+            obj.kind == Kind::ViewHeap && obj.parent == Some(device) && obj.handle.id == heap_id
+        })
+        .map(|obj| (obj.handle, idx))
 }
 fn list_device(o: &Objects, ptr: u64) -> Option<u64> {
     let list = o.0.get(&ptr).filter(|x| x.kind == Kind::List)?;
@@ -930,20 +1380,318 @@ fn rtv_method(
             if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
                 return Err(FAULT);
             }
-            Ok(if a.rdx as u32 == 2 { RTV_INCREMENT } else { 0 })
+            Ok(if (a.rdx as u32) <= 3 {
+                RTV_INCREMENT
+            } else {
+                0
+            })
         }
-        "RtvCpuStart" => {
-            let heap = o.0.get(&a.rcx).and_then(|x| x.rtv.as_ref()).ok_or(FAULT)?;
-            // MS x64 C++ virtual member returning a struct: hidden result in RDX.
+        "HeapGetDesc" => {
             if a.rdx == 0 {
                 return Err(FAULT);
             }
-            m.write_u64(a.rdx, heap.base)
-                .map_err(ExitReason::MemoryFault)?;
+            m.check_write(a.rdx, 16).map_err(ExitReason::MemoryFault)?;
+            let obj = o.0.get(&a.rcx).ok_or(FAULT)?;
+            let (ty, count, flags) = match obj.kind {
+                Kind::RtvHeap => {
+                    let heap = obj.rtv.as_ref().ok_or(FAULT)?;
+                    (heap.heap_type, heap.slots.len() as u32, 0u32)
+                }
+                Kind::ViewHeap => {
+                    let (ty, count, sv) = state
+                        .graphics
+                        .lock()
+                        .unwrap()
+                        .descriptor_heap_info(obj.handle)
+                        .map_err(|_| FAULT)?;
+                    (ty, count, u32::from(sv))
+                }
+                _ => return Err(FAULT),
+            };
+            let mut raw = [0u8; 16];
+            raw[0..4].copy_from_slice(&ty.to_le_bytes());
+            raw[4..8].copy_from_slice(&count.to_le_bytes());
+            raw[8..12].copy_from_slice(&flags.to_le_bytes());
+            raw[12..16].copy_from_slice(&1u32.to_le_bytes());
+            m.write_bytes(a.rdx, &raw).map_err(ExitReason::MemoryFault)?;
             Ok(a.rdx)
         }
+        "RtvCpuStart" => {
+            if a.rdx == 0 {
+                return Err(FAULT);
+            }
+            let obj = o.0.get(&a.rcx).ok_or(FAULT)?;
+            let start = match obj.kind {
+                Kind::RtvHeap => obj.rtv.as_ref().ok_or(FAULT)?.base,
+                Kind::ViewHeap => state
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .cpu_descriptor_handle_for_heap_start(obj.handle)
+                    .map_err(|_| FAULT)?
+                    .0,
+                _ => return Err(FAULT),
+            };
+            m.write_u64(a.rdx, start).map_err(ExitReason::MemoryFault)?;
+            Ok(a.rdx)
+        }
+        "HeapGpuStart" => {
+            if a.rdx == 0 {
+                return Err(FAULT);
+            }
+            let obj = o.0.get(&a.rcx).filter(|x| x.kind == Kind::ViewHeap).ok_or(FAULT)?;
+            let start = state
+                .graphics
+                .lock()
+                .unwrap()
+                .gpu_descriptor_handle_for_heap_start(obj.handle)
+                .map_err(|_| FAULT)?
+                .0;
+            m.write_u64(a.rdx, start).map_err(ExitReason::MemoryFault)?;
+            Ok(a.rdx)
+        }
+        "CreateCbv" => {
+            if a.rdx == 0 {
+                return Err(FAULT);
+            }
+            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                return Err(FAULT);
+            }
+            let mut raw = [0u8; 16];
+            m.read_bytes(a.rdx, &mut raw)
+                .map_err(ExitReason::MemoryFault)?;
+            let va = read64(&raw, 0);
+            let size = read32(&raw, 8);
+            let (res_handle, offset) =
+                resolve_upload_buffer(&o, a.rcx, va, size as usize).ok_or(FAULT)?;
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .create_constant_buffer_view(
+                    res_handle,
+                    &ConstantBufferViewDesc {
+                        offset_bytes: offset as u64,
+                        size_bytes: size,
+                    },
+                    CpuDescriptorHandle(a.r8),
+                )
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "CreateSrv" => {
+            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                return Err(FAULT);
+            }
+            let res = o.0.get(&a.rdx).ok_or(FAULT)?;
+            let info = res.resource.as_ref().ok_or(FAULT)?;
+            if info.device_ptr != a.rcx || info.dimension != ResourceDimension::Texture2D {
+                return Err(FAULT);
+            }
+            let srv_desc = if a.r8 == 0 {
+                ShaderResourceViewDesc {
+                    format: 28,
+                    view_dimension: SrvDimension::Texture2D,
+                    most_detailed_mip: 0,
+                    mip_levels: u32::MAX,
+                }
+            } else {
+                let mut raw = [0u8; 24];
+                m.read_bytes(a.r8, &mut raw)
+                    .map_err(ExitReason::MemoryFault)?;
+                let format = read32(&raw, 0);
+                let dim = read32(&raw, 4);
+                if dim != 3 {
+                    return Err(FAULT);
+                }
+                ShaderResourceViewDesc {
+                    format,
+                    view_dimension: SrvDimension::Texture2D,
+                    most_detailed_mip: read32(&raw, 12),
+                    mip_levels: read32(&raw, 16),
+                }
+            };
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .create_shader_resource_view(res.handle, &srv_desc, CpuDescriptorHandle(a.r9))
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "CreateUav" => {
+            let dest = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            if a.r8 != 0 || a.r9 == 0 {
+                return Err(FAULT);
+            }
+            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                return Err(FAULT);
+            }
+            let res = o.0.get(&a.rdx).ok_or(FAULT)?;
+            let info = res.resource.as_ref().ok_or(FAULT)?;
+            if info.device_ptr != a.rcx || info.flags & 4 == 0 {
+                return Err(FAULT);
+            }
+            let mut raw = [0u8; 28];
+            m.read_bytes(a.r9, &mut raw)
+                .map_err(ExitReason::MemoryFault)?;
+            let dim = read32(&raw, 4);
+            let desc = match (dim, info.dimension) {
+                (1, ResourceDimension::Buffer) => UnorderedAccessViewDesc {
+                    element_count: read32(&raw, 16),
+                    stride_bytes: read32(&raw, 20),
+                },
+                (3, ResourceDimension::Texture2D) => UnorderedAccessViewDesc {
+                    element_count: 1,
+                    stride_bytes: 4,
+                },
+                _ => return Err(FAULT),
+            };
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .create_unordered_access_view(res.handle, &desc, CpuDescriptorHandle(dest))
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "CreateSampler" => {
+            if a.rdx == 0 {
+                return Err(FAULT);
+            }
+            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                return Err(FAULT);
+            }
+            let mut raw = [0u8; 52];
+            m.read_bytes(a.rdx, &mut raw)
+                .map_err(ExitReason::MemoryFault)?;
+            let desc = SamplerDesc {
+                filter: read32(&raw, 0),
+                address_u: read32(&raw, 4),
+                address_v: read32(&raw, 8),
+                address_w: read32(&raw, 12),
+                mip_lod_bias: f32::from_bits(read32(&raw, 16)),
+                min_lod: f32::from_bits(read32(&raw, 44)),
+                max_lod: f32::from_bits(read32(&raw, 48)),
+                border_color: [
+                    f32::from_bits(read32(&raw, 28)),
+                    f32::from_bits(read32(&raw, 32)),
+                    f32::from_bits(read32(&raw, 36)),
+                    f32::from_bits(read32(&raw, 40)),
+                ],
+            };
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .create_sampler(&desc, CpuDescriptorHandle(a.r8))
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "CopyDescriptorsSimple" => {
+            let ty = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
+            let count = a.rdx as u32;
+            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                return Err(FAULT);
+            }
+            if matches!(ty, 0 | 1) {
+                let (dst_h, dst_i) = decode_view_heap_slot(&o, a.rcx, a.r8).ok_or(FAULT)?;
+                let (src_h, src_i) = decode_view_heap_slot(&o, a.rcx, a.r9).ok_or(FAULT)?;
+                state
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .copy_descriptors(dst_h, dst_i, src_h, src_i, count)
+                    .map_err(|_| FAULT)?;
+                return Ok(0);
+            }
+            if matches!(ty, 2 | 3) {
+                if count == 0 {
+                    return Ok(0);
+                }
+                let (dst_hp, dst_i) = rtv_slot(&o, a.r8).ok_or(FAULT)?;
+                let (src_hp, src_i) = rtv_slot(&o, a.r9).ok_or(FAULT)?;
+                let cnt = count as usize;
+                let src_slice = {
+                    let sh = o.0.get(&src_hp).ok_or(FAULT)?;
+                    let sr = sh.rtv.as_ref().ok_or(FAULT)?;
+                    if sh.parent != Some(a.rcx)
+                        || sr.heap_type != ty
+                        || src_i.checked_add(cnt).is_none_or(|end| end > sr.slots.len())
+                    {
+                        return Err(FAULT);
+                    }
+                    sr.slots[src_i..src_i + cnt].to_vec()
+                };
+                let dh = o.0.get_mut(&dst_hp).ok_or(FAULT)?;
+                if dh.parent != Some(a.rcx) {
+                    return Err(FAULT);
+                }
+                let dr = dh.rtv.as_mut().ok_or(FAULT)?;
+                if dr.heap_type != ty
+                    || dst_i.checked_add(cnt).is_none_or(|end| end > dr.slots.len())
+                {
+                    return Err(FAULT);
+                }
+                dr.slots[dst_i..dst_i + cnt].copy_from_slice(&src_slice);
+                return Ok(0);
+            }
+            Err(FAULT)
+        }
+        "CopyDescriptors" => {
+            let num_src = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32 as usize;
+            let src_starts_ptr = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+            let src_sizes_ptr = a.get(6, m).map_err(ExitReason::MemoryFault)?;
+            let ty = a.get(7, m).map_err(ExitReason::MemoryFault)? as u32;
+            let num_dst = a.rdx as u32 as usize;
+            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) || !matches!(ty, 0 | 1) {
+                return Err(FAULT);
+            }
+            if num_dst == 0 || num_src == 0 || num_dst > 16 || num_src > 16 || a.r8 == 0 || src_starts_ptr == 0 {
+                return Err(FAULT);
+            }
+            let mut dst_slots = Vec::new();
+            for i in 0..num_dst {
+                let start = m.read_u64(a.r8 + i as u64 * 8).map_err(ExitReason::MemoryFault)?;
+                let cnt = if a.r9 == 0 {
+                    1
+                } else {
+                    m.read_u32(a.r9 + i as u64 * 4).map_err(ExitReason::MemoryFault)?
+                };
+                if cnt > 64 {
+                    return Err(FAULT);
+                }
+                let (hp, base_idx) = decode_view_heap_slot(&o, a.rcx, start).ok_or(FAULT)?;
+                for j in 0..cnt {
+                    dst_slots.push((hp, base_idx + j));
+                }
+            }
+            let mut src_slots = Vec::new();
+            for i in 0..num_src {
+                let start = m.read_u64(src_starts_ptr + i as u64 * 8).map_err(ExitReason::MemoryFault)?;
+                let cnt = if src_sizes_ptr == 0 {
+                    1
+                } else {
+                    m.read_u32(src_sizes_ptr + i as u64 * 4).map_err(ExitReason::MemoryFault)?
+                };
+                if cnt > 64 {
+                    return Err(FAULT);
+                }
+                let (hp, base_idx) = decode_view_heap_slot(&o, a.rcx, start).ok_or(FAULT)?;
+                for j in 0..cnt {
+                    src_slots.push((hp, base_idx + j));
+                }
+            }
+            if dst_slots.len() != src_slots.len() {
+                return Err(FAULT);
+            }
+            let mut g = state.graphics.lock().unwrap();
+            for ((dh, di), (sh, si)) in dst_slots.into_iter().zip(src_slots) {
+                g.copy_descriptors(dh, di, sh, si, 1).map_err(|_| FAULT)?;
+            }
+            Ok(0)
+        }
         "CreateRtv" => {
-            // Only default RTV description for a single-level RGBA8 texture.
             if a.r8 != 0 {
                 return Err(FAULT);
             }
@@ -952,14 +1700,61 @@ fn rtv_method(
             let res = o.0.get(&a.rdx).ok_or(FAULT)?;
             let info = res.resource.as_ref().ok_or(FAULT)?;
             if heap.parent != Some(a.rcx)
-                || res.parent != Some(a.rcx)
+                || heap.rtv.as_ref().is_none_or(|r| r.heap_type != 2)
+                || info.device_ptr != a.rcx
                 || info.dimension != ResourceDimension::Texture2D
-                || info.initial_state != 4
+                || (info.flags & 1 == 0 && info.initial_state != 4)
             {
                 return Err(FAULT);
             }
             let handle = res.handle;
             o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, handle));
+            Ok(0)
+        }
+        "CreateDsv" => {
+            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                return Err(FAULT);
+            }
+            let (hp, i) = rtv_slot(&o, a.r9).ok_or(FAULT)?;
+            let heap = o.0.get(&hp).ok_or(FAULT)?;
+            let res = o.0.get(&a.rdx).ok_or(FAULT)?;
+            let info = res.resource.as_ref().ok_or(FAULT)?;
+            if heap.parent != Some(a.rcx)
+                || heap.rtv.as_ref().is_none_or(|r| r.heap_type != 3)
+                || info.device_ptr != a.rcx
+                || info.dimension != ResourceDimension::Texture2D
+                || info.flags & 2 == 0
+            {
+                return Err(FAULT);
+            }
+            let handle = res.handle;
+            o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, handle));
+            Ok(0)
+        }
+        "ListClearDsv" => {
+            let depth = f32::from_bits(a.r9 as u32);
+            let num_rects = a.get(5, m).map_err(ExitReason::MemoryFault)? as u32;
+            let clear_flags = a.r8 as u32;
+            if clear_flags == 0
+                || clear_flags & !3 != 0
+                || !depth.is_finite()
+                || !(0.0..=1.0).contains(&depth)
+                || num_rects != 0
+            {
+                return Err(FAULT);
+            }
+            let device = list_device(&o, a.rcx).ok_or(FAULT)?;
+            let (hp, i) = rtv_slot(&o, a.rdx).ok_or(FAULT)?;
+            let heap = o.0.get(&hp).ok_or(FAULT)?;
+            if heap.parent != Some(device) || heap.rtv.as_ref().is_none_or(|r| r.heap_type != 3) {
+                return Err(FAULT);
+            }
+            let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
+            let res = o.0.get(&ptr).ok_or(FAULT)?;
+            let info = res.resource.as_ref().ok_or(FAULT)?;
+            if res.handle != handle || info.device_ptr != device {
+                return Err(FAULT);
+            }
             Ok(0)
         }
         "ListClearRtv" => {
@@ -978,7 +1773,8 @@ fn rtv_method(
             }
             let (ptr, handle) = heap.rtv.as_ref().ok_or(FAULT)?.slots[i].ok_or(FAULT)?;
             let res = o.0.get(&ptr).ok_or(FAULT)?;
-            if res.handle != handle || res.parent != Some(device) {
+            let info = res.resource.as_ref().ok_or(FAULT)?;
+            if res.handle != handle || info.device_ptr != device {
                 return Err(FAULT);
             }
             let mut raw = [0u8; 16];
@@ -1032,8 +1828,9 @@ fn rtv_method(
                         let off = usize::try_from(addr.checked_sub(base)?).ok()?;
                         // Existing GraphicsContext bounds reads against the entire
                         // resource; admit only a view covering its remaining bytes.
-                        (res.parent == Some(device) && off.checked_add(size) == Some(info.bytes))
-                            .then_some((res, off))
+                        (info.device_ptr == device
+                            && off.checked_add(size).is_some_and(|end| end <= info.bytes))
+                        .then_some((res, off))
                     })
                     .ok_or(FAULT)?;
             state
@@ -1106,6 +1903,7 @@ fn rtv_method(
 }
 
 fn new_empty_root(
+    state: &ServicesState,
     objects: &Mutex<Objects>,
     vt: &[u64],
     a: &Win64Args,
@@ -1121,31 +1919,38 @@ fn new_empty_root(
     if read_iid(m, iid)? != Some(EMPTY_ROOT) {
         return Ok(NO_INTERFACE);
     }
-    if a.rdx > 1 || a.r8 == 0 || !(44..=4096).contains(&a.r9) {
+    if a.rdx > 1 || a.r8 == 0 || !(16..=4096).contains(&a.r9) {
         return Ok(UNSUPPORTED);
     }
     let mut raw = vec![0u8; a.r9 as usize];
     m.read_bytes(a.r8, &mut raw)
         .map_err(ExitReason::MemoryFault)?;
-    if &raw[..4] != b"DXBC"
-        || read32(&raw, 20) != 1
-        || read32(&raw, 24) as usize != raw.len()
-        || read32(&raw, 28) != 1
-        || read32(&raw, 32) != 36
-        || &raw[36..40] != b"RTS0"
-        || read32(&raw, 40) as usize != raw.len() - 44
+    let model = if raw.len() >= 44
+        && &raw[..4] == b"DXBC"
+        && read32(&raw, 20) == 1
+        && read32(&raw, 24) as usize == raw.len()
+        && read32(&raw, 28) == 1
+        && read32(&raw, 32) == 36
+        && &raw[36..40] == b"RTS0"
+        && read32(&raw, 40) as usize == raw.len() - 44
     {
+        let Ok(model) = crate::root_signature_codec::RootSignature::decode_rts0(&raw[44..]) else {
+            return Ok(INVALID);
+        };
+        if super::d3d_root_blob::container(&model).ok().as_deref() != Some(raw.as_slice()) {
+            return Ok(INVALID);
+        }
+        model
+    } else if &raw[..4] == b"RTS0" {
+        let Ok(model) = crate::root_signature_codec::RootSignature::decode_rts0(&raw) else {
+            return Ok(INVALID);
+        };
+        model
+    } else {
         return Ok(UNSUPPORTED);
-    }
-    let Ok(model) = crate::root_signature_codec::RootSignature::decode_rts0(&raw[44..]) else {
-        return Ok(INVALID);
     };
-    if model.flags != 0 || !model.parameters.is_empty() {
+    if model.flags != 0 {
         return Ok(UNSUPPORTED);
-    }
-    // The existing serializer emits the canonical container and its digest.
-    if super::d3d_root_blob::container(&model).ok().as_deref() != Some(raw.as_slice()) {
-        return Ok(INVALID);
     }
     let mut o = objects.lock().unwrap();
     let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
@@ -1154,19 +1959,39 @@ fn new_empty_root(
     if d.references == u32::MAX {
         return Ok(OUT_OF_MEMORY);
     }
-    let Some(ptr) = allocate(
-        m,
-        &mut o,
-        Kind::EmptyRoot,
-        GraphicsHandle::NULL,
-        Some(a.rcx),
-        vt,
-    )?
-    else {
-        return Ok(OUT_OF_MEMORY);
+    let dev_handle = d.handle;
+    if model.parameters.is_empty() {
+        let Some(ptr) = allocate(
+            m,
+            &mut o,
+            Kind::EmptyRoot,
+            GraphicsHandle::NULL,
+            Some(a.rcx),
+            vt,
+        )?
+        else {
+            return Ok(OUT_OF_MEMORY);
+        };
+        m.write_u64(out, ptr).map_err(ExitReason::MemoryFault)?;
+        return Ok(0);
+    }
+    let mut g = state.graphics.lock().unwrap();
+    let Ok(h) = g.create_com_root_signature_model(dev_handle, model) else {
+        return Ok(UNSUPPORTED);
     };
-    m.write_u64(out, ptr).map_err(ExitReason::MemoryFault)?;
-    Ok(0)
+    match allocate(m, &mut o, Kind::RootSignature, h, Some(a.rcx), vt) {
+        Ok(Some(ptr)) => {
+            m.write_u64(out, ptr).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        result => {
+            g.destroy_root_signature(h).map_err(|_| FAULT)?;
+            match result {
+                Err(e) => Err(e),
+                _ => Ok(OUT_OF_MEMORY),
+            }
+        }
+    }
 }
 fn new_dxil_pipeline(
     state: &ServicesState,
@@ -1275,82 +2100,364 @@ fn dxil_method(
     m: &GuestMemory,
 ) -> Result<u64, ExitReason> {
     use crate::graphics::GraphicsCommand as C;
-    let o = objects.lock().unwrap();
-    let list =
+    let mut o = objects.lock().unwrap();
+    let list_obj =
         o.0.get(&a.rcx)
             .filter(|x| x.kind == Kind::List)
             .ok_or(FAULT)?;
+    let list_handle = list_obj.handle;
+    let dxil_mode = list_obj.dxil_mode;
     let device = list_device(&o, a.rcx).ok_or(FAULT)?;
-    let cmd = match name {
+    match name {
         "ListDxilPipeline" => {
             let p =
                 o.0.get(&a.rdx)
                     .filter(|x| x.kind == Kind::DxilPipeline && x.parent == Some(device))
                     .ok_or(FAULT)?;
-            C::SetProvisionedDxilPipeline {
-                id: p.dxil_pipeline.ok_or(FAULT)?,
-            }
+            let id = p.dxil_pipeline.ok_or(FAULT)?;
+            o.0.get_mut(&a.rcx).unwrap().dxil_mode = true;
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .record_provisioned_dxil(list_handle, C::SetProvisionedDxilPipeline { id })
+                .map_err(|_| FAULT)?;
+            Ok(0)
         }
         "ListDxilRoot" => {
-            if !o
-                .0
-                .get(&a.rdx)
-                .is_some_and(|x| x.kind == Kind::EmptyRoot && x.parent == Some(device))
-            {
+            let rs = o.0.get(&a.rdx).ok_or(FAULT)?;
+            if rs.parent != Some(device) {
                 return Err(FAULT);
             }
-            C::SetProvisionedDxilRoot
+            let mut g = state.graphics.lock().unwrap();
+            match rs.kind {
+                Kind::EmptyRoot => g
+                    .record_provisioned_dxil(list_handle, C::SetProvisionedDxilRoot)
+                    .map_err(|_| FAULT)?,
+                Kind::RootSignature => g
+                    .cmd_set_graphics_root_signature(list_handle, rs.handle)
+                    .map_err(|_| FAULT)?,
+                _ => return Err(FAULT),
+            }
+            Ok(0)
         }
         "ListDxilTopology" => {
             if a.rdx != 4 {
                 return Err(FAULT);
             }
-            C::SetProvisionedDxilTopology
+            let mut g = state.graphics.lock().unwrap();
+            if dxil_mode {
+                g.record_provisioned_dxil(list_handle, C::SetProvisionedDxilTopology)
+                    .map_err(|_| FAULT)?;
+            } else {
+                g.cmd_set_primitive_topology(list_handle, a.rdx as u32)
+                    .map_err(|_| FAULT)?;
+            }
+            Ok(0)
         }
         "ListDxilTarget" => {
-            if a.rdx != 1
-                || a.r8 == 0
-                || a.r9 > 1
-                || a.get(4, m).map_err(ExitReason::MemoryFault)? != 0
-            {
+            let num_rtv = a.rdx as u32;
+            let single_handle = a.r9 as u32;
+            let dsv_ptr = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            if dxil_mode {
+                if num_rtv != 1 || a.r8 == 0 || single_handle > 1 || dsv_ptr != 0 {
+                    return Err(FAULT);
+                }
+            } else if num_rtv > 1 || single_handle > 1 {
                 return Err(FAULT);
             }
-            let token = m.read_u64(a.r8).map_err(ExitReason::MemoryFault)?;
-            let (hp, i) = rtv_slot(&o, token).ok_or(FAULT)?;
-            let heap =
-                o.0.get(&hp)
-                    .filter(|x| x.parent == Some(device))
-                    .ok_or(FAULT)?;
-            let (ptr, handle) = heap.rtv.as_ref().ok_or(FAULT)?.slots[i].ok_or(FAULT)?;
-            if !o
-                .0
-                .get(&ptr)
-                .is_some_and(|x| x.handle == handle && x.parent == Some(device))
-            {
-                return Err(FAULT);
+            let mut target_handle = None;
+            if num_rtv == 1 {
+                if a.r8 == 0 {
+                    return Err(FAULT);
+                }
+                let token = m.read_u64(a.r8).map_err(ExitReason::MemoryFault)?;
+                let (hp, i) = rtv_slot(&o, token).ok_or(FAULT)?;
+                let heap =
+                    o.0.get(&hp)
+                        .filter(|x| {
+                            x.parent == Some(device) && x.rtv.as_ref().is_some_and(|r| r.heap_type == 2)
+                        })
+                        .ok_or(FAULT)?;
+                let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
+                let res = o.0.get(&ptr).ok_or(FAULT)?;
+                let info = res.resource.as_ref().ok_or(FAULT)?;
+                if res.handle != handle || info.device_ptr != device {
+                    return Err(FAULT);
+                }
+                target_handle = Some(handle);
             }
-            C::SetProvisionedDxilTarget { target: handle }
+            if dsv_ptr != 0 {
+                let dsv_token = m.read_u64(dsv_ptr).map_err(ExitReason::MemoryFault)?;
+                let (hp, i) = rtv_slot(&o, dsv_token).ok_or(FAULT)?;
+                let heap =
+                    o.0.get(&hp)
+                        .filter(|x| {
+                            x.parent == Some(device) && x.rtv.as_ref().is_some_and(|r| r.heap_type == 3)
+                        })
+                        .ok_or(FAULT)?;
+                let (ptr, handle) = heap.rtv.as_ref().unwrap().slots[i].ok_or(FAULT)?;
+                let res = o.0.get(&ptr).ok_or(FAULT)?;
+                let info = res.resource.as_ref().ok_or(FAULT)?;
+                if res.handle != handle || info.device_ptr != device {
+                    return Err(FAULT);
+                }
+            }
+            let mut g = state.graphics.lock().unwrap();
+            if dxil_mode {
+                g.record_provisioned_dxil(
+                    list_handle,
+                    C::SetProvisionedDxilTarget {
+                        target: target_handle.ok_or(FAULT)?,
+                    },
+                )
+                .map_err(|_| FAULT)?;
+            } else {
+                g.cmd_set_render_targets(list_handle, target_handle, [0, 0, 0, 255])
+                    .map_err(|_| FAULT)?;
+            }
+            Ok(0)
         }
         "ListDxilDraw" => {
-            if a.rdx != 3
-                || a.r8 != 1
-                || a.r9 != 0
-                || a.get(4, m).map_err(ExitReason::MemoryFault)? != 0
+            let start_instance = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+            let mut g = state.graphics.lock().unwrap();
+            if dxil_mode {
+                if a.rdx != 3 || a.r8 != 1 || a.r9 != 0 || start_instance != 0 {
+                    return Err(FAULT);
+                }
+                g.record_provisioned_dxil(list_handle, C::DrawProvisionedDxilTriangle)
+                    .map_err(|_| FAULT)?;
+            } else {
+                g.cmd_draw_instanced(
+                    list_handle,
+                    a.rdx as u32,
+                    a.r8 as u32,
+                    a.r9 as u32,
+                    start_instance as u32,
+                )
+                .map_err(|_| FAULT)?;
+            }
+            Ok(0)
+        }
+        _ => Err(FAULT),
+    }
+}
+
+fn list_batch3_method(
+    name: &str,
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &GuestMemory,
+) -> Result<u64, ExitReason> {
+    let o = objects.lock().unwrap();
+    let list_handle =
+        o.0.get(&a.rcx)
+            .filter(|x| x.kind == Kind::List)
+            .ok_or(FAULT)?
+            .handle;
+    let device = list_device(&o, a.rcx).ok_or(FAULT)?;
+    match name {
+        "ListCopyTextureRegion" => {
+            let dst_x = a.r8 as u32;
+            let dst_y = a.r9 as u32;
+            let dst_z = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
+            let src_loc = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+            let src_box = a.get(6, m).map_err(ExitReason::MemoryFault)?;
+            if a.rdx == 0 || src_loc == 0 || dst_x != 0 || dst_y != 0 || dst_z != 0 || src_box != 0
             {
                 return Err(FAULT);
             }
-            C::DrawProvisionedDxilTriangle
+            let mut dst_raw = [0u8; 48];
+            let mut src_raw = [0u8; 48];
+            m.read_bytes(a.rdx, &mut dst_raw)
+                .map_err(ExitReason::MemoryFault)?;
+            m.read_bytes(src_loc, &mut src_raw)
+                .map_err(ExitReason::MemoryFault)?;
+            if read32(&dst_raw, 8) != 0 || read32(&src_raw, 8) != 1 {
+                return Err(FAULT);
+            }
+            let dst_ptr = read64(&dst_raw, 0);
+            let dst_mip = read32(&dst_raw, 16);
+            let src_ptr = read64(&src_raw, 0);
+            let src_offset = read64(&src_raw, 16);
+            let row_pitch = read32(&src_raw, 40);
+            let dst_res =
+                o.0.get(&dst_ptr)
+                    .filter(|x| x.kind == Kind::Resource)
+                    .ok_or(FAULT)?;
+            let src_res =
+                o.0.get(&src_ptr)
+                    .filter(|x| x.kind == Kind::Resource)
+                    .ok_or(FAULT)?;
+            if dst_res
+                .resource
+                .as_ref()
+                .is_none_or(|r| r.device_ptr != device)
+                || src_res
+                    .resource
+                    .as_ref()
+                    .is_none_or(|r| r.device_ptr != device)
+            {
+                return Err(FAULT);
+            }
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_copy_buffer_to_texture_mip(
+                    list_handle,
+                    dst_res.handle,
+                    dst_mip,
+                    src_res.handle,
+                    src_offset,
+                    row_pitch,
+                )
+                .map_err(|_| FAULT)?;
+            Ok(0)
         }
-        _ => return Err(FAULT),
-    };
-    state
-        .graphics
-        .lock()
-        .unwrap()
-        .record_provisioned_dxil(list.handle, cmd)
-        .map_err(|_| FAULT)?;
-    Ok(0)
+        "ListCopyResource" => {
+            let dst_res =
+                o.0.get(&a.rdx)
+                    .filter(|x| x.kind == Kind::Resource)
+                    .ok_or(FAULT)?;
+            let src_res =
+                o.0.get(&a.r8)
+                    .filter(|x| x.kind == Kind::Resource)
+                    .ok_or(FAULT)?;
+            if dst_res
+                .resource
+                .as_ref()
+                .is_none_or(|r| r.device_ptr != device)
+                || src_res
+                    .resource
+                    .as_ref()
+                    .is_none_or(|r| r.device_ptr != device)
+            {
+                return Err(FAULT);
+            }
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_copy_resource(list_handle, dst_res.handle, src_res.handle)
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "ListSetDescriptorHeaps" => {
+            let count = a.rdx as u32 as usize;
+            if count > 2 || (count > 0 && (a.r8 == 0 || !m.can_read(a.r8, count * 8))) {
+                return Err(FAULT);
+            }
+            let mut heaps = Vec::with_capacity(count);
+            for i in 0..count {
+                let ptr = m
+                    .read_u64(a.r8 + i as u64 * 8)
+                    .map_err(ExitReason::MemoryFault)?;
+                let hp =
+                    o.0.get(&ptr)
+                        .filter(|x| x.kind == Kind::ViewHeap && x.parent == Some(device))
+                        .ok_or(FAULT)?;
+                heaps.push(hp.handle);
+            }
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_set_descriptor_heaps(list_handle, &heaps)
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "ListSetRootTable" => {
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_set_graphics_root_descriptor_table(
+                    list_handle,
+                    a.rdx as u32,
+                    GpuDescriptorHandle(a.r8),
+                )
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "ListSetRootConstant" => {
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_set_graphics_root_32bit_constants(
+                    list_handle,
+                    a.rdx as u32,
+                    a.r9 as u32,
+                    &[a.r8 as u32],
+                )
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "ListSetRootConstants" => {
+            let num = a.r8 as u32 as usize;
+            let dest_off = a.get(4, m).map_err(ExitReason::MemoryFault)? as u32;
+            if num == 0 || num > 64 || a.r9 == 0 || !m.can_read(a.r9, num * 4) {
+                return Err(FAULT);
+            }
+            let mut vals = Vec::with_capacity(num);
+            for i in 0..num {
+                vals.push(
+                    m.read_u32(a.r9 + i as u64 * 4)
+                        .map_err(ExitReason::MemoryFault)?,
+                );
+            }
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_set_graphics_root_32bit_constants(list_handle, a.rdx as u32, dest_off, &vals)
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "ListSetIndexBuffer" => {
+            if a.rdx == 0 {
+                return Err(FAULT);
+            }
+            let mut raw = [0u8; 16];
+            m.read_bytes(a.rdx, &mut raw)
+                .map_err(ExitReason::MemoryFault)?;
+            let va = read64(&raw, 0);
+            let size = read32(&raw, 8) as usize;
+            let format = read32(&raw, 12);
+            let (res_handle, offset) =
+                resolve_upload_buffer(&o, device, va, size).ok_or(FAULT)?;
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_set_index_buffer(list_handle, res_handle, offset, format)
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        "ListDrawIndexed" => {
+            let start_instance = a.get(5, m).map_err(ExitReason::MemoryFault)? as u32;
+            let base_vertex = a.get(4, m).map_err(ExitReason::MemoryFault)? as i32;
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .cmd_draw_indexed_instanced(
+                    list_handle,
+                    a.rdx as u32,
+                    a.r8 as u32,
+                    a.r9 as u32,
+                    base_vertex,
+                    start_instance,
+                )
+                .map_err(|_| FAULT)?;
+            Ok(0)
+        }
+        _ => Err(FAULT),
+    }
 }
+
 fn register_dxil_services(
     registry: &mut ImportRegistry,
     state: &Arc<ServicesState>,
@@ -1371,14 +2478,31 @@ fn register_dxil_services(
             dxil_method(name, &st, &o, a, m)
         });
     }
+    for name in [
+        "ListCopyTextureRegion",
+        "ListCopyResource",
+        "ListSetDescriptorHeaps",
+        "ListSetRootTable",
+        "ListSetRootConstant",
+        "ListSetRootConstants",
+        "ListSetIndexBuffer",
+        "ListDrawIndexed",
+    ] {
+        let st = Arc::clone(state);
+        let o = Arc::clone(objects);
+        registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {
+            list_batch3_method(name, &st, &o, a, m)
+        });
+    }
     let mut root = vec![unsupported; 8];
     root[..3].copy_from_slice(base);
+    let st = Arc::clone(state);
     let o = Arc::clone(objects);
     registry.register_with_status(
         PRIVATE,
         "CreateEmptyRootSignature",
         ServiceStatus::Partial,
-        move |a, _, m| new_empty_root(&o, &root, a, m),
+        move |a, _, m| new_empty_root(&st, &o, &root, a, m),
     );
     let mut pipeline = vec![unsupported; 9];
     pipeline[..3].copy_from_slice(base);
@@ -1401,9 +2525,19 @@ fn register_rtv_services(
 ) {
     for name in [
         "RtvIncrement",
+        "HeapGetDesc",
         "RtvCpuStart",
+        "HeapGpuStart",
+        "CreateCbv",
+        "CreateSrv",
+        "CreateUav",
         "CreateRtv",
+        "CreateDsv",
+        "CreateSampler",
+        "CopyDescriptors",
+        "CopyDescriptorsSimple",
         "ListClearRtv",
+        "ListClearDsv",
         "ResourceGpuVa",
         "ListVertexBuffers",
         "ListViewport",
@@ -1421,13 +2555,16 @@ fn register_rtv_services(
     };
     let mut vt = vec![unsupported; 11];
     vt[..3].copy_from_slice(base);
+    vt[8] = tr(registry, "HeapGetDesc");
     vt[9] = tr(registry, "RtvCpuStart");
+    vt[10] = tr(registry, "HeapGpuStart");
+    let st = Arc::clone(state);
     let o = Arc::clone(objects);
     registry.register_with_status(
         PRIVATE,
         "CreateRtvHeap",
         ServiceStatus::Partial,
-        move |a, _, m| new_rtv_heap(&o, &vt, a, m),
+        move |a, _, m| new_rtv_heap(&st, &o, &vt, a, m),
     );
 }
 
@@ -1458,6 +2595,7 @@ fn register_resource_services(
     vt[8] = tr(registry, "ResourceMap");
     vt[9] = tr(registry, "ResourceUnmap");
     vt[11] = tr(registry, "ResourceGpuVa");
+    objects.lock().unwrap().2 = vt.clone();
     let st = Arc::clone(state);
     let o = Arc::clone(objects);
     registry.register_with_status(
@@ -1468,11 +2606,12 @@ fn register_resource_services(
     );
 }
 
+#[cfg(test)]
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let _ = register_objects(registry, state);
 }
 
-fn register_objects(
+pub(super) fn register_objects(
     registry: &mut ImportRegistry,
     state: &Arc<ServicesState>,
 ) -> Arc<Mutex<Objects>> {
@@ -1482,13 +2621,18 @@ fn register_objects(
         "AddRef",
         "Release",
         "GetNodeCount",
+        "GetAdapterLuid",
         "Unsupported",
         "AllocatorReset",
         "ListClose",
         "ListReset",
         "QueueExecute",
         "QueueSignal",
+        "QueueWait",
         "FenceCompleted",
+        "FenceSetEvent",
+        "FenceSignal",
+        "ListResourceBarrier",
     ] {
         let state = Arc::clone(state);
         let objects = Arc::clone(&objects);
@@ -1507,6 +2651,23 @@ fn register_objects(
                     } else {
                         Err(FAULT)
                     }
+                }
+                "GetAdapterLuid" => {
+                    let o = objects.lock().unwrap();
+                    if !o.0.get(&args.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                        return Err(FAULT);
+                    }
+                    drop(o);
+                    if args.rdx == 0 {
+                        return Err(FAULT);
+                    }
+                    memory
+                        .check_write(args.rdx, 8)
+                        .map_err(ExitReason::MemoryFault)?;
+                    memory
+                        .write_u64(args.rdx, super::dxgi::ADAPTER_LUID)
+                        .map_err(ExitReason::MemoryFault)?;
+                    Ok(args.rdx)
                 }
                 "Unsupported" => Err(FAULT),
                 _ => command_method(name, &state, &objects, args, memory),
@@ -1529,10 +2690,12 @@ fn register_objects(
     let mut device = vec![unsupported; 44];
     device[..3].copy_from_slice(&base);
     device[7] = trampoline(registry, "GetNodeCount");
+    device[43] = trampoline(registry, "GetAdapterLuid");
     let mut queue = vec![unsupported; 20];
     queue[..3].copy_from_slice(&base);
     queue[10] = trampoline(registry, "QueueExecute");
     queue[14] = trampoline(registry, "QueueSignal");
+    queue[15] = trampoline(registry, "QueueWait");
     let mut allocator = vec![unsupported; 9];
     allocator[..3].copy_from_slice(&base);
     allocator[8] = trampoline(registry, "AllocatorReset");
@@ -1543,16 +2706,28 @@ fn register_objects(
     list[15] = trampoline(registry, "ListCopyBuffer");
     list[21] = trampoline(registry, "ListViewport");
     list[22] = trampoline(registry, "ListScissor");
+    list[26] = trampoline(registry, "ListResourceBarrier");
     list[44] = trampoline(registry, "ListVertexBuffers");
     list[48] = trampoline(registry, "ListClearRtv");
     list[12] = trampoline(registry, "ListDxilDraw");
+    list[13] = trampoline(registry, "ListDrawIndexed");
+    list[16] = trampoline(registry, "ListCopyTextureRegion");
+    list[17] = trampoline(registry, "ListCopyResource");
     list[20] = trampoline(registry, "ListDxilTopology");
     list[25] = trampoline(registry, "ListDxilPipeline");
+    list[28] = trampoline(registry, "ListSetDescriptorHeaps");
     list[30] = trampoline(registry, "ListDxilRoot");
+    list[32] = trampoline(registry, "ListSetRootTable");
+    list[34] = trampoline(registry, "ListSetRootConstant");
+    list[36] = trampoline(registry, "ListSetRootConstants");
+    list[43] = trampoline(registry, "ListSetIndexBuffer");
     list[46] = trampoline(registry, "ListDxilTarget");
+    list[47] = trampoline(registry, "ListClearDsv");
     let mut fence = vec![unsupported; 11];
     fence[..3].copy_from_slice(&base);
     fence[8] = trampoline(registry, "FenceCompleted");
+    fence[9] = trampoline(registry, "FenceSetEvent");
+    fence[10] = trampoline(registry, "FenceSignal");
     for (name, kind, methods) in [
         ("CreateCommandQueue", Kind::Queue, queue),
         ("CreateCommandAllocator", Kind::Allocator, allocator),
@@ -1595,7 +2770,14 @@ fn register_objects(
     device[27] = trampoline(registry, "CreateCommittedResource");
     device[14] = trampoline(registry, "CreateRtvHeap");
     device[15] = trampoline(registry, "RtvIncrement");
+    device[17] = trampoline(registry, "CreateCbv");
+    device[18] = trampoline(registry, "CreateSrv");
+    device[19] = trampoline(registry, "CreateUav");
     device[20] = trampoline(registry, "CreateRtv");
+    device[21] = trampoline(registry, "CreateDsv");
+    device[22] = trampoline(registry, "CreateSampler");
+    device[23] = trampoline(registry, "CopyDescriptors");
+    device[24] = trampoline(registry, "CopyDescriptorsSimple");
     device[10] = trampoline(registry, "CreateDxilGraphicsPipeline");
     device[16] = trampoline(registry, "CreateEmptyRootSignature");
     registry.register_with_status(
@@ -2493,6 +3675,984 @@ mod phoenix_iv_tests {
         }
         for ptr in [list, psos[0], psos[1], rs, heap, target, alloc, q, d] {
             assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        }
+        assert!(objects.lock().unwrap().0.is_empty());
+    }
+
+    fn setup_with_state() -> (
+        Arc<Mutex<Objects>>,
+        Arc<ServicesState>,
+        ImportRegistry,
+        GuestMemory,
+    ) {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x8000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x10000, &DEVICE).unwrap();
+        memory.write_bytes(0x10020, &QUEUE).unwrap();
+        memory.write_bytes(0x10040, &ALLOCATOR).unwrap();
+        memory.write_bytes(0x100a0, &LIST).unwrap();
+        memory.write_bytes(0x100c0, &FENCE).unwrap();
+        memory.write_bytes(0x100e0, &RESOURCE).unwrap();
+        memory.write_bytes(0x100f0, &RTV_HEAP).unwrap();
+        (objects, state, registry, memory)
+    }
+
+    #[test]
+    fn phoenix_batch1_queue_wait_signal_and_event_completion() {
+        let (objects, state, r, mut m) = setup_with_state();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let d = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x10200, &[0; 16]).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandQueue",
+                &mut m,
+                [d, 0x10200, 0x10020, 0x10108]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandQueue",
+                &mut m,
+                [d, 0x10200, 0x10020, 0x10110]
+            ),
+            0
+        );
+        let q1 = m.read_u64(0x10108).unwrap();
+        let q2 = m.read_u64(0x10110).unwrap();
+        m.write_u64(0x8028, 0x10120).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateFence", &mut m, [d, 1, 0, 0x100c0]),
+            0
+        );
+        let f1 = m.read_u64(0x10120).unwrap();
+        m.write_u64(0x8028, 0x10128).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateFence", &mut m, [d, 0, 0, 0x100c0]),
+            0
+        );
+        let f2 = m.read_u64(0x10128).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "FenceCompleted", &mut m, [f1, 0, 0, 0]),
+            1
+        );
+
+        let ev_already = super::super::events::create_event_typed(&state, 0, 0, 1, 0, 0).unwrap();
+        let ev_pending = super::super::events::create_event_typed(&state, 0, 0, 1, 0, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "FenceSetEvent", &mut m, [f1, 1, ev_already, 0]),
+            0
+        );
+        assert_eq!(
+            super::super::events::wait_for_single(&state, &mut m, 0, ev_already, 0, 0, false)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            call(&r, PRIVATE, "FenceSetEvent", &mut m, [f1, 3, ev_pending, 0]),
+            0
+        );
+        assert_eq!(
+            super::super::events::wait_for_single(&state, &mut m, 0, ev_pending, 0, 0, false)
+                .unwrap(),
+            258
+        );
+        // Invalid event handle and null output must fail cleanly.
+        assert_ne!(
+            call(&r, PRIVATE, "FenceSetEvent", &mut m, [f1, 3, 0xdead, 0]),
+            0
+        );
+
+        // Cross-queue wait on q2 for f1==2 before signaling q1 makes q2 signal fail;
+        // once q1 signals 2, q2 consumes wait and signals f2==5; then f1==3 wakes ev_pending.
+        assert_eq!(
+            call(&r, PRIVATE, "QueueWait", &mut m, [q2, f1, 2, 0]),
+            0
+        );
+        assert_ne!(
+            call(&r, PRIVATE, "QueueSignal", &mut m, [q2, f2, 5, 0]),
+            0
+        );
+        assert_eq!(
+            call(&r, PRIVATE, "QueueSignal", &mut m, [q1, f1, 2, 0]),
+            0
+        );
+        assert_eq!(
+            call(&r, PRIVATE, "QueueSignal", &mut m, [q2, f2, 5, 0]),
+            0
+        );
+        assert_eq!(
+            call(&r, PRIVATE, "FenceCompleted", &mut m, [f2, 0, 0, 0]),
+            5
+        );
+        assert_eq!(
+            call(&r, PRIVATE, "FenceSignal", &mut m, [f1, 3, 0, 0]),
+            0
+        );
+        assert_eq!(
+            super::super::events::wait_for_single(&state, &mut m, 0, ev_pending, 0, 0, false)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            call(&r, PRIVATE, "FenceSetEvent", &mut m, [f1, 3, 0, 0]),
+            0
+        );
+        for ptr in [f2, f1, q2, q1, d] {
+            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        }
+        assert!(objects.lock().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn phoenix_batch1_multi_list_execution_and_barriers() {
+        let (objects, state, r, mut m) = setup_with_state();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let d = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x10200, &[0; 16]).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandQueue",
+                &mut m,
+                [d, 0x10200, 0x10020, 0x10108]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommandAllocator",
+                &mut m,
+                [d, 0, 0x10040, 0x10110]
+            ),
+            0
+        );
+        let q = m.read_u64(0x10108).unwrap();
+        let alloc = m.read_u64(0x10110).unwrap();
+
+        // Texture2D starts in PRESENT/COMMON (0), not RENDER_TARGET (4).
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&3u32.to_le_bytes());
+        desc[16..24].copy_from_slice(&4u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&4u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        desc[32..36].copy_from_slice(&28u32.to_le_bytes());
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        desc[48..52].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10300, &desc).unwrap();
+        m.write_bytes(0x10400, &[0; 20]).unwrap();
+        m.write_u32(0x10400, 1).unwrap();
+        m.write_u32(0x1040c, 1).unwrap();
+        m.write_u32(0x10410, 1).unwrap();
+        m.write_u64(0x8028, 0).unwrap(); // D3D12_RESOURCE_STATE_COMMON/PRESENT
+        m.write_u64(0x8030, 0).unwrap();
+        m.write_u64(0x8038, 0x100e0).unwrap();
+        m.write_u64(0x8040, 0x10120).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [d, 0x10400, 0, 0x10300]
+            ),
+            0
+        );
+        let tex = m.read_u64(0x10120).unwrap();
+        m.write_bytes(0x10500, &[0; 16]).unwrap();
+        m.write_u32(0x10500, 2).unwrap();
+        m.write_u32(0x10504, 1).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateRtvHeap",
+                &mut m,
+                [d, 0x10500, 0x100f0, 0x10128]
+            ),
+            0
+        );
+        let heap = m.read_u64(0x10128).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "RtvCpuStart", &mut m, [heap, 0x10130, 0, 0]),
+            0x10130
+        );
+        let rtv = m.read_u64(0x10130).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateRtv", &mut m, [d, tex, 0, rtv]),
+            0
+        );
+        for (i, f) in [0.25f32, 0.5, 0.75, 1.0].into_iter().enumerate() {
+            m.write_u32(0x10600 + i as u64 * 4, f.to_bits()).unwrap();
+        }
+
+        // Create two command lists: list1 transitions COMMON -> RENDER_TARGET + clears;
+        // list2 issues UAV barrier + transitions RENDER_TARGET -> PRESENT.
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0x100a0).unwrap();
+        m.write_u64(0x8038, 0x10140).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommandList", &mut m, [d, 0, 0, alloc]),
+            0
+        );
+        let l1 = m.read_u64(0x10140).unwrap();
+        m.write_u64(0x8038, 0x10148).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "CreateCommandList", &mut m, [d, 0, 0, alloc]),
+            0
+        );
+        let l2 = m.read_u64(0x10148).unwrap();
+
+        let mut b1 = [0u8; 32];
+        b1[0..4].copy_from_slice(&0u32.to_le_bytes()); // TRANSITION
+        b1[8..16].copy_from_slice(&tex.to_le_bytes());
+        b1[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        b1[20..24].copy_from_slice(&0u32.to_le_bytes()); // COMMON
+        b1[24..28].copy_from_slice(&4u32.to_le_bytes()); // RENDER_TARGET
+        m.write_bytes(0x10700, &b1).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "ListResourceBarrier",
+                &mut m,
+                [l1, 1, 0x10700, 0]
+            ),
+            0
+        );
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "ListClearRtv", &mut m, [l1, rtv, 0x10600, 0]),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+
+        let mut b2 = [0u8; 64];
+        b2[0..4].copy_from_slice(&2u32.to_le_bytes()); // UAV barrier (null = global)
+        b2[32..36].copy_from_slice(&0u32.to_le_bytes()); // TRANSITION
+        b2[40..48].copy_from_slice(&tex.to_le_bytes());
+        b2[52..56].copy_from_slice(&4u32.to_le_bytes()); // RENDER_TARGET
+        b2[56..60].copy_from_slice(&0u32.to_le_bytes()); // PRESENT
+        m.write_bytes(0x10740, &b2).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "ListResourceBarrier",
+                &mut m,
+                [l2, 2, 0x10740, 0]
+            ),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l2, 0, 0, 0]), 0);
+
+        m.write_u64(0x10800, l1).unwrap();
+        m.write_u64(0x10808, l2).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "QueueExecute", &mut m, [q, 2, 0x10800, 0]),
+            0
+        );
+        {
+            let qh = objects.lock().unwrap().0.get(&q).unwrap().handle;
+            let th = objects.lock().unwrap().0.get(&tex).unwrap().handle;
+            let g = state.graphics.lock().unwrap();
+            let stats = g.queue_completion_stats(qh).unwrap();
+            assert_eq!(stats.submitted, 2);
+            assert_eq!(stats.retired, 2);
+            assert_eq!(stats.gpu_completed, 2);
+            assert_eq!(g.resource_state(th).unwrap(), ResourceStates::PRESENT);
+        }
+        // Now verify QueueExecute fails when clearing tex while in PRESENT state.
+        assert_eq!(
+            call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]),
+            0
+        );
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        assert_eq!(
+            call(&r, PRIVATE, "ListClearRtv", &mut m, [l1, rtv, 0x10600, 0]),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        m.write_u64(0x10800, l1).unwrap();
+        let binding = r.binding(PRIVATE, "QueueExecute").unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        let err = (binding.handler)(
+            &Win64Args {
+                rcx: q,
+                rdx: 1,
+                r8: 0x10800,
+                r9: 0,
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            &mut m,
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]),
+            0
+        );
+        assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        for ptr in [l2, l1, heap, tex, alloc, q, d] {
+            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        }
+    }
+
+    fn call_slot(
+        registry: &ImportRegistry,
+        memory: &mut GuestMemory,
+        obj_ptr: u64,
+        slot: usize,
+        args: &[u64],
+    ) -> Result<u64, ExitReason> {
+        let vt_ptr = memory.read_u64(obj_ptr).unwrap();
+        let tr = memory.read_u64(vt_ptr + slot as u64 * 8).unwrap();
+        let entry = registry.descriptor_at_trampoline(tr).unwrap();
+        for (i, val) in args.iter().skip(3).enumerate() {
+            memory.write_u64(0x8028 + i as u64 * 8, *val).unwrap();
+        }
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        (entry.handler)(
+            &Win64Args {
+                rcx: obj_ptr,
+                rdx: args.first().copied().unwrap_or(0),
+                r8: args.get(1).copied().unwrap_or(0),
+                r9: args.get(2).copied().unwrap_or(0),
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            memory,
+        )
+    }
+
+    #[test]
+    fn phoenix_batch3_cbv_srv_uav_sampler_root_tables_and_constants() {
+        let (objects, state, r, mut m) = setup_with_state();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let d = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x10200, &[0; 16]).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 8, &[0x10200, 0x10020, 0x10108]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_slot(&r, &mut m, d, 9, &[0, 0x10040, 0x10110]).unwrap(),
+            0
+        );
+        let q = m.read_u64(0x10108).unwrap();
+        let alloc = m.read_u64(0x10110).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 12, &[0, 0, alloc, 0, 0x100a0, 0x10118]).unwrap(),
+            0
+        );
+        let list = m.read_u64(0x10118).unwrap();
+
+        // Create staging CBV_SRV_UAV (cpu-only), shader-visible CBV_SRV_UAV, SAMPLER, RTV, DSV heaps.
+        let write_heap_desc = |mem: &mut GuestMemory, addr: u64, ty: u32, count: u32, flags: u32| {
+            mem.write_u32(addr, ty).unwrap();
+            mem.write_u32(addr + 4, count).unwrap();
+            mem.write_u32(addr + 8, flags).unwrap();
+            mem.write_u32(addr + 12, 0).unwrap();
+        };
+        write_heap_desc(&mut m, 0x10300, 0, 4, 0); // staging CBV_SRV_UAV
+        write_heap_desc(&mut m, 0x10320, 0, 4, 1); // shader-visible CBV_SRV_UAV
+        write_heap_desc(&mut m, 0x10340, 1, 2, 1); // shader-visible SAMPLER
+        write_heap_desc(&mut m, 0x10360, 2, 2, 0); // RTV
+        write_heap_desc(&mut m, 0x10380, 3, 2, 0); // DSV
+        assert_eq!(
+            call_slot(&r, &mut m, d, 14, &[0x10300, 0x100f0, 0x10120]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_slot(&r, &mut m, d, 14, &[0x10320, 0x100f0, 0x10128]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_slot(&r, &mut m, d, 14, &[0x10340, 0x100f0, 0x10130]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_slot(&r, &mut m, d, 14, &[0x10360, 0x100f0, 0x10138]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_slot(&r, &mut m, d, 14, &[0x10380, 0x100f0, 0x10140]).unwrap(),
+            0
+        );
+        let stage_heap = m.read_u64(0x10120).unwrap();
+        let gpu_heap = m.read_u64(0x10128).unwrap();
+        let samp_heap = m.read_u64(0x10130).unwrap();
+        let rtv_heap = m.read_u64(0x10138).unwrap();
+        let dsv_heap = m.read_u64(0x10140).unwrap();
+
+        for ty in 0..=3 {
+            assert_eq!(call_slot(&r, &mut m, d, 15, &[ty]).unwrap(), 32);
+        }
+        assert_eq!(call_slot(&r, &mut m, stage_heap, 8, &[0x103a0]).unwrap(), 0x103a0);
+        assert_eq!(m.read_u32(0x103a0).unwrap(), 0);
+        assert_eq!(m.read_u32(0x103a8).unwrap(), 0); // Flags == 0 (CPU-only)
+        assert!(call_slot(&r, &mut m, stage_heap, 10, &[0x103c0]).is_err());
+
+        call_slot(&r, &mut m, stage_heap, 9, &[0x10400]).unwrap();
+        call_slot(&r, &mut m, gpu_heap, 9, &[0x10408]).unwrap();
+        call_slot(&r, &mut m, gpu_heap, 10, &[0x10410]).unwrap();
+        call_slot(&r, &mut m, samp_heap, 9, &[0x10418]).unwrap();
+        call_slot(&r, &mut m, rtv_heap, 9, &[0x10420]).unwrap();
+        call_slot(&r, &mut m, dsv_heap, 9, &[0x10428]).unwrap();
+        let stage_cpu = m.read_u64(0x10400).unwrap();
+        let gpu_cpu = m.read_u64(0x10408).unwrap();
+        let gpu_gpu = m.read_u64(0x10410).unwrap();
+        let samp_cpu = m.read_u64(0x10418).unwrap();
+        let rtv_cpu = m.read_u64(0x10420).unwrap();
+        let dsv_cpu = m.read_u64(0x10428).unwrap();
+
+        // Create Upload VB/CBV buffer, DEFAULT UAV buffer, RTV target, DSV texture.
+        let write_upload_buf = |mem: &mut GuestMemory, hp_addr: u64, desc_addr: u64, size: u64| {
+            mem.write_bytes(hp_addr, &[0; 20]).unwrap();
+            mem.write_u32(hp_addr, 2).unwrap();
+            mem.write_bytes(desc_addr, &[0; 56]).unwrap();
+            mem.write_u32(desc_addr, 1).unwrap();
+            mem.write_u64(desc_addr + 8, 65536).unwrap();
+            mem.write_u64(desc_addr + 16, size).unwrap();
+            mem.write_u32(desc_addr + 24, 1).unwrap();
+            mem.write_u16(desc_addr + 28, 1).unwrap();
+            mem.write_u16(desc_addr + 30, 1).unwrap();
+            mem.write_u32(desc_addr + 36, 1).unwrap();
+            mem.write_u32(desc_addr + 44, 1).unwrap();
+        };
+        write_upload_buf(&mut m, 0x10480, 0x104a0, 512);
+        assert_eq!(
+            call_slot(
+                &r,
+                &mut m,
+                d,
+                27,
+                &[0x10480, 0, 0x104a0, u64::from(GENERIC_READ), 0, 0x100e0, 0x10148]
+            )
+            .unwrap(),
+            0
+        );
+        let up_buf = m.read_u64(0x10148).unwrap();
+        call_slot(&r, &mut m, up_buf, 8, &[0, 0, 0x10500]).unwrap();
+        let up_va = m.read_u64(0x10500).unwrap();
+        let verts: [[f32; 4]; 3] = [
+            [-1.0, 1.0, 0.0, 1.0],
+            [3.0, 1.0, 0.0, 1.0],
+            [-1.0, -3.0, 0.0, 1.0],
+        ];
+        let vb_bytes: Vec<u8> = verts.into_iter().flatten().flat_map(f32::to_le_bytes).collect();
+        m.write_bytes(up_va, &vb_bytes).unwrap();
+        call_slot(&r, &mut m, up_buf, 9, &[0, 0]).unwrap();
+        let cbv_gpu = call_slot(&r, &mut m, up_buf, 11, &[]).unwrap();
+
+        // Create CBV at staging slot 0, UAV at staging slot 1, then CopyDescriptorsSimple to gpu_heap!
+        m.write_u64(0x10520, cbv_gpu + 256).unwrap();
+        m.write_u32(0x10528, 256).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 17, &[0x10520, stage_cpu]).unwrap(),
+            0
+        );
+
+        m.write_bytes(0x10480, &[0; 20]).unwrap();
+        m.write_u32(0x10480, 1).unwrap(); // DEFAULT heap
+        m.write_u32(0x104a0 + 48, 4).unwrap(); // ALLOW_UNORDERED_ACCESS
+        assert_eq!(
+            call_slot(&r, &mut m, d, 27, &[0x10480, 0, 0x104a0, 8, 0, 0x100e0, 0x10150]).unwrap(),
+            0
+        );
+        let uav_buf = m.read_u64(0x10150).unwrap();
+        m.write_bytes(0x10540, &[0; 28]).unwrap();
+        m.write_u32(0x10540 + 4, 1).unwrap(); // BUFFER
+        m.write_u32(0x10540 + 16, 4).unwrap(); // NumElements = 4
+        m.write_u32(0x10540 + 20, 16).unwrap(); // Stride = 16
+        assert_eq!(
+            call_slot(&r, &mut m, d, 19, &[uav_buf, 0, 0x10540, stage_cpu + 32]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_slot(&r, &mut m, d, 24, &[2, gpu_cpu, stage_cpu, 0]).unwrap(),
+            0
+        );
+
+        // Create Sampler at samp_heap slot 0.
+        m.write_bytes(0x10560, &[0; 52]).unwrap();
+        m.write_u32(0x10560 + 4, 3).unwrap();
+        m.write_u32(0x10560 + 8, 3).unwrap();
+        m.write_u32(0x10560 + 12, 3).unwrap();
+        m.write_u32(0x10560 + 48, 100.0f32.to_bits()).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 22, &[0x10560, samp_cpu]).unwrap(),
+            0
+        );
+
+        // Create RTV (format 28, flags 1) + DSV (format 40, flags 2).
+        let mut tdesc = [0u8; 56];
+        tdesc[0..4].copy_from_slice(&3u32.to_le_bytes());
+        tdesc[16..24].copy_from_slice(&4u64.to_le_bytes());
+        tdesc[24..28].copy_from_slice(&4u32.to_le_bytes());
+        tdesc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        tdesc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        tdesc[32..36].copy_from_slice(&28u32.to_le_bytes());
+        tdesc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        tdesc[48..52].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x105a0, &tdesc).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 27, &[0x10480, 0, 0x105a0, 4, 0, 0x100e0, 0x10158]).unwrap(),
+            0
+        );
+        let rtv_tex = m.read_u64(0x10158).unwrap();
+        tdesc[32..36].copy_from_slice(&40u32.to_le_bytes()); // D32_FLOAT
+        tdesc[48..52].copy_from_slice(&2u32.to_le_bytes()); // ALLOW_DEPTH_STENCIL
+        m.write_bytes(0x105e0, &tdesc).unwrap();
+        assert_eq!(
+            call_slot(
+                &r,
+                &mut m,
+                d,
+                27,
+                &[0x10480, 0, 0x105e0, 0x10, 0, 0x100e0, 0x10160]
+            )
+            .unwrap(),
+            0
+        );
+        let dsv_tex = m.read_u64(0x10160).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 20, &[rtv_tex, 0, rtv_cpu]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_slot(&r, &mut m, d, 21, &[dsv_tex, 0, dsv_cpu]).unwrap(),
+            0
+        );
+
+        // Build root signature with CBV/UAV table (param 0) + 4x 32-bit root constants (param 1).
+        use crate::root_signature_codec::{Binding, Parameter, Range, RootSignature};
+        let rs_blob = super::super::d3d_root_blob::container(&RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![
+                Parameter {
+                    visibility: 0,
+                    binding: Binding::Table(vec![
+                        Range {
+                            kind: 2, // CBV
+                            count: 1,
+                            register: 0,
+                            space: 0,
+                            flags: 0,
+                            offset: 0,
+                        },
+                        Range {
+                            kind: 1, // UAV
+                            count: 1,
+                            register: 0,
+                            space: 0,
+                            flags: 0,
+                            offset: 1,
+                        },
+                    ]),
+                },
+                Parameter {
+                    visibility: 0,
+                    binding: Binding::Constants {
+                        register: 0,
+                        space: 0,
+                        count: 4,
+                    },
+                },
+            ],
+        })
+        .unwrap();
+        m.write_bytes(0x10700, &rs_blob).unwrap();
+        m.write_bytes(0x100b0, &EMPTY_ROOT).unwrap();
+        assert_eq!(
+            call_slot(
+                &r,
+                &mut m,
+                d,
+                16,
+                &[0, 0x10700, rs_blob.len() as u64, 0x100b0, 0x10168]
+            )
+            .unwrap(),
+            0
+        );
+        let rs = m.read_u64(0x10168).unwrap();
+
+        // Record command list: heaps, root signature, table, root constants [0, 1, 0, 1] -> green!
+        m.write_u64(0x10640, gpu_heap).unwrap();
+        m.write_u64(0x10648, samp_heap).unwrap();
+        call_slot(&r, &mut m, list, 28, &[2, 0x10640]).unwrap();
+        call_slot(&r, &mut m, list, 30, &[rs]).unwrap();
+        call_slot(&r, &mut m, list, 32, &[0, gpu_gpu]).unwrap();
+        for (i, f) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
+            m.write_u32(0x10660 + i as u64 * 4, f.to_bits()).unwrap();
+        }
+        call_slot(&r, &mut m, list, 36, &[1, 4, 0x10660, 0]).unwrap();
+        for (i, f) in [0.0f32, 0.0, 4.0, 4.0, 0.0, 1.0].into_iter().enumerate() {
+            m.write_u32(0x10680 + i as u64 * 4, f.to_bits()).unwrap();
+        }
+        call_slot(&r, &mut m, list, 21, &[1, 0x10680]).unwrap();
+        m.write_u64(0x106a0, rtv_cpu).unwrap();
+        m.write_u64(0x106a8, dsv_cpu).unwrap();
+        call_slot(&r, &mut m, list, 46, &[1, 0x106a0, 0, 0x106a8]).unwrap();
+        call_slot(&r, &mut m, list, 47, &[dsv_cpu, 1, u64::from(1.0f32.to_bits()), 0, 0]).unwrap();
+        m.write_u64(0x106b0, cbv_gpu).unwrap();
+        m.write_u32(0x106b8, 512).unwrap();
+        m.write_u32(0x106bc, 16).unwrap();
+        call_slot(&r, &mut m, list, 44, &[0, 1, 0x106b0]).unwrap();
+        call_slot(&r, &mut m, list, 12, &[3, 3, 0, 0]).unwrap(); // 3 instances!
+        assert_eq!(call_slot(&r, &mut m, list, 9, &[]).unwrap(), 0);
+        m.write_u64(0x106c0, list).unwrap();
+        assert_eq!(call_slot(&r, &mut m, q, 10, &[1, 0x106c0]).unwrap(), 0);
+
+        let target_h = objects.lock().unwrap().0.get(&rtv_tex).unwrap().handle;
+        let uav_h = objects.lock().unwrap().0.get(&uav_buf).unwrap().handle;
+        {
+            let g = state.graphics.lock().unwrap();
+            assert_eq!(
+                g.resource_bytes(target_h).unwrap(),
+                [0u8, 255, 0, 255].repeat(16).as_slice()
+            );
+            // Both staging and shader-visible heaps hold UAV refs blocking premature release!
+            assert_eq!(g.resource_references(uav_h).descriptors, 2);
+        }
+
+        for ptr in [
+            list, alloc, rs, samp_heap, gpu_heap, stage_heap, rtv_heap, dsv_heap, uav_buf, up_buf,
+            rtv_tex, dsv_tex, q, d,
+        ] {
+            assert_eq!(call_slot(&r, &mut m, ptr, 2, &[]).unwrap(), 0);
+        }
+        assert!(objects.lock().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn phoenix_batch3_indexed_instanced_and_mipmaps() {
+        let (objects, state, r, mut m) = setup_with_state();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let d = m.read_u64(0x10100).unwrap();
+        m.write_bytes(0x10200, &[0; 16]).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 8, &[0x10200, 0x10020, 0x10108]).unwrap(),
+            0
+        );
+        assert_eq!(
+            call_slot(&r, &mut m, d, 9, &[0, 0x10040, 0x10110]).unwrap(),
+            0
+        );
+        let q = m.read_u64(0x10108).unwrap();
+        let alloc = m.read_u64(0x10110).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 12, &[0, 0, alloc, 0, 0x100a0, 0x10118]).unwrap(),
+            0
+        );
+        let list = m.read_u64(0x10118).unwrap();
+
+        // Create SRV + Sampler heaps + RTV heap + target 4x4 + 4x4 mipmapped texture (3 mips!).
+        for (idx, (addr, ty, count, flags)) in [
+            (0x10300, 0u32, 1u32, 1u32),
+            (0x10320, 1, 1, 1),
+            (0x10340, 2, 1, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.write_u32(addr, ty).unwrap();
+            m.write_u32(addr + 4, count).unwrap();
+            m.write_u32(addr + 8, flags).unwrap();
+            m.write_u32(addr + 12, 0).unwrap();
+            assert_eq!(
+                call_slot(&r, &mut m, d, 14, &[addr, 0x100f0, 0x10120 + idx as u64 * 8]).unwrap(),
+                0
+            );
+        }
+        let srv_heap = m.read_u64(0x10120).unwrap();
+        let samp_heap = m.read_u64(0x10128).unwrap();
+        let rtv_heap = m.read_u64(0x10130).unwrap();
+        call_slot(&r, &mut m, srv_heap, 9, &[0x10380]).unwrap();
+        call_slot(&r, &mut m, srv_heap, 10, &[0x10388]).unwrap();
+        call_slot(&r, &mut m, samp_heap, 9, &[0x10390]).unwrap();
+        call_slot(&r, &mut m, samp_heap, 10, &[0x10398]).unwrap();
+        call_slot(&r, &mut m, rtv_heap, 9, &[0x103a0]).unwrap();
+        let srv_cpu = m.read_u64(0x10380).unwrap();
+        let srv_gpu = m.read_u64(0x10388).unwrap();
+        let samp_cpu = m.read_u64(0x10390).unwrap();
+        let samp_gpu = m.read_u64(0x10398).unwrap();
+        let rtv_cpu = m.read_u64(0x103a0).unwrap();
+
+        // Upload buffer for VB (4 textured verts * 32 = 128), IB (3 * u16 = 6, aligned 16 -> 128..144),
+        // and mip1 2x2 green texture (with 256-byte RowPitch starting at offset 256, 512 bytes)!
+        m.write_bytes(0x10400, &[0; 20]).unwrap();
+        m.write_u32(0x10400, 2).unwrap(); // UPLOAD
+        m.write_bytes(0x10420, &[0; 56]).unwrap();
+        m.write_u32(0x10420, 1).unwrap(); // BUFFER
+        m.write_u64(0x10420 + 8, 65536).unwrap();
+        m.write_u64(0x10420 + 16, 1024).unwrap();
+        m.write_u32(0x10420 + 24, 1).unwrap();
+        m.write_u16(0x10420 + 28, 1).unwrap();
+        m.write_u16(0x10420 + 30, 1).unwrap();
+        m.write_u32(0x10420 + 36, 1).unwrap();
+        m.write_u32(0x10420 + 44, 1).unwrap();
+        assert_eq!(
+            call_slot(
+                &r,
+                &mut m,
+                d,
+                27,
+                &[0x10400, 0, 0x10420, u64::from(GENERIC_READ), 0, 0x100e0, 0x10140]
+            )
+            .unwrap(),
+            0
+        );
+        let up = m.read_u64(0x10140).unwrap();
+        call_slot(&r, &mut m, up, 8, &[0, 0, 0x10460]).unwrap();
+        let up_cpu = m.read_u64(0x10460).unwrap();
+        let verts: [[f32; 8]; 4] = [
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], // skipped via BaseVertexLocation = 1!
+            [-1.0, 1.0, 0.0, 1.0, 0.5, 0.5, 0.0, 0.0],
+            [3.0, 1.0, 0.0, 1.0, 0.5, 0.5, 0.0, 0.0],
+            [-1.0, -3.0, 0.0, 1.0, 0.5, 0.5, 0.0, 0.0],
+        ];
+        m.write_bytes(
+            up_cpu,
+            &verts
+                .into_iter()
+                .flatten()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        for (i, idx) in [0u16, 1, 2].into_iter().enumerate() {
+            m.write_u16(up_cpu + 128 + i as u64 * 2, idx).unwrap();
+        }
+        // Write mip1 (2x2 green) at offset 256 with RowPitch 256!
+        for row in 0..2u64 {
+            for col in 0..2u64 {
+                m.write_bytes(up_cpu + 256 + row * 256 + col * 4, &[0, 255, 128, 255])
+                    .unwrap();
+            }
+        }
+        call_slot(&r, &mut m, up, 9, &[0, 0]).unwrap();
+        let up_gpu = call_slot(&r, &mut m, up, 11, &[]).unwrap();
+
+        // Create 4x4 3-mip texture (COPY_DEST = 0x400, flags = 0) and 4x4 target (RENDER_TARGET = 4, flags = 1).
+        m.write_bytes(0x10480, &[0; 20]).unwrap();
+        m.write_u32(0x10480, 1).unwrap();
+        let mut mip_desc = [0u8; 56];
+        mip_desc[0..4].copy_from_slice(&3u32.to_le_bytes());
+        mip_desc[16..24].copy_from_slice(&4u64.to_le_bytes());
+        mip_desc[24..28].copy_from_slice(&4u32.to_le_bytes());
+        mip_desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        mip_desc[30..32].copy_from_slice(&3u16.to_le_bytes()); // 3 mips!
+        mip_desc[32..36].copy_from_slice(&28u32.to_le_bytes());
+        mip_desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x104a0, &mip_desc).unwrap();
+        assert_eq!(
+            call_slot(
+                &r,
+                &mut m,
+                d,
+                27,
+                &[0x10480, 0, 0x104a0, 0x400, 0, 0x100e0, 0x10148]
+            )
+            .unwrap(),
+            0
+        );
+        let mip_tex = m.read_u64(0x10148).unwrap();
+
+        mip_desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        mip_desc[48..52].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x104e0, &mip_desc).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 27, &[0x10480, 0, 0x104e0, 4, 0, 0x100e0, 0x10150]).unwrap(),
+            0
+        );
+        let target = m.read_u64(0x10150).unwrap();
+        call_slot(&r, &mut m, d, 20, &[target, 0, rtv_cpu]).unwrap();
+
+        // SRV reading MostDetailedMip = 1, MipLevels = 2!
+        let mut srv_desc = [0u8; 24];
+        srv_desc[0..4].copy_from_slice(&28u32.to_le_bytes());
+        srv_desc[4..8].copy_from_slice(&3u32.to_le_bytes());
+        srv_desc[12..16].copy_from_slice(&1u32.to_le_bytes());
+        srv_desc[16..20].copy_from_slice(&2u32.to_le_bytes());
+        m.write_bytes(0x10520, &srv_desc).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 18, &[mip_tex, 0x10520, srv_cpu]).unwrap(),
+            0
+        );
+        m.write_bytes(0x10540, &[0; 52]).unwrap();
+        m.write_u32(0x10540 + 4, 3).unwrap();
+        m.write_u32(0x10540 + 8, 3).unwrap();
+        m.write_u32(0x10540 + 12, 3).unwrap();
+        m.write_u32(0x10540 + 48, 100.0f32.to_bits()).unwrap();
+        assert_eq!(
+            call_slot(&r, &mut m, d, 22, &[0x10540, samp_cpu]).unwrap(),
+            0
+        );
+
+        use crate::root_signature_codec::{Binding, Parameter, Range, RootSignature};
+        let rs_blob = super::super::d3d_root_blob::container(&RootSignature {
+            version: 1,
+            flags: 0,
+            parameters: vec![
+                Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![Range {
+                        kind: 0,
+                        count: 1,
+                        register: 0,
+                        space: 0,
+                        flags: 0,
+                        offset: 0,
+                    }]),
+                },
+                Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![Range {
+                        kind: 3,
+                        count: 1,
+                        register: 0,
+                        space: 0,
+                        flags: 0,
+                        offset: 0,
+                    }]),
+                },
+            ],
+        })
+        .unwrap();
+        m.write_bytes(0x10600, &rs_blob).unwrap();
+        m.write_bytes(0x100b0, &EMPTY_ROOT).unwrap();
+        assert_eq!(
+            call_slot(
+                &r,
+                &mut m,
+                d,
+                16,
+                &[0, 0x10600, rs_blob.len() as u64, 0x100b0, 0x10158]
+            )
+            .unwrap(),
+            0
+        );
+        let rs = m.read_u64(0x10158).unwrap();
+
+        // CopyTextureRegion mip 1 from upload -> barrier COPY_DEST -> PIXEL_SHADER_RESOURCE -> indexed draw!
+        let mut dst_loc = [0u8; 48];
+        dst_loc[0..8].copy_from_slice(&mip_tex.to_le_bytes());
+        dst_loc[16..20].copy_from_slice(&1u32.to_le_bytes()); // Mip 1
+        let mut src_loc = [0u8; 48];
+        src_loc[0..8].copy_from_slice(&up.to_le_bytes());
+        src_loc[8..12].copy_from_slice(&1u32.to_le_bytes()); // PlacedFootprint
+        src_loc[16..24].copy_from_slice(&256u64.to_le_bytes());
+        src_loc[24..28].copy_from_slice(&28u32.to_le_bytes());
+        src_loc[28..32].copy_from_slice(&2u32.to_le_bytes());
+        src_loc[32..36].copy_from_slice(&2u32.to_le_bytes());
+        src_loc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        src_loc[40..44].copy_from_slice(&256u32.to_le_bytes());
+        m.write_bytes(0x10700, &dst_loc).unwrap();
+        m.write_bytes(0x10730, &src_loc).unwrap();
+        call_slot(&r, &mut m, list, 16, &[0x10700, 0, 0, 0, 0x10730, 0]).unwrap();
+
+        let mut bar = [0u8; 32];
+        bar[8..16].copy_from_slice(&mip_tex.to_le_bytes());
+        bar[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        bar[20..24].copy_from_slice(&0x400u32.to_le_bytes());
+        bar[24..28].copy_from_slice(&0x80u32.to_le_bytes());
+        m.write_bytes(0x10760, &bar).unwrap();
+        call_slot(&r, &mut m, list, 26, &[1, 0x10760]).unwrap();
+
+        m.write_u64(0x10780, srv_heap).unwrap();
+        m.write_u64(0x10788, samp_heap).unwrap();
+        call_slot(&r, &mut m, list, 28, &[2, 0x10780]).unwrap();
+        call_slot(&r, &mut m, list, 30, &[rs]).unwrap();
+        call_slot(&r, &mut m, list, 32, &[0, srv_gpu]).unwrap();
+        call_slot(&r, &mut m, list, 32, &[1, samp_gpu]).unwrap();
+        for (i, f) in [0.0f32, 0.0, 4.0, 4.0, 0.0, 1.0].into_iter().enumerate() {
+            m.write_u32(0x107a0 + i as u64 * 4, f.to_bits()).unwrap();
+        }
+        call_slot(&r, &mut m, list, 21, &[1, 0x107a0]).unwrap();
+        m.write_u64(0x107c0, rtv_cpu).unwrap();
+        call_slot(&r, &mut m, list, 46, &[1, 0x107c0, 0, 0]).unwrap();
+        m.write_u64(0x107d0, up_gpu).unwrap();
+        m.write_u32(0x107d8, 128).unwrap();
+        m.write_u32(0x107dc, 32).unwrap();
+        call_slot(&r, &mut m, list, 44, &[0, 1, 0x107d0]).unwrap();
+        m.write_u64(0x107e0, up_gpu + 128).unwrap();
+        m.write_u32(0x107e8, 6).unwrap();
+        m.write_u32(0x107ec, 57).unwrap(); // R16_UINT
+        call_slot(&r, &mut m, list, 43, &[0x107e0]).unwrap();
+        call_slot(&r, &mut m, list, 13, &[3, 1, 0, 1, 0]).unwrap(); // BaseVertexLocation = 1!
+        assert_eq!(call_slot(&r, &mut m, list, 9, &[]).unwrap(), 0);
+        m.write_u64(0x10800, list).unwrap();
+        assert_eq!(call_slot(&r, &mut m, q, 10, &[1, 0x10800]).unwrap(), 0);
+
+        let target_h = objects.lock().unwrap().0.get(&target).unwrap().handle;
+        assert_eq!(
+            state.graphics.lock().unwrap().resource_bytes(target_h).unwrap(),
+            [0u8, 255, 128, 255].repeat(16).as_slice()
+        );
+
+        for ptr in [
+            list, alloc, rs, samp_heap, srv_heap, rtv_heap, mip_tex, target, up, q, d,
+        ] {
+            assert_eq!(call_slot(&r, &mut m, ptr, 2, &[]).unwrap(), 0);
         }
         assert!(objects.lock().unwrap().0.is_empty());
     }

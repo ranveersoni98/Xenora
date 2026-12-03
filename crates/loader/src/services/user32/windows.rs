@@ -53,7 +53,7 @@ struct Window {
 }
 
 #[derive(Default)]
-pub(super) struct WindowState {
+pub(in super::super) struct WindowState {
     classes: BTreeMap<u16, WindowClass>,
     windows: BTreeMap<u64, Window>,
     last_window: u64,
@@ -79,6 +79,42 @@ impl WindowState {
 
     pub(super) fn owner_of(&self, hwnd: u64) -> Option<u32> {
         self.windows.get(&hwnd).map(|window| window.owner)
+    }
+
+    pub(in super::super) fn client_extent(&self, hwnd: u64) -> Option<(u32, u32)> {
+        let window = self.windows.get(&hwnd)?;
+        if window.destroying {
+            return None;
+        }
+        Some(if let Some([left, top, right, bottom]) = window.phoenix_rect {
+            (
+                (right - left).clamp(1, 4096) as u32,
+                (bottom - top).clamp(1, 4096) as u32,
+            )
+        } else {
+            (1280, 720)
+        })
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn insert_test_window(&mut self, width: i32, height: i32) -> u64 {
+        let hwnd = self.last_window.max(FIRST_WINDOW - 1) + 1;
+        self.last_window = hwnd;
+        self.windows.insert(
+            hwnd,
+            Window {
+                atom: 1,
+                owner: 1,
+                style: 0,
+                exstyle: 0,
+                user_data: 0,
+                phoenix_rect: Some([0, 0, width, height]),
+                visible: true,
+                showing: true,
+                destroying: false,
+            },
+        );
+        hwnd
     }
 
     fn class_atom(&self, selector: ClassSelector, instance: u64) -> Option<u16> {

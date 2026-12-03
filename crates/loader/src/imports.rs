@@ -537,6 +537,12 @@ impl ImportRegistry {
         self.dynamic_trampolines.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn descriptor_at_trampoline(&self, address: u64) -> Option<&ServiceDescriptor> {
+        let index = self.dynamic_trampolines.get(address)?;
+        self.handlers.get(index)
+    }
+
     pub(crate) fn service_index(&self, module: &str, symbol: &str) -> Option<usize> {
         self.index(module, &ImportName::Name(symbol.to_owned()))
     }

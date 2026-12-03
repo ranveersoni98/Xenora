@@ -496,6 +496,7 @@ pub(super) fn wait_for_objects(
     all: bool,
     timeout: u32,
 ) -> Result<u64, ExitReason> {
+    poll_graphics_fence_events(state);
     // The object table remains locked through validation and consumption.
     let objects = state.objects.lock().expect("guest object state");
     let mut waitables: Vec<&Arc<Mutex<Waitable>>> = Vec::with_capacity(handles.len());
@@ -555,6 +556,7 @@ fn wait_for_resolved_objects(
 /// directly after a signal, so an object found signaled once the deadline has
 /// passed was signaled too late and is left alone.
 pub(super) fn resume_wait(state: &ServicesState, teb: u64) -> Option<Result<u64, ExitReason>> {
+    poll_graphics_fence_events(state);
     let mut table = state.threads.lock().expect("guest thread table");
     let Some(Pending::Objects(pending)) = table.waits.get(&teb) else {
         return None;
@@ -935,6 +937,58 @@ pub(super) fn set_or_reset_event_typed(
         state.hooks.signal();
     }
     Ok(1)
+}
+
+pub(super) fn validate_event_handle(state: &ServicesState, handle: u64) -> bool {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: event,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return false;
+    };
+    if access & EVENT_MODIFY_STATE == 0 {
+        return false;
+    }
+    matches!(
+        &*event.lock().expect("guest waitable state"),
+        Waitable::Event { .. }
+    )
+}
+
+pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: event,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return false;
+    };
+    if access & EVENT_MODIFY_STATE == 0 {
+        return false;
+    }
+    let mut event = event.lock().expect("guest waitable state");
+    let Waitable::Event {
+        signaled: current, ..
+    } = &mut *event
+    else {
+        return false;
+    };
+    *current = true;
+    state.hooks.signal();
+    true
+}
+
+fn poll_graphics_fence_events(state: &ServicesState) {
+    let ready = {
+        let mut graphics = state.graphics.lock().expect("guest graphics state");
+        graphics.poll_ready_fence_events().unwrap_or_default()
+    };
+    for handle in ready {
+        signal_event_handle(state, handle);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

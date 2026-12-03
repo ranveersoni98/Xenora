@@ -18,7 +18,7 @@ use crate::root_signature_codec::{
     self, Binding, Parameter as Rts0Parameter, Range as Rts0Range,
     RootSignature as Rts0RootSignature,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -145,6 +145,12 @@ pub enum GraphicsError {
     CopyOutOfRange,
     /// CopyResource between resources that differ in type, size or format.
     CopyResourceMismatch,
+    /// A guest GPU virtual address is zero, unaligned, empty or wraps.
+    InvalidGpuAddress,
+    /// A guest GPU virtual address range overlaps a live reservation.
+    GpuAddressConflict,
+    /// No reservation covers the translated address, or it is not mapped.
+    GpuAddressNotMapped,
     /// A descriptor heap, view, sampler, root signature, binding or draw
     /// outside the supported subset. Nothing is drawn.
     Unsupported(&'static str),
@@ -195,6 +201,9 @@ impl std::fmt::Display for GraphicsError {
                 f,
                 "copy between resources that differ in type, size or format"
             ),
+            Self::InvalidGpuAddress => write!(f, "invalid guest GPU virtual address range"),
+            Self::GpuAddressConflict => write!(f, "guest GPU virtual address range overlaps"),
+            Self::GpuAddressNotMapped => write!(f, "guest GPU virtual address is not mapped"),
             Self::Unsupported(what) => write!(f, "unsupported graphics operation: {what}"),
         }
     }
@@ -991,6 +1000,167 @@ pub struct FramePresentation {
     pub backend: Option<GraphicsBackendId>,
 }
 
+/// One explicit guest GPU virtual address reservation. The address is an
+/// opaque guest identifier: it is never dereferenced or converted to a host
+/// pointer. The layout is chosen by the caller, not inferred from an Xbox
+/// address map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GpuAddressRange {
+    device: GraphicsHandle,
+    base: u64,
+    size: u64,
+    /// The resource and its byte offset that occupy this reservation.
+    mapped: Option<(GraphicsHandle, u64)>,
+}
+
+/// Bounded guest GPU virtual address reservations and resource mappings.
+///
+/// This is a neutral address-space model with no claim about the Xbox GPU
+/// page-table layout. A caller reserves a nonzero, 4-byte-aligned range, maps
+/// a committed resource into it, and translates a guest address back to that
+/// resource plus an offset. Overlaps, unmapped translations, resource
+/// destruction while mapped and device destruction with live ranges are
+/// explicit errors.
+#[derive(Default)]
+struct GpuAddressSpace {
+    ranges: BTreeMap<u64, GpuAddressRange>,
+}
+
+impl GpuAddressSpace {
+    fn checked_range(base: u64, size: u64) -> Result<(u64, u64), GraphicsError> {
+        if base == 0 || !base.is_multiple_of(GPU_ADDRESS_ALIGNMENT) || size == 0 {
+            return Err(GraphicsError::InvalidGpuAddress);
+        }
+        let end = base
+            .checked_add(size)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        Ok((base, end))
+    }
+
+    fn overlaps(&self, base: u64, end: u64) -> bool {
+        self.ranges
+            .values()
+            .any(|range| base < range.base + range.size && range.base < end)
+    }
+
+    fn reserve(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+    ) -> Result<(), GraphicsError> {
+        let (base, end) = Self::checked_range(base, size)?;
+        if self.overlaps(base, end) {
+            return Err(GraphicsError::GpuAddressConflict);
+        }
+        self.ranges.insert(
+            base,
+            GpuAddressRange {
+                device,
+                base,
+                size,
+                mapped: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn map(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+        resource: GraphicsHandle,
+        offset: u64,
+        resource_len: u64,
+    ) -> Result<(), GraphicsError> {
+        let (_base, _end) = Self::checked_range(base, size)?;
+        if !offset.is_multiple_of(GPU_ADDRESS_ALIGNMENT)
+            || offset
+                .checked_add(size)
+                .is_none_or(|mapped_end| mapped_end > resource_len)
+        {
+            return Err(GraphicsError::InvalidGpuAddress);
+        }
+        let range = self
+            .ranges
+            .get_mut(&base)
+            .filter(|range| range.device == device && range.size == size)
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        if range.mapped.is_some() {
+            return Err(GraphicsError::GpuAddressConflict);
+        }
+        range.mapped = Some((resource, offset));
+        Ok(())
+    }
+
+    fn unmap(&mut self, device: GraphicsHandle, base: u64) -> Result<(), GraphicsError> {
+        let range = self
+            .ranges
+            .get_mut(&base)
+            .filter(|range| range.device == device)
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        if range.mapped.take().is_none() {
+            return Err(GraphicsError::GpuAddressNotMapped);
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, device: GraphicsHandle, base: u64) -> Result<(), GraphicsError> {
+        let range = self
+            .ranges
+            .get(&base)
+            .filter(|range| range.device == device)
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        if range.mapped.is_some() {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.ranges.remove(&base);
+        Ok(())
+    }
+
+    fn translate(
+        &self,
+        device: GraphicsHandle,
+        address: u64,
+        len: u64,
+    ) -> Result<(GraphicsHandle, usize), GraphicsError> {
+        if len == 0 {
+            return Err(GraphicsError::InvalidGpuAddress);
+        }
+        let end = address
+            .checked_add(len)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        let range = self
+            .ranges
+            .values()
+            .find(|range| {
+                range.device == device && range.base <= address && end <= range.base + range.size
+            })
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        let (resource, offset) = range.mapped.ok_or(GraphicsError::GpuAddressNotMapped)?;
+        let relative =
+            usize::try_from(address - range.base).map_err(|_| GraphicsError::InvalidGpuAddress)?;
+        let offset = usize::try_from(offset).map_err(|_| GraphicsError::InvalidGpuAddress)?;
+        let offset = offset
+            .checked_add(relative)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        Ok((resource, offset))
+    }
+
+    fn contains_resource(&self, resource: GraphicsHandle) -> bool {
+        self.ranges
+            .values()
+            .any(|range| range.mapped.is_some_and(|(mapped, _)| mapped == resource))
+    }
+
+    fn has_device(&self, device: GraphicsHandle) -> bool {
+        self.ranges.values().any(|range| range.device == device)
+    }
+}
+
+const GPU_ADDRESS_ALIGNMENT: u64 = 4;
+
 /// Central Graphics Context maintaining guest-visible objects and mapping them to Metal.
 pub struct GraphicsContext {
     next_id: u32,
@@ -1012,6 +1182,8 @@ pub struct GraphicsContext {
     backend_id: GraphicsBackendId,
     /// The objects of the frame pipeline, which share devices and queues.
     frame: frame::FrameState,
+    /// Explicit guest GPU virtual address reservations and mappings.
+    gpu_addresses: GpuAddressSpace,
 }
 
 impl Default for GraphicsContext {
@@ -1038,6 +1210,7 @@ impl GraphicsContext {
             textured_backend: None,
             backend_id: GraphicsBackendId::SoftwareReference,
             frame: frame::FrameState::default(),
+            gpu_addresses: GpuAddressSpace::default(),
         }
     }
 
@@ -1441,6 +1614,97 @@ impl GraphicsContext {
             },
         );
         Ok(handle)
+    }
+
+    /// Reserve a guest GPU virtual address range on a device.
+    ///
+    /// The range must be nonzero, 4-byte aligned and non-overlapping with
+    /// every live reservation in this context. Reserving address space does
+    /// not create or map a resource. This model is explicitly neutral: it
+    /// does not claim the Xbox GPU page-table layout or any console mapping
+    /// granularity.
+    pub fn reserve_gpu_address(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        self.gpu_addresses.reserve(device, base, size)
+    }
+
+    /// Map a committed resource range into an existing reservation.
+    ///
+    /// `base` and `size` must exactly match the reservation, `offset` must be
+    /// 4-byte aligned, and the mapped range must lie inside the resource.
+    pub fn map_gpu_address(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+        resource: GraphicsHandle,
+        offset: u64,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let length = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if length.device != device {
+            return Err(GraphicsError::Unsupported(
+                "mapped resource belongs to another device",
+            ));
+        }
+        let resource_len = length.data.len() as u64;
+        self.gpu_addresses
+            .map(device, base, size, resource, offset, resource_len)
+    }
+
+    /// Remove the resource mapping from a reservation without releasing it.
+    pub fn unmap_gpu_address(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        self.gpu_addresses.unmap(device, base)
+    }
+
+    /// Release an unmapped reservation.
+    pub fn release_gpu_address(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        self.gpu_addresses.release(device, base)
+    }
+
+    /// Translate a guest GPU virtual address back to its resource and byte
+    /// offset. The whole requested range must lie inside one mapped
+    /// reservation.
+    pub fn translate_gpu_address(
+        &self,
+        device: GraphicsHandle,
+        address: u64,
+        len: u64,
+    ) -> Result<(GraphicsHandle, usize), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let (resource, offset) = self.gpu_addresses.translate(device, address, len)?;
+        if !self.resources.contains_key(&resource) {
+            return Err(GraphicsError::InvalidResourceHandle);
+        }
+        Ok((resource, offset))
     }
 
     /// Record resource barrier in command list.
@@ -2410,7 +2674,7 @@ impl GraphicsContext {
                 .root_signatures
                 .values()
                 .any(|signature| signature.device == device);
-        if has_children {
+        if has_children || self.gpu_addresses.has_device(device) {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.devices.remove(&device);
@@ -2489,6 +2753,9 @@ impl GraphicsContext {
                     .any(|command| Self::command_references_resource(command, resource))
         });
         if referenced {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        if self.gpu_addresses.contains_resource(resource) {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.resources.remove(&resource);

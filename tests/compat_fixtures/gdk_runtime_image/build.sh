@@ -59,6 +59,9 @@ mkdir -p "$out/missing"
 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -c "$here/dynamic.c" -o dynamic.obj
 "$linker" /entry:entry /subsystem:console /nodefaultlib /machine:x64 /timestamp:0 \
     "/out:$out/gdk-dynamic.exe" dynamic.obj kernel32.lib
+"$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -c "$here/synthetic.c" -o synthetic.obj
+"$linker" /entry:entry /subsystem:console /nodefaultlib /machine:x64 /timestamp:0 \
+    "/out:$out/gdk-synthetic.exe" synthetic.obj kernel32.lib
 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -c "$here/static.c" -o static.obj
 "$linker" /entry:entry /subsystem:console /nodefaultlib /machine:x64 /timestamp:0 \
     "/out:$out/gdk-static.exe" static.obj kernel32.lib runtime.lib

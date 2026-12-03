@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Classify missing private Gaming Runtime exports in module diagnostics as unavailable in the synthetic backend or absent from a supplied image, while preserving Win32 error 127. Synthetic lifecycle logs now distinguish successful initialization, unsupported interface versions, unavailable configuration providers and terminal shutdown failures. Independently authored PE probes exercise all six names from the external trace without inventing their guest ABI. This does not advance external rendering.
+
 - Bind the public `D3D12CreateDevice` guest entry point with Win64 argument and output validation. It explicitly returns an unsupported capability error for `ID3D12Device` rather than advertising a feature level before shader ingestion and the device COM interface are implemented. This is a negative admission boundary, not graphics submission.
 
 - Resolve documented Gaming Runtime exports through synthetic `LoadLibraryExW` and `GetProcAddress`, while preserving image-backed static imports and dynamic lookup from the supplied DLL. Independently authored PE fixtures cover lifecycle, default options, zero unavailable versions, unsupported exports, missing exports and image identity refusal. The compatibility harness adds a release build option and separate build, executable hash and guest execution timings, with observed graphics state. These are local fixture results, not a real GDK or Xbox title boot.

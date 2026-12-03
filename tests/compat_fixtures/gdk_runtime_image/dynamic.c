@@ -26,7 +26,13 @@ int entry(void) {
     state_fn state = (state_fn)GetProcAddress(module, "XenoraFixtureInitialized");
     if (!init || !options || !uninit || !info || !state) return 3;
     if (GetProcAddress(module, "XenoraMissingExport") || GetLastError() != 127) return 4;
-    if (GetProcAddress(module, "InitializeApiImplEx2") || GetLastError() != 127) return 9;
+    const char *private_names[] = {
+        "QueryApiImpl", "InitializeApiImpl", "InitializeApiImplEx",
+        "InitializeApiImplEx2", "XErrorReport", "UninitializeApiImpl"
+    };
+    for (u32 index = 0; index < sizeof(private_names) / sizeof(private_names[0]); ++index) {
+        if (GetProcAddress(module, private_names[index]) || GetLastError() != 127) return 9;
+    }
     struct runtime_options defaults = {0, 0, 0};
     if (options(&defaults) || !state() || init()) return 5;
     struct runtime_info versions = info();

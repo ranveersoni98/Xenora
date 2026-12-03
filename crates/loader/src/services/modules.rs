@@ -86,6 +86,12 @@ const KERNELBASE_HANDLE: u64 = MODULE_BASE + 0x20000;
 const PHOENIX_SHELL32_HANDLE: u64 = MODULE_BASE + 0x30000;
 const SYNTHETIC_GDK_HANDLE: u64 = MODULE_BASE + 0x40000;
 
+fn private_runtime_export(name: &ImportName) -> bool {
+    matches!(name, ImportName::Name(symbol) if matches!(symbol.as_str(),
+        "QueryApiImpl" | "InitializeApiImpl" | "InitializeApiImplEx" |
+        "InitializeApiImplEx2" | "XErrorReport" | "UninitializeApiImpl"))
+}
+
 /// `GET_MODULE_HANDLE_EX_FLAG_*`.
 const PIN: u32 = 1;
 const UNCHANGED_REFCOUNT: u32 = 2;
@@ -580,6 +586,13 @@ impl Modules {
             .expect("dynamic module catalog")
             .by_base
             .contains_key(&base)
+    }
+
+    fn is_runtime_image(&self, base: u64) -> bool {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        dynamic.by_base.get(&base).is_some_and(|&index| {
+            dynamic.modules[index].name.eq_ignore_ascii_case("xgameruntime.dll")
+        })
     }
 
     /// Transitioning modules remain visible to their own callbacks, but may
@@ -1268,6 +1281,20 @@ pub fn get_proc_address(
         None => {
             if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
                 eprintln!("[proc-lookup] result=missing-export last-error={PROCEDURE_NOT_FOUND}");
+                if private_runtime_export(&export)
+                    && (module == SYNTHETIC_GDK_HANDLE || modules.is_runtime_image(module)) {
+                    let provider = if module == SYNTHETIC_GDK_HANDLE {
+                        "synthetic"
+                    } else {
+                        "provisioned-image"
+                    };
+                    let reason = if provider == "synthetic" {
+                        "private-abi-unavailable"
+                    } else {
+                        "image-export-absent"
+                    };
+                    eprintln!("[runtime-interface] provider={provider} result={reason} export={export:?} last-error={PROCEDURE_NOT_FOUND}");
+                }
             }
             state.fail(teb, PROCEDURE_NOT_FOUND, 0)
         }

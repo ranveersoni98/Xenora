@@ -58,11 +58,12 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
        --system-fixture admits an independently authored snapshot in the synthetic system location
        --runtime-image admits an identity-checked DLL in that location; its dynamic exports may share a name with synthetic services while already-bound static service imports stay intact
+       --gdk-runtime selects no Gaming Runtime, opt-in synthetic fixture services, or an explicitly provisioned xgameruntime.dll image; the default is none
        --env supplies one variable to the isolated guest environment and may be repeated
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
@@ -127,6 +128,7 @@ struct Options {
     report_fd: Option<RawFd>,
     export: Option<GuestExport>,
     graphics_backend: Option<graphics::Backend>,
+    gdk_runtime: xenora_loader::services::gaming_runtime::RuntimeBackend,
     hud: bool,
     /// If given, the file runs only when its SHA-256 is this.
     digest: Option<[u8; 32]>,
@@ -168,6 +170,7 @@ impl Options {
         let mut report_fd = None;
         let mut export = None;
         let mut graphics_backend = None;
+        let mut gdk_runtime = None;
         let mut wall_seconds = None;
         let mut executable_budget = None;
         let mut mapped_image_budget = None;
@@ -239,6 +242,17 @@ impl Options {
                         args.next()
                             .and_then(|arg| graphics::Backend::parse(arg.to_str()?))
                             .ok_or("--graphics-backend needs reference or metal")?,
+                    );
+                }
+                Some("--gdk-runtime") if gdk_runtime.is_none() => {
+                    gdk_runtime = Some(
+                        args.next()
+                            .and_then(|arg| {
+                                xenora_loader::services::gaming_runtime::RuntimeBackend::parse(
+                                    arg.to_str()?,
+                                )
+                            })
+                            .ok_or("--gdk-runtime needs none, synthetic or image")?,
                     );
                 }
                 Some("--guest-file-export-worker") if export.is_none() => {
@@ -320,6 +334,7 @@ impl Options {
             report_fd,
             export,
             graphics_backend,
+            gdk_runtime: gdk_runtime.unwrap_or_default(),
             hud,
             digest,
             arguments,
@@ -466,6 +481,7 @@ fn launch_worker(
         if let Some(backend) = options.graphics_backend {
             command.arg("--graphics-backend").arg(backend.name());
         }
+        command.arg("--gdk-runtime").arg(options.gdk_runtime.name());
     } else {
         command.args(["--trace", "--metal-hud"]);
     }
@@ -899,6 +915,13 @@ fn run_program(
         provisioned,
     } = read_modules(options, name, &imports)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    xenora_loader::services::gaming_runtime::select_runtime_backend(
+        &mut imports,
+        Arc::clone(&state),
+        &provisioned,
+        options.gdk_runtime,
+    )
+    .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     if options.trace && !provisioned.is_empty() {
         eprintln!(
             "trace provisioned-modules={} store-bytes={}",
@@ -1318,6 +1341,35 @@ mod tests {
         read_program_snapshot,
     };
     use std::ffi::OsString;
+
+    #[test]
+    fn gdk_backend_requires_an_explicit_valid_choice() {
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                ["--pe", "fixture.exe", "--experimental"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(OsString::from),
+            )
+        };
+        assert_eq!(parse(&[]).unwrap().gdk_runtime.name(), "none");
+        assert_eq!(
+            parse(&["--gdk-runtime", "synthetic"])
+                .unwrap()
+                .gdk_runtime
+                .name(),
+            "synthetic"
+        );
+        assert_eq!(
+            parse(&["--gdk-runtime", "image"])
+                .unwrap()
+                .gdk_runtime
+                .name(),
+            "image"
+        );
+        assert!(parse(&["--gdk-runtime", "auto"]).is_err());
+        assert!(parse(&["--gdk-runtime", "image", "--gdk-runtime", "synthetic"]).is_err());
+    }
 
     #[test]
     fn guest_export_options_keep_supervisor_worker_and_guest_arguments_distinct() {

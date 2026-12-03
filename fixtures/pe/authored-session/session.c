@@ -19,6 +19,14 @@ IMPORT void Sleep(u32 milliseconds);
 IMPORT u64 GetTickCount64(void);
 IMPORT void GetSystemTimeAsFileTime(u64 *filetime);
 IMPORT __declspec(noreturn) void ExitProcess(u32 status);
+#ifdef GDK_LIFECYCLE
+struct gdk_runtime_info { u64 runtime_version; u64 available_version; };
+struct gdk_runtime_options { u32 game_config_source; u32 padding; const char *game_config; };
+IMPORT u32 XGameRuntimeInitialize(void);
+IMPORT u32 XGameRuntimeInitializeWithOptions(const struct gdk_runtime_options *options);
+IMPORT void XGameRuntimeUninitialize(void);
+IMPORT struct gdk_runtime_info XSystemGetRuntimeInfo(void);
+#endif
 #ifdef SESSION_COMPANION
 IMPORT u32 CompanionColor(u32 input);
 #endif
@@ -191,10 +199,25 @@ static void run_session(enum session_mode mode) {
         u64 late_device;
         CHECK(XenoraCreateDevice(&late_device) == 0, 62);
     }
+#ifdef GDK_LIFECYCLE
+    struct gdk_runtime_info runtime = XSystemGetRuntimeInfo();
+    CHECK(runtime.runtime_version == 0 && runtime.available_version == 0, 83);
+    XGameRuntimeUninitialize();
+#endif
     ExitProcess(0);
 }
 
 void entry(void) { run_session(NORMAL); }
+#ifdef GDK_LIFECYCLE
+void gdk_entry(void) {
+    struct gdk_runtime_info runtime = XSystemGetRuntimeInfo();
+    CHECK(runtime.runtime_version == 0 && runtime.available_version == 0, 80);
+    const struct gdk_runtime_options options = {0, 0, 0};
+    CHECK(XGameRuntimeInitializeWithOptions(&options) == 0, 81);
+    CHECK(XGameRuntimeInitialize() == 0, 82);
+    run_session(NORMAL);
+}
+#endif
 void missing_present_entry(void) { run_session(MISSING_PRESENT); }
 void extra_present_entry(void) { run_session(EXTRA_PRESENT); }
 void leak_entry(void) { run_session(LEAK_FILE); }

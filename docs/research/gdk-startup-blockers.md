@@ -19,3 +19,7 @@ The last recorded local trace stops at 186,281,459 guest entry steps. It request
 | After this default-options synthetic patch | Not measured | No authorized runtime-image run or comparable trace; progress past checkpoint is unverified |
 
 No boot percentage, Xbox hardware equivalence, or game execution is claimed. The synthetic options test verifies only authored guest memory and the opt-in service handler.
+Separately, the authored GDK session fixture initialized the opt-in synthetic
+lifecycle, read two zero runtime versions, presented one exact 4×3 RGBA8 frame
+through local native Metal, and uninitialized. This is not a comparable step
+measurement or evidence of progress past the runtime-image checkpoint.

@@ -17,8 +17,9 @@ use xenora::hosted_graphics::Backend;
 use xenora::startup_environment::EnvironmentOptions;
 use xenora_loader::module_graph::MAX_PACKAGE_MODULES;
 use xenora_loader::services::MAX_PROGRAM_ARGUMENT_BYTES;
+use xenora_loader::services::gaming_runtime::RuntimeBackend;
 
-const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--stdin-file <path>] [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels | --present] [--deterministic-clock] [--frame-profile] [--replay <path>] [-- <guest arguments>...]";
+const USAGE: &str = "usage: xenora-pe-session --pe <executable> --experimental [--sha256 <64 hex digits>] [--package <dll> [64 hex digits]]... [--env NAME=VALUE]... [--stdin-file <path>] [--export-guest-file <guest-path> <host-path>] [--graphics-backend <reference|metal>] [--gdk-runtime <none|synthetic>] [--phase-seconds <1..=60>] [--max-steps <1..=10000000>] [--pixels | --present] [--deterministic-clock] [--frame-profile] [--replay <path>] [-- <guest arguments>...]";
 const DEFAULT_STEPS: usize = 2_000_000;
 const MAX_STEPS: usize = 10_000_000;
 const DEFAULT_SECONDS: u64 = 15;
@@ -46,6 +47,7 @@ struct Options {
     standard_input: Option<PathBuf>,
     export: Option<GuestExport>,
     backend: Backend,
+    gdk_runtime: RuntimeBackend,
     phase_limit: Duration,
     steps: usize,
     pixels: bool,
@@ -71,6 +73,7 @@ impl Options {
         let mut standard_input = None;
         let mut export = None;
         let mut backend = None;
+        let mut gdk_runtime = None;
         let mut replay = None;
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -107,6 +110,14 @@ impl Options {
                         args.next()
                             .and_then(|value| Backend::parse(value.to_str()?))
                             .ok_or("--graphics-backend needs reference or metal")?,
+                    );
+                }
+                Some("--gdk-runtime") if gdk_runtime.is_none() => {
+                    gdk_runtime = Some(
+                        args.next()
+                            .and_then(|value| RuntimeBackend::parse(value.to_str()?))
+                            .filter(|value| *value != RuntimeBackend::ProvisionedImage)
+                            .ok_or("--gdk-runtime needs none or synthetic for a PE session")?,
                     );
                 }
                 Some("--env") => environment.push(args.next())?,
@@ -208,6 +219,7 @@ impl Options {
             standard_input,
             export,
             backend: backend.unwrap_or(Backend::Reference),
+            gdk_runtime: gdk_runtime.unwrap_or_default(),
             phase_limit: Duration::from_secs(seconds.unwrap_or(DEFAULT_SECONDS)),
             steps: steps.unwrap_or(DEFAULT_STEPS),
             pixels,

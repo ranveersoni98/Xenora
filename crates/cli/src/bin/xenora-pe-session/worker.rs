@@ -18,11 +18,13 @@ use xenora::persistent_session::{
 use xenora_loader::graphics::FramePresentation;
 use xenora_loader::module_graph::PackageModule;
 use xenora_loader::module_layout::ModuleLayoutArena;
+use xenora_loader::module_store::ProvisionedModuleStore;
 use xenora_loader::package::{
     InitializationOutcome, InitializationPhase, PackageEntryEvent, PackageStartupLayout,
     StartupDiagnostics, run_package_startup_with_entry_observer,
 };
 use xenora_loader::pe::{DEFAULT_MAPPED_IMAGE_BUDGET, ParsedPe};
+use xenora_loader::services::gaming_runtime::select_runtime_backend;
 use xenora_loader::startup::{StartupEvent, StartupLayout, run_synthetic_startup_scheduled};
 use xenora_loader::{
     Clock, ExitReason, ImportRegistry, ServicesState, SystemClock, register_standard_services,
@@ -153,6 +155,12 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     let mut imports = ImportRegistry::new();
     register_standard_services(&mut imports, Arc::clone(&services));
     protocol.register(&mut imports);
+    select_runtime_backend(
+        &mut imports,
+        Arc::clone(&services),
+        &ProvisionedModuleStore::new(),
+        options.gdk_runtime,
+    )?;
 
     let result = if companions.is_empty() {
         run_synthetic_startup_scheduled(

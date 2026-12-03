@@ -70,7 +70,15 @@ EXPORTS
     XenoraDestroyCommandQueue
     XenoraDestroyDevice
 DEF
-for module in kernel32 session graphics; do
+cat > gdk.def <<'DEF'
+LIBRARY xgameruntime.dll
+EXPORTS
+    XGameRuntimeInitialize
+    XGameRuntimeInitializeWithOptions
+    XGameRuntimeUninitialize
+    XSystemGetRuntimeInfo
+DEF
+for module in kernel32 session graphics gdk; do
     link /lib "/def:$module.def" /machine:x64 "/out:$module.lib"
 done
 compile() {
@@ -85,6 +93,9 @@ build() {
 }
 
 build entry authored-session
+compile -DGDK_LIFECYCLE -c "$here/session.c" -o gdk-guest.obj
+link /entry:gdk_entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/authored-session-gdk.exe" gdk-guest.obj kernel32.lib session.lib graphics.lib gdk.lib
 build missing_present_entry authored-session-missing-present
 build extra_present_entry authored-session-extra-present
 build leak_entry authored-session-leak

@@ -94,6 +94,7 @@ fn register_lifecycle(
     state: Arc<ServicesState>,
     lifecycle: Lifecycle,
 ) {
+    super::xsystem_runtime::register_unavailable_runtime_info(registry);
     let lifecycle = Arc::new(Mutex::new(lifecycle));
     let init = lifecycle.clone();
     registry.register_with_status(

@@ -671,6 +671,8 @@ pub(super) fn set_critical_section_spin_count(
     address: u64,
     spin: u32,
 ) -> Result<u32, ExitReason> {
+    let spin_address = address.checked_add(CS_SPIN).ok_or_else(|| fault(MemoryError::Overflow))?;
+    memory.check_write(spin_address, 8).map_err(fault)?;
     let (previous, spin) = {
         let mut synch = state.synch.lock().expect("guest synchronization state");
         let section = synch.section(address)?;
@@ -678,7 +680,7 @@ pub(super) fn set_critical_section_spin_count(
         section.spin = spin as u64 & 0xffff_ffff & CS_SPIN_MASK;
         (previous, section.spin)
     };
-    memory.write_u64(address + CS_SPIN, spin).map_err(fault)?;
+    memory.write_u64(spin_address, spin).map_err(fault)?;
     Ok(previous as u32)
 }
 
@@ -1415,5 +1417,25 @@ mod phoenix_xvii_batch02_synch_tests {
         assert!(state.synch.lock().unwrap().init_once_pending.is_empty());
         assert!(matches!(init_once_execute_once(&state, &mut memory, 1, 0x10008, 0x10000, 0x20000, 0, 0x10010), Ok(CallbackStart::Call { .. })));
         assert_eq!(memory.read_u64(0x10000), Ok(INIT_ONCE_PENDING));
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_xvii_batch04_sync_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    #[test]
+    fn phoenix_xvii_batch04_spin_fault_keeps_prior_value() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        assert!(initialize_section(&state, &mut memory, 0x10000, 7).unwrap());
+        let mut missing = GuestMemory::new();
+        assert!(set_critical_section_spin_count(&state, &mut missing, 0x10000, 19).is_err());
+        assert_eq!(set_critical_section_spin_count(&state, &mut memory, 0x10000, 23), Ok(7));
+        assert_eq!(memory.read_u64(0x10000 + CS_SPIN), Ok(23));
     }
 }

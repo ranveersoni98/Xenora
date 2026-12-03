@@ -71,6 +71,6 @@ Operation Oracle indexed all **5,646** documentation paths exposed by Microsoft'
 
 ## Neighbor & Policy Boundaries Respected
 
-- **Zero code edits outside `docs/research/oracle/`:** No runtime registrations, loader modules, generated inventories (`docs/runtime/inventory.json`), `CHANGELOG.md`, or `docs/README.md` were modified.
+- **Research-only scope:** No runtime registrations, loader code or generated inventories (`docs/runtime/inventory.json`) were changed. The only additions outside `docs/research/oracle/` are the corresponding `docs/README.md` index link and `CHANGELOG.md` entry.
 - **No duplication with active PHOENIX & Main PRs:** Findings intersecting merged PRs `#2702`, `#2704`, `#2707`, `#2709` (`fix/wave101-109-recovery`) and open `catminou4` PRs `#2690–#2699` (`main`) are documented with explicit handoff notes rather than competing patches.
 - **Clean-room & Native Architecture:** Zero proprietary SDK dumps, zero NDA text extraction, and strict adherence to Xenora's native ARM64 DBT + Apple Metal architecture (no Rosetta, Wine, CrossOver, or Vulkan).

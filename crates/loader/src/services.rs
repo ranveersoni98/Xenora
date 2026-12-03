@@ -30,6 +30,7 @@ mod crt_callbacks;
 mod crt_clock;
 mod crt_ctype;
 mod phoenix_private_crt;
+mod win32_compat_batch194;
 mod phoenix_final_queries;
 mod phoenix_desktop_queries;
 mod crt_files;
@@ -2181,6 +2182,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     // PHOENIX: Batch 173-179
     phoenix_cert_wnf::register(registry, &state);
     modules::register(registry, &state);
+    win32_compat_batch194::register(registry, &state);
 }
 
 // msvcp_win.dll is the Windows-shipped import name for the same documented

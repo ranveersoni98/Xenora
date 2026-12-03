@@ -437,6 +437,13 @@ pub struct GuestMemory {
     private_heap_serial: u64,
     // Stable errno pointers indexed by the guest thread's TEB address.
     crt_errno: std::collections::BTreeMap<u64, u64>,
+    // Process-owned, distinct MSVCP narrow collate/ctype locale::id cells.
+    // Cloned with the address space so a preparation rollback restores both
+    // the bytes and the cached addresses. Not allocated from a guest heap.
+    phoenix_locale_ids: [Option<u64>; 2],
+    private_crt_errno: std::collections::BTreeMap<u64, u64>,
+    phoenix_private_heap: Option<u64>,
+    phoenix_private_aligned_heap: Option<u64>,
     pub(crate) callback_frames:
         std::collections::BTreeMap<(u64, u64), crate::imports::CallbackFrame>,
     /// The program's image, for module services.
@@ -970,6 +977,49 @@ impl GuestMemory {
         let virtual_bytes = self.dynamic_bytes(AllocationKind::Virtual);
         let heap_bytes = self.dynamic_bytes(AllocationKind::Heap(PROCESS_HEAP));
         (mapped as u64, virtual_bytes as u64, heap_bytes as u64)
+    }
+
+
+    pub(crate) fn phoenix_private_heap(&mut self, aligned: bool) -> Option<u64> {
+        let existing = if aligned { self.phoenix_private_aligned_heap }
+                       else { self.phoenix_private_heap };
+        if let Some(heap) = existing.filter(|h| self.has_heap(*h)) {
+            return Some(heap);
+        }
+        let heap = self.create_private_heap(0)?;
+        if aligned { self.phoenix_private_aligned_heap = Some(heap); }
+        else { self.phoenix_private_heap = Some(heap); }
+        Some(heap)
+    }
+
+    pub(crate) fn private_crt_errno_address(
+        &mut self,
+        teb: u64,
+    ) -> Result<u64, MemoryError> {
+        if let Some(&address) = self.private_crt_errno.get(&teb) {
+            return Ok(address);
+        }
+        if self.private_crt_errno.len() >= 1024 {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let address = self.find_dynamic_base(4)?;
+        self.map_region(
+            address, 4, MemoryPermissions::READ_WRITE
+        )?;
+        self.private_crt_errno.insert(teb, address);
+        Ok(address)
+    }
+
+    pub(crate) fn phoenix_locale_id_cell(&mut self, index: usize) -> Result<u64, MemoryError> {
+        let existing = *self.phoenix_locale_ids.get(index).ok_or(MemoryError::Overflow)?;
+        if let Some(address) = existing {
+            return Ok(address);
+        }
+        let address = self.find_dynamic_base(8)?;
+        self.map_region(address, 8, MemoryPermissions::READ_WRITE)?;
+        self.write_u64(address, 0)?;
+        self.phoenix_locale_ids[index] = Some(address);
+        Ok(address)
     }
 
     pub(crate) fn crt_errno_address(&mut self, teb: u64) -> Result<u64, MemoryError> {

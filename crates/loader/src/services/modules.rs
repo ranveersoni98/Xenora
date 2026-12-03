@@ -83,6 +83,7 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const MODULE_BASE: u64 = 0x0000_0007_e000_0000;
 const UCRT_HANDLE: u64 = MODULE_BASE + 0x10000;
 const KERNELBASE_HANDLE: u64 = MODULE_BASE + 0x20000;
+const PHOENIX_SHELL32_HANDLE: u64 = MODULE_BASE + 0x30000;
 
 /// `GET_MODULE_HANDLE_EX_FLAG_*`.
 const PIN: u32 = 1;
@@ -1692,6 +1693,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
 
+    // PHOENIX 186: The closed-world runtime has no host shell broker.
+    // Reject external launches with the documented ShellExecute error, not
+    // a fake HINSTANCE or an attempt to execute arbitrary host applications.
+    if !registry.has_binding("shell32.dll", "ShellExecuteW") {
+        let shell_state = Arc::clone(state);
+        registry.register_with_status("shell32.dll", "ShellExecuteW", ServiceStatus::Partial,
+            move |_, cpu, _| shell_state.fail(cpu.gs_base, 5, 5u64));
+    }
+    register_phoenix_delay(registry, state, &modules);
     let mut built_in = Modules::default();
     // Preserve the startup UCRT binding.
     let references = built_in.references.get_mut().expect("module references");
@@ -1722,6 +1732,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             .map(|(key, index)| (key.clone(), index))
             .collect(),
     );
+    // Use an actual registry export, not an image or executable address
+    // invented for the handle. An explicit runtime image remains authoritative.
+    let shell_exports: HashMap<ImportName, usize> = registry.canonical_exports("shell32.dll")
+        .filter(|(name, _)| matches!(name, ImportName::Name(n) if n == "ShellExecuteW"))
+        .map(|(name, index)| (name.clone(), index)).collect();
+    if !shell_exports.is_empty() {
+        built_in.names.insert("shell32.dll".to_owned(), PHOENIX_SHELL32_HANDLE);
+        built_in.exports.insert(PHOENIX_SHELL32_HANDLE, shell_exports);
+    }
     built_in.runtime_keys = Some(crate::module_runtime::RuntimeServiceKeys::capture(registry));
     assert!(modules.inner.set(built_in).is_ok());
 }
@@ -3135,4 +3154,190 @@ mod tests {
         assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", 0, 0, 0), 0);
     }
 
+}
+
+
+// Bounded delay resolution for already resident modules. This does not
+// implicitly load a new image or bypass any normal admission/attach checks.
+fn phoenix_image_span(modules:&Modules, memory:&GuestMemory, base:u64, at:u64, len:u64)->bool {
+    len != 0 && modules.image_containing(memory,at)==Some(base)
+        && at.checked_add(len-1).is_some_and(|end|modules.image_containing(memory,end)==Some(base))
+}
+fn phoenix_delay_reject(reason:&str,base:u64,desc:u64,thunk:u64)->Result<Option<u64>,ExitReason>{
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some(){
+        eprintln!("[delay-load] rejected={reason} parent={base:#x} descriptor={desc:#x} thunk={thunk:#x}");
+    }
+    Ok(None)
+}
+fn phoenix_delay_resolve(
+    modules:&Modules, trampolines:&DynamicTrampolines, memory:&mut GuestMemory,
+    base:u64, desc:u64, thunk:u64,
+)->Result<Option<u64>,ExitReason>{
+    let fault=ExitReason::MemoryFault;
+    let span=|m:&GuestMemory,p:u64,n:u64|phoenix_image_span(modules,m,base,p,n);
+    if !span(memory,desc,32)||!span(memory,thunk,8)||thunk%8!=0 {return phoenix_delay_reject("descriptor/thunk outside parent or unaligned",base,desc,thunk);}
+    let mut bytes=[0u8;32];memory.read_bytes(desc,&mut bytes).map_err(fault)?;
+    let word=|off:usize|u32::from_le_bytes(bytes[off..off+4].try_into().expect("descriptor word"));
+    if word(0)!=1 || [4,8,12,16].into_iter().any(|off|word(off)==0) {return phoenix_delay_reject("unsupported descriptor attributes or zero field",base,desc,thunk);}
+    // Only RVA-based descriptors, with an actual name/ordinal table.
+    let rva=|off:usize|base.checked_add(u64::from(word(off))).ok_or(ExitReason::MemoryFault(MemoryError::Overflow));
+    let name=rva(4)?;let hmod=rva(8)?;let iat=rva(12)?;let names=rva(16)?;
+    if hmod%8!=0||iat%8!=0||names%8!=0||!span(memory,hmod,8)||!span(memory,iat,8)||!span(memory,names,8){return phoenix_delay_reject("invalid descriptor cell addresses",base,desc,thunk);}
+    let Some(delta)=thunk.checked_sub(iat) else{return phoenix_delay_reject("thunk precedes IAT",base,desc,thunk);};
+    if delta%8!=0||delta/8>=65536{return phoenix_delay_reject("invalid thunk index",base,desc,thunk);}
+    // Walk the lookup table through this index to reject an index beyond its terminator.
+    let mut raw=0;
+    for off in (0..=delta).step_by(8){
+        let p=names.checked_add(off).ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        if !span(memory,p,8){return phoenix_delay_reject("lookup slot outside image",base,desc,thunk);}
+        raw=memory.read_u64(p).map_err(fault)?;if raw==0{return phoenix_delay_reject("lookup terminator reached",base,desc,thunk);}
+    }
+    let Some(dll)=read_name(memory,name,false).map_err(fault)? else{return phoenix_delay_reject("unreadable DLL name",base,desc,thunk);};
+    if dll.is_empty()||!span(memory,name,dll.len() as u64+1){return phoenix_delay_reject("invalid DLL name span",base,desc,thunk);}
+    let export=if raw>>63!=0 {
+        if raw&0x7fff_ffff_ffff_0000!=0{return phoenix_delay_reject("invalid ordinal encoding",base,desc,thunk);}
+        ImportName::Ordinal(raw as u16)
+    } else {
+        if raw>u32::MAX as u64{return phoenix_delay_reject("invalid name RVA",base,desc,thunk);}
+        let p=base.checked_add(raw).and_then(|p|p.checked_add(2)).ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        if !span(memory,p-2,3){return phoenix_delay_reject("invalid name hint span",base,desc,thunk);}
+        let Some(symbol)=read_name(memory,p,false).map_err(fault)? else{return phoenix_delay_reject("unreadable export name",base,desc,thunk);};
+        if symbol.is_empty()||!span(memory,p,symbol.len() as u64+1){return phoenix_delay_reject("invalid export name span",base,desc,thunk);}
+        ImportName::Name(symbol)
+    };
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        eprintln!("[delay-load] dll={dll:?} export={export:?} parent={base:#x} descriptor={desc:#x} thunk={thunk:#x} named={:?}",modules.named(memory,name,false));
+    }
+    // Cold resolution is restricted to the registered shell provider.
+    // Do not implicitly load guest images or accept unregistered exports.
+    // The existing reference-count increment happens only after the IAT
+    // preflight and actual export lookup have succeeded.
+    let loaded=modules.loaded(memory,name,false).map_err(fault)?;
+    let cold=if loaded.is_none() && dll.eq_ignore_ascii_case("shell32.dll") {
+        modules.named(memory,name,false).map_err(fault)?
+            .filter(|&h| h==PHOENIX_SHELL32_HANDLE && modules.exports.get(&h)
+                .is_some_and(|exports|exports.contains_key(&export)))
+    } else {None};
+    let Some(handle)=loaded.or(cold) else{return phoenix_delay_reject("provider not resident or unknown",base,desc,thunk);};
+    if cold.is_some() && memory.read_u64(hmod).map_err(fault)?!=0 {
+        return phoenix_delay_reject("cold provider with stale cached handle",base,desc,thunk);
+    }
+    let existing=memory.read_u64(hmod).map_err(fault)?;
+    if existing!=0&&existing!=handle{return phoenix_delay_reject("cached module handle mismatch",base,desc,thunk);}
+    // Preflight both writes. Reject overlapping cells and descriptor mutation.
+    let overlap=|a:u64,n:u64,b:u64,k:u64|a<b.saturating_add(k)&&b<a.saturating_add(n);
+    if overlap(hmod,8,thunk,8)||overlap(hmod,8,desc,32)||overlap(thunk,8,desc,32)
+        ||overlap(hmod,8,names,delta+8)||overlap(thunk,8,names,delta+8){return phoenix_delay_reject("overlapping descriptor or cells",base,desc,thunk);}
+    memory.check_write(thunk,8).map_err(fault)?;
+    memory.check_write(hmod,8).map_err(fault)?;
+    if modules.is_dynamic_module(handle)&&!modules.can_acquire_dynamic_reference(handle){return phoenix_delay_reject("dynamic provider not ready",base,desc,thunk);}
+    let Some(target)=modules.procedure_address(memory,handle,&export,trampolines) else{return phoenix_delay_reject("export absent from provider catalog",base,desc,thunk);};
+    if existing==0&&!modules.increment_count(handle){return phoenix_delay_reject("reference count overflow",base,desc,thunk);}
+    memory.write_u64(hmod,handle).map_err(fault)?;
+    memory.write_u64(thunk,target).map_err(fault)?;
+    Ok(Some(target))
+}
+fn register_phoenix_delay(registry:&mut ImportRegistry,state:&Arc<ServicesState>,catalog:&ModuleCatalog){
+    let cat=catalog.clone();let trampolines=registry.dynamic_trampolines();let st=Arc::clone(state);
+    registry.register_with_status(KERNEL32,"ResolveDelayLoadedAPI",ServiceStatus::Partial,move |a,c,m|{
+        let thunk=a.get(4,m).map_err(ExitReason::MemoryFault)?;
+        let flags=a.get(5,m).map_err(ExitReason::MemoryFault)?;
+        if std::env::var_os("XENORA_MODULE_TRACE").is_some(){
+            eprintln!("[delay-load] parent={:#x} descriptor={:#x} dll_hook={:#x} system_hook={:#x} thunk={thunk:#x} flags={flags:#x}",a.rcx,a.rdx,a.r8,a.r9);
+        }
+        if flags!=0{return st.fail(c.gs_base,87,0);}
+        let modules=cat.get().expect("module catalog");
+        match phoenix_delay_resolve(modules,&trampolines,m,a.rcx,a.rdx,thunk)?{
+            Some(target)=>Ok(target),
+            // Full DLL failure callbacks and new-image loading are explicit
+            // boundaries, never a fake target or null pointer success.
+            None=>Err(ExitReason::IllegalInstruction(0xfe)),
+        }
+    });
+    registry.alias("api-ms-win-core-delayload-l1-1-1.dll",KERNEL32,"ResolveDelayLoadedAPI");
+    let st=Arc::clone(state);
+    registry.register_with_status(KERNEL32,"DelayLoadFailureHook",ServiceStatus::Partial,move |a,_,m|{
+        let Some(dll)=read_name(m,a.rcx,false).map_err(ExitReason::MemoryFault)? else{return Err(ExitReason::IllegalInstruction(0xfe));};
+        let proc=if a.rdx<=u16::MAX as u64 {format!("#{}",a.rdx)}else{
+            let Some(p)=read_name(m,a.rdx,false).map_err(ExitReason::MemoryFault)? else{return Err(ExitReason::IllegalInstruction(0xfe));};p
+        };
+        let Some(entry)=st.phoenix_delay_hook(&dll,&proc) else{return Err(ExitReason::IllegalInstruction(0xfe));};
+        m.fetch_instruction_byte(entry).map_err(ExitReason::MemoryFault)?;
+        Ok(entry)
+    });
+    registry.alias("api-ms-win-core-delayload-l1-1-0.dll",KERNEL32,"DelayLoadFailureHook");
+}
+
+#[cfg(test)]
+mod phoenix_delay_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    #[test]
+    fn resident_delay_thunk_resolves_without_rewriting_lookup_table() {
+        let mut registry=ImportRegistry::new();
+        let state=Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        super::super::register_standard_services(&mut registry,state);
+        let base=0x150000000;
+        let mut m=GuestMemory::new();
+        m.map_region(base,4096,MemoryPermissions::READ_WRITE).unwrap();
+        m.main_image=Some(MainImage{base,size:4096,entry_point:base});
+        let desc=base+0x100;
+        for (i,word) in [1u32,0x200,0x300,0x320,0x340,0,0,0].into_iter().enumerate(){
+            m.write_u32(desc+i as u64*4,word).unwrap();
+        }
+        m.write_bytes(base+0x200,b"kernel32.dll\0").unwrap();
+        m.write_bytes(base+0x382,b"GetCurrentProcessId\0").unwrap();
+        m.write_u64(base+0x340,0x380).unwrap();
+        let catalog=registry.module_catalog.get().unwrap();
+        let trampolines=registry.dynamic_trampolines();
+        let target=phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x320).unwrap().unwrap();
+        assert_ne!(target,0);
+        assert_eq!(m.read_u64(base+0x300).unwrap(),MODULE_BASE);
+        assert_eq!(m.read_u64(base+0x320).unwrap(),target);
+        assert_eq!(m.read_u64(base+0x340).unwrap(),0x380);
+        assert_eq!(phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x328).unwrap(),None);
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_shell_delay_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    #[test]
+    fn cold_shell_export_binds_and_missing_export_does_not_publish() {
+        let mut registry=ImportRegistry::new();
+        let state=Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        super::super::register_standard_services(&mut registry,state);
+        let base=0x150000000;
+        let mut m=GuestMemory::new();
+        m.map_region(base,4096,MemoryPermissions::READ_WRITE).unwrap();
+        m.main_image=Some(MainImage{base,size:4096,entry_point:base});
+        let desc=base+0x100;
+        for (i,word) in [1u32,0x200,0x300,0x320,0x340,0,0,0].into_iter().enumerate(){
+            m.write_u32(desc+i as u64*4,word).unwrap();
+        }
+        m.write_bytes(base+0x200,b"SHELL32.dll\0").unwrap();
+        m.write_bytes(base+0x382,b"NonexistentExport\0").unwrap();
+        m.write_u64(base+0x340,0x380).unwrap();
+        m.write_u64(base+0x320,0x1234).unwrap();
+        let catalog=registry.module_catalog.get().unwrap();
+        let trampolines=registry.dynamic_trampolines();
+        assert_eq!(catalog.loaded(&m,base+0x200,false).unwrap(),None);
+        assert_eq!(phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x320).unwrap(),None);
+        assert_eq!(m.read_u64(base+0x300).unwrap(),0);
+        assert_eq!(m.read_u64(base+0x320).unwrap(),0x1234);
+        assert_eq!(catalog.loaded(&m,base+0x200,false).unwrap(),None);
+        m.write_bytes(base+0x382,b"ShellExecuteW\0").unwrap();
+        let target=phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x320).unwrap().unwrap();
+        assert_eq!(catalog.loaded(&m,base+0x200,false).unwrap(),Some(PHOENIX_SHELL32_HANDLE));
+        assert_eq!(m.read_u64(base+0x300).unwrap(),PHOENIX_SHELL32_HANDLE);
+        assert_eq!(m.read_u64(base+0x320).unwrap(),target);
+        assert_eq!(m.read_u64(base+0x340).unwrap(),0x380);
+        assert_eq!(phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x320).unwrap(),Some(target));
+        assert_eq!(catalog.references.lock().unwrap().counts.get(&PHOENIX_SHELL32_HANDLE),Some(&1));
+    }
 }

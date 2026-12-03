@@ -171,6 +171,10 @@ impl SlotBinding {
 /// once handed out, and the cell's content can still change as the CRT
 /// startup runs.
 pub type DataProvider = Box<dyn Fn(&mut GuestMemory) -> Result<u64, MemoryError> + Send + Sync>;
+/// Opt-in providers whose entire allocation/cache state lives in GuestMemory.
+/// A function pointer avoids sharing closure-captured host caches across a
+/// transactional runtime preparation. Implementations must not mutate globals.
+pub(crate) type RuntimeDataProvider = fn(&mut GuestMemory) -> Result<u64, MemoryError>;
 
 /// Scope of a registered handler's implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,6 +426,7 @@ pub struct ImportRegistry {
     /// Services that are data objects, not functions: binding writes the
     /// variable cell's address into the IAT slot instead of a trampoline.
     data_providers: HashMap<usize, DataProvider>,
+    runtime_data_providers: HashMap<usize, RuntimeDataProvider>,
     dynamic_trampolines: DynamicTrampolines,
     trampoline_to_service: HashMap<u64, usize>, // Trampoline VA -> service_index
     /// Module identity/export catalog owned by this service registry. Kernel32
@@ -450,6 +455,7 @@ impl ImportRegistry {
             callback_tasks: HashMap::new(),
             context_services: Default::default(),
             data_providers: HashMap::new(),
+            runtime_data_providers: HashMap::new(),
             trampoline_to_service: HashMap::new(),
             dynamic_trampolines: DynamicTrampolines::default(),
             module_catalog: crate::services::modules::ModuleCatalog::default(),
@@ -882,6 +888,22 @@ impl ImportRegistry {
         self.data_providers.insert(index, Box::new(provider));
     }
 
+    pub(crate) fn register_runtime_data(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        provider: RuntimeDataProvider,
+    ) {
+        self.register_data(module, symbol, status, provider);
+        let index = self.service_index(module, symbol).expect("registered runtime data");
+        self.runtime_data_providers.insert(index, provider);
+    }
+
+    pub(crate) fn runtime_data_providers(&self) -> HashMap<usize, RuntimeDataProvider> {
+        self.runtime_data_providers.clone()
+    }
+
     /// Bind one import slot to the service registered for `module` and `name`.
     ///
     /// This is the single-slot form used by the multi-module startup path,
@@ -1007,6 +1029,18 @@ impl ImportRegistry {
             |_, _, _| Err(ExitReason::IllegalInstruction(0xff)),
             start,
         );
+    }
+
+    /// Add a callback task to an already registered, ordinary service.
+    /// Its direct handler remains available for non-dispatch unit probes.
+    pub(crate) fn attach_phoenix_callback(
+        &mut self, module: &str, symbol: &str,
+        start: impl Fn(&Win64Args, u64, &mut GuestMemory, u64) -> Result<CallbackStart, ExitReason>
+            + Send + Sync + 'static,
+    ) {
+        let index = self.service_index(module, symbol).expect("existing service");
+        assert!(!self.callback_tasks.contains_key(&index), "callback already installed");
+        self.callback_tasks.insert(index, Box::new(start));
     }
 
     /// A callback task with a direct host handler for invocations that need

@@ -29,6 +29,9 @@ mod crt_arguments;
 mod crt_callbacks;
 mod crt_clock;
 mod crt_ctype;
+mod phoenix_private_crt;
+mod phoenix_final_queries;
+mod phoenix_desktop_queries;
 mod crt_files;
 mod crt_float;
 mod crt_format;
@@ -70,6 +73,9 @@ pub(crate) mod modules;
 mod msvc_basic_ios;
 mod msvc_condition;
 mod msvc_ctype;
+mod phoenix_final_services;
+mod phoenix_provider_services;
+mod phoenix_cert_wnf;
 mod msvc_exception_data;
 mod msvc_exception_query;
 mod msvc_ios_lifecycle;
@@ -497,6 +503,11 @@ pub struct ServicesState {
     pub(crate) oleauto: Mutex<oleauto::OleAuto>,
     pub(crate) network: Mutex<network::Network>,
     pub(crate) eventing: Mutex<eventing::Eventing>,
+    phoenix_wnf: Mutex<BTreeMap<u64, (u32, Vec<u8>)>>,
+    phoenix_providers: Mutex<phoenix_provider_services::Providers>,
+    phoenix_certificates: Mutex<phoenix_cert_wnf::Certificates>,
+    phoenix_wnf_subscriptions: Mutex<phoenix_cert_wnf::Subscriptions>,
+    phoenix_dialog: Mutex<Option<phoenix_final_services::DialogHandler>>,
     pub(crate) winrt: Mutex<winrt::WinRt>,
     startup: Mutex<startup_info::StartupState>,
     synch: Mutex<synch::Synch>,
@@ -796,6 +807,11 @@ impl ServicesState {
             oleauto: Mutex::default(),
             network: Mutex::default(),
             eventing: Mutex::default(),
+            phoenix_wnf: Mutex::default(),
+            phoenix_providers: Mutex::default(),
+            phoenix_certificates: Mutex::default(),
+            phoenix_wnf_subscriptions: Mutex::default(),
+            phoenix_dialog: Mutex::default(),
             winrt: Mutex::default(),
             threads: Mutex::default(),
             hooks: Arc::default(),
@@ -1939,7 +1955,6 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     wave87_register_api_sets(registry);
     wave87b_crt::register(registry);
     register_msvcp_win_aliases(registry);
-    modules::register(registry, &state);
 
     // PHOENIX II: Wave 110 API-set recovery
     registry.alias("api-ms-win-core-com-l1-1-0.dll", "combase.dll", "CoWaitForMultipleHandles");
@@ -1966,6 +1981,206 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.try_ordinal_alias("oleaut32.dll", "SysStringLen", 7).expect("OLE ordinal 7");
     registry.try_ordinal_alias("oleaut32.dll", "VariantInit", 8).expect("OLE ordinal 8");
     registry.try_ordinal_alias("oleaut32.dll", "VariantClear", 9).expect("OLE ordinal 9");
+    // PHOENIX: Wave 113 bounded scalar SAFEARRAY support.
+    com_fixture::register_standard_arrays(registry);
+
+    for (ordinal, symbol) in [
+        (19, "SafeArrayGetUBound"),
+        (20, "SafeArrayGetLBound"),
+        (25, "SafeArrayGetElement"),
+        (26, "SafeArrayPutElement"),
+        (411, "SafeArrayCreateVector"),
+    ] {
+        registry.try_ordinal_alias("oleaut32.dll", symbol, ordinal)
+            .expect("SAFEARRAY ordinal");
+    }
+
+
+    // PHOENIX: Wave 114 private CRT batch A
+    {
+        const PRIVATE: &str =
+            "api-ms-win-crt-private-l1-1-0.dll";
+
+        registry.register_with_status(
+            PRIVATE,
+            "_o_toupper",
+            ServiceStatus::Partial,
+            |args, cpu, memory| {
+                crt_ctype::toupper(
+                    memory, cpu.gs_base, args.rcx
+                )
+            },
+        );
+
+        registry.register_with_status(
+            PRIVATE,
+            "_o__stricmp",
+            ServiceStatus::Partial,
+            |args, _, memory| {
+                crt::crt_stricmp(
+                    memory, args.rcx, args.rdx, u64::MAX
+                )
+            },
+        );
+
+        registry.register_with_status(
+            PRIVATE,
+            "_o__wcsnicmp",
+            ServiceStatus::Partial,
+            |args, _, memory| {
+                if args.r8 > 1_048_576 {
+                    return Err(ExitReason::IllegalInstruction(0xfe));
+                }
+                crt_wide::wcsnicmp(
+                    memory, args.rcx, args.rdx, args.r8
+                )
+            },
+        );
+
+        let private_random = crt_legacy::RandState::default();
+        let private_state = Arc::clone(&state);
+
+        registry.register_with_status(
+            PRIVATE,
+            "_o_rand",
+            ServiceStatus::Partial,
+            move |_, cpu, _| {
+                crt_legacy::rand_typed(
+                    &private_state,
+                    &private_random,
+                    cpu.gs_base,
+                )
+            },
+        );
+    }
+
+    phoenix_private_crt::register(registry);
+
+    // PHOENIX: Mega Batch 116-118
+    crt::register_private_integer(registry);
+
+    // Preserve the existing context-aware C++ EH dispatcher.
+    for symbol in [
+        "_CxxThrowException",
+        "__CxxFrameHandler3",
+    ] {
+        registry.try_alias(
+            "api-ms-win-crt-private-l1-1-0.dll",
+            "vcruntime140.dll",
+            symbol,
+        ).expect("private CRT exception binding");
+    }
+
+    registry.try_alias(
+        "msvcp_win.dll",
+        "msvcp140.dll",
+        "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+    ).expect("MSVCP snextc");
+
+    // ios_base::operator bool is equivalent to !fail().
+    registry.register_with_status(
+        "msvcp_win.dll",
+        "??Bios_base@std@@QEBA_NXZ",
+        ServiceStatus::Partial,
+        |args, _, memory| {
+            let failed = msvc_stl::ios_fail_typed(
+                memory, args.rcx
+            )?;
+
+            Ok(u64::from(failed == 0))
+        },
+    );
+
+    // PHOENIX: Batch 119-124
+    phoenix_private_crt::register_batch(registry, &state);
+    for symbol in ["__std_type_info_compare", "__std_terminate"] {
+        registry.try_alias("api-ms-win-crt-private-l1-1-0.dll", "vcruntime140.dll", symbol)
+            .expect("private CRT exact VCRT export");
+    }
+    // PHOENIX: Batch 125-130
+    crt_streams::register_phoenix_private_format(registry);
+    crt_callbacks::register_phoenix_private_cleanup(registry);
+    msvc_exception_data::register_phoenix_private_exception(registry);
+    crt_arguments::register_phoenix_private_startup(registry, &state);
+    // PHOENIX: Batch 131-136
+    phoenix_private_crt::register_phoenix_multibyte(registry, &state);
+    registry::register_phoenix_registry(registry, &state);
+    registry.register_with_status(
+        "msvcp_win.dll", "??0_Locinfo@std@@QEAA@PEBD@Z", ServiceStatus::Partial,
+        |a,_,m| {
+            if a.rcx==0 || a.rdx==0 {return Err(ExitReason::IllegalInstruction(0xfe));}
+            m.validate_access(a.rcx,64,"write").map_err(ExitReason::MemoryFault)?;
+            let first=m.read_u8(a.rdx).map_err(ExitReason::MemoryFault)?;
+            if first!=0 && (first!=b'C' || m.read_u8(a.rdx.checked_add(1).ok_or(ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?).map_err(ExitReason::MemoryFault)?!=0) {
+                return Err(ExitReason::IllegalInstruction(0xfe));
+            }
+            msvc_lockit::locinfo_ctor_typed(m,a.rcx,0,a.rdx)
+        },
+    );
+    let once_state=Arc::clone(&state);
+    registry.register_callback_task(
+        "msvcp_win.dll", "?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z", ServiceStatus::Partial,
+        move |a,teb,m,scratch| synch::init_once_execute_once(&once_state,m,teb,scratch,a.rcx,a.rdx,a.r8,0),
+    );
+    // PHOENIX: Batch 137-142
+    msvc_locale::register_phoenix_collation(registry);
+    msvc_ctype::register_phoenix_ctype(registry);
+    files::register_phoenix_search(registry,&state);
+    phoenix_private_crt::register_phoenix_new_handler(registry);
+    {
+        let st=Arc::clone(&state);
+        registry.register_with_status("api-ms-win-security-sddl-l1-1-0.dll","ConvertSidToStringSidW",ServiceStatus::Partial,move |a,c,m|{
+            if a.rcx==0 || a.rdx==0{return st.fail(c.gs_base,87,0);}
+            let mut head=[0u8;8];
+            m.read_bytes(a.rcx,&mut head).map_err(ExitReason::MemoryFault)?;
+            if head[0]!=1||head[1]>15{return st.fail(c.gs_base,1337,0);}
+            let authority=head[2..8].iter().fold(0u64,|v,b|(v<<8)|u64::from(*b));
+            let auth=if authority>u32::MAX as u64{format!("0x{authority:012x}")}else{authority.to_string()};
+            let mut text=format!("S-1-{auth}");
+            for i in 0..u64::from(head[1]){
+                let p=a.rcx.checked_add(8+i*4).ok_or(ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+                let value=m.read_u32(p).map_err(ExitReason::MemoryFault)?;
+                text.push_str(&format!("-{value}"));
+            }
+            let mut bytes=Vec::new();for v in text.encode_utf16().chain([0]){bytes.extend(v.to_le_bytes());}
+            m.validate_access(a.rdx,8,"write").map_err(ExitReason::MemoryFault)?;
+            let Ok(p)=m.map_heap_allocation(crate::memory::PROCESS_HEAP,bytes.len())else{return st.fail(c.gs_base,8,0);};
+            if let Err(e)=m.write_bytes(p,&bytes).and_then(|_|m.write_u64(a.rdx,p)){
+                m.release_heap_allocation(crate::memory::PROCESS_HEAP,p);return Err(ExitReason::MemoryFault(e));
+            }
+            Ok(1)
+        });
+        registry.register_with_status("api-ms-win-shcore-unicodeansi-l1-1-0.dll","SHUnicodeToAnsi",ServiceStatus::Partial,|a,_,m|{
+            let cap=a.r8 as u32 as i32;
+            if cap<=0||a.rcx==0||a.rdx==0{return Ok(0);}
+            if cap>1_048_576{return Err(ExitReason::IllegalInstruction(0xfe));}
+            let mut units=Vec::new();let mut ended=false;
+            for i in 0..1_048_576u64{
+                let p=a.rcx.checked_add(i*2).ok_or(ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?;
+                let v=m.read_u16(p).map_err(ExitReason::MemoryFault)?;
+                if v==0{ended=true;break;}units.push(v);
+            }
+            if !ended{return Err(ExitReason::IllegalInstruction(0xfe));}
+            // Existing Xenora ACP is UTF-8; preserve complete scalar sequences.
+            let text=String::from_utf16_lossy(&units);let mut n=text.len().min(cap as usize-1);
+            while !text.is_char_boundary(n){n-=1;}
+            let mut bytes=text.as_bytes()[..n].to_vec();bytes.push(0);
+            m.write_bytes(a.rdx,&bytes).map_err(ExitReason::MemoryFault)?;
+            Ok(bytes.len() as u64)
+        });
+    }
+    // PHOENIX: Batch 143-148
+    phoenix_final_queries::register(registry, &state);
+    advapi::register_phoenix_account_lookup(registry, &state);
+    // PHOENIX: Batch 149-154
+    phoenix_desktop_queries::register(registry);
+    // PHOENIX: Batch 155-160
+    phoenix_final_services::register(registry, &state);
+    // PHOENIX: Batch 161-172 provider-backed desktop services.
+    phoenix_provider_services::register(registry, &state);
+    // PHOENIX: Batch 173-179
+    phoenix_cert_wnf::register(registry, &state);
+    modules::register(registry, &state);
 }
 
 // msvcp_win.dll is the Windows-shipped import name for the same documented
@@ -1973,6 +2188,25 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 // symbols with a concrete implementation; unsupported exports remain errors.
 fn register_msvcp_win_aliases(registry: &mut ImportRegistry) {
     let symbols = [
+        // PHOENIX: Wave 112 MSVCP recovery
+        "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+        "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+        "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
+        "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
+        "?_Xout_of_range@std@@YAXPEBD@Z",
+        "?_Xinvalid_argument@std@@YAXPEBD@Z",
+        "?_Xbad_function_call@std@@YAXXZ",
+        "?_Xbad_alloc@std@@YAXXZ",
+        "?_Throw_C_error@std@@YAXH@Z",
+        "?_Xlength_error@std@@YAXPEBD@Z",
+        "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+        "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z",
+        "??Bid@locale@std@@QEAA_KXZ",
+        "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+        "?_Syserror_map@std@@YAPEBDH@Z",
         "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
         "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
         "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",

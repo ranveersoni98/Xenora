@@ -34,6 +34,7 @@ enum Kind {
     OutOfRange,
     Runtime,
     System(u32),
+    Regex(u32),
 }
 
 impl Kind {
@@ -49,6 +50,7 @@ impl Kind {
             Self::Length => &[b".?AVlength_error@std@@", LOGIC, EX],
             Self::OutOfRange => &[b".?AVout_of_range@std@@", LOGIC, EX],
             Self::Runtime => &[b".?AVruntime_error@std@@", EX],
+            Self::Regex(_) => &[b".?AVregex_error@std@@", b".?AVruntime_error@std@@", EX],
             Self::System(_) => &[
                 b".?AVsystem_error@std@@",
                 b".?AV_System_error@std@@",
@@ -62,6 +64,16 @@ impl Kind {
         match self {
             Self::BadAlloc => return Ok(b"bad allocation".to_vec()),
             Self::BadFunction => return Ok(b"bad function call".to_vec()),
+            Self::Regex(code) => {
+                const MESSAGES: [&str; 15] = [
+                    "Invalid collating element", "Invalid character class", "Invalid escape",
+                    "Invalid back reference", "Unmatched brackets", "Unmatched parentheses",
+                    "Unmatched braces", "Invalid repetition range", "Invalid character range",
+                    "Insufficient regex storage", "Invalid repetition", "Regex complexity limit",
+                    "Regex stack limit", "Regex parse error", "Regex syntax error",
+                ];
+                return MESSAGES.get(code as usize).map(|s|s.as_bytes().to_vec()).ok_or(BAD);
+            },
             _ => {}
         }
         if ptr == 0 {
@@ -120,6 +132,7 @@ fn arena(
     put64(&mut bytes, 0, at(object, VTABLE)?);
     put64(&mut bytes, 8, message);
     bytes[16] = 1; // __std_exception_data: owned message
+    if let Kind::Regex(code) = kind { put32(&mut bytes, 24, code); }
     put64(&mut bytes, VTABLE as usize, vtable[0]);
     put64(&mut bytes, VTABLE as usize + 8, vtable[1]);
     put32(&mut bytes, INFO as usize + 12, ARRAY as u32);
@@ -136,6 +149,8 @@ fn arena(
             ct + 20,
             if matches!(kind, Kind::System(_)) && i < 2 {
                 40
+            } else if matches!(kind, Kind::Regex(_)) && i == 0 {
+                32
             } else {
                 24
             },
@@ -358,6 +373,12 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         "?_Xruntime_error@std@@YAXPEBD@Z",
         ServiceStatus::Partial,
         move |a, c, m| throw_class(a, c, m, Kind::Runtime, entries),
+    );
+    registry.register_context_service_with(
+        "msvcp_win.dll",
+        "?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z",
+        ServiceStatus::Partial,
+        move |a, c, m| throw_class(a, c, m, Kind::Regex(a.rcx as u32), entries),
     );
     register_system(registry, entries);
 }
@@ -699,6 +720,7 @@ mod tests {
             Kind::Length,
             Kind::OutOfRange,
             Kind::Runtime,
+            Kind::Regex(4),
         ] {
             let mut memory = GuestMemory::new();
             memory
@@ -732,6 +754,11 @@ mod tests {
             );
             let exception = memory.msvc_exceptions.values().next().unwrap();
             assert_eq!(exception.kind, kind);
+            if let Kind::Regex(code) = kind {
+                assert_eq!(memory.read_u32(exception.object() + 24).unwrap(), code);
+                assert!(exception.matches(b".?AVregex_error@std@@"));
+                assert!(exception.matches(b".?AVruntime_error@std@@"));
+            }
         }
     }
 

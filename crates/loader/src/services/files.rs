@@ -3870,3 +3870,48 @@ mod tests {
         assert_eq!(drive.drive_mkdir("u"), Err(super::super::crt_files::EEXIST));
     }
 }
+
+pub(super) fn register_phoenix_search(registry:&mut crate::imports::ImportRegistry,state:&std::sync::Arc<ServicesState>){
+    use crate::imports::ServiceStatus;
+    let st=std::sync::Arc::clone(state);
+    registry.register_with_status("api-ms-win-core-processenvironment-l1-1-0.dll","SearchPathW",ServiceStatus::Partial,move |a,c,m|{
+        let buffer=a.get(4,m).map_err(ExitReason::MemoryFault)?;
+        let part=a.get(5,m).map_err(ExitReason::MemoryFault)?;
+        let Some(mut name)=read_guest_path(m,a.rdx).map_err(ExitReason::MemoryFault)? else{return st.fail(c.gs_base,87,0);};
+        if !name.rsplit('\\').next().unwrap_or("").contains('.') && a.r8!=0 {
+            let Some(ext)=read_guest_path(m,a.r8).map_err(ExitReason::MemoryFault)? else{return st.fail(c.gs_base,87,0);};
+            if !ext.starts_with('.')||ext.contains('\\'){return st.fail(c.gs_base,87,0);}
+            name.push_str(&ext);
+        }
+        let candidates=if name.contains('\\')||name.contains(':'){vec![name]}else{
+            if a.rcx==0 {return Err(ExitReason::IllegalInstruction(0xfe));}
+            let Some(dirs)=read_guest_path(m,a.rcx).map_err(ExitReason::MemoryFault)? else{return st.fail(c.gs_base,87,0);};
+            dirs.split(';').map(|d|if d.is_empty(){name.clone()}else{format!("{}\\{}",d.trim_end_matches('\\'),name)}).collect()
+        };
+        let mut found=None;
+        for p in candidates {
+            if let Some(key)=resolve_bare_path(&st,&p){
+                let objects=st.objects.lock().expect("guest object state");
+                if let Some(resolved)=objects.drive_follow(&key,true){
+                    if matches!(objects.drive_entry(&resolved),DriveEntry::File){found=Some(key);break;}
+                }
+            }
+        }
+        let Some(key)=found else{return st.fail(c.gs_base,2,0);};
+        let path=format!("c:\\{key}");
+        let units:Vec<u16>=path.encode_utf16().collect();
+        let size=units.len() as u64;
+        if a.r9<=size {return Ok(size+1);}
+        if buffer==0{return st.fail(c.gs_base,87,0);}
+        let mut bytes=Vec::with_capacity((units.len()+1)*2);
+        for v in units.iter().copied().chain([0]){bytes.extend(v.to_le_bytes());}
+        m.validate_access(buffer,bytes.len(),"write").map_err(ExitReason::MemoryFault)?;
+        if part!=0{m.validate_access(part,8,"write").map_err(ExitReason::MemoryFault)?;}
+        m.write_bytes(buffer,&bytes).map_err(ExitReason::MemoryFault)?;
+        if part!=0{
+            let index=units.iter().rposition(|u|*u==92).map_or(0,|i|i+1);
+            m.write_u64(part,buffer+2*index as u64).map_err(ExitReason::MemoryFault)?;
+        }
+        Ok(size)
+    });
+}

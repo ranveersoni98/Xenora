@@ -10,10 +10,9 @@
 //! is deliberately not performed here either; the returned initializer
 //! sequence is consumed by the callback-task layer in the module services.
 //!
-//! Data imports from services are honestly refused rather than bound: their
-//! providers are host closures inside the registry that this layer cannot
-//! reach. Runtime-loaded modules importing service data cells fail before
-//! mutation with an explicit error.
+//! Explicitly opted-in memory-local data providers are captured alongside
+//! function keys and resolved inside the memory preparation transaction.
+//! All other service data providers remain unsupported at runtime.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -100,6 +99,7 @@ pub(crate) fn map_module_data(
 /// loads importing the same service never consume extra trampoline state.
 pub(crate) struct RuntimeServiceKeys {
     keys: HashMap<(String, ImportName), (usize, ServiceStatus, bool)>,
+    data_providers: HashMap<usize, crate::imports::RuntimeDataProvider>,
     trampolines: DynamicTrampolines,
 }
 
@@ -116,6 +116,7 @@ impl RuntimeServiceKeys {
         }
         Self {
             keys,
+            data_providers: registry.runtime_data_providers(),
             trampolines: registry.dynamic_trampolines(),
         }
     }
@@ -581,7 +582,7 @@ pub(crate) fn prepare_runtime_module_load(
             }.to_string());
             continue;
         }
-        if data {
+        if data && !services.data_providers.contains_key(&index) {
             failure_code = 50;
             failures.push(RuntimeLoadError::UnsupportedDataImport {
                 module: module.clone(),
@@ -716,9 +717,15 @@ pub(crate) fn prepare_runtime_module_load(
             // of the same service. A rolled-back preparation therefore leaves
             // no exploitable guest-visible state behind — nothing in guest
             // memory references the trampoline.
-            let trampoline = services.trampolines.expose(index);
+            // Data imports point to actual writable guest cells, never code.
+            // Their providers are memory-local and participate in rollback.
+            let address = if let Some(provider) = services.data_providers.get(&index) {
+                provider(memory).map_err(RuntimeLoadError::Memory)?
+            } else {
+                services.trampolines.expose(index)
+            };
             memory
-                .write_u64_bypass(slot_address, trampoline)
+                .write_u64_bypass(slot_address, address)
                 .map_err(RuntimeLoadError::Memory)?;
         }
         let written = iat_report.written_slot_count() + service_slots.len();
@@ -1922,5 +1929,23 @@ mod tests {
             assert!(modules.detach_init(base).is_none(), "catalog {base:x}");
             assert!(memory.read_u64(base).is_err(), "memory {base:x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod phoenix_runtime_data_rollback {
+    use crate::memory::GuestMemory;
+    #[test]
+    fn snapshot_rollback_restores_locale_cell_allocation_state() {
+        let mut memory=GuestMemory::new();
+        let before=memory.clone();
+        let first=memory.phoenix_locale_id_cell(0).unwrap();
+        memory.write_u64(first,99).unwrap();
+        memory=before;
+        assert!(memory.read_u64(first).is_err());
+        let new=memory.phoenix_locale_id_cell(0).unwrap();
+        assert_eq!(memory.read_u64(new).unwrap(),0);
+        assert_eq!(memory.phoenix_locale_id_cell(0).unwrap(),new);
+        assert_ne!(memory.phoenix_locale_id_cell(1).unwrap(),new);
     }
 }

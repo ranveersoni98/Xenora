@@ -1330,3 +1330,38 @@ pub(super) fn fls_free(
         args: [first, 0, 0, 0],
     })
 }
+
+pub(super) fn phoenix_destroy_private_type_names(
+    state: &ServicesState, memory: &mut GuestMemory, header: u64,
+) -> Result<u64, ExitReason> {
+    let _serial = state.synch.lock().expect("guest synchronization state");
+    let (depth, sequence, first) = read_slist(memory, header)?;
+    memory.validate_access(header, 16, "write").map_err(fault)?;
+    if depth == 0 {
+        if first != 0 { return unsupported(); }
+        return Ok(0);
+    }
+    let Some(heap) = memory.phoenix_private_heap(false) else {
+        return unsupported();
+    };
+    let mut nodes = Vec::with_capacity(depth as usize);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut current = first;
+    for _ in 0..depth {
+        if current == 0 || !current.is_multiple_of(16) || !seen.insert(current)
+            || memory.heap_allocation_size(heap, current).is_none_or(|size|size < 8)
+        { return unsupported(); }
+        let size = memory.heap_allocation_size(heap,current).expect("validated allocation") as u64;
+        if header < current.saturating_add(size) && current < header.saturating_add(16) {
+            return unsupported();
+        }
+        nodes.push(current);
+        current = memory.read_u64(current).map_err(fault)?;
+    }
+    if current != 0 { return unsupported(); }
+    write_slist(memory, header, 0, sequence, 0)?;
+    for node in nodes {
+        if !memory.release_heap_allocation(heap, node) { return unsupported(); }
+    }
+    Ok(0)
+}

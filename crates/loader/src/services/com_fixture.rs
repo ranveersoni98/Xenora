@@ -516,6 +516,10 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
 /// Explicitly register additional synthetic COM/WinRT classes and bounded
 /// Automation services in a caller-owned guest session. This opt-in seam
 /// allows native guest tests while the standard runtime catalog is coordinated.
+pub(super) fn register_standard_arrays(registry: &mut ImportRegistry) {
+    automation::register_arrays(registry);
+}
+
 pub fn register_extensions(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     if !registry.has_binding(MODULE, "QueryInterface") {
         register(registry, state);

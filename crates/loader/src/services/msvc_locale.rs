@@ -328,6 +328,67 @@ fn prepare(memory: &mut GuestMemory, shared: &Shared) -> Result<(), ExitReason> 
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, shared: Shared) {
+    registry.register_runtime_data(
+        "msvcp_win.dll", "?id@?$collate@D@std@@2V0locale@2@A",
+        ServiceStatus::Partial, |memory| memory.phoenix_locale_id_cell(0),
+    );
+    registry.register_runtime_data(
+        "msvcp_win.dll", "?id@?$ctype@D@std@@2V0locale@2@A",
+        ServiceStatus::Partial, |memory| memory.phoenix_locale_id_cell(1),
+    );
+    registry.register_with_status("msvcp_win.dll","?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",ServiceStatus::Partial,|a,_,m|{
+        // LC_CTYPE category query and already-constructed facet only.
+        // Do not manufacture a ctype object when construction is requested.
+        if a.rcx!=0 && m.read_u64(a.rcx).map_err(ExitReason::MemoryFault)?==0 {
+            return Err(LIMIT);
+        }
+        Ok(2)
+    });
+
+    const PHX_FACET:&str="xenora_phoenix_facet.dll";
+    registry.register_with_status(PHX_FACET,"Delete",ServiceStatus::Partial,|a,_,m|{
+        let flags=a.rdx as u32;
+        if flags & !1 != 0 {return Err(LIMIT);}
+        m.validate_access(a.rcx,16,"read").map_err(ExitReason::MemoryFault)?;
+        if flags&1!=0 && !m.release_heap_allocation(PROCESS_HEAP,a.rcx){return Err(LIMIT);}
+        Ok(a.rcx)
+    });
+    registry.register_with_status(PHX_FACET,"Incref",ServiceStatus::Partial,|a,_,m|addref(m,a.rcx,1).map(|_|0));
+    registry.register_with_status(PHX_FACET,"Decref",ServiceStatus::Partial,|a,_,m|{
+        let n=m.read_u32(field(a.rcx,REFS)?).map_err(ExitReason::MemoryFault)?;
+        if n==0{return Err(LIMIT);}
+        Ok(if addref(m,a.rcx,-1)?==0{a.rcx}else{0})
+    });
+    let entries=["Delete","Incref","Decref"].map(|sym|{
+        let i=registry.service_index(PHX_FACET,sym).expect("base facet slot");
+        registry.dynamic_trampolines().expose(i)
+    });
+    let base_table=Arc::new(Mutex::new(0u64));
+    let ctor_table=Arc::clone(&base_table);
+    registry.register_with_status("msvcp_win.dll","??0facet@locale@std@@IEAA@_K@Z",ServiceStatus::Partial,move |a,_,m|{
+        m.validate_access(a.rcx,16,"write").map_err(ExitReason::MemoryFault)?;
+        let mut table=ctor_table.lock().expect("base facet vtable");
+        if *table==0{
+            let p=m.map_heap_allocation(PROCESS_HEAP,32).map_err(ExitReason::MemoryFault)?;
+            for (i,v) in entries.into_iter().enumerate(){m.write_u64(p+8+8*i as u64,v).map_err(ExitReason::MemoryFault)?;}
+            *table=p+8;
+        }
+        m.write_u64(a.rcx,*table).map_err(ExitReason::MemoryFault)?;
+        m.write_u32(field(a.rcx,REFS)?,a.rdx as u32).map_err(ExitReason::MemoryFault)?;
+        Ok(a.rcx)
+    });
+    registry.register_with_status("msvcp_win.dll","??1facet@locale@std@@MEAA@XZ",ServiceStatus::Partial,move |a,_,m|{
+        // Base destructor owns no dynamic members; restore the base vptr.
+        let mut table=base_table.lock().expect("base facet vtable");
+        m.validate_access(a.rcx,16,"write").map_err(ExitReason::MemoryFault)?;
+        if *table==0{
+            let p=m.map_heap_allocation(PROCESS_HEAP,32).map_err(ExitReason::MemoryFault)?;
+            for (i,v) in entries.into_iter().enumerate(){m.write_u64(p+8+8*i as u64,v).map_err(ExitReason::MemoryFault)?;}
+            *table=p+8;
+        }
+        m.write_u64(a.rcx,*table).map_err(ExitReason::MemoryFault)?;
+        Ok(a.rcx)
+    });
     let counter_state = Arc::clone(&shared);
     registry.register_data(
         MODULE,
@@ -874,4 +935,46 @@ mod tests {
         assert_eq!(locimp_copy_facets(&mut memory, object, object), Ok(()));
         assert_eq!(locimp_release_facets(&mut memory, object), Ok(()));
     }
+}
+
+fn phoenix_range(m:&GuestMemory,start:u64,end:u64)->Result<Vec<u8>,ExitReason>{
+    let size=end.checked_sub(start).filter(|n|*n<=1_048_576).ok_or(LIMIT)? as usize;
+    let mut bytes=vec![0u8;size];
+    if size!=0 {m.read_bytes(start,&mut bytes).map_err(ExitReason::MemoryFault)?;}
+    Ok(bytes)
+}
+fn phoenix_collvec(m:&GuestMemory,p:u64)->Result<(),ExitReason>{
+    if p==0 {return Ok(());}
+    let name=m.read_u64(field(p,8)?).map_err(ExitReason::MemoryFault)?;
+    if name!=0 {return Err(LIMIT);}
+    Ok(())
+}
+pub(super) fn register_phoenix_collation(registry:&mut ImportRegistry){
+    const DLL:&str="msvcp_win.dll";
+    registry.register_with_status(DLL,"?_Getcoll@_Locinfo@std@@QEBA?AU_Collvec@@XZ",ServiceStatus::Partial,|a,_,m|{
+        // Member aggregate return: this in RCX, hidden result in RDX.
+        let mut loc=[0u8;64];
+        m.read_bytes(a.rcx,&mut loc).map_err(ExitReason::MemoryFault)?;
+        if loc.iter().any(|v|*v!=0)||a.rdx==0 {return Err(LIMIT);}
+        m.write_bytes(a.rdx,&[0;16]).map_err(ExitReason::MemoryFault)?;
+        Ok(a.rdx)
+    });
+    registry.register_with_status(DLL,"_Strcoll",ServiceStatus::Partial,|a,_,m|{
+        let vec=a.get(4,m).map_err(ExitReason::MemoryFault)?;
+        phoenix_collvec(m,vec)?;
+        let lhs=phoenix_range(m,a.rcx,a.rdx)?;
+        let rhs=phoenix_range(m,a.r8,a.r9)?;
+        Ok(match lhs.cmp(&rhs){std::cmp::Ordering::Less=>u32::MAX as u64,std::cmp::Ordering::Equal=>0,std::cmp::Ordering::Greater=>1})
+    });
+    registry.register_with_status(DLL,"_Strxfrm",ServiceStatus::Partial,|a,_,m|{
+        let vec=a.get(4,m).map_err(ExitReason::MemoryFault)?;
+        phoenix_collvec(m,vec)?;
+        let bytes=phoenix_range(m,a.r8,a.r9)?;
+        let cap=a.rdx.checked_sub(a.rcx).ok_or(LIMIT)?;
+        // C-locale transformation preserves the byte range, no terminator.
+        if cap>=bytes.len() as u64 && !bytes.is_empty(){
+            m.write_bytes(a.rcx,&bytes).map_err(ExitReason::MemoryFault)?;
+        }
+        Ok(bytes.len() as u64)
+    });
 }

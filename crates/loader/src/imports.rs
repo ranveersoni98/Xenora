@@ -1037,6 +1037,12 @@ impl ImportRegistry {
         );
     }
 
+
+    /// Nonmutating preflight for optional callback registration groups.
+    pub(crate) fn can_attach_phoenix_callback(&self, module: &str, symbol: &str) -> bool {
+        self.service_index(module, symbol).is_some_and(|index| !self.callback_tasks.contains_key(&index))
+    }
+
     /// Add a callback task to an already registered, ordinary service.
     /// Its direct handler remains available for non-dispatch unit probes.
     pub(crate) fn attach_phoenix_callback(

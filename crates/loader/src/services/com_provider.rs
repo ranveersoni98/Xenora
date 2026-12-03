@@ -651,8 +651,8 @@ pub fn register_guest_inproc_servers(
     servers: &[GuestInprocServer],
 ) -> bool {
     if servers.is_empty() || servers.len() > MAX_CLASSES
-        || !registry.has_binding("combase.dll", "CoCreateInstance")
-        || !registry.has_binding("combase.dll", "CoGetClassObject") {
+        || !registry.can_attach_phoenix_callback("combase.dll", "CoCreateInstance")
+        || !registry.can_attach_phoenix_callback("combase.dll", "CoGetClassObject") {
         return false;
     }
     let mut entries = std::collections::BTreeMap::new();
@@ -673,12 +673,65 @@ pub fn register_guest_inproc_servers(
     true
 }
 
+
+/// Explicit class-to-logical-module mapping for a caller-owned, initialized
+/// guest COM server. The server must already be loaded before activation.
+/// This is an embedding API, not automatic discovery or SCM/RPC support.
+#[derive(Clone, Debug)]
+pub struct GuestInprocModule {
+    pub clsid: [u8; 16],
+    pub module: String,
+}
+
+pub fn register_guest_inproc_modules(
+    registry: &mut ImportRegistry, state: &Arc<ServicesState>,
+    servers: &[GuestInprocModule],
+) -> bool {
+    if servers.is_empty() || servers.len() > MAX_CLASSES
+        || !registry.can_attach_phoenix_callback("combase.dll", "CoCreateInstance")
+        || !registry.can_attach_phoenix_callback("combase.dll", "CoGetClassObject") {
+        return false;
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    for server in servers {
+        let name = server.module.to_ascii_lowercase();
+        if server.clsid == [0;16] || name.len() < 5 || name.len() > 128
+            || !name.ends_with(".dll") || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'.'|b'_'|b'-'))
+            || entries.insert(server.clsid, name).is_some() {
+            return false;
+        }
+    }
+    let entries = Arc::new(entries);
+    let catalog = registry.module_catalog.clone();
+    for (symbol, factory) in [("CoGetClassObject", true), ("CoCreateInstance", false)] {
+        let entries = Arc::clone(&entries);
+        let state = Arc::clone(state);
+        let catalog = catalog.clone();
+        registry.attach_phoenix_callback("combase.dll", symbol, move |args, teb, memory, scratch| {
+            begin_inproc_resolved(&state, factory, args, teb, memory, scratch, |clsid, m| {
+                let name = entries.get(clsid)?;
+                if state.process_shutdown_started() { return None; }
+                catalog.get()?.pin_com_server_export(m, name)
+            })
+        });
+    }
+    true
+}
+
 fn callback_hr(hr: i32) -> CallbackStart { CallbackStart::Return(hr as u32 as u64) }
 fn step_hr(hr: i32) -> CallbackStep { CallbackStep::Return(hr as u32 as u64) }
 
 fn begin_inproc(
     state: &Arc<ServicesState>, entries: &std::collections::BTreeMap<[u8;16], u64>,
     factory: bool, args: &Win64Args, teb: u64, memory: &mut GuestMemory, scratch: u64,
+) -> Result<CallbackStart, ExitReason> {
+    begin_inproc_resolved(state, factory, args, teb, memory, scratch, |clsid, _| entries.get(clsid).copied())
+}
+
+fn begin_inproc_resolved(
+    state: &Arc<ServicesState>, factory: bool, args: &Win64Args, teb: u64,
+    memory: &mut GuestMemory, scratch: u64,
+    resolve: impl FnOnce(&[u8;16], &GuestMemory) -> Option<u64>,
 ) -> Result<CallbackStart, ExitReason> {
     let output = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
     let contexts = if factory { args.rdx as u32 } else { args.r8 as u32 };
@@ -700,11 +753,11 @@ fn begin_inproc(
     }
     let mut clsid = [0;16];
     memory.read_bytes(args.rcx, &mut clsid).map_err(ExitReason::MemoryFault)?;
-    let Some(&entry) = entries.get(&clsid) else { return fallback(memory); };
     let mut iid = [0;16];
     memory.read_bytes(args.r9, &mut iid).map_err(ExitReason::MemoryFault)?;
     memory.check_write(output, 8).map_err(ExitReason::MemoryFault)?;
     memory.write_u64(output, 0).map_err(ExitReason::MemoryFault)?;
+    let Some(entry) = resolve(&clsid, memory) else { return fallback(memory); };
     // Explicitly reject aggregation in this bounded in-process subset.
     if !factory && args.rdx != 0 { return Ok(callback_hr(0x8004_0110u32 as i32)); }
     if memory.fetch_instruction_byte(entry).is_err() { return Ok(callback_hr(E_UNEXPECTED)); }

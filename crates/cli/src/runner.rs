@@ -58,7 +58,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--gdk-runtime <none|synthetic|image>] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
        --system-fixture admits an independently authored snapshot in the synthetic system location
@@ -108,12 +108,48 @@ fn parse_provisioned_module(argument: &OsString) -> Result<ProvisionedModuleArg,
     })
 }
 
+
+// Explicit logical-module mapping, not a host path or registry discovery.
+fn parse_com_inproc(argument: &OsString) -> Result<xenora_loader::services::com_provider::GuestInprocModule, String> {
+    let text = argument.to_str().ok_or("--com-inproc needs UTF-8 CLSID=module.dll")?;
+    let (guid, module) = text.split_once('=').ok_or("--com-inproc needs CLSID=module.dll")?;
+    let guid = if guid.starts_with('{') && guid.ends_with('}') { &guid[1..guid.len()-1] } else { guid };
+    let b = guid.as_bytes();
+    if b.len() != 36 || [8,13,18,23].iter().any(|&i| b[i] != b'-') ||
+        b.iter().enumerate().any(|(i,c)| ![8,13,18,23].contains(&i) && !c.is_ascii_hexdigit()) {
+        return Err("--com-inproc requires a canonical GUID".into());
+    }
+    let mut clsid = [0u8;16];
+    let hex: Vec<u8> = b.iter().copied().filter(|&c| c != b'-').collect();
+    for (slot, pair) in clsid.iter_mut().zip(hex.chunks_exact(2)) {
+        let hi = (pair[0] as char).to_digit(16).ok_or("invalid GUID")?;
+        let lo = (pair[1] as char).to_digit(16).ok_or("invalid GUID")?;
+        *slot = (hi * 16 + lo) as u8;
+    }
+    // Windows GUID in-memory representation, not network byte order.
+    clsid[0..4].reverse(); clsid[4..6].reverse(); clsid[6..8].reverse();
+    let module = module.to_ascii_lowercase();
+    if clsid == [0;16] || module.len() < 5 || module.len() > 128 || !module.ends_with(".dll") ||
+        !module.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'.'|b'_'|b'-')) {
+        return Err("--com-inproc requires a nonzero CLSID and logical DLL basename".into());
+    }
+    Ok(xenora_loader::services::com_provider::GuestInprocModule { clsid, module })
+}
+
+fn com_inproc_arg(server: &xenora_loader::services::com_provider::GuestInprocModule) -> String {
+    let b = &server.clsid;
+    format!("{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}={}",
+        u32::from_le_bytes([b[0],b[1],b[2],b[3]]), u16::from_le_bytes([b[4],b[5]]),
+        u16::from_le_bytes([b[6],b[7]]), b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15],server.module)
+}
+
 struct Options {
     path: PathBuf,
     /// Explicit package modules loaded beside the entry executable.
     package: Vec<PathBuf>,
     /// Authorized module snapshots admitted to the closed-world store.
     modules: Vec<ProvisionedModuleArg>,
+    com_inproc: Vec<xenora_loader::services::com_provider::GuestInprocModule>,
     environment: EnvironmentOptions,
     max_steps: Option<usize>,
     wall_seconds: Option<u64>,
@@ -160,6 +196,7 @@ impl Options {
         let mut path = None;
         let mut package = Vec::new();
         let mut modules = Vec::new();
+        let mut com_inproc = Vec::<xenora_loader::services::com_provider::GuestInprocModule>::new();
         let mut environment = EnvironmentOptions::default();
         let mut max_steps = None;
         let mut digest = None;
@@ -193,6 +230,13 @@ impl Options {
                     module.system_fixture = arg.to_str() == Some("--system-fixture");
                     module.runtime_image = arg.to_str() == Some("--runtime-image");
                     modules.push(module);
+                }
+                Some("--com-inproc") => {
+                    let server = parse_com_inproc(&args.next().ok_or("missing --com-inproc CLSID=module.dll")?)?;
+                    if com_inproc.len() >= 64 || com_inproc.iter().any(|v| v.clsid == server.clsid) {
+                        return Err("--com-inproc allows at most 64 distinct CLSIDs".into());
+                    }
+                    com_inproc.push(server);
                 }
                 Some("--max-steps") if max_steps.is_none() => {
                     max_steps = Some(
@@ -302,6 +346,9 @@ impl Options {
         if worker && !program && !environment.is_empty() {
             return Err("--env applies to a hosted program".into());
         }
+        if worker && !program && !com_inproc.is_empty() {
+            return Err("--com-inproc applies to a hosted program".into());
+        }
         environment.validate()?;
         if (worker && startup_report) || (!worker && report_fd.is_some()) {
             return Err("invalid startup report option for this runner".into());
@@ -321,6 +368,7 @@ impl Options {
             path: path.ok_or("missing --pe path")?,
             package,
             modules,
+            com_inproc,
             environment,
             max_steps,
             wall_seconds,
@@ -346,6 +394,7 @@ impl Options {
     /// given: its wall deadline is what bounds it.
     fn limits(&self, program: bool) -> Result<(usize, Duration), String> {
         if !program {
+            if !self.com_inproc.is_empty() { return Err("--com-inproc applies to a hosted program".into()); }
             let steps = self.max_steps.unwrap_or(DEFAULT_STEPS);
             if !(1..=MAX_STEPS).contains(&steps) {
                 return Err(format!("--max-steps must be in 1..={MAX_STEPS}"));
@@ -396,6 +445,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             || !options.arguments.is_empty()
             || !options.package.is_empty()
             || !options.modules.is_empty()
+            || !options.com_inproc.is_empty()
             || !options.environment.is_empty()
             || verify_fixture(&options.path).is_err()
     };
@@ -527,6 +577,9 @@ fn launch_worker(
             argument.push("=");
             argument.push(&module.path);
             command.arg(module.flag()).arg(argument);
+        }
+        for server in &options.com_inproc {
+            command.arg("--com-inproc").arg(com_inproc_arg(server));
         }
         options.environment.forward(&mut command);
         command.arg("--").args(&options.arguments);
@@ -944,6 +997,26 @@ fn run_program(
             options.gdk_runtime,
         )
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    }
+    // Each configured class must name an explicitly admitted image, never an
+    // implicit host DLL. Provisioned modules must still be loaded by the guest.
+    for server in &options.com_inproc {
+        let admitted = companions.iter().any(|(name, _)| name.eq_ignore_ascii_case(&server.module))
+            || options.modules.iter().any(|m| m.name.eq_ignore_ascii_case(&server.module));
+        if !admitted {
+            let error = format!("--com-inproc module {:?} must be admitted via --package or --module", server.module);
+            reporter.failed(FailurePhase::Admission, &error);
+            return Err(error.into());
+        }
+    }
+    if !options.com_inproc.is_empty() {
+        if !xenora_loader::services::com_provider::register_guest_inproc_modules(
+            &mut imports, &state, &options.com_inproc) {
+            return Err("could not register explicit in-process COM mappings".into());
+        }
+        if options.trace {
+            eprintln!("trace com-inproc-configured={}", options.com_inproc.len());
+        }
     }
     if options.trace && !provisioned.is_empty() {
         eprintln!(
@@ -1378,6 +1451,30 @@ mod tests {
         read_program_snapshot,
     };
     use std::ffi::OsString;
+
+
+    #[test]
+    fn phoenix_xxii_com_cli_roundtrip_and_refusals() {
+        use super::{parse_com_inproc, com_inproc_arg};
+        let parse = |extra: &[&str]| Options::parse(
+            ["--pe", "authored.exe", "--experimental"].into_iter().chain(extra.iter().copied()).map(OsString::from));
+        let good = "12345678-1234-5678-90ab-cdef12345678=Authored.dll";
+        let parsed = parse_com_inproc(&OsString::from(good)).unwrap();
+        assert_eq!(parsed.clsid,[0x78,0x56,0x34,0x12,0x34,0x12,0x78,0x56,0x90,0xab,0xcd,0xef,0x12,0x34,0x56,0x78]);
+        assert_eq!(com_inproc_arg(&parsed),"12345678-1234-5678-90ab-cdef12345678=authored.dll");
+        let forwarded = com_inproc_arg(&parsed);
+        let opts = parse(&["--com-inproc", &forwarded, "--package", "Authored.dll"]).unwrap();
+        assert_eq!(opts.com_inproc.len(),1);
+        assert_eq!(opts.com_inproc[0].clsid,parsed.clsid);
+        assert!(parse(&["--com-inproc",good,"--com-inproc",good]).is_err());
+        for bad in ["bad=Authored.dll", "00000000-0000-0000-0000-000000000000=a.dll",
+            "12345678-1234-5678-90ab-cdef12345678=/tmp/a.dll",
+            "12345678-1234-5678-90ab-cdef12345678=a.exe"] {
+            assert!(parse(&["--com-inproc",bad]).is_err());
+        }
+        assert!(parse(&["--worker","--com-inproc",good]).is_err());
+        assert!(parse(&["--com-inproc",good]).unwrap().limits(false).is_err());
+    }
 
     #[test]
     fn gdk_backend_requires_an_explicit_valid_choice() {

@@ -1940,6 +1940,32 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     wave87b_crt::register(registry);
     register_msvcp_win_aliases(registry);
     modules::register(registry, &state);
+
+    // PHOENIX II: Wave 110 API-set recovery
+    registry.alias("api-ms-win-core-com-l1-1-0.dll", "combase.dll", "CoWaitForMultipleHandles");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "RoTransformError");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "RoOriginateError");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "SetRestrictedErrorInfo");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "GetRestrictedErrorInfo");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "RoOriginateErrorW");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-1.dll", "combase.dll", "RoGetMatchingRestrictedErrorInfo");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-1.dll", "combase.dll", "IsErrorPropagationEnabled");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-1.dll", "combase.dll", "RoReportFailedDelegate");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventUnregister");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventSetInformation");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventWriteTransfer");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventRegister");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventActivityIdControl");
+    registry.alias("api-ms-win-core-winrt-l1-1-0.dll", "combase.dll", "RoActivateInstance");
+    registry.alias("api-ms-win-core-winrt-l1-1-0.dll", "combase.dll", "RoGetActivationFactory");
+    registry.alias("api-ms-win-core-winrt-robuffer-l1-1-0.dll", "wintypes.dll", "RoGetBufferMarshaler");
+
+    // PHOENIX II: Wave 111 OLE ordinal recovery
+    registry.try_ordinal_alias("oleaut32.dll", "SysAllocString", 2).expect("OLE ordinal 2");
+    registry.try_ordinal_alias("oleaut32.dll", "SysFreeString", 6).expect("OLE ordinal 6");
+    registry.try_ordinal_alias("oleaut32.dll", "SysStringLen", 7).expect("OLE ordinal 7");
+    registry.try_ordinal_alias("oleaut32.dll", "VariantInit", 8).expect("OLE ordinal 8");
+    registry.try_ordinal_alias("oleaut32.dll", "VariantClear", 9).expect("OLE ordinal 9");
 }
 
 // msvcp_win.dll is the Windows-shipped import name for the same documented

@@ -2586,6 +2586,20 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+service ole32.dll OleInitialize(reserved: ptr) -> i32
+    handler ole_initialize
+    status partial
+    fails E_INVALIDARG for a non-null reserved pointer and RPC_E_CHANGED_MODE after MTA initialization; Xenora maintains only the COM apartment and OLE initialization count, not clipboard, drag-and-drop, compound-document or in-place activation subsystems; ext-ms-win-com-ole32-l1-1-0 remains unrouted
+    ref ole2.h OleInitialize
+    test runtime_com_extensions::ole_initialization_nests_separately_from_com
+
+service ole32.dll OleUninitialize() -> void
+    handler ole_uninitialize
+    status partial
+    fails no documented error; unmatched calls are ignored, while matched calls release one COM initialization acquired through OleInitialize without implementing OLE subsystem teardown; ext-ms-win-com-ole32-l1-1-0 remains unrouted
+    ref ole2.h OleUninitialize
+    test runtime_com_extensions::ole_initialization_nests_separately_from_com
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial

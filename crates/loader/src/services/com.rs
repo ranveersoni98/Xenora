@@ -33,6 +33,8 @@ pub(crate) const E_POINTER: i32 = 0x8000_4003u32 as i32;
 pub(crate) const E_UNEXPECTED: i32 = 0x8000_FFFFu32 as i32;
 /// `RPC_E_CHANGED_MODE`: the thread already chose the other apartment model.
 pub(crate) const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+/// `E_OUTOFMEMORY`: the nested OLE initialization count cannot grow further.
+pub(crate) const E_OUTOFMEMORY: i32 = 0x8007_000eu32 as i32;
 /// `CO_E_CLASSSTRING`: the text is not a CLSID string.
 pub(crate) const CO_E_CLASSSTRING: i32 = 0x8004_01F3u32 as i32;
 /// `REGDB_E_CLASSNOTREG`: no class is registered under the CLSID.
@@ -108,7 +110,9 @@ struct Apartment {
     membership: u64,
     // Borrowed context; discarded with the apartment.
     call_context206: u64,
-    /// Outstanding successful initializations on the thread.
+    /// Outstanding successful OLE initializations on the thread.
+    ole_inits: u32,
+    /// Outstanding successful COM initializations on the thread.
     references: u32,
 }
 
@@ -236,10 +240,44 @@ impl Com {
                 identity,
                 membership,
                 references: 1,
+                ole_inits: 0,
                 call_context206: 0,
             },
         );
         Ok(S_OK)
+    }
+
+    pub(super) fn initialize_ole(&mut self, teb: u64) -> Outcome<i32> {
+        if self
+            .apartments
+            .get(&teb)
+            .is_some_and(|apartment| apartment.ole_inits == u32::MAX)
+        {
+            return Ok(E_OUTOFMEMORY);
+        }
+        let hr = self.initialize(teb, true)?;
+        if hr < 0 {
+            return Ok(hr);
+        }
+        let apartment = self
+            .apartments
+            .get_mut(&teb)
+            .expect("initialized apartment");
+        let first = apartment.ole_inits == 0;
+        apartment.ole_inits += 1;
+        Ok(if first { S_OK } else { S_FALSE })
+    }
+
+    /// Returns true when the thread has left its apartment.
+    pub(super) fn uninitialize_ole(&mut self, teb: u64) -> bool {
+        let Some(apartment) = self.apartments.get_mut(&teb) else {
+            return false;
+        };
+        if apartment.ole_inits == 0 {
+            return false;
+        }
+        apartment.ole_inits -= 1;
+        self.uninitialize(teb)
     }
 
     /// Returns true when the thread has left its apartment.
@@ -281,6 +319,10 @@ pub(crate) fn co_initialize(context: &mut ServiceContext<'_>, reserved: u64) -> 
 /// `CoUninitialize`: release one initialization of the calling thread.
 pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
     let retired = context.state.com().uninitialize(context.teb);
+    retire_after_uninitialize(context, retired)
+}
+
+fn retire_after_uninitialize(context: &mut ServiceContext<'_>, retired: bool) -> Outcome<()> {
     if retired {
         // The fixture must release abandoned allocations only when the last
         // member leaves their owning apartment. Do not hold the COM lock
@@ -288,6 +330,24 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
         super::com_fixture::retire_inactive(context.state, context.memory)?;
     }
     Ok(())
+}
+
+/// `OleInitialize`: initialize COM as an STA and maintain the separate OLE
+/// initialization count. Xenora does not implement the OLE clipboard,
+/// drag-and-drop, compound-document or in-place activation subsystems.
+pub(crate) fn ole_initialize(context: &mut ServiceContext<'_>, reserved: u64) -> Outcome<i32> {
+    if reserved != 0 {
+        return Ok(E_INVALIDARG);
+    }
+    context.state.com().initialize_ole(context.teb)
+}
+
+/// `OleUninitialize`: balance one successful `OleInitialize`. Calls without
+/// an outstanding OLE initialization are ignored, matching the public
+/// reference implementation's defensive behavior.
+pub(crate) fn ole_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
+    let retired = context.state.com().uninitialize_ole(context.teb);
+    retire_after_uninitialize(context, retired)
 }
 
 /// `CoCreateGuid`: a version 4 (random) GUID.

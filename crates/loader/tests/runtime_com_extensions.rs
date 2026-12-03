@@ -10,6 +10,8 @@ const COM: &str = "combase.dll";
 const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
+    ("ole32.dll", "OleInitialize"),
+    ("ole32.dll", "OleUninitialize"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
@@ -31,7 +33,9 @@ const IMPORTS: &[(&str, &str)] = &[
 ];
 
 const S_OK: u64 = 0;
+const S_FALSE: u64 = 1;
 const E_INVALIDARG: u64 = 0x8007_0057;
+const RPC_E_CHANGED_MODE: u64 = 0x8001_0106;
 const CO_E_NOTINITIALIZED: u64 = 0x8004_01f0;
 const CO_E_NOT_SUPPORTED: u64 = 0x8000_4021;
 const RPC_S_CALLPENDING: u64 = 0x8001_0115;
@@ -128,6 +132,43 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn ole_initialization_nests_separately_from_com() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("OleInitialize", &[1]), E_INVALIDARG);
+    assert_eq!(guest.call("CoInitializeEx", &[0, 2]), S_OK); // STA
+    assert_eq!(guest.call("OleInitialize", &[0]), S_OK);
+    assert_eq!(guest.call("OleInitialize", &[0]), S_FALSE);
+    guest.call("OleUninitialize", &[]);
+    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), S_OK);
+    guest.call("OleUninitialize", &[]);
+    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), S_OK);
+    guest.call("OleUninitialize", &[]);
+    // The initial explicit COM initialization remains after both OLE calls.
+    assert_eq!(guest.call("CoGetApartmentType", &[OUT, OUT + 8]), S_OK);
+    guest.call("CoUninitialize", &[]);
+    assert_eq!(
+        guest.call("CoGetApartmentType", &[OUT, OUT + 8]),
+        CO_E_NOTINITIALIZED
+    );
+
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK); // MTA
+    assert_eq!(guest.call("OleInitialize", &[0]), RPC_E_CHANGED_MODE);
+    guest.call("CoUninitialize", &[]);
+
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("OleInitialize", &[0]), S_OK);
+    assert_eq!(guest.call("OleInitialize", &[0]), S_FALSE);
+    guest.call("OleUninitialize", &[]);
+    guest.call("OleUninitialize", &[]);
+    guest.call("OleUninitialize", &[]); // unmatched calls are ignored
+    assert_eq!(
+        guest.call("CoGetApartmentType", &[OUT, OUT + 8]),
+        CO_E_NOTINITIALIZED
+    );
 }
 
 #[test]

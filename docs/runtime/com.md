@@ -43,6 +43,13 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`OleInitialize` initializes the calling thread as a single-threaded COM
+apartment and maintains the OLE initialization count separately from the COM
+initialization count. `OleUninitialize` balances only a successful OLE
+initialization; unmatched calls are ignored. Xenora does not implement the
+OLE clipboard, drag-and-drop, compound-document or in-place activation
+subsystems, and the `ext-ms-win-com-ole32-l1-1-0` API-set is not yet routed.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

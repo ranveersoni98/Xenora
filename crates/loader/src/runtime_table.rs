@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1150] = [
+pub static SERVICES: [ServiceMetadata; 1152] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3213,6 +3213,28 @@ pub static SERVICES: [ServiceMetadata; 1150] = [
         failure: "never; a thread with no outstanding initialization is left unchanged",
         reference: "combaseapi.h CoUninitialize",
         tests: &["co_uninitialize_balances_each_initialization"],
+    },
+    ServiceMetadata {
+        library: "ole32.dll",
+        symbol: "OleInitialize",
+        parameters: &[Parameter { name: "reserved", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "E_INVALIDARG for a non-null reserved pointer and RPC_E_CHANGED_MODE after MTA initialization; Xenora maintains only the COM apartment and OLE initialization count, not clipboard, drag-and-drop, compound-document or in-place activation subsystems; ext-ms-win-com-ole32-l1-1-0 remains unrouted",
+        reference: "ole2.h OleInitialize",
+        tests: &["runtime_com_extensions::ole_initialization_nests_separately_from_com"],
+    },
+    ServiceMetadata {
+        library: "ole32.dll",
+        symbol: "OleUninitialize",
+        parameters: &[],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &[],
+        failure: "no documented error; unmatched calls are ignored, while matched calls release one COM initialization acquired through OleInitialize without implementing OLE subsystem teardown; ext-ms-win-com-ole32-l1-1-0 remains unrouted",
+        reference: "ole2.h OleUninitialize",
+        tests: &["runtime_com_extensions::ole_initialization_nests_separately_from_com"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -15236,6 +15258,21 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_uninitialize(&mut context)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("ole32.dll", "OleInitialize", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::ole_initialize(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ole32.dll", "OleUninitialize", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::ole_uninitialize(&mut context)?;
         Ok(0)
     });
     let s = state.clone();

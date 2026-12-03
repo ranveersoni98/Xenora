@@ -122,6 +122,18 @@ pub(super) fn wformat(
     source: &mut dyn WideSource,
     floats: Floats,
 ) -> Result<Vec<u16>, FormatError> {
+    wformat_with_legacy(format, source, floats, false)
+}
+
+/// Bounded MSVCRT mode: integer and character/string conversions only.
+/// Legacy near/far length modifiers have no effect in the flat x64 model.
+/// Floating point, pointer and other legacy-specific behaviors are not claimed.
+pub(super) fn wformat_with_legacy(
+    format: &[u16],
+    source: &mut dyn WideSource,
+    floats: Floats,
+    legacy_msvcrt: bool,
+) -> Result<Vec<u16>, FormatError> {
     let mut out = Vec::new();
     let mut parser = Parser { format, at: 0 };
     while let Some(unit) = parser.peek() {
@@ -167,6 +179,9 @@ pub(super) fn wformat(
         } else {
             Some(parser.number()?)
         };
+        if legacy_msvcrt {
+            while parser.take(b'F') || parser.take(b'N') {}
+        }
         let size = parser.size();
         let spec = Spec {
             flags,
@@ -177,6 +192,10 @@ pub(super) fn wformat(
         let kind = parser.ascii().ok_or(FormatError::Invalid)?;
         parser.at += 1;
 
+        if legacy_msvcrt && !matches!(kind,
+            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'c' | b'C' | b's' | b'S') {
+            return Err(FormatError::Unsupported);
+        }
         match kind {
             b'd' | b'i' | b'u' | b'o' | b'x' | b'X' => {
                 let slot = source.argument().map_err(FormatError::Fault)?;

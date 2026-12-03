@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added an opt-in `XSystemGetRuntimeInfo` guest return path for the synthetic Gaming Runtime fixture. An independently authored MSVC x64 PE verifies the hidden return pointer in RCX, and the handler writes two zero versions because no installed Gaming Runtime service version is available. The result makes no claim about a real runtime image or Xbox hardware.
+
 - Added a public GDK startup contract matrix, ranked blocker record and machine-readable coverage inventory. The opt-in synthetic Gaming Runtime lifecycle now accepts the documented default `XGameRuntimeInitializeWithOptions` guest layout and explicitly refuses inline or file configuration without package support. Local synthetic verification does not demonstrate progress beyond the recorded 186,281,459-step runtime-image lookup failure.
 
 - Added bounded pixel depth exports `EXP MRTZ` to the translated gfx1030 graphics pipeline. The decoder and compiler accept uncompressed VM-marked depth exports with depth in the X component, require DONE only on the final color-or-depth export in program order, and generate a Metal `[[depth(any)]]` pixel output. The new fixture passed native Apple Silicon Metal validation with exact red color and Depth32Float readback. Stencil, sample-mask, compressed exports and Xbox hardware verification remain unsupported.

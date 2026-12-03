@@ -13,6 +13,8 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
+    (COM, "CoAddRefServerProcess"),
+    (COM, "CoReleaseServerProcess"),
     (COM, "CoIncrementMTAUsage"),
     (COM, "CoDecrementMTAUsage"),
     (COM, "CoWaitForMultipleHandles"),
@@ -128,6 +130,19 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn server_process_counters_nest_and_signal_final_release() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("CoAddRefServerProcess", &[]), 1);
+    assert_eq!(guest.call("CoAddRefServerProcess", &[]), 2);
+    assert_eq!(guest.call("CoReleaseServerProcess", &[]), 1);
+    assert_eq!(guest.call("CoReleaseServerProcess", &[]), 0);
+    // Unmatched releases are outside the public contract; Xenora saturates.
+    assert_eq!(guest.call("CoReleaseServerProcess", &[]), 0);
+    assert_eq!(guest.call("CoAddRefServerProcess", &[]), 1);
+    assert_eq!(guest.call("CoReleaseServerProcess", &[]), 0);
 }
 
 #[test]

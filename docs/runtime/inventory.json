@@ -24,6 +24,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoAddRefServerProcess",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoAddRefServerProcess"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoCreateFreeThreadedMarshaler",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -144,6 +154,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoReleaseServerProcess",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoReleaseServerProcess"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoTaskMemAlloc",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -244,6 +264,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoAddRefServerProcess",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoAddRefServerProcess"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoCreateFreeThreadedMarshaler",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-1.dll",
@@ -339,6 +369,16 @@
       "library": "api-ms-win-core-com-l1-1-1.dll",
       "status": "partial",
       "symbol": "CoReleaseMarshalData"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoReleaseServerProcess",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoReleaseServerProcess"
     },
     {
       "api_set": true,
@@ -17033,6 +17073,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CoAddRefServerProcess"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CoCreateFreeThreadedMarshaler"
     },
     {
@@ -17174,6 +17224,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoReleaseMarshalData"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoReleaseServerProcess"
     },
     {
       "data_import": false,
@@ -39037,9 +39097,9 @@
     }
   ],
   "summary": {
-    "aliases": 1329,
-    "api_set_aliases": 1043,
-    "canonical_services": 2453,
+    "aliases": 1333,
+    "api_set_aliases": 1047,
+    "canonical_services": 2455,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 435,
@@ -39047,11 +39107,11 @@
     "libraries": 119,
     "manual_services": 1303,
     "ordinal_aliases": 47,
-    "partial": 1940,
+    "partial": 1942,
     "structural_consistency_findings": 152,
     "stub": 78,
-    "typed_registry_entries": 1150,
-    "typed_services": 1150,
+    "typed_registry_entries": 1152,
+    "typed_services": 1152,
     "wanted_imports": null,
     "wanted_missing": null
   },

@@ -122,6 +122,9 @@ pub(crate) struct Com {
     held_mta216: Option<ApartmentIdentity>,
     mta_cookies216: BTreeSet<u64>,
     mta_serial216: u64,
+    /// Documented process-wide local-server reference count. Xenora saturates
+    /// mismatched uses because the public contract does not define them.
+    server_process_references: u32,
     /// The private heap the task allocator hands blocks out of. It is separate
     /// from the process heap so that a block freed with the wrong free cannot
     /// appear to succeed.
@@ -255,6 +258,16 @@ impl Com {
         true
     }
 
+    pub(super) fn addref_server_process(&mut self) -> u32 {
+        self.server_process_references = self.server_process_references.saturating_add(1);
+        self.server_process_references
+    }
+
+    pub(super) fn release_server_process(&mut self) -> u32 {
+        self.server_process_references = self.server_process_references.saturating_sub(1);
+        self.server_process_references
+    }
+
     fn task_heap(&self, memory: &GuestMemory) -> Option<u64> {
         self.task_heap.filter(|heap| memory.has_heap(*heap))
     }
@@ -288,6 +301,17 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
         super::com_fixture::retire_inactive(context.state, context.memory)?;
     }
     Ok(())
+}
+
+/// Increment the documented process-local server reference count.
+pub(crate) fn co_addref_server_process(context: &mut ServiceContext<'_>) -> Outcome<u32> {
+    Ok(context.state.com().addref_server_process())
+}
+
+/// Decrement the process-local count; zero is the documented cleanup signal.
+/// There are no registered guest class objects to suspend yet.
+pub(crate) fn co_release_server_process(context: &mut ServiceContext<'_>) -> Outcome<u32> {
+    Ok(context.state.com().release_server_process())
 }
 
 /// `CoCreateGuid`: a version 4 (random) GUID.

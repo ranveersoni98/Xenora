@@ -43,6 +43,14 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoAddRefServerProcess` and `CoReleaseServerProcess` maintain the documented
+process-local server reference counter and report the nested count after each
+call. Reaching zero is the server cleanup signal. Because Xenora does not yet
+implement guest `CoRegisterClassObject` registrations, the automatic class-object
+suspension normally associated with zero is vacuous rather than simulated.
+Unmatched or overflowing uses are outside the public contract; Xenora saturates
+at zero or `u32::MAX` instead of wrapping.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

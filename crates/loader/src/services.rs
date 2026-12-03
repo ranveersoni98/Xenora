@@ -62,6 +62,7 @@ mod cxx;
 mod cxx_abi;
 mod d3d12_xs_fixture;
 mod d3d_root_blob;
+mod d3d12_device;
 mod datetime;
 mod dstorage_identity;
 mod environment;
@@ -1422,6 +1423,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     gameinput_v0::register(registry, &state);
     d3d12_xs_fixture::register(registry, &state);
     d3d_root_blob::register(registry);
+    d3d12_device::register(registry);
     xg_linear_computer::register(registry);
     bvh_fixture_bridge::register(registry);
     if registry

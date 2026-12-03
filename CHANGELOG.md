@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Bind the public `D3D12CreateDevice` guest entry point with Win64 argument and output validation. It explicitly returns an unsupported capability error for `ID3D12Device` rather than advertising a feature level before shader ingestion and the device COM interface are implemented. This is a negative admission boundary, not graphics submission.
+
 - Resolve documented Gaming Runtime exports through synthetic `LoadLibraryExW` and `GetProcAddress`, while preserving image-backed static imports and dynamic lookup from the supplied DLL. Independently authored PE fixtures cover lifecycle, default options, zero unavailable versions, unsupported exports, missing exports and image identity refusal. The compatibility harness adds a release build option and separate build, executable hash and guest execution timings, with observed graphics state. These are local fixture results, not a real GDK or Xbox title boot.
 
 - Add explicit Gaming Runtime backend selection to hosted runs and authored PE sessions. The default leaves lifecycle imports unresolved; `synthetic` registers the bounded default-options lifecycle and truthful zero runtime versions, while hosted `image` mode requires an identity-checked provisioned `xgameruntime.dll` and does not inject synthetic exports. An authored PE fixture now initializes the synthetic runtime, renders and presents exact RGBA8 pixels through native Metal, then uninitializes. Add `scripts/gdk-compat.sh` for user-supplied executables with pinned snapshots and local diagnostic logs. Local authored tests do not establish execution of a real Gaming Runtime image or Xbox title.

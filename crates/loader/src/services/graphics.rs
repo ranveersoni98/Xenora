@@ -197,6 +197,15 @@ fn remember_heap(state: &Arc<ServicesState>, heap: GraphicsHandle, info: GuestHe
     registry.insert(key, (Arc::downgrade(&state.graphics), info));
 }
 
+/// Forget a heap the guest destroyed.
+fn forget_heap(state: &Arc<ServicesState>, heap: GraphicsHandle) {
+    let key = (context_address(state), heap.to_u64());
+    let Ok(mut registry) = heap_registry().lock() else {
+        return;
+    };
+    registry.remove(&key);
+}
+
 /// What the guest created a descriptor heap as, if the handle names a heap
 /// of this context.
 fn known_heap(state: &Arc<ServicesState>, heap: GraphicsHandle) -> Option<GuestHeap> {
@@ -1442,6 +1451,46 @@ fn xenora_get_last_frame_info(
     Ok(ok())
 }
 
+/// Destroy a descriptor heap and forget its guest slot inventory.
+fn xenora_destroy_descriptor_heap(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let raw = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let Some((heap, _)) = named_heap(state, raw, memory) else {
+        return Ok(invalid_arg());
+    };
+    let mut graphics = lock_graphics(state)?;
+    match graphics.destroy_descriptor_heap(heap) {
+        Ok(()) => {
+            forget_heap(state, heap);
+            Ok(ok())
+        }
+        Err(error) => Ok(hresult(&error)),
+    }
+}
+
+/// Destroy a root signature.
+fn xenora_destroy_root_signature(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let root_signature = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let mut graphics = lock_graphics(state)?;
+    let result = with_handle(
+        root_signature,
+        memory,
+        GraphicsError::InvalidDescriptor,
+        |signature_handle| graphics.destroy_root_signature(signature_handle),
+    );
+    match result {
+        Ok(()) => Ok(ok()),
+        Err(error) => Ok(hresult(&error)),
+    }
+}
+
 /// Destroy a resource.
 fn xenora_destroy_resource(
     state: &Arc<ServicesState>,
@@ -1614,6 +1663,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     export!("XenoraExecuteCommandLists", xenora_execute_command_lists);
     export!("XenoraReadbackResource", xenora_readback_resource);
     export!("XenoraGetLastFrameInfo", xenora_get_last_frame_info);
+    export!(
+        "XenoraDestroyDescriptorHeap",
+        xenora_destroy_descriptor_heap
+    );
+    export!("XenoraDestroyRootSignature", xenora_destroy_root_signature);
     export!("XenoraDestroyResource", xenora_destroy_resource);
     export!("XenoraDestroyCommandList", xenora_destroy_command_list);
     export!(

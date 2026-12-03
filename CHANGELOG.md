@@ -8,7 +8,9 @@ exact revision and known limitations.
 
 ### Added
 
-- Hold a committed resource for every live command list that names it, every descriptor heap slot that views it, and every live GPU address mapping. `destroy_resource` now refuses a resource a closed or submitted list still references and releases it after the list is reset or destroyed; `resource_reference_count`, `queue_completed_submissions` and `queue_submitted_resources` expose the ledger. Tests: `graphics_resource_lifetime`.
+- Split resource ownership into recorded references (live command lists), descriptor references (shader resource views in heaps), guest GPU mappings, and in-flight submissions. `destroy_resource` refuses while any category is live, and a failed submission keeps its resources attributed until the list is reset. In-flight ownership is retired only when the synchronous executor returns successfully; `queue_retired_submissions` is explicitly not a GPU-fence signal. Tests: `graphics_resource_lifetime`.
+
+- Add `destroy_descriptor_heap` and `destroy_root_signature` with negative controls for a binding recorded by a live command list. Destroying a heap clears its slots, so shader resource views stop holding textures and device teardown can finish. Guest exports `XenoraDestroyDescriptorHeap` and `XenoraDestroyRootSignature` also drop the guest heap inventory. Tests: `graphics_resource_lifetime`.
 
 - Add an explicit guest GPU virtual address model with bounded reserve, map, unmap, release and translate operations. Ranges must be nonzero, 4-byte aligned and non-overlapping; a mapped resource or a live reservation blocks resource and device destruction. The model is caller-chosen and makes no claim about the Xbox GPU page-table layout. Tests: `graphics_gpu_virtual`.
 

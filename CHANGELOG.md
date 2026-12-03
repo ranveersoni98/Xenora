@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Recover bounded multi-list D3D12 guest submission, cross-device resource checks and opt-in authored DXIL fixture execution in the CLI. Native guest graphics fixtures pass on Apple M5; this does not establish DXGI swapchain presentation or application frame output.
+
 - Extend explicit COM providers with a bounded `CoCreateInstanceEx` interface-array path. A provider must supply views of one object with shared `IUnknown` identity; mixed available and unavailable views return per-interface results and `CO_S_NOTALLINTERFACES`. No private class is registered by default.
 
 - Recover the opt-in, session-scoped COM and authored Gaming Runtime provider routing, bounded event notifications, and the public `RtlDisownModuleHeapAllocation` no-op contract for hosts without Application Verifier. Provider activation still requires a real guest-backed interface and does not implement private Gaming Services classes.

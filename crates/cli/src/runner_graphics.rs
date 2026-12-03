@@ -447,3 +447,83 @@ mod sampler_tests {
         }
     }
 }
+
+/// Explicit opt-in for the independently authored, digest-pinned DXIL witness.
+/// The host prepares every input and the trusted native renderer. The guest
+/// supplies only the already supported exact shader pair; no guest pathname
+/// or executable is ever forwarded to the host.
+pub fn install_phoenix_fixture_dxil(
+    state: &ServicesState,
+    guest: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(dir) = std::env::var_os("XENORA_PHOENIX_FIXTURE_DIR") else {
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir).canonicalize()?;
+    let pin = std::fs::read_to_string(dir.join("guest.sha256"))?;
+    if format!("{:x}", Sha256::digest(guest)) != pin.trim() {
+        return Err("PHOENIX fixture provider requires the exact authored PE".into());
+    }
+    let read = |name: &str| -> Result<Vec<u8>, Box<dyn Error>> {
+        let path = dir.join(name);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 1024 * 1024 {
+            return Err("invalid provisioned fixture artifact".into());
+        }
+        Ok(std::fs::read(path)?)
+    };
+    let vs = read("vertex.dxil")?;
+    let red = read("red.dxil")?;
+    let green = read("green.dxil")?;
+    let expected = [read("red.rgba")?, read("green.rgba")?];
+    if expected.iter().any(|b| b.len() != 64 * 64 * 4) {
+        return Err("unexpected fixture reference extent".into());
+    }
+    let helper = dir.join("draw");
+    if !std::fs::symlink_metadata(&helper)?.is_file() {
+        return Err("native fixture helper missing".into());
+    }
+    let sequence = AtomicUsize::new(0);
+    state.graphics.lock().map_err(|_| "graphics context poisoned")?.set_provisioned_dxil_renderer(
+        vec![(vs.clone(),red),(vs,green)],
+        move |id,(w,h),background| {
+            if (w,h)!=(64,64) || id>1 || background.len()!=64*64*4 {
+                return Err(GraphicsError::Unsupported("authored DXIL witness extent or shader"));
+            }
+            let n = sequence.fetch_add(1,Ordering::Relaxed);
+            if n>=2 {return Err(GraphicsError::Unsupported("authored DXIL witness draw limit"));}
+            let input=dir.join(format!("input-{n}.rgba"));
+            let output=dir.join(format!("output-{n}.rgba"));
+            std::fs::write(&input,background).map_err(backend_error)?;
+            let ps=if id==0{"red.metallib"}else{"green.metallib"};
+            let result=std::process::Command::new(&helper)
+                .arg(dir.join("vertex.metallib")).arg(dir.join(ps))
+                .arg("64").arg("64").arg(&input).arg(&output)
+                .output().map_err(backend_error)?;
+            if !result.status.success(){return Err(backend_error(String::from_utf8_lossy(&result.stderr)));}
+            let pixels=std::fs::read(output).map_err(backend_error)?;
+            if pixels!=expected[id as usize] {return Err(backend_error("native DXIL fixture pixel mismatch"));}
+            eprintln!("PHOENIX standalone DXIL native draw verified: sequence={} shader={} extent=64x64",n+1,id);
+            Ok(pixels)
+        }
+    )?;
+    Ok(())
+}
+
+/// A completed GPU draw is not a DXGI presentation. Do not treat a clear or
+/// copy-only submission as GPU rendering evidence.
+pub fn native_draw_completed(state: &ServicesState) -> bool {
+    let Ok(g) = state.graphics.lock() else {
+        return false;
+    };
+    let Ok(f) = g.last_presentation.lock() else {
+        return false;
+    };
+    f.backend == Some(GraphicsBackendId::MetalNative)
+        && f.draw_count > 0
+        && f.frame_index > 0
+        && f.width.checked_mul(f.height).and_then(|n| n.checked_mul(4)) == Some(f.pixels.len())
+        && !f.pixels.is_empty()
+}

@@ -35,6 +35,7 @@ pub(super) enum Stage {
     EntryStarted,
     EntryReturned,
     FramebufferVerified,
+    NativeGuestDrawCompleted,
 }
 
 const STAGES: [Stage; 8] = [
@@ -59,6 +60,7 @@ impl Stage {
             Self::EntryStarted => "entry_started",
             Self::EntryReturned => "entry_returned",
             Self::FramebufferVerified => "framebuffer_verified",
+            Self::NativeGuestDrawCompleted => "native_guest_draw_completed",
         }
     }
 
@@ -74,7 +76,7 @@ impl Stage {
             Self::ImportsBound => "import_binding",
             Self::TlsCompleted => "runtime_initialization",
             Self::EntryStarted | Self::EntryReturned => "cpu_execution",
-            Self::FramebufferVerified => "graphics_submission",
+            Self::FramebufferVerified | Self::NativeGuestDrawCompleted => "graphics_submission",
         }
     }
 }
@@ -321,6 +323,14 @@ impl Report {
                 self.stages.push(STAGES[self.stages.len()]);
                 return true;
             }
+            (STAGE, [id])
+                if program
+                    && last == Some(Stage::EntryReturned)
+                    && *id == Stage::NativeGuestDrawCompleted as u8 =>
+            {
+                self.stages.push(Stage::NativeGuestDrawCompleted);
+                return true;
+            }
             (VERIFIED, []) if !program && last == Some(Stage::FramebufferVerified) => {
                 Outcome::Verified
             }
@@ -328,7 +338,12 @@ impl Report {
                 if program
                     && matches!(
                         last,
-                        Some(Stage::ImportsBound | Stage::TlsCompleted | Stage::EntryReturned)
+                        Some(
+                            Stage::ImportsBound
+                                | Stage::TlsCompleted
+                                | Stage::EntryReturned
+                                | Stage::NativeGuestDrawCompleted
+                        )
                     ) =>
             {
                 Outcome::GuestExit(u32::from_le_bytes([*a, *b, *c, *d]))
@@ -469,7 +484,13 @@ impl Report {
         } else if self.stages.contains(&Stage::EntryStarted) {
             stages.push(SessionStage::incomplete("cpu_execution", "entry_started"));
         }
-        if self.stages.contains(&Stage::FramebufferVerified) {
+        let native_guest_draw = self.stages.contains(&Stage::NativeGuestDrawCompleted);
+        if native_guest_draw {
+            stages.push(SessionStage::completed(
+                "graphics_submission",
+                "native_guest_draw_completed",
+            ));
+        } else if self.stages.contains(&Stage::FramebufferVerified) {
             stages.push(SessionStage::completed(
                 "graphics_submission",
                 "framebuffer_verified",
@@ -484,7 +505,7 @@ impl Report {
             "frame_presentation",
             "no guest presentation path in this worker",
         ));
-        let has_graphics = self.stages.contains(&Stage::FramebufferVerified);
+        let has_graphics = native_guest_draw || self.stages.contains(&Stage::FramebufferVerified);
         let unsupported_capabilities: &[&str] = if has_graphics {
             &["frame_presentation"]
         } else {
@@ -527,7 +548,11 @@ impl Report {
             unsupported_capabilities,
             outcome,
             application: None,
-            graphics_backend: None,
+            graphics_backend: if native_guest_draw {
+                Some("metal")
+            } else {
+                None
+            },
             open_handles: None,
         })
     }

@@ -99,13 +99,24 @@ impl MetalRenderFence {
     }
 
     /// Encode a wait on another Metal queue once a producer has been
-    /// committed. The caller may render after the wait buffer completes.
+    /// committed. The wait value is a signal the producer scheduled with
+    /// [`Self::signal`]. A value that was never enqueued is refused rather
+    /// than treated as complete, because the event will not reach it on its
+    /// own.
     pub fn queue_wait(&self, value: u64, timeout: Duration) -> Result<u64, MetalError> {
         autoreleasepool(|_| {
             let mut state = self.state()?;
             Self::retire_signal(&mut state)?;
             if value > state.enqueued_value {
-                return Ok(self.event.signaledValue());
+                return Err(MetalError::new(
+                    "render fence",
+                    "producer value has not been enqueued",
+                ));
+            }
+            // An already-reached value is complete even with a zero budget.
+            let completed = self.event.signaledValue();
+            if completed >= value {
+                return Ok(completed);
             }
             if timeout.is_zero() {
                 return Err(MetalError::new(

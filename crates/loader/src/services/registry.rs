@@ -511,3 +511,114 @@ pub(super) fn reg_close_typed(state: &ServicesState, key: u64) -> u64 {
             .close(key),
     )
 }
+
+fn phoenix_lookup(r:&GuestRegistry,m:&GuestMemory,key:u64,sub:u64,name:u64)->RegistryResult<u32>{
+    let (root,parent,access)=r.key(key)?;
+    if access & KEY_QUERY_VALUE==0 {return Err(ERROR_ACCESS_DENIED.into());}
+    if root!=HKCU {return Err(ERROR_FILE_NOT_FOUND.into());}
+    let path=relative_path(parent,&read_name(m,sub,true)?)?;
+    let name=canonical_name(&read_name(m,name,true)?);
+    r.keys.get(&path).and_then(|v|v.get(&name)).copied().ok_or(ERROR_FILE_NOT_FOUND.into())
+}
+
+pub(super) fn register_phoenix_registry(registry:&mut crate::imports::ImportRegistry,state:&std::sync::Arc<ServicesState>){
+    use crate::imports::ServiceStatus;
+    const GET:&str="api-ms-win-core-registry-l1-1-0.dll";
+    const DEL:&str="api-ms-win-core-registry-l2-1-0.dll";
+    const MULTI:&str="api-ms-win-core-registry-l1-1-2.dll";
+    let st=std::sync::Arc::clone(state);
+    registry.register_with_status(GET,"RegGetValueW",ServiceStatus::Partial,move |a,c,m|{
+        let ty=a.get(4,m).map_err(ExitReason::MemoryFault)?;
+        let data=a.get(5,m).map_err(ExitReason::MemoryFault)?;
+        let size=a.get(6,m).map_err(ExitReason::MemoryFault)?;
+        let flags=a.r9 as u32;
+        let capacity=if data!=0 && size!=0 {m.read_u32(size).map_err(ExitReason::MemoryFault)?} else {0};
+        let result=(||->RegistryResult<()> {
+            // RRF_RT_ANY / individual type mask, RRF_NOEXPAND,
+            // and RRF_ZEROONFAILURE; alternate registry views not modeled.
+            if flags & !0x9000ffff!=0 || (data!=0 && size==0) {return Err(ERROR_INVALID_PARAMETER.into());}
+            let mask=flags & 0xffff;
+            if mask!=0 && mask & 0x10==0 {return Err(1630u32.into());}
+            let value=phoenix_lookup(&st.guest_registry().lock().expect("guest registry"),m,a.rcx,a.rdx,a.r8)?;
+            if ty!=0 {m.check_write(ty,4)?;}
+            if size!=0 {m.check_write(size,4)?;}
+            if data!=0 && capacity>=4 {m.check_write(data,4)?;}
+            if ty!=0 {m.write_u32(ty,REG_DWORD)?;}
+            if size!=0 {m.write_u32(size,4)?;}
+            if data!=0 {
+                if capacity<4 {return Err(ERROR_MORE_DATA.into());}
+                m.write_u32(data,value)?;
+            }
+            Ok(())
+        })();
+        if matches!(&result,Err(RegistryError::Status(_))) && flags&0x80000000!=0 && data!=0 && capacity!=0 {
+            if capacity>1_048_576 {return Err(ExitReason::IllegalInstruction(0xfe));}
+            m.write_bytes(data,&vec![0;capacity as usize]).map_err(ExitReason::MemoryFault)?;
+        }
+        status(&st,c.gs_base,result)
+    });
+    let st=std::sync::Arc::clone(state);
+    registry.register_with_status(DEL,"RegDeleteKeyW",ServiceStatus::Partial,move |a,c,m|{
+        let mut r=st.guest_registry().lock().expect("guest registry");
+        let result=(||->RegistryResult<()> {
+            let (root,parent,access)=r.key(a.rcx)?;
+            if root!=HKCU || access&KEY_SET_VALUE==0 {return Err(ERROR_ACCESS_DENIED.into());}
+            let sub=read_name(m,a.rdx,true)?;
+            if sub.is_empty(){return Err(ERROR_INVALID_PARAMETER.into());}
+            let path=relative_path(parent,&sub)?;
+            let prefix=format!("{path}\\");
+            if !r.keys.contains_key(&path){return Err(ERROR_FILE_NOT_FOUND.into());}
+            // Deletion of keys that are still open, or that have children,
+            // is outside this bounded model; do not invalidate live handles.
+            if r.keys.keys().any(|p|p.starts_with(&prefix)) || r.handles.values().any(|h|h.path==path) {
+                return Err(ERROR_ACCESS_DENIED.into());
+            }
+            let removed=r.keys.remove(&path).expect("checked registry key");
+            r.value_count-=removed.len();
+            Ok(())
+        })();
+        status(&st,c.gs_base,result)
+    });
+    let st=std::sync::Arc::clone(state);
+    registry.register_with_status(MULTI,"RegQueryMultipleValuesW",ServiceStatus::Partial,move |a,c,m|{
+        let size=a.get(4,m).map_err(ExitReason::MemoryFault)?;
+        let result=(||->RegistryResult<()> {
+            let count=a.r8 as u32 as usize;
+            if size==0 || count==0 || count>MAX_VALUES || a.rdx==0 {return Err(ERROR_INVALID_PARAMETER.into());}
+            let capacity=m.read_u32(size)?;
+            m.check_write(size,4)?;
+            // VALENTW (x64): name 0, length 8, value pointer 16, type 24.
+            m.validate_access(a.rdx,count*32,"write")?;
+            let r=st.guest_registry().lock().expect("guest registry");
+            let mut values=Vec::with_capacity(count);
+            for i in 0..count {
+                let e=a.rdx.checked_add(i as u64*32).ok_or(MemoryError::Overflow)?;
+                values.push(phoenix_lookup(&r,m,a.rcx,0,m.read_u64(e)?)?);
+            }
+            let needed=(count*4) as u32;
+            if a.r9==0 || capacity<needed {
+                m.write_u32(size,needed)?;
+                return Err(ERROR_MORE_DATA.into());
+            }
+            m.check_write(a.r9,needed as usize)?;
+            // Avoid publishing inconsistent results for overlapping buffers.
+            let desc_end=a.rdx.checked_add(count as u64*32).ok_or(MemoryError::Overflow)?;
+            let data_end=a.r9.checked_add(u64::from(needed)).ok_or(MemoryError::Overflow)?;
+            let size_end=size.checked_add(4).ok_or(MemoryError::Overflow)?;
+            if (a.rdx<data_end && a.r9<desc_end) || (size<desc_end && a.rdx<size_end) || (size<data_end && a.r9<size_end) {
+                return Err(ERROR_INVALID_PARAMETER.into());
+            }
+            for (i,value) in values.into_iter().enumerate(){
+                let e=a.rdx+i as u64*32;
+                let ptr=a.r9+i as u64*4;
+                m.write_u32(ptr,value)?;
+                m.write_u32(e+8,4)?;
+                m.write_u64(e+16,ptr)?;
+                m.write_u32(e+24,REG_DWORD)?;
+            }
+            m.write_u32(size,needed)?;
+            Ok(())
+        })();
+        status(&st,c.gs_base,result)
+    });
+}

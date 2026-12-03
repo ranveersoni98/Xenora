@@ -484,9 +484,24 @@ pub(super) fn print_to_wide_buffer(
     locale: u64,
     arguments: u64,
 ) -> Outcome<i32> {
+    // PHOENIX 187: wide-format diagnostics
+    let diagnostic = std::env::var_os("XENORA_CRT_FORMAT_TRACE").is_some();
+    let report = |reason: &str, memory: &GuestMemory| {
+        if !diagnostic { return; }
+        let mut preview = Vec::new();
+        for i in 0..256u64 {
+            let Some(addr) = format.checked_add(i * 2) else { break; };
+            match memory.read_u16(addr) {
+                Ok(0) | Err(_) => break,
+                Ok(unit) => preview.push(unit),
+            }
+        }
+        eprintln!("[wide-format] reason={reason} options={options:#x} unknown={:#x} buffer={buffer:#x} count={count:#x} format={format:#x} locale={locale:#x} va={arguments:#x} template={:?}", options & !KNOWN_OPTIONS, String::from_utf16_lossy(&preview));
+    };
     let standard = options & STANDARD_SNPRINTF_BEHAVIOR != 0;
     let legacy = options & LEGACY_VSPRINTF_NULL_TERMINATION != 0;
     if standard && legacy {
+        report("conflicting-termination-options", memory);
         return Err(RUNTIME_LIMIT);
     }
     // Default vswprintf and the explicit sizing mode accept a null buffer
@@ -496,9 +511,13 @@ pub(super) fn print_to_wide_buffer(
         return Ok(Err(Failed(-1, EINVAL)));
     }
     if options & !KNOWN_OPTIONS != 0 || locale != 0 {
+        report("unsupported-options-or-locale", memory);
         return Err(RUNTIME_LIMIT);
     }
-    let template = wide_format_string(memory, format)?;
+    let template = wide_format_string(memory, format).map_err(|error| {
+        report("format-string-read-or-limit", memory);
+        error
+    })?;
     let mut source = WideVaList {
         memory,
         next: arguments,
@@ -510,7 +529,12 @@ pub(super) fn print_to_wide_buffer(
     let mut units = match super::crt_wformat::wformat(&template, &mut source, floats) {
         Ok(units) => units,
         Err(crt_format::FormatError::Invalid) => return Ok(Err(Failed(-1, EINVAL))),
-        Err(crt_format::FormatError::Unsupported | crt_format::FormatError::TooLong) => {
+        Err(crt_format::FormatError::Unsupported) => {
+            report("formatter-unsupported", memory);
+            return Err(RUNTIME_LIMIT);
+        }
+        Err(crt_format::FormatError::TooLong) => {
+            report("formatter-output-limit", memory);
             return Err(RUNTIME_LIMIT);
         }
         Err(crt_format::FormatError::Fault(error)) => return Err(fault(error)),
@@ -3463,5 +3487,72 @@ mod tests {
             .descriptor_read(&drive, fd, 2)
             .expect("parent continues");
         assert_eq!(read, b"45");
+    }
+}
+
+fn phoenix_print_narrow_max(
+    memory: &mut GuestMemory, options:u64, buffer:u64, count:u64,
+    maximum:u64, format:u64, locale:u64, arguments:u64,
+) -> Outcome<i32> {
+    if maximum == 0 && buffer == 0 && count == 0 { return Ok(Ok(0)); }
+    if buffer == 0 || count == 0 { return Ok(Err(Failed(-1, EINVAL))); }
+    if format == 0 {
+        memory.write_u8(buffer,0).map_err(fault)?;
+        return Ok(Err(Failed(-1, EINVAL)));
+    }
+    let mut text = match formatted(memory,options,format,locale,arguments,true)? {
+        Formatted::Invalid => {
+            memory.write_u8(buffer,0).map_err(fault)?;
+            return Ok(Err(Failed(-1, EINVAL)));
+        }
+        Formatted::Text(text) => text,
+    };
+    let len = text.len() as u64;
+    if len >= count && maximum != u64::MAX && maximum >= count {
+        memory.write_u8(buffer,0).map_err(fault)?;
+        return Ok(Err(Failed(-1, ERANGE)));
+    }
+    let capacity = maximum.min(count-1);
+    text.truncate(len.min(capacity) as usize);
+    text.push(0);
+    memory.write_bytes(buffer,&text).map_err(fault)?;
+    Ok(Ok(if len > capacity {-1} else {len as i32}))
+}
+
+pub(super) fn register_phoenix_private_format(registry:&mut ImportRegistry) {
+    use crate::imports::ServiceStatus;
+    const P:&str="api-ms-win-crt-private-l1-1-0.dll";
+    for (name, kind) in [
+        ("_o___stdio_common_vswprintf_s",0),
+        ("_o___stdio_common_vswprintf",1),
+        ("_o___stdio_common_vsprintf_s",2),
+        ("_o___stdio_common_vsprintf",3),
+        ("_o___stdio_common_vsnprintf_s",4),
+    ] {
+        registry.register_with_status(P,name,ServiceStatus::Partial,move |a,c,m| {
+            let result = if kind == 4 {
+                let f=a.get(4,m).map_err(fault)?;
+                let l=a.get(5,m).map_err(fault)?;
+                let v=a.get(6,m).map_err(fault)?;
+                phoenix_print_narrow_max(m,a.rcx,a.rdx,a.r8,a.r9,f,l,v)
+            } else {
+                let l=a.get(4,m).map_err(fault)?;
+                let v=a.get(5,m).map_err(fault)?;
+                match kind {
+                    0=>print_to_wide_secure(m,a.rcx,a.rdx,a.r8,None,a.r9,l,v),
+                    1=>print_to_wide_buffer(m,a.rcx,a.rdx,a.r8,a.r9,l,v),
+                    2=>print_to_buffer_secure(m,a.rcx,a.rdx,a.r8,a.r9,l,v),
+                    _=>print_to_buffer(m,a.rcx,a.rdx,a.r8,a.r9,l,v),
+                }
+            }?;
+            let value=match result {
+                Ok(value)=>value,
+                Err(Failed(value,error))=>{
+                    super::phoenix_private_crt::set_errno(m,c.gs_base,error)?;
+                    value
+                }
+            };
+            Ok(u64::from(value as u32))
+        });
     }
 }

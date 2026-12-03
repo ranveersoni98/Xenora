@@ -27,7 +27,7 @@ fn string(mem: &GuestMemory, ptr: u64) -> Result<Vec<u8>, ExitReason> {
 }
 // The x64 exception-data record contains a pointer followed by a bool.
 // A borrowed message is shared; an owned message is copied to the guest heap.
-fn copy_exception(mem: &mut GuestMemory, from: u64, to: u64) -> Result<u64, ExitReason> {
+fn copy_exception(mem: &mut GuestMemory, from: u64, to: u64, heap:u64) -> Result<u64, ExitReason> {
     if from == 0 || to == 0 || from == to {
         return Err(LIMIT);
     }
@@ -42,10 +42,10 @@ fn copy_exception(mem: &mut GuestMemory, from: u64, to: u64) -> Result<u64, Exit
     } else {
         let bytes = string(mem, ptr)?;
         let dest = mem
-            .map_heap_allocation(PROCESS_HEAP, bytes.len())
+            .map_heap_allocation(heap, bytes.len())
             .map_err(fault)?;
         if let Err(e) = mem.write_bytes(dest, &bytes) {
-            mem.release_heap_allocation(PROCESS_HEAP, dest);
+            mem.release_heap_allocation(heap, dest);
             return Err(fault(e));
         }
         (dest, true)
@@ -55,7 +55,7 @@ fn copy_exception(mem: &mut GuestMemory, from: u64, to: u64) -> Result<u64, Exit
         .map_err(fault)?;
     Ok(0)
 }
-fn destroy_exception(mem: &mut GuestMemory, obj: u64) -> Result<u64, ExitReason> {
+fn destroy_exception(mem: &mut GuestMemory, obj: u64, heap:u64) -> Result<u64, ExitReason> {
     if obj == 0 {
         return Err(LIMIT);
     }
@@ -63,7 +63,7 @@ fn destroy_exception(mem: &mut GuestMemory, obj: u64) -> Result<u64, ExitReason>
     mem.validate_access(obj, 16, "write").map_err(fault)?;
     let ptr = mem.read_u64(obj).map_err(fault)?;
     let owned = mem.read_u8(at(obj, 8)?).map_err(fault)? != 0;
-    if owned && ptr != 0 && !mem.release_heap_allocation(PROCESS_HEAP, ptr) {
+    if owned && ptr != 0 && !mem.release_heap_allocation(heap, ptr) {
         return Err(fault(MemoryError::UnmappedAddress(ptr)));
     }
     mem.write_u64(obj, 0).map_err(fault)?;
@@ -106,13 +106,13 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         DLL,
         "__std_exception_copy",
         ServiceStatus::Partial,
-        |args, _, mem| copy_exception(mem, args.rcx, args.rdx),
+        |args, _, mem| copy_exception(mem, args.rcx, args.rdx, PROCESS_HEAP),
     );
     registry.register_with_status(
         DLL,
         "__std_exception_destroy",
         ServiceStatus::Partial,
-        |args, _, mem| destroy_exception(mem, args.rcx),
+        |args, _, mem| destroy_exception(mem, args.rcx, PROCESS_HEAP),
     );
     registry.register_with_status(
         DLL,
@@ -154,4 +154,16 @@ pub(super) fn register(registry: &mut ImportRegistry) {
             })
         },
     );
+}
+
+pub(super) fn register_phoenix_private_exception(registry:&mut ImportRegistry) {
+    const P:&str="api-ms-win-crt-private-l1-1-0.dll";
+    registry.register_with_status(P,"_o___std_exception_copy",ServiceStatus::Partial,|a,_,m|{
+        let heap=m.phoenix_private_heap(false).ok_or(fault(MemoryError::AllocationFailed))?;
+        copy_exception(m,a.rcx,a.rdx,heap)
+    });
+    registry.register_with_status(P,"_o___std_exception_destroy",ServiceStatus::Partial,|a,_,m|{
+        let heap=m.phoenix_private_heap(false).ok_or(fault(MemoryError::AllocationFailed))?;
+        destroy_exception(m,a.rcx,heap)
+    });
 }

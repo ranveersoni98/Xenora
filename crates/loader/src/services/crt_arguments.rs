@@ -86,6 +86,10 @@ fn fault(error: MemoryError) -> ExitReason {
 }
 
 impl CrtArguments {
+    fn phoenix_private_snapshot(&self) -> Self {
+        Self { supplied:self.supplied.clone(), ..Self::default() }
+    }
+
     pub(super) fn supply(&mut self, arguments: &[&str]) -> Result<(), ProgramArgumentsError> {
         if self.configured || self.command_line_read {
             return Err(ProgramArgumentsError::AlreadyConfigured);
@@ -248,4 +252,31 @@ impl CrtArguments {
         memory.write_u64(environ, table).map_err(fault)?;
         Ok(())
     }
+}
+
+pub(super) fn register_phoenix_private_startup(
+    registry:&mut crate::imports::ImportRegistry,
+    state:&std::sync::Arc<super::ServicesState>,
+) {
+    use crate::imports::ServiceStatus;
+    use std::sync::{Arc,Mutex};
+    const P:&str="api-ms-win-crt-private-l1-1-0.dll";
+    type PrivateStartup = (CrtArguments,Vec<(String,u64)>);
+    let slot=Arc::new(Mutex::new(None::<PrivateStartup>));
+    let configure=Arc::clone(&slot);
+    let st=Arc::clone(state);
+    registry.register_with_status(P,"_o__configure_narrow_argv",ServiceStatus::Partial,move |a,_,m|{
+        let mut guard=configure.lock().expect("private startup");
+        let (args,_)=guard.get_or_insert_with(||(st.crt_arguments().phoenix_private_snapshot(),Vec::new()));
+        // Wildcard expansion is not available in this runtime; preserve the
+        // existing argument model's explicit bounded behavior.
+        args.configure(m,a.rcx as i32).map(|v|u64::from(v as u32))
+    });
+    let st=Arc::clone(state);
+    registry.register_with_status(P,"_o__initialize_narrow_environment",ServiceStatus::Partial,move |_,_,m|{
+        let entries=st.environment_block_entries();
+        let mut guard=slot.lock().expect("private startup");
+        let (args,env)=guard.get_or_insert_with(||(st.crt_arguments().phoenix_private_snapshot(),Vec::new()));
+        args.initialize_environment(m,&entries,env).map(|v|u64::from(v as u32))
+    });
 }

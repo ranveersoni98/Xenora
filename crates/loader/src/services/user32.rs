@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 mod windows;
+mod phoenix_hooks;
 
 const MODULE: &str = "user32.dll";
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
@@ -84,68 +85,91 @@ fn prune_message_queues(state: &ServicesState, queues: &mut MessageQueues) {
     }
 }
 
+fn phoenix_peek_message(
+    state: &ServicesState,
+    windows: &Arc<Mutex<windows::WindowState>>,
+    queues: &Arc<Mutex<MessageQueues>>,
+    args: &crate::imports::Win64Args,
+    teb: u64,
+    memory: &mut crate::memory::GuestMemory,
+) -> Result<u64, ExitReason> {
+        let id = state.thread_id_of(teb);
+        if !matches!(args.rdx, 0 | u64::MAX)
+            && windows
+                .lock()
+                .expect("guest window state")
+                .owner_of(args.rdx)
+                != Some(id)
+        {
+            return Ok(0);
+        }
+        let minimum = args.r8 as u32;
+        let maximum = args.r9 as u32;
+        let flags = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
+        if minimum > u16::MAX as u32
+            || maximum > u16::MAX as u32
+            || flags & !(PM_REMOVE | PM_NOYIELD | PM_QUEUE_CATEGORIES) != 0
+        {
+            return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+        }
+
+        let mut queues = queues.lock().expect("guest message queues");
+        prune_message_queues(&state, &mut queues);
+        let queue = queues.entry(id).or_default();
+        // The synthetic queue contains only posts. An empty peek still
+        // establishes the queue for a later PostThreadMessage call.
+        let categories = flags >> 16;
+        if categories != 0 && categories & QS_POSTMESSAGE == 0 {
+            return Ok(0);
+        }
+        let Some(index) = queue
+            .iter()
+            .position(|message| message.matches(args.rdx, minimum, maximum))
+        else {
+            return Ok(0);
+        };
+        let output = args.rcx;
+        if output == 0
+            || !memory.can_write(output, MSG_SIZE)
+            || memory.write_bytes(output, &queue[index].encode()).is_err()
+        {
+            return state.fail(teb, ERROR_NOACCESS, 0);
+        }
+        if flags & PM_REMOVE != 0 {
+            queue.remove(index);
+        }
+        Ok(1)
+}
+
 fn register_message_queues(
     registry: &mut ImportRegistry,
     state: &Arc<ServicesState>,
     windows: &Arc<Mutex<windows::WindowState>>,
     queues: &Arc<Mutex<MessageQueues>>,
+    hooks: &phoenix_hooks::Shared,
 ) {
     for symbol in ["PeekMessageA", "PeekMessageW"] {
-        let windows = Arc::clone(windows);
-        let queues = Arc::clone(queues);
-        let state = Arc::clone(state);
-        registry.register_with_status(
-            MODULE,
-            symbol,
-            ServiceStatus::Partial,
-            move |args, cpu, memory| {
-                let teb = cpu.gs_base;
-                let id = state.thread_id_of(teb);
-                if !matches!(args.rdx, 0 | u64::MAX)
-                    && windows
-                        .lock()
-                        .expect("guest window state")
-                        .owner_of(args.rdx)
-                        != Some(id)
-                {
-                    return Ok(0);
+        let direct_windows=Arc::clone(windows);
+        let direct_queues=Arc::clone(queues);
+        let direct_state=Arc::clone(state);
+        let direct_hooks=Arc::clone(hooks);
+        let windows=Arc::clone(windows);
+        let queues=Arc::clone(queues);
+        let state=Arc::clone(state);
+        let hooks=Arc::clone(hooks);
+        registry.register_callback_task_with_handler(
+            MODULE,symbol,ServiceStatus::Partial,
+            move |args,cpu,memory| {
+                if direct_hooks.lock().expect("guest hooks").has_hooks(direct_state.thread_id_of(cpu.gs_base)) {
+                    return Err(ExitReason::IllegalInstruction(0xfe));
                 }
-                let minimum = args.r8 as u32;
-                let maximum = args.r9 as u32;
-                let flags = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
-                if minimum > u16::MAX as u32
-                    || maximum > u16::MAX as u32
-                    || flags & !(PM_REMOVE | PM_NOYIELD | PM_QUEUE_CATEGORIES) != 0
-                {
-                    return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
-                }
-
-                let mut queues = queues.lock().expect("guest message queues");
-                prune_message_queues(&state, &mut queues);
-                let queue = queues.entry(id).or_default();
-                // The synthetic queue contains only posts. An empty peek still
-                // establishes the queue for a later PostThreadMessage call.
-                let categories = flags >> 16;
-                if categories != 0 && categories & QS_POSTMESSAGE == 0 {
-                    return Ok(0);
-                }
-                let Some(index) = queue
-                    .iter()
-                    .position(|message| message.matches(args.rdx, minimum, maximum))
-                else {
-                    return Ok(0);
-                };
-                let output = args.rcx;
-                if output == 0
-                    || !memory.can_write(output, MSG_SIZE)
-                    || memory.write_bytes(output, &queue[index].encode()).is_err()
-                {
-                    return state.fail(teb, ERROR_NOACCESS, 0);
-                }
-                if flags & PM_REMOVE != 0 {
-                    queue.remove(index);
-                }
-                Ok(1)
+                phoenix_peek_message(&direct_state,&direct_windows,&direct_queues,args,cpu.gs_base,memory)
+            },
+            move |args,teb,memory,_| {
+                let flags=args.get(4,memory).map_err(ExitReason::MemoryFault)? as u32;
+                let found=phoenix_peek_message(&state,&windows,&queues,args,teb,memory)?;
+                if found==0 {return Ok(crate::imports::CallbackStart::Return(0));}
+                phoenix_hooks::begin(&hooks,teb,state.thread_id_of(teb),u64::from(flags & PM_REMOVE),args.rcx)
             },
         );
     }
@@ -229,7 +253,8 @@ fn register_message_queues(
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let windows = Arc::new(Mutex::new(windows::WindowState::default()));
     let queues = Arc::new(Mutex::new(MessageQueues::new()));
-    register_message_queues(registry, state, &windows, &queues);
+    let hooks=phoenix_hooks::register(registry,state);
+    register_message_queues(registry, state, &windows, &queues, &hooks);
     windows::register(registry, state, &windows, &queues);
 
     // Ordinary messages do not produce characters. The headless model has

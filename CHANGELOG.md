@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add an offline startup trace summary that groups observed COM activation results and compares guest instruction counts while leaving runtime initialization and presentation unknown when not established.
+
 - Classify missing private Gaming Runtime exports in module diagnostics as unavailable in the synthetic backend or absent from a supplied image, while preserving Win32 error 127. Synthetic lifecycle logs now distinguish successful initialization, unsupported interface versions, unavailable configuration providers and terminal shutdown failures. Independently authored PE probes exercise all six names from the external trace without inventing their guest ABI. This does not advance external rendering.
 
 - Bind the public `D3D12CreateDevice` guest entry point with Win64 argument and output validation. It explicitly returns an unsupported capability error for `ID3D12Device` rather than advertising a feature level before shader ingestion and the device COM interface are implemented. This is a negative admission boundary, not graphics submission.

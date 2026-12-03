@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Schedule delayed ordinary GDK ThreadPool callbacks on guest worker threads through the existing scheduler deadline path, including XAsync provider work. An original PE queue fixture checks delayed delivery and callback thread identity; synthetic validation does not establish external Gaming Runtime behavior.
+
 - Add pending original XMem import witnesses for the argument-order and null-free defects reported by the Oracle audit. The statistics source is NDA gated, so these witnesses do not certify a public contract or an implementation fix.
 
 - Add an offline startup trace summary that groups observed COM activation results and compares guest instruction counts while leaving runtime initialization and presentation unknown when not established.

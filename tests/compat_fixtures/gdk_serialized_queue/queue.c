@@ -4,6 +4,7 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 __declspec(dllimport) long XTaskQueueCreate(u32, u32, void**);
 __declspec(dllimport) long XTaskQueueSubmitCallback(void*, u32, void*, void (*)(void*, u32));
+__declspec(dllimport) long XTaskQueueSubmitDelayedCallback(void*, u32, u32, void*, void (*)(void*, u32));
 __declspec(dllimport) void XTaskQueueCloseHandle(void*);
 __declspec(dllimport) long XTaskQueueTerminate(void*, u32, void*, void*);
 __declspec(dllimport) u32 GetCurrentThreadId(void);
@@ -21,10 +22,17 @@ static volatile u32 bad;
 static u32 main_thread;
 static volatile u32 async_complete;
 static volatile u32 async_cleanup;
+static volatile u32 provider_delay;
+static volatile u32 delayed_count;
+
+static void delayed_callback(void* context, u32 cancelled) {
+    if ((u64)context != 0x55 || cancelled || GetCurrentThreadId() == main_thread) bad = 10;
+    delayed_count++;
+}
 
 static long provider(u32 op, ProviderData* data) {
     if (GetCurrentThreadId() == main_thread && op != 0) bad = 7;
-    if (op == 0) return XAsyncSchedule(data->async, 0);
+    if (op == 0) return XAsyncSchedule(data->async, provider_delay);
     if (op == 1) { XAsyncComplete(data->async, 0, 0); return 0; }
     if (op == 4) { async_cleanup++; return 0; }
     bad = 8;
@@ -73,9 +81,14 @@ int launch_entry(void) {
     parallel_block.context = 0;
     parallel_block.callback = (void*)completion;
     for (u32 i = 0; i < 32; i++) parallel_block.internal[i] = 0;
+    provider_delay = 5;
     if (XAsyncBegin(&parallel_block, 0, (void*)0x5678, "parallel", (void*)provider) != 0) return 16;
     for (u32 i = 0; i < 100 && async_complete != 2 && bad == 0; i++) Sleep(1);
     if (async_complete != 2 || async_cleanup != 2 || bad != 0) return bad ? 20 + (int)bad : 17;
+    if (XTaskQueueSubmitDelayedCallback(parallel_queue, 0, 5, (void*)0x55, delayed_callback) != 0) return 30;
+    if (delayed_count != 0) return 31;
+    for (u32 i = 0; i < 100 && delayed_count == 0 && bad == 0; i++) Sleep(1);
+    if (delayed_count != 1 || bad != 0) return 32;
     if (XTaskQueueTerminate(parallel_queue, 1, 0, 0) != 0) return 18;
     XTaskQueueCloseHandle(parallel_queue);
     if (XTaskQueueTerminate(queue, 1, 0, 0) != 0) return 19;

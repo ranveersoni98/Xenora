@@ -2,6 +2,7 @@ LIBRARY xgameruntime.dll
 EXPORTS
  XTaskQueueCreate
  XTaskQueueSubmitCallback
+ XTaskQueueSubmitDelayedCallback
  XTaskQueueCloseHandle
  XTaskQueueTerminate
  XAsyncBegin

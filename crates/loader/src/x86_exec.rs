@@ -106,15 +106,19 @@ pub(crate) fn write_reg(cpu: &mut CpuState, reg: RegOperand, size: u8, value: u6
     };
 }
 
-pub(crate) fn read_mem(memory: &GuestMemory, address: u64, size: u8) -> Result<u64, ExitReason> {
+pub(crate) fn read_mem(
+    memory: &mut GuestMemory,
+    address: u64,
+    size: u8,
+) -> Result<u64, ExitReason> {
     if !canonical_access(address, size) {
         return Err(ExitReason::GeneralProtection);
     }
     match size {
-        1 => memory.read_u8(address).map(u64::from),
-        2 => memory.read_u16(address).map(u64::from),
-        4 => memory.read_u32(address).map(u64::from),
-        _ => memory.read_u64(address),
+        1 => memory.guest_read_u8(address).map(u64::from),
+        2 => memory.guest_read_u16(address).map(u64::from),
+        4 => memory.guest_read_u32(address).map(u64::from),
+        _ => memory.guest_read_u64(address),
     }
     .map_err(ExitReason::MemoryFault)
 }
@@ -129,10 +133,10 @@ pub(crate) fn write_mem(
         return Err(ExitReason::GeneralProtection);
     }
     match size {
-        1 => memory.write_u8(address, value as u8),
-        2 => memory.write_u16(address, value as u16),
-        4 => memory.write_u32(address, value as u32),
-        _ => memory.write_u64(address, value),
+        1 => memory.guest_write_u8(address, value as u8),
+        2 => memory.guest_write_u16(address, value as u16),
+        4 => memory.guest_write_u32(address, value as u32),
+        _ => memory.guest_write_u64(address, value),
     }
     .map_err(ExitReason::MemoryFault)
 }
@@ -142,7 +146,7 @@ pub(crate) fn rm_operand(insn: &Insn) -> Result<RmOperand, ExitReason> {
     insn.rm.ok_or(ExitReason::IllegalInstruction(0))
 }
 
-fn read_rm(cpu: &CpuState, memory: &GuestMemory, insn: &Insn) -> Result<u64, ExitReason> {
+fn read_rm(cpu: &CpuState, memory: &mut GuestMemory, insn: &Insn) -> Result<u64, ExitReason> {
     match rm_operand(insn)? {
         RmOperand::Reg(reg) => Ok(read_reg(cpu, reg, insn.rm_size)),
         RmOperand::Mem(operand) => read_mem(memory, address(cpu, &operand), insn.rm_size),
@@ -165,7 +169,11 @@ fn write_rm(
 }
 
 /// First (destination) and second operand values of a two-operand form.
-fn operands(cpu: &CpuState, memory: &GuestMemory, insn: &Insn) -> Result<(u64, u64), ExitReason> {
+fn operands(
+    cpu: &CpuState,
+    memory: &mut GuestMemory,
+    insn: &Insn,
+) -> Result<(u64, u64), ExitReason> {
     let imm = insn.imm & mask(insn.size);
     Ok(match insn.encoding {
         Encoding::RmReg => (
@@ -1222,7 +1230,7 @@ fn compare_exchange_pair(
     }
     let mut old = [0; 16];
     memory
-        .read_bytes(at, &mut old[..width])
+        .guest_read_bytes(at, &mut old[..width])
         .map_err(ExitReason::MemoryFault)?;
     let part = |bytes: &[u8]| {
         let mut value = [0; 8];
@@ -1240,7 +1248,7 @@ fn compare_exchange_pair(
         new[half..width].copy_from_slice(&reg(RCX).to_le_bytes()[..half]);
     }
     memory
-        .write_bytes(at, &new[..width])
+        .guest_write_bytes(at, &new[..width])
         .map_err(ExitReason::MemoryFault)?;
     if !matched {
         write_reg(cpu, accumulator(RAX), insn.size, low);
@@ -1257,7 +1265,7 @@ fn accumulator(index: usize) -> RegOperand {
     }
 }
 
-fn branch_target(cpu: &CpuState, memory: &GuestMemory, insn: &Insn) -> Result<u64, ExitReason> {
+fn branch_target(cpu: &CpuState, memory: &mut GuestMemory, insn: &Insn) -> Result<u64, ExitReason> {
     if insn.encoding == Encoding::Rel {
         Ok(insn.imm)
     } else {
@@ -1266,7 +1274,7 @@ fn branch_target(cpu: &CpuState, memory: &GuestMemory, insn: &Insn) -> Result<u6
 }
 
 /// DIV and IDIV. A zero divisor or a quotient that does not fit raises #DE.
-fn divide(cpu: &mut CpuState, memory: &GuestMemory, insn: &Insn) -> Result<(), ExitReason> {
+fn divide(cpu: &mut CpuState, memory: &mut GuestMemory, insn: &Insn) -> Result<(), ExitReason> {
     let size = insn.size;
     let divisor = read_rm(cpu, memory, insn)?;
     if divisor == 0 {

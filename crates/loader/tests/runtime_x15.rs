@@ -2682,7 +2682,7 @@ fn test_virtual_allocation_release_through_iat() {
     for (free_args, expected_error) in [
         ([HEAP + 1, 0, 0x8000], 487),
         ([HEAP, 1, 0x8000], 87),
-        ([HEAP, 0, 0x4000], 50),
+        ([HEAP, 0, 0x1000], 87),
         ([IMAGE + 0x1000, 0, 0x8000], 487),
         ([PROCESS_FIXTURE_STACK_TOP - 0x1_0000, 0, 0x8000], 487),
     ] {
@@ -2707,7 +2707,7 @@ fn test_virtual_allocation_release_through_iat() {
         ([0, 0, 0x3000, 4], 87),
         ([0, u64::MAX, 0x3000, 4], 87),
         ([0, 65 * 1024 * 1024, 0x3000, 4], 8),
-        ([0, 0x1000, 0x2000, 4], 50),
+        ([0, 0x1000, 0x4000, 4], 87),
         ([0, 0x1000, 0x3000, 0x40], 87),
         ([IMAGE + 0x1000, 1, 0x3000, 4], 487),
     ] {

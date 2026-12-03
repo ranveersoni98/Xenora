@@ -886,7 +886,8 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
         }
         if self.pending_dll_main {
             self.pending_dll_main = false;
-            if result == 0 {
+            // DllMain returns a 32-bit BOOL; upper RAX bits are unspecified.
+            if result as u32 == 0 {
                 self.calls.clear();
                 self.state.set_last_error(_teb, ERROR_DLL_INIT_FAILED);
                 self.unwinding = true;
@@ -1847,6 +1848,15 @@ mod tests {
     /// and image memory all leave.
     #[test]
     fn refused_attach_detaches_initialized_members_before_teardown() {
+        check_refused_attach(0);
+    }
+
+    #[test]
+    fn phoenix_xvii_batch04_attach_false_ignores_upper_rax_bits() {
+        check_refused_attach(1u64 << 32);
+    }
+
+    fn check_refused_attach(initial_result: u64) {
         use crate::services::modules::{DetachInit, DynamicModuleRegistration};
 
         let mut registry = ImportRegistry::new();
@@ -1904,7 +1914,7 @@ mod tests {
         use crate::imports::CallbackTask;
 
         let mut sequence = Vec::new();
-        let mut result = 0u64;
+        let mut result = initial_result;
         loop {
             match task.resume(result, 0, &mut memory).expect("task steps") {
                 crate::imports::CallbackStep::Call { entry, args } => {

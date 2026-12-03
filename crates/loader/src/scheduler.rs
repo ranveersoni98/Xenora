@@ -265,6 +265,19 @@ impl Scheduler {
             .and_then(|registry| registry.module_catalog.get())
             .is_some_and(|modules| modules.notifying());
         if !notifying
+            && let Err(reason) = crate::services::gdk_queue::pump_serialized_callback(
+                &self.state,
+                report.main.gs_base,
+                memory,
+            )
+        {
+            return Turn::Stop(Outcome::Fault {
+                thread: main_id,
+                reason,
+                rip: report.main.rip,
+            });
+        }
+        if !notifying
             && !self.all_ended()
             && let Err(reason) = self.state.schedule_audio_pump(memory)
         {
@@ -424,6 +437,7 @@ impl Scheduler {
         if let Some(deadline) = thread_deadline
             .into_iter()
             .chain(self.state.audio_deadline())
+            .chain(crate::services::gdk_queue::serialized_deadline(&self.state))
             .min()
         {
             let now = self.state.clock.performance_count();

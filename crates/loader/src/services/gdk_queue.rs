@@ -40,6 +40,7 @@ pub(super) struct QueueHandles {
     terminations: BTreeMap<u64, QueueTermination>,
     pending: BTreeMap<u64, VecDeque<ScheduledCallback>>,
     pool_workers: Vec<PoolWorker>,
+    serialized_dispatches: BTreeSet<(u64, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +117,7 @@ impl QueueHandles {
         guest_handles
             .saturating_add(pending_callbacks)
             .saturating_add(running_workers)
+            .saturating_add(self.serialized_dispatches.len())
     }
 
     /// Task-queue handles the guest has open.
@@ -132,6 +134,7 @@ impl QueueHandles {
         self.terminations.clear();
         self.pending.clear();
         self.pool_workers.clear();
+        self.serialized_dispatches.clear();
     }
 
     fn open(
@@ -506,6 +509,15 @@ impl QueueHandles {
             }
             pool_worker_ids.push(worker.id);
         }
+        for &(owner, port) in &self.serialized_dispatches {
+            if owner == queue.id {
+                match port {
+                    0 => work_remaining += 1,
+                    1 => completion_remaining += 1,
+                    _ => {}
+                }
+            }
+        }
         self.terminated.insert(queue.id);
         self.terminations.insert(
             queue.id,
@@ -534,6 +546,8 @@ impl QueueHandles {
         now: Instant,
         now_ticks: Option<u64>,
     ) -> bool {
+        self.serialized_dispatches
+            .remove(&(ready.owner, ready.port));
         if !self.terminated.contains(&ready.owner) {
             return false;
         }
@@ -597,6 +611,17 @@ fn poll_dispatch(
         .get(&queue.id)
         .map_or(0, |termination| termination.work_remaining);
     let now = Instant::now();
+    if queue.modes[selector as usize] == SERIALIZED_THREAD_POOL
+        && (queues.serialized_dispatches.contains(&(queue.id, selector))
+            || queues.pool_workers.iter().any(|worker| {
+                worker.owner == queue.id && worker.port == selector && !worker.finished
+            }))
+    {
+        return Ok(DispatchPoll::Wait {
+            wake_at: None,
+            wake_ticks: None,
+        });
+    }
     let mut wake_at = None;
     let mut wake_ticks = None;
     if let Some(pending) = queues.pending.get_mut(&port)
@@ -616,6 +641,9 @@ fn poll_dispatch(
                 .fetch_instruction_byte(item.callback.entry)
                 .map_err(ExitReason::MemoryFault)?;
             let item = pending.remove(index).expect("polled callback");
+            if queue.modes[selector as usize] == SERIALIZED_THREAD_POOL {
+                queues.serialized_dispatches.insert((queue.id, selector));
+            }
             return Ok(DispatchPoll::Ready(ReadyCallback {
                 owner: item.owner,
                 port: selector,
@@ -904,8 +932,8 @@ use crate::runtime::ServiceContext;
 // not model.
 
 /// XTaskQueueCreate: open a queue whose port modes are dispatchable. The
-/// serialized-thread-pool and immediate modes are not supported honestly;
-/// a mode beyond the documented range is invalid; thread-pool mode needs
+/// immediate mode is not supported honestly; a mode beyond the documented
+/// range is invalid; automatic pool modes need
 /// the host thread attachment.
 pub fn xtask_queue_create(
     context: &mut ServiceContext<'_>,
@@ -914,16 +942,17 @@ pub fn xtask_queue_create(
     output: u64,
 ) -> Result<u32, ExitReason> {
     let modes = [work_mode, completion_mode];
-    if modes
-        .iter()
-        .any(|mode| matches!(*mode, SERIALIZED_THREAD_POOL | IMMEDIATE))
-    {
+    if modes.contains(&IMMEDIATE) {
         return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)) as u32);
     }
     if modes.iter().any(|mode| *mode > IMMEDIATE) {
         return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)) as u32);
     }
-    if modes.contains(&THREAD_POOL) && !context.state.hooks.is_attached() {
+    if modes
+        .iter()
+        .any(|mode| matches!(*mode, THREAD_POOL | SERIALIZED_THREAD_POOL))
+        && !context.state.hooks.is_attached()
+    {
         return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)) as u32);
     }
     let mut queues = context
@@ -1093,6 +1122,31 @@ pub(super) fn schedule_async_callback(
                 return Ok(result);
             }
             THREAD_POOL => queue.id,
+            SERIALIZED_THREAD_POOL => {
+                let callback = ScheduledCallback {
+                    owner: 0,
+                    termination: false,
+                    ready_at: Instant::now() + Duration::from_millis(u64::from(delay_ms)),
+                    ready_ticks: state.hooks.is_attached().then(|| {
+                        state
+                            .clock
+                            .performance_count()
+                            .saturating_add(u64::from(delay_ms).saturating_mul(TICKS_PER_MILLI))
+                    }),
+                    invoke_args: Some(args),
+                    callback: GuestCallback {
+                        entry,
+                        context: 0,
+                        cancelled: false,
+                    },
+                };
+                let result = queues.submit(handle, port, callback);
+                if result.is_ok() {
+                    state.gdk_queue_changed.notify_all();
+                    state.hooks.signal();
+                }
+                return Ok(result);
+            }
             _ => return Ok(Err(ERROR_NOT_SUPPORTED)),
         }
     };
@@ -1166,6 +1220,140 @@ pub(super) fn schedule_async_callback(
     state.hooks.signal();
 
     Ok(Ok(()))
+}
+
+/// Start at most one queued callback for a serialized port on each scheduler
+/// turn. The next worker starts only after the prior worker's guest thread
+/// has returned, so callback entry and thread affinity remain guest-visible.
+pub(crate) fn pump_serialized_callback(
+    state: &ServicesState,
+    parent_teb: u64,
+    memory: &mut GuestMemory,
+) -> Result<(), ExitReason> {
+    let item = {
+        let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+        queues.refresh_pool_workers(Instant::now(), Some(state.clock.performance_count()));
+        let now = state.clock.performance_count();
+        let candidates: Vec<_> = queues
+            .queues
+            .values()
+            .copied()
+            .flat_map(|queue| (0..2).map(move |port| (queue, port)))
+            .filter(|(queue, port)| queue.modes[*port] == SERIALIZED_THREAD_POOL)
+            .collect();
+        let mut selected = None;
+        for (queue, port) in candidates {
+            if queues
+                .serialized_dispatches
+                .contains(&(queue.id, port as u32))
+                || queues.pool_workers.iter().any(|worker| {
+                    worker.owner == queue.id && worker.port == port as u32 && !worker.finished
+                })
+            {
+                continue;
+            }
+            let Some(pending) = queues.pending.get_mut(&queue.ports[port]) else {
+                continue;
+            };
+            let Some(index) = pending.iter().position(|item| {
+                item.owner == queue.id && item.ready_ticks.is_none_or(|deadline| deadline <= now)
+            }) else {
+                continue;
+            };
+            let callback = pending.remove(index).expect("selected callback");
+            selected = Some((queue.id, port as u32, callback));
+            break;
+        }
+        selected
+    };
+    let Some((owner, port, callback)) = item else {
+        return Ok(());
+    };
+    let args = callback.invoke_args.unwrap_or([
+        callback.callback.context,
+        u64::from(callback.callback.cancelled),
+        0,
+        0,
+    ]);
+    let request = ThreadRequest {
+        stack: 0,
+        start: callback.callback.entry,
+        parameter: args[0],
+        suspended: false,
+        reservation: false,
+        id_output: 0,
+    };
+    let handle = state.create_thread(parent_teb, memory, &request)?;
+    if handle == 0 {
+        return Err(ExitReason::ServiceAbiViolation);
+    }
+    let (object, _) = state
+        .thread_handle(parent_teb, handle)
+        .map_err(|_| ExitReason::ServiceAbiViolation)?;
+    let worker_id = match *object.lock().expect("guest thread object") {
+        Waitable::Thread { id, .. } => id,
+        _ => return Err(ExitReason::ServiceAbiViolation),
+    };
+    {
+        let mut threads = state.threads.lock().expect("guest thread table");
+        let cpu = threads
+            .threads
+            .get_mut(&worker_id)
+            .and_then(|thread| thread.cpu.as_mut())
+            .ok_or(ExitReason::ServiceAbiViolation)?;
+        for (register, value) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]
+            .into_iter()
+            .zip(args)
+        {
+            cpu.set(register, value);
+        }
+    }
+    if !state.close_thread_waitable(handle) {
+        return Err(ExitReason::ServiceAbiViolation);
+    }
+    state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table")
+        .pool_workers
+        .push(PoolWorker {
+            id: worker_id,
+            owner,
+            port,
+            object,
+            finished: false,
+        });
+    state.hooks.signal();
+    Ok(())
+}
+
+pub(crate) fn serialized_deadline(state: &ServicesState) -> Option<u64> {
+    let queues = state.gdk_queues.lock().expect("GDK queue handle table");
+    queues
+        .queues
+        .values()
+        .flat_map(|queue| {
+            queue.ports.iter().enumerate().filter_map(|(port, handle)| {
+                if queue.modes[port] != SERIALIZED_THREAD_POOL
+                    || queues
+                        .serialized_dispatches
+                        .contains(&(queue.id, port as u32))
+                    || queues.pool_workers.iter().any(|worker| {
+                        worker.owner == queue.id && worker.port == port as u32 && !worker.finished
+                    })
+                {
+                    return None;
+                }
+                queues.pending.get(handle).and_then(|pending| {
+                    pending
+                        .iter()
+                        .filter(|item| item.owner == queue.id)
+                        .filter_map(|item| item.ready_ticks)
+                        .min()
+                })
+            })
+        })
+        .min()
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {

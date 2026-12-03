@@ -13,6 +13,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
+    (COM, "CoGetCurrentLogicalThreadId"),
     (COM, "CoIncrementMTAUsage"),
     (COM, "CoDecrementMTAUsage"),
     (COM, "CoWaitForMultipleHandles"),
@@ -128,6 +129,31 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn logical_thread_id_is_lazy_stable_and_independent_of_apartment() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("CoGetCurrentLogicalThreadId", &[0]), E_INVALIDARG);
+    assert_eq!(guest.call("CoGetCurrentLogicalThreadId", &[OUT]), S_OK);
+    let mut first = [0u8; 16];
+    guest.memory.read_bytes(OUT, &mut first).unwrap();
+    assert_ne!(first, [0; 16]);
+    assert_eq!(first[7] & 0xf0, 0x40);
+    assert_eq!(first[8] & 0xc0, 0x80);
+    assert_eq!(guest.call("CoGetCurrentLogicalThreadId", &[OUT + 0x10]), S_OK);
+    let mut second = [0u8; 16];
+    guest.memory.read_bytes(OUT + 0x10, &mut second).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK);
+    assert_eq!(guest.call("CoGetCurrentLogicalThreadId", &[OUT + 0x20]), S_OK);
+    let mut initialized = [0u8; 16];
+    guest.memory.read_bytes(OUT + 0x20, &mut initialized).unwrap();
+    assert_eq!(first, initialized);
+    guest.call("CoUninitialize", &[]);
+    assert_eq!(guest.call("CoGetCurrentLogicalThreadId", &[OUT + 0x20]), S_OK);
+    guest.memory.read_bytes(OUT + 0x20, &mut initialized).unwrap();
+    assert_eq!(first, initialized);
 }
 
 #[test]

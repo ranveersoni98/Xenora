@@ -122,6 +122,9 @@ pub(crate) struct Com {
     held_mta216: Option<ApartmentIdentity>,
     mta_cookies216: BTreeSet<u64>,
     mta_serial216: u64,
+    /// Lazily created causality identifiers for live guest threads. They are
+    /// discarded with the thread; incoming ORPC causality does not exist yet.
+    logical_thread_ids: BTreeMap<u64, [u8; 16]>,
     /// The private heap the task allocator hands blocks out of. It is separate
     /// from the process heap so that a block freed with the wrong free cannot
     /// appear to succeed.
@@ -131,6 +134,19 @@ pub(crate) struct Com {
 impl Com {
     pub(super) fn retire_thread(&mut self, teb: u64) {
         self.apartments.remove(&teb);
+        self.logical_thread_ids.remove(&teb);
+    }
+
+    pub(super) fn logical_thread_id(&mut self, teb: u64) -> Option<[u8; 16]> {
+        if let Some(id) = self.logical_thread_ids.get(&teb) {
+            return Some(*id);
+        }
+        let mut bytes = random_guid()?;
+        while self.logical_thread_ids.values().any(|existing| *existing == bytes) {
+            bytes = random_guid()?;
+        }
+        self.logical_thread_ids.insert(teb, bytes);
+        Some(bytes)
     }
 
     /// Public COM apartment type number: 0 for STA, 1 for MTA.
@@ -290,18 +306,40 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// `CoGetCurrentLogicalThreadId`: lazy process-local causality identifier.
+/// Xenora has no incoming ORPC calls whose causality could be inherited yet.
+pub(crate) fn co_get_current_logical_thread_id(
+    context: &mut ServiceContext<'_>, guid: OutPtr<16>,
+) -> Outcome<i32> {
+    if guid.0 == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let Some(bytes) = context.state.com().logical_thread_id(context.teb) else {
+        return Ok(E_UNEXPECTED);
+    };
+    guid.store(context.memory, bytes).map_err(fault)?;
+    Ok(S_OK)
+}
+
 /// `CoCreateGuid`: a version 4 (random) GUID.
 ///
 /// Xenora chooses the version-4 layout and obtains randomness from the host.
 pub(crate) fn co_create_guid(context: &mut ServiceContext<'_>, guid: OutPtr<16>) -> Outcome<i32> {
+    let Some(bytes) = random_guid() else {
+        return Ok(E_UNEXPECTED);
+    };
+    guid.store(context.memory, bytes).map_err(fault)?;
+    Ok(S_OK)
+}
+
+fn random_guid() -> Option<[u8; 16]> {
     let mut bytes = [0u8; 16];
     if !host_entropy(&mut bytes) {
-        return Ok(E_UNEXPECTED);
+        return None;
     }
     bytes[7] = (bytes[7] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    guid.store(context.memory, bytes).map_err(fault)?;
-    Ok(S_OK)
+    Some(bytes)
 }
 
 /// Fill `bytes` from the host's cryptographic entropy source.
@@ -820,6 +858,15 @@ fn parse_guid(units: &[u16]) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_thread_ids_are_retired_with_the_thread() {
+        let mut com = Com::default();
+        assert!(com.logical_thread_id(1).is_some());
+        assert!(com.logical_thread_ids.contains_key(&1));
+        com.retire_thread(1);
+        assert!(!com.logical_thread_ids.contains_key(&1));
+    }
 
     #[test]
     fn mta_members_share_an_apartment_until_the_last_member_leaves() {

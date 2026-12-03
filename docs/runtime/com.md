@@ -43,6 +43,13 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoGetCurrentLogicalThreadId` lazily creates a random version-4 causality
+GUID for the calling guest thread and keeps it stable while that thread lives,
+whether or not the thread has initialized a COM apartment. Xenora discards it
+when the thread is retired. Because Xenora has no incoming ORPC calls yet, no
+remote causal identifier can be inherited or propagated; this is only the
+process-local part of the contract.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

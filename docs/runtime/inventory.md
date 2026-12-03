@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2397 |
+| Canonical services | 2453 |
 | Typed registry services | 1150 |
-| Manual code registrations | 1247 |
-| Canonical libraries | 118 |
-| Implemented | 431 |
-| Partial | 1888 |
+| Manual code registrations | 1303 |
+| Canonical libraries | 119 |
+| Implemented | 435 |
+| Partial | 1940 |
 | Stub | 78 |
 | Data-import services | 25 |
 | Aliases of every kind | 1329 |
@@ -81,7 +81,7 @@ independent acceptance or compatibility claims.
 | <code>crypt32.dll</code> | <code>other</code> | 15 | 0 | 15 | 0 | 0 | 15 | 0 | 0 |
 | <code>d3d12.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
-| <code>dxgi.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>dxgi.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>gameconfighelper.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>gameinput.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>gdiplus.dll</code> | <code>other</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
@@ -122,13 +122,14 @@ independent acceptance or compatibility claims.
 | <code>xenora_bink_fixture.dll</code> | <code>xenora-fixture</code> | 28 | 0 | 28 | 0 | 0 | 28 | 0 | 0 |
 | <code>xenora_bvh_fixture.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_com_objects.dll</code> | <code>xenora-fixture</code> | 24 | 0 | 24 | 0 | 0 | 24 | 0 | 0 |
-| <code>xenora_d3d12_com.dll</code> | <code>xenora-fixture</code> | 35 | 0 | 35 | 0 | 0 | 35 | 0 | 0 |
+| <code>xenora_d3d12_com.dll</code> | <code>xenora-fixture</code> | 58 | 0 | 58 | 0 | 0 | 58 | 0 | 0 |
 | <code>xenora_d3d12_xs_fixture.dll</code> | <code>xenora-fixture</code> | 14 | 0 | 14 | 0 | 0 | 14 | 0 | 0 |
 | <code>xenora_d3d_blob.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| <code>xenora_dxgi_com.dll</code> | <code>xenora-fixture</code> | 28 | 0 | 28 | 0 | 0 | 28 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 20 | 2 | 0 | 22 | 0 | 0 | 0 |
 | <code>xenora_gameinput_v0.dll</code> | <code>xenora-fixture</code> | 22 | 0 | 22 | 0 | 0 | 22 | 0 | 0 |
-| <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 89 | 0 | 89 | 0 | 89 | 0 | 0 | 0 |
+| <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 93 | 0 | 93 | 0 | 93 | 0 | 0 | 0 |
 | <code>xenora_malloc201.dll</code> | <code>xenora-fixture</code> | 9 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
 | <code>xenora_mf_attributes.dll</code> | <code>xenora-fixture</code> | 38 | 0 | 38 | 0 | 0 | 16 | 22 | 0 |
 | <code>xenora_mf_pcm.dll</code> | <code>xenora-fixture</code> | 91 | 0 | 91 | 0 | 0 | 40 | 51 | 0 |

@@ -118,27 +118,31 @@ impl CallbackTask for FactoryTask{
         Ok(CallbackStep::Return(u64::from(hr)))
     }
 }
+pub(super) fn try_guest_dxgi_factory_start(
+    state: &ServicesState,
+    iid_addr: u64,
+    out: u64,
+    m: &mut GuestMemory,
+) -> Result<Option<CallbackStart>, ExitReason> {
+    let Some(object) = state.phoenix_providers.lock().expect("guest providers").factory else {
+        return Ok(None);
+    };
+    let vtable = m.read_u64(object).map_err(fault)?;
+    let entry = m.read_u64(vtable).map_err(fault)?;
+    m.fetch_instruction_byte(entry).map_err(fault)?;
+    Ok(Some(CallbackStart::Call {
+        task: Box::new(FactoryTask { out }),
+        entry,
+        args: [object, iid_addr, out, 0],
+    }))
+}
+
 pub(super) fn register(registry:&mut ImportRegistry,state:&Arc<ServicesState>){
     let st=Arc::clone(state);
     registry.register_with_status("advapi32.dll","TraceMessage",ServiceStatus::Partial,move |a,c,m|trace(&st,a,c.gs_base,m));
     registry.alias("api-ms-win-eventing-classicprovider-l1-1-0.dll","advapi32.dll","TraceMessage");
     let st=Arc::clone(state);
     registry.register_with_status("nsi.dll","NsiGetAllParameters",ServiceStatus::Partial,move |a,_,m|nsi(&st,a,m));
-    let st=Arc::clone(state);
-    registry.register_callback_task("dxgi.dll","CreateDXGIFactory2",ServiceStatus::Partial,move |a,_,m,_|{
-        // Only non-debug factory creation. Delegate QI to the supplied guest
-        // factory and never manufacture an IUnknown or return a dummy handle.
-        if a.r8==0||a.rdx==0{return Ok(CallbackStart::Return(0x80070057));}
-        if a.r8<a.rdx.saturating_add(16)&&a.rdx<a.r8.saturating_add(8){return Ok(CallbackStart::Return(0x80070057));}
-        m.check_write(a.r8,8).map_err(fault)?;
-        let mut iid=[0;16];m.read_bytes(a.rdx,&mut iid).map_err(fault)?;
-        m.write_u64(a.r8,0).map_err(fault)?;
-        if a.rcx!=0{return Ok(CallbackStart::Return(0x887a0004));}
-        let Some(object)=st.phoenix_providers.lock().expect("guest providers").factory else{return Ok(CallbackStart::Return(0x887a0004));};
-        let vtable=m.read_u64(object).map_err(fault)?;let entry=m.read_u64(vtable).map_err(fault)?;
-        m.fetch_instruction_byte(entry).map_err(fault)?;
-        Ok(CallbackStart::Call{task:Box::new(FactoryTask{out:a.r8}),entry,args:[object,a.rdx,a.r8,0]})
-    });
 }
 
 // PHOENIX 199: guest-local trace controller configuration.

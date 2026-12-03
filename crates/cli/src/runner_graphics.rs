@@ -3,7 +3,7 @@
 //! Shared graphics adapters for hosted PE workers.
 
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::frame_profile::MetalRenderProfile;
@@ -15,10 +15,10 @@ use xenora_loader::graphics::{
     D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation, GraphicsBackendId, GraphicsError, NativeFence,
     SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
 };
-use xenora_metal::NativeCompute;
 use xenora_metal::frame::MetalFrameBackend;
 use xenora_metal::sampler::MetalSampler;
 use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
+use xenora_metal::{MetalPresenter, NativeCompute};
 use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
 use xenora_texture::{AddressMode, Bc1Upload, Bc1UploadDesc, BorderColor, SamplerDesc};
 
@@ -138,6 +138,48 @@ fn install_metal_backend(
         profile_draw(profile.as_deref(), |_| {
             render_sampled(&sampled_gpu, &sampled_msl, draw).map(|pixels| (pixels, None))
         })
+    });
+    struct HeadlessPresenter(MetalPresenter);
+
+    // SAFETY: Constructed exclusively with `new_headless_presenter` (which holds
+    // Metal device/queue/shared-event/ring textures, without a CoreAnimation layer)
+    // and synchronized behind a `Mutex`.
+    unsafe impl Send for HeadlessPresenter {}
+
+    let present_gpu = Arc::clone(&gpu);
+    let presenter_slot: Mutex<Option<HeadlessPresenter>> = Mutex::new(None);
+    graphics.set_native_presenter(move |pixels, width, height, _sequence| {
+        let mut guard = presenter_slot
+            .lock()
+            .map_err(|_| backend_error("presenter lock poisoned"))?;
+        let presenter = &mut match guard.as_mut() {
+            Some(existing) => {
+                if existing.0.extent() != (width, height) {
+                    existing.0.resize(width, height).map_err(backend_error)?;
+                }
+                existing
+            }
+            None => {
+                let created = present_gpu
+                    .new_headless_presenter(width, height)
+                    .map_err(backend_error)?;
+                guard.insert(HeadlessPresenter(created))
+            }
+        }
+        .0;
+        let frame = presenter.acquire_frame().map_err(backend_error)?;
+        frame.encode_upload_rgba8(pixels).map_err(backend_error)?;
+        let presented = frame.finish_and_wait().map_err(backend_error)?;
+        // SAFETY: `finish_and_wait` completed the Metal command buffer writing to
+        // `presented.texture`, and the lock prevents any concurrent reuse.
+        let readback = unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, width, height) }
+            .map_err(backend_error)?;
+        if readback != pixels {
+            return Err(backend_error(
+                "native Metal presentation readback mismatch",
+            ));
+        }
+        Ok(())
     });
     Ok(())
 }
@@ -265,8 +307,22 @@ pub fn trace(state: &ServicesState) {
     let Ok(graphics) = state.graphics.lock() else {
         return;
     };
+    let swapchain = Arc::clone(&graphics.last_swapchain_presentation);
     let presentation = Arc::clone(&graphics.last_presentation);
     drop(graphics);
+    if let Ok(sc_guard) = swapchain.lock()
+        && let Some(frame) = sc_guard.as_ref()
+    {
+        let backend = match frame.backend {
+            GraphicsBackendId::SoftwareReference => Backend::Reference.name(),
+            GraphicsBackendId::MetalNative => Backend::Metal.name(),
+        };
+        eprintln!(
+            "trace graphics backend={backend} frames={} last_draws={} width={} height={}",
+            frame.present_sequence, frame.draw_count, frame.width, frame.height,
+        );
+        return;
+    }
     let Ok(frame) = presentation.lock() else {
         return;
     };
@@ -279,6 +335,27 @@ pub fn trace(state: &ServicesState) {
         "trace graphics backend={backend} frames={} last_draws={} width={} height={}",
         frame.frame_index, frame.draw_count, frame.width, frame.height,
     );
+}
+
+/// True only when at least one genuinely rendered guest frame completed on
+/// native Metal and was explicitly presented through DXGI `Present`/`Present1`.
+pub fn native_frame_presented(state: &ServicesState) -> bool {
+    let Ok(g) = state.graphics.lock() else {
+        return false;
+    };
+    let Ok(latest) = g.last_swapchain_presentation.lock() else {
+        return false;
+    };
+    let Some(f) = latest.as_ref() else {
+        return false;
+    };
+    f.backend == GraphicsBackendId::MetalNative
+        && f.draw_count > 0
+        && f.present_sequence > 0
+        && f.submitted_ns <= f.gpu_completed_ns
+        && f.gpu_completed_ns <= f.presented_ns
+        && f.width.checked_mul(f.height).and_then(|n| n.checked_mul(4)) == Some(f.pixels.len())
+        && !f.pixels.is_empty()
 }
 
 #[cfg(test)]
@@ -518,6 +595,16 @@ pub fn native_draw_completed(state: &ServicesState) -> bool {
     let Ok(g) = state.graphics.lock() else {
         return false;
     };
+    if let Ok(latest) = g.last_swapchain_presentation.lock()
+        && let Some(f) = latest.as_ref()
+    {
+        return f.backend == GraphicsBackendId::MetalNative
+            && f.draw_count > 0
+            && f.present_sequence > 0
+            && f.width.checked_mul(f.height).and_then(|n| n.checked_mul(4))
+                == Some(f.pixels.len())
+            && !f.pixels.is_empty();
+    }
     let Ok(f) = g.last_presentation.lock() else {
         return false;
     };

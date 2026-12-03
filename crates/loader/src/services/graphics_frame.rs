@@ -20,6 +20,7 @@ use crate::imports::{ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError};
 use crate::runtime::HResult;
 use std::sync::Arc;
+use std::time::Duration;
 
 const MODULE: &str = "xenora_graphics.dll";
 const ERROR_OUTOFMEMORY: u32 = 14;
@@ -822,8 +823,28 @@ fn execute(
     graphics.frame_execute(handle(a[0]), handle(a[1]), memory)
 }
 
+/// `(queue, list, fence, value)`.
+fn execute_async(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    graphics.frame_execute_async(handle(a[0]), handle(a[1]), handle(a[2]), a[3], memory)
+}
+
+/// `(fence, value, timeoutMilliseconds)`; the timeout is at most ten
+/// seconds.
+fn wait_fence(
+    graphics: &mut GraphicsContext,
+    a: &[u64],
+    memory: &mut GuestMemory,
+) -> Result<(), FrameError> {
+    let timeout = Duration::from_millis(u64::from(uint(a[2])));
+    graphics.frame_wait_fence(handle(a[0]), a[1], timeout, memory)
+}
+
 /// Every export with its argument count.
-const EXPORTS: [(&str, usize, Body); 41] = [
+const EXPORTS: [(&str, usize, Body); 43] = [
     ("XenoraFrameCreateBuffer", 4, create_buffer),
     ("XenoraFrameCreateTexture2D", 3, create_texture),
     ("XenoraFrameMap", 2, map_resource),
@@ -893,6 +914,8 @@ const EXPORTS: [(&str, usize, Body); 41] = [
     ("XenoraFrameDrawInstanced", 5, draw_instanced),
     ("XenoraFrameDrawIndexedInstanced", 6, draw_indexed_instanced),
     ("XenoraFrameExecute", 2, execute),
+    ("XenoraFrameExecuteAsync", 4, execute_async),
+    ("XenoraFrameWaitFence", 3, wait_fence),
 ];
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -10,8 +11,9 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CGSize;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLDevice, MTLLoadAction, MTLPixelFormat, MTLRenderPassDescriptor, MTLResource, MTLSharedEvent,
+    MTLBlitCommandEncoder, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLoadAction, MTLOrigin, MTLPixelFormat,
+    MTLRenderPassDescriptor, MTLResource, MTLResourceOptions, MTLSharedEvent, MTLSize,
     MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
     MTLTextureUsage,
 };
@@ -451,6 +453,74 @@ impl PresentFrame<'_> {
         })
     }
 
+    /// Encode an upload of tightly packed RGBA8 texels into the frame's target
+    /// texture over a Metal blit encoder, converting pixel channel order if the
+    /// underlying layer drawable uses BGRA8Unorm.
+    pub fn encode_upload_rgba8(&self, rgba8: &[u8]) -> Result<(), MetalError> {
+        let width = self.texture.width();
+        let height = self.texture.height();
+        let expected = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| MetalError::new("encode_upload_rgba8", "extent overflow"))?;
+        if rgba8.len() != expected || expected == 0 {
+            return Err(MetalError::new(
+                "encode_upload_rgba8",
+                "pixel buffer byte length does not match frame extent",
+            ));
+        }
+        let converted;
+        let source_bytes = if self.texture.pixelFormat() == LAYER_PIXEL_FORMAT {
+            let mut bgra = Vec::with_capacity(rgba8.len());
+            for px in rgba8.as_chunks::<4>().0 {
+                bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+            converted = bgra;
+            converted.as_slice()
+        } else {
+            rgba8
+        };
+        autoreleasepool(|_| {
+            let ptr = NonNull::new(source_bytes.as_ptr().cast_mut().cast::<c_void>())
+                .ok_or_else(|| MetalError::new("encode_upload_rgba8", "null source slice"))?;
+            // SAFETY: `ptr` references `source_bytes.len()` initialized bytes and Metal
+            // copies them during buffer creation.
+            let staging = unsafe {
+                self.presenter.device.newBufferWithBytes_length_options(
+                    ptr,
+                    source_bytes.len(),
+                    MTLResourceOptions::StorageModeShared,
+                )
+            }
+            .ok_or_else(|| MetalError::new("newBufferWithBytes", "staging buffer creation failed"))?;
+            let blit = self.command.blitCommandEncoder().ok_or_else(|| {
+                MetalError::new("blitCommandEncoder", "presentation blit encoder creation failed")
+            })?;
+            let row_bytes = width * 4;
+            // SAFETY: Staging buffer is `row_bytes * height` tightly packed bytes matching
+            // the target texture's extent and slice 0 level 0.
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &staging,
+                    0,
+                    row_bytes,
+                    row_bytes * height,
+                    MTLSize {
+                        width,
+                        height,
+                        depth: 1,
+                    },
+                    &self.texture,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                );
+            }
+            blit.endEncoding();
+            Ok(())
+        })
+    }
+
     /// Finish the frame, present it when layer-backed, signal the frame
     /// sequence and commit the command buffer. This method does not wait for
     /// GPU completion; the next acquire enforces the three-frame bound.
@@ -545,4 +615,49 @@ fn new_present_textures(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_upload_rgba8_rejects_mismatched_byte_count() {
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let mut presenter = gpu.new_headless_presenter(4, 4).unwrap();
+        let frame = presenter.acquire_frame().unwrap();
+        let err = frame.encode_upload_rgba8(&[0u8; 16]).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("pixel buffer byte length does not match frame extent"));
+    }
+
+    #[test]
+    #[ignore = "requires native Metal on Apple Silicon"]
+    fn headless_presenter_uploads_and_reads_back_sequential_frames() {
+        let gpu = NativeCompute::new().unwrap();
+        let mut presenter = gpu.new_headless_presenter(2, 2).unwrap();
+        let frame1_pixels = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        ];
+        let frame1 = presenter.acquire_frame().unwrap();
+        frame1.encode_upload_rgba8(&frame1_pixels).unwrap();
+        let p1 = frame1.finish_and_wait().unwrap();
+        assert_eq!(p1.sequence, 1);
+        let read1 = unsafe { MetalPresenter::read_texture_rgba8(&p1.texture, 2, 2) }.unwrap();
+        assert_eq!(read1, frame1_pixels);
+
+        presenter.resize(4, 1).unwrap();
+        let frame2_pixels = [
+            12, 34, 56, 255, 78, 90, 123, 255, 200, 100, 50, 255, 1, 2, 3, 255,
+        ];
+        let frame2 = presenter.acquire_frame().unwrap();
+        frame2.encode_upload_rgba8(&frame2_pixels).unwrap();
+        let p2 = frame2.finish_and_wait().unwrap();
+        assert_eq!(p2.sequence, 2);
+        let read2 = unsafe { MetalPresenter::read_texture_rgba8(&p2.texture, 4, 1) }.unwrap();
+        assert_eq!(read2, frame2_pixels);
+    }
 }

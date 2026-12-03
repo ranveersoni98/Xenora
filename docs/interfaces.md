@@ -3396,6 +3396,16 @@ hardware. The supplied DLL's wider dependency coverage remains unverified.
 
 ## Opt-in synthetic Gaming Runtime lifecycle
 
+The opt-in synthetic runtime also binds `XSystemGetRuntimeInfo`. The public
+`XSystemRuntimeInfo` return value is 16 bytes: an 8-byte current version and
+an 8-byte available version. Native ARM64 Clang targeting MSVC x64 emits a
+hidden destination pointer in RCX for this aggregate return. Xenora writes
+zero to both fields and returns that pointer in RAX. The fixture represents
+no installed Gaming Runtime service version, even after its synthetic
+`XGameRuntimeInitialize` succeeds. An original PE guest calls the query both
+before and after initialization. This is not real service discovery.
+
+
 `services::gaming_runtime::register_synthetic_lifecycle` registers partial
 `XGameRuntimeInitialize` and `XGameRuntimeUninitialize` services separately
 from standard services. This models one linked library: repeated initialize

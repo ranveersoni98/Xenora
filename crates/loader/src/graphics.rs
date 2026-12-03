@@ -1606,7 +1606,7 @@ impl GraphicsContext {
             .allocators
             .get(&allocator)
             .ok_or(GraphicsError::InvalidAllocatorHandle)?;
-        if alloc.list_type != list_type {
+        if alloc.list_type != list_type || alloc.device != device {
             return Err(GraphicsError::InvalidAllocatorHandle);
         }
 
@@ -1622,7 +1622,18 @@ impl GraphicsContext {
                 commands: Vec::new(),
             },
         );
+        if let Some(alloc) = self.allocators.get_mut(&allocator) {
+            alloc.is_reset = false;
+        }
         Ok(handle)
+    }
+
+    /// Whether a command allocator has been reset and is reusable.
+    pub fn allocator_is_reset(&self, allocator: GraphicsHandle) -> Result<bool, GraphicsError> {
+        self.allocators
+            .get(&allocator)
+            .map(|allocator| allocator.is_reset)
+            .ok_or(GraphicsError::InvalidAllocatorHandle)
     }
 
     /// Create committed resource (Buffer or Texture).
@@ -2722,26 +2733,79 @@ impl GraphicsContext {
     }
 
     /// Reset command list with an allocator.
+    ///
+    /// The allocator must exist, belong to the list's device and have the
+    /// list's type. The list adopts the allocator, clears its commands and
+    /// returns to recording. A reset abandons any submission that failed
+    /// before retirement.
     pub fn reset_command_list(
         &mut self,
         list: GraphicsHandle,
         allocator: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
-        if !self.allocators.contains_key(&allocator) {
-            return Err(GraphicsError::InvalidAllocatorHandle);
-        }
+        let alloc = self
+            .allocators
+            .get(&allocator)
+            .ok_or(GraphicsError::InvalidAllocatorHandle)?;
+        let (alloc_device, alloc_type) = (alloc.device, alloc.list_type);
         let cmd_list = self
             .command_lists
             .get_mut(&list)
             .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if cmd_list.device != alloc_device {
+            return Err(GraphicsError::Unsupported(
+                "command allocator belongs to another device",
+            ));
+        }
+        if cmd_list.list_type != alloc_type {
+            return Err(GraphicsError::Unsupported(
+                "command allocator has a different list type",
+            ));
+        }
+        cmd_list.allocator = allocator;
         cmd_list.commands.clear();
         cmd_list.is_recording = true;
+        // The allocator now backs a recording list until it is reset.
+        if let Some(alloc) = self.allocators.get_mut(&allocator) {
+            alloc.is_reset = false;
+        }
         // A reset abandons any submission that failed before retirement. The
         // synchronous executor cannot have left Native Metal work unaccounted
         // for: every backend call it made returned before the error. Its
         // in-flight attribution is therefore safe to drop with the commands.
         for queue in self.queues.values_mut() {
             queue.in_flight.retain(|submission| submission.list != list);
+        }
+        Ok(())
+    }
+
+    /// Reset a command allocator (`ID3D12CommandAllocator::Reset`).
+    ///
+    /// Every command list that uses the allocator must be closed, and no
+    /// submission that names one of them may still be in flight. Resetting
+    /// marks the allocator reusable; it does not touch recorded commands.
+    pub fn reset_command_allocator(
+        &mut self,
+        allocator: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.allocators.contains_key(&allocator) {
+            return Err(GraphicsError::InvalidAllocatorHandle);
+        }
+        let busy = self.command_lists.values().any(|list| {
+            list.allocator == allocator
+                && (list.is_recording
+                    || self.queues.values().any(|queue| {
+                        queue
+                            .in_flight
+                            .iter()
+                            .any(|submission| submission.list == list.handle)
+                    }))
+        });
+        if busy {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        if let Some(alloc) = self.allocators.get_mut(&allocator) {
+            alloc.is_reset = true;
         }
         Ok(())
     }

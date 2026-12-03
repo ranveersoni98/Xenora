@@ -1358,6 +1358,54 @@ fn xenora_close_command_list(
     }
 }
 
+/// Reset a closed or recording command list onto an allocator.
+fn xenora_reset_command_list(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let list = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let allocator = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
+    let mut graphics = lock_graphics(state)?;
+    let result = with_handle(
+        list,
+        memory,
+        GraphicsError::InvalidCommandListHandle,
+        |list_handle| {
+            with_handle(
+                allocator,
+                memory,
+                GraphicsError::InvalidAllocatorHandle,
+                |allocator_handle| graphics.reset_command_list(list_handle, allocator_handle),
+            )
+        },
+    );
+    match result {
+        Ok(()) => Ok(ok()),
+        Err(error) => Ok(hresult(&error)),
+    }
+}
+
+/// Reset a command allocator once every list that uses it is closed.
+fn xenora_reset_command_allocator(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let allocator = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let mut graphics = lock_graphics(state)?;
+    let result = with_handle(
+        allocator,
+        memory,
+        GraphicsError::InvalidAllocatorHandle,
+        |allocator_handle| graphics.reset_command_allocator(allocator_handle),
+    );
+    match result {
+        Ok(()) => Ok(ok()),
+        Err(error) => Ok(hresult(&error)),
+    }
+}
+
 /// Execute a closed command list on a queue.
 fn xenora_execute_command_lists(
     state: &Arc<ServicesState>,
@@ -1660,6 +1708,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     export!("XenoraDraw", xenora_draw);
     export!("XenoraDrawIndexed", xenora_draw_indexed);
     export!("XenoraCloseCommandList", xenora_close_command_list);
+    export!("XenoraResetCommandList", xenora_reset_command_list);
+    export!(
+        "XenoraResetCommandAllocator",
+        xenora_reset_command_allocator
+    );
     export!("XenoraExecuteCommandLists", xenora_execute_command_lists);
     export!("XenoraReadbackResource", xenora_readback_resource);
     export!("XenoraGetLastFrameInfo", xenora_get_last_frame_info);

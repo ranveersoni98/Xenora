@@ -25,3 +25,11 @@ guest ABI exports. No reliable public contract was found for the private
 `InitializeApiImplEx2` negotiation ABI, so lookup fails with Win32 127 instead
 of returning a fabricated interface. The authored image fixture checks this
 failure and public lifecycle calls in both import modes.
+
+The same boundary applies to `QueryApiImpl`, `InitializeApiImpl`,
+`InitializeApiImplEx`, `XErrorReport` and `UninitializeApiImpl`. Public pages
+describe the documented lifecycle and mention `XErrorReport` as an internal
+reporting action, but do not publish callable signatures for these six exports.
+`XENORA_MODULE_TRACE=1` identifies whether a lookup misses a synthetic
+provider or the supplied image's export table. A provisioned image can provide
+its own implementation and receives no synthetic replacement.

@@ -11,6 +11,21 @@ const VERSION_MISMATCH: u64 = 0x8924_0102;
 const OPTIONS_NOT_SUPPORTED: u64 = 0x8924_010a;
 const INVALID_ARGUMENT: u64 = 0x8007_0057;
 
+fn trace_initialization(api: &str, result: u64) -> u64 {
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        let status = match result {
+            0 => "initialized",
+            VERSION_MISMATCH => "unsupported-interface-version",
+            ACTIVE_OBJECTS => "previous-shutdown-had-active-objects",
+            OPTIONS_NOT_SUPPORTED => "configuration-provider-unavailable",
+            INVALID_ARGUMENT => "invalid-options",
+            _ => "initialization-failed",
+        };
+        eprintln!("[runtime-init] api={api} result={status} hresult={result:#x}");
+    }
+    result
+}
+
 /// Explicit source of guest Gaming Runtime exports. The provisioned mode
 /// never substitutes synthetic lifecycle or version handlers for image code.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,7 +125,9 @@ pub fn negotiate_interfaces(
     for (index, entry) in requested.iter().enumerate() {
         if entry.name.is_empty()
             || entry.version == 0
-            || requested[..index].iter().any(|other| other.name == entry.name)
+            || requested[..index]
+                .iter()
+                .any(|other| other.name == entry.name)
             || !provider.supports(entry.name, entry.version)
         {
             return Err(VERSION_MISMATCH);
@@ -196,7 +213,12 @@ fn register_lifecycle(
         "xgameruntime.dll",
         "XGameRuntimeInitialize",
         ServiceStatus::Partial,
-        move |_, _, _| Ok(init.lock().unwrap().initialize()),
+        move |_, _, _| {
+            Ok(trace_initialization(
+                "XGameRuntimeInitialize",
+                init.lock().unwrap().initialize(),
+            ))
+        },
     );
     let init_with_options = lifecycle.clone();
     registry.register_with_status(
@@ -208,11 +230,19 @@ fn register_lifecycle(
             // pointer at offset eight. Only the default source is modeled:
             // inline and file sources require real package configuration.
             if args.rcx == 0 {
-                return Ok(INVALID_ARGUMENT);
+                return Ok(trace_initialization(
+                    "XGameRuntimeInitializeWithOptions",
+                    INVALID_ARGUMENT,
+                ));
             }
             let source = match memory.read_u32(args.rcx) {
                 Ok(value) => value,
-                Err(_) => return Ok(INVALID_ARGUMENT),
+                Err(_) => {
+                    return Ok(trace_initialization(
+                        "XGameRuntimeInitializeWithOptions",
+                        INVALID_ARGUMENT,
+                    ));
+                }
             };
             let config = match args
                 .rcx
@@ -220,15 +250,29 @@ fn register_lifecycle(
                 .and_then(|at| memory.read_u64(at).ok())
             {
                 Some(value) => value,
-                None => return Ok(INVALID_ARGUMENT),
+                None => {
+                    return Ok(trace_initialization(
+                        "XGameRuntimeInitializeWithOptions",
+                        INVALID_ARGUMENT,
+                    ));
+                }
             };
             if source != 0 {
-                return Ok(OPTIONS_NOT_SUPPORTED);
+                return Ok(trace_initialization(
+                    "XGameRuntimeInitializeWithOptions",
+                    OPTIONS_NOT_SUPPORTED,
+                ));
             }
             if config != 0 {
-                return Ok(INVALID_ARGUMENT);
+                return Ok(trace_initialization(
+                    "XGameRuntimeInitializeWithOptions",
+                    INVALID_ARGUMENT,
+                ));
             }
-            Ok(init_with_options.lock().unwrap().initialize())
+            Ok(trace_initialization(
+                "XGameRuntimeInitializeWithOptions",
+                init_with_options.lock().unwrap().initialize(),
+            ))
         },
     );
     registry.register_with_status(
@@ -240,10 +284,19 @@ fn register_lifecycle(
 
             let async_resources = { state.xasync_ops.lock().unwrap().active_runtime_resources() };
 
-            lifecycle
-                .lock()
-                .unwrap()
-                .uninitialize(queue_resources.saturating_add(async_resources));
+            let active = queue_resources.saturating_add(async_resources);
+            let mut lifecycle = lifecycle.lock().unwrap();
+            lifecycle.uninitialize(active);
+            if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                eprintln!(
+                    "[runtime-shutdown] active-objects={active} result={}",
+                    if lifecycle.terminal_error.is_some() {
+                        "terminal-active-objects"
+                    } else {
+                        "uninitialized"
+                    }
+                );
+            }
             Ok(0)
         },
     );
@@ -311,9 +364,14 @@ mod tests {
     fn absent_provider_refuses_every_requested_interface() {
         struct Absent;
         impl RuntimeInterfaceProvider for Absent {
-            fn supports(&self, _name: &str, _version: u32) -> bool { false }
+            fn supports(&self, _name: &str, _version: u32) -> bool {
+                false
+            }
         }
-        assert_eq!(negotiate_interfaces(&[version("fixture.queue", 1)], &Absent), Err(VERSION_MISMATCH));
+        assert_eq!(
+            negotiate_interfaces(&[version("fixture.queue", 1)], &Absent),
+            Err(VERSION_MISMATCH)
+        );
         assert_eq!(negotiate_interfaces(&[], &Absent), Err(VERSION_MISMATCH));
     }
 

@@ -85,32 +85,96 @@ Two activations remain research questions rather than implemented contracts. The
 first requests CLSID `42A916AC-911D-47DB-8676-8862EC17CC54` with IID
 `EF8615E3-B070-48DE-B115-302FF9A8A1B8` in context `CLSCTX_LOCAL_SERVER` (`0x4`).
 The second requests CLSID `834366DA-2D43-4FE3-8DCD-42FF2274BD0D` with IID
-`D8ADEEB3-9E06-4568-A634-D5E8DD1843EE` in context `0x5`. Public traces from
-Minecraft and Forza running under Proton show the same class-registration
-failures. Public DCOM reports associate the second class with the
-`GamingServices` service, and a public behavioral capture shows Gaming Services
-registering COM metadata. Those observations corroborate the provider identity
-but are not interface contracts.
+`D8ADEEB3-9E06-4568-A634-D5E8DD1843EE`; public traces show context `0x5`.
+Public traces from Minecraft and Forza running under Proton show the same
+class-registration failures. Public DCOM reports associate the second class with
+the `GamingServices` service, and a public behavioral capture shows Gaming
+Services registering COM metadata. Those observations corroborate the provider
+identity but are not interface contracts.
 
 The public `Microsoft.GDK.Windows 2610.0.9661` NuGet package contains all four
-GUIDs in both x64 and ARM64 `xgameruntime.dll` binaries. The second CLSID/IID
-pair also appears contiguously in the public `Microsoft.GDK.Core`
-`xgamesaveutil.exe`. Nearby embedded source paths in `xgameruntime.dll` include
-`gamecore/grts/runtime/shared/grtstelemetry/lib/grtstelemetry.cpp` and
-`telemetryservice.cpp`; telemetry-related strings include
-`GetTokenForExternalTelemetry` and
-`Microsoft.Gaming.GRTS.InitTelemetryUploaderDetector`. This is binary-metadata
-evidence consistent with a private GRTS telemetry activation. It is not a public
-API contract. The first IID appears near a `gamewnf.cpp` path, which is only a
-weak proximity hint.
+GUIDs in both x64 and ARM64 `xgameruntime.dll` binaries. The inspected x64 DLL
+has SHA-256 `7852dfd8dae0d74d82419a9740af7996725dd8cc2aee0d32ba7e145e8dcb0ac3`
+and size 4,671,944 bytes. Its debug directory names `xgameruntime.pdb` with PDB
+GUID `{DC25A044-ABBA-32F6-CA0D-BEBD5AF03EAA}` and age 1, the age used in the
+public symbol-server key. The PDB container's separate MSF header reports age 3.
+The matching PDB was publicly available from Microsoft's public symbol server;
+the inspected copy has SHA-256 `172fbaee243c44ea81905661a85f3dc4033de1d01fa60c2ae629ced97b4a33bb`
+and size 12,734,464 bytes. That PDB is stripped: public/global symbols remain,
+but the type records needed to reconstruct interface inheritance, vtables,
+method parameters or ownership are absent. The facts below therefore come only
+from public symbols, exact x64 unwind-table function boundaries, exact
+import-table entries and direct call-site behavior in this one public x64 build.
+
+### Telemetry activation evidence
+
+For the second pair, the PDB contains the public symbol
+
+`?MakeAndInitializeTelemetryService@@YAJPEAPEAUIGameCoreTelemetryService_V1@@@Z`,
+
+which demangles to `long __cdecl MakeAndInitializeTelemetryService(struct
+IGameCoreTelemetryService_V1 **)`. In the x64 DLL this function passes the
+second CLSID constant, a null outer object, the hard-coded context
+`CLSCTX_LOCAL_SERVER` (`0x4`) and the second IID constant to the exact import
+slot for `CoCreateInstance`. This is direct evidence that this build requests
+the second IID for an object the client factory exposes as
+`IGameCoreTelemetryService_V1`. The function exactly identified by the public
+symbol `QueryApiService` also compares a caller-supplied class GUID with the
+second CLSID before invoking this factory and then querying the created object
+for the caller-requested interface.
+Neither fact reveals the interface's methods.
+
+A separate public symbol demangles to `public: static long __cdecl
+GRTSTelemetry::IsWinExtSupported(unsigned char, unsigned char *)`. The unwind
+table confirms that this exact function passes the same second CLSID/IID pair
+to `CoCreateInstance` with context `0x5`, matching the externally observed
+context. On successful activation it invokes the first non-`IUnknown` vtable
+slot (offset `0x18`) with one output pointer whose value is subsequently read as
+a byte. This directly establishes the shape of that call path and strongly
+associates it with the wrapper's capability query, but the public PDB does not
+establish the COM method's own name.
+
+The neighboring public symbol `public: static long __cdecl
+GRTSTelemetry::IsOptionalTelemetryConsented(unsigned char, unsigned char *)`
+uses different CLSID/IID constants (`D529741A-1BF1-4D1E-9976-35089622E758` and
+`0B505C36-F289-43C1-8739-2D9E89B05533` in this build). It must not be confused
+with the critical unresolved activation pair.
+
+### GameWnf activation evidence
+
+For the first pair, the PDB contains public symbols or template instantiations
+named `RegisterWnfClient`, `TerminateWnfClient`, `GameWnfState`,
+`IGameWnfClient` and `IGameWnfServer`. Embedded object paths place them in the
+GameWnf static-library sources. The x64 unwind table confirms that
+`InitializeApiServiceSingletons` is the exact containing function which passes
+the first CLSID constant to `RegisterWnfClient`. After rejecting a null GUID,
+`RegisterWnfClient` reaches a helper that initializes COM and requests the
+caller-supplied class with context `CLSCTX_LOCAL_SERVER`
+(`0x4`) and the first IID constant through `CoCreateInstance`.
+
+On successful activation, the helper calls the first non-`IUnknown` vtable slot
+of the activated object to obtain a second object or interface pointer. It then
+calls the first non-`IUnknown` slot of that second object; the output value
+written by that call is passed directly to `WindowsGetStringRawBuffer`, treating
+it as an HSTRING in this build. The resulting buffer is used as the name
+argument to `OpenEventW` with `SYNCHRONIZE` access,
+followed by threadpool wait registration. This is direct evidence that the
+first activation participates in a GameWnf client notification/synchronization
+path. It does not prove which of `IGameWnfServer` or `IGameWnfClient` is the
+first IID, nor the names or full signatures of either vtable method.
+
+### Remaining unknowns
 
 No public GDK headers or public `microsoft/GDK` repository source inspected for
-this record contain these four GUIDs, interface names, inheritance, method
-signatures, parameter ownership, marshaling rules or runtime-version requirements.
-Xenora must therefore keep both activations unimplemented rather than register a
-dummy provider, fabricate entitlement or telemetry behavior, or invent method
-contracts. Further research requires licensed development materials or other
-legitimately accessible primary metadata.
+this record contain these four critical GUIDs, interface declarations,
+inheritance, method signatures, parameter ownership, marshaling rules or
+runtime-version requirements. The stripped PDB confirms several internal names
+and the call shapes above, but does not provide enough type information to build
+a compatible interface or proxy/stub. Xenora must therefore keep both
+activations unimplemented rather than register a dummy provider, fabricate
+entitlement, telemetry or notification behavior, or invent method contracts.
+Further research requires licensed development materials or other legitimately
+accessible primary metadata.
 
 Public contracts: [COM apartments](https://learn.microsoft.com/en-us/windows/win32/com/processes--threads--and-apartments),
 [COM initialization](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex),

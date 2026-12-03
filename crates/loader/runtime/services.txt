@@ -2586,6 +2586,14 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+service combase.dll CoIsHandlerConnected(object: ptr) -> bool32
+    handler co_is_handler_connected
+    status partial
+    alias ole32.dll
+    fails never under Xenora's bounded model; every object available to the guest is non-remote because remote proxies and DCOM handlers are not implemented
+    ref combaseapi.h CoIsHandlerConnected
+    test runtime_com_extensions::co_is_handler_connected_is_true_without_remote_proxies
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial

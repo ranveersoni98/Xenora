@@ -290,6 +290,11 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// `CoIsHandlerConnected`: true because Xenora has no remote-object proxies.
+pub(crate) fn co_is_handler_connected(_: &mut ServiceContext<'_>, _: u64) -> Outcome<bool> {
+    Ok(true)
+}
+
 /// `CoCreateGuid`: a version 4 (random) GUID.
 ///
 /// Xenora chooses the version-4 layout and obtains randomness from the host.

@@ -43,6 +43,9 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoIsHandlerConnected` returns true because Xenora has no remote-object
+proxies or DCOM handlers; objects available to the guest are non-remote.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

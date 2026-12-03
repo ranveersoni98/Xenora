@@ -10,6 +10,7 @@ const COM: &str = "combase.dll";
 const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
+    (COM, "CoIsHandlerConnected"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
@@ -128,6 +129,14 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn co_is_handler_connected_is_true_without_remote_proxies() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    // Xenora has no remote handler or DCOM proxy whose connection can drop;
+    // objects available to the guest are therefore non-remote and connected.
+    assert_eq!(guest.call("CoIsHandlerConnected", &[SCRATCH]), 1);
 }
 
 #[test]

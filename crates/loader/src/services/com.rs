@@ -290,6 +290,12 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// `CoFreeUnusedLibraries`: there are no unloadable COM server candidates.
+/// Explicit guest in-process servers are pinned for the process lifetime.
+pub(crate) fn co_free_unused_libraries(_context: &mut ServiceContext<'_>) -> Outcome<()> {
+    Ok(())
+}
+
 /// `CoCreateGuid`: a version 4 (random) GUID.
 ///
 /// Xenora chooses the version-4 layout and obtains randomness from the host.

@@ -13,6 +13,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
+    (COM, "CoFreeUnusedLibraries"),
     (COM, "CoIncrementMTAUsage"),
     (COM, "CoDecrementMTAUsage"),
     (COM, "CoWaitForMultipleHandles"),
@@ -128,6 +129,15 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn free_unused_libraries_is_truthfully_vacuous() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("CoFreeUnusedLibraries", &[]), 0);
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK);
+    assert_eq!(guest.call("CoFreeUnusedLibraries", &[]), 0);
+    guest.call("CoUninitialize", &[]);
 }
 
 #[test]

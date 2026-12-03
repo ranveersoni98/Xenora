@@ -2586,6 +2586,15 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+service combase.dll CoFreeUnusedLibraries() -> void
+    handler co_free_unused_libraries
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails never; explicit guest in-process COM servers are pinned until process teardown, so there are currently no unloadable candidates and the call intentionally performs no action
+    ref combaseapi.h CoFreeUnusedLibraries
+    test runtime_com_extensions::free_unused_libraries_is_truthfully_vacuous
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial

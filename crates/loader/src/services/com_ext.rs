@@ -1204,6 +1204,19 @@ fn stream_args(
     else {
         return Ok(E_INVALIDARG as u32 as u64);
     };
+    if transferred != 0 {
+        memory.check_write(transferred, 4).map_err(fault)?;
+    }
+    // A zero-byte transfer cannot grow the backing store or move the cursor.
+    if count == 0 || (!write && *position >= *size) {
+        if transferred != 0 {
+            memory.write_u32(transferred, 0).map_err(fault)?;
+        }
+        return Ok(0);
+    }
+    if write && !memory.can_read(buffer, count as usize) {
+        return Ok(STG_E_INVALIDPOINTER as u32 as u64);
+    }
     let count = count as u64;
     let actual = if write {
         let end = match position.checked_add(count) {
@@ -1766,6 +1779,42 @@ mod phoenix_xvii_batch03_tests {
         assert_eq!(call(&registry, &mut memory, "StreamWrite", stream, 0x10020, 2, 0),
             Ok(E_OUTOFMEMORY as u32 as u64));
         assert_eq!(stream_position(&state, stream), Some(i64::MAX as u64));
+        assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch04_empty_write_keeps_stream_size() {
+        let (state, registry, mut memory, stream) = setup();
+        stream_set_position(&state, stream, 4096);
+        assert_eq!(call(&registry, &mut memory, "StreamWrite", stream, 0, 0, 0x10020), Ok(0));
+        assert_eq!(memory.read_u32(0x10020), Ok(0));
+        assert_eq!(stream_position(&state, stream), Some(4096));
+        let (_, data) = object_data(&state, stream).unwrap();
+        assert!(matches!(data, Data::Stream { size: 0, .. }));
+        assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch04_stream_transfer_fault_is_nonmutating() {
+        let (state, registry, mut memory, stream) = setup();
+        memory.write_bytes(0x10020, b"abc").unwrap();
+        assert!(call(&registry, &mut memory, "StreamWrite", stream, 0x10020, 3, 0x20000).is_err());
+        assert_eq!(stream_position(&state, stream), Some(0));
+        let (_, data) = object_data(&state, stream).unwrap();
+        assert!(matches!(data, Data::Stream { size: 0, .. }));
+        assert_eq!(call(&registry, &mut memory, "StreamWrite", stream, 0x20000, 3, 0),
+            Ok(STG_E_INVALIDPOINTER as u32 as u64));
+        assert_eq!(stream_position(&state, stream), Some(0));
+        assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch04_read_past_end_does_not_access_backing() {
+        let (state, registry, mut memory, stream) = setup();
+        stream_set_position(&state, stream, 4096);
+        assert_eq!(call(&registry, &mut memory, "StreamRead", stream, 0x10020, 3, 0x10030), Ok(0));
+        assert_eq!(memory.read_u32(0x10030), Ok(0));
+        assert_eq!(stream_position(&state, stream), Some(4096));
         assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
     }
 }

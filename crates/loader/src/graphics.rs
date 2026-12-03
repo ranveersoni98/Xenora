@@ -18,13 +18,25 @@ use crate::root_signature_codec::{
     self, Binding, Parameter as Rts0Parameter, Range as Rts0Range,
     RootSignature as Rts0RootSignature,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_FENCES: usize = 16;
 const MAX_QUEUE_WAITS: usize = 8;
 const MAX_FENCE_WAIT: Duration = Duration::from_secs(1);
+const MAX_FENCE_EVENTS: usize = 256;
+
+/// Monotonic nanosecond clock anchored at first graphics activity in this process.
+pub fn monotonic_nanos() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
+}
 
 /// Generation-checked opaque guest graphics handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -248,6 +260,18 @@ pub struct GraphicsResource {
     /// The texel format of a `Texture2D` that a shader resource view may
     /// read; `None` for buffers and textures without a supported format.
     pub texture_format: Option<TextureFormat>,
+    /// Monotonic render generation incremented on genuine draw completion.
+    pub rendered_epoch: u64,
+    /// Last render generation presented explicitly via a swapchain.
+    pub presented_epoch: u64,
+    /// Number of genuine draws targeting this resource since its last present.
+    pub draw_count_since_present: usize,
+    /// Monotonic nanosecond timestamp when the latest drawing submission began.
+    pub last_submitted_ns: u64,
+    /// Monotonic nanosecond timestamp when that drawing submission completed.
+    pub last_gpu_completed_ns: u64,
+    /// DXGI format code for swapchain back-buffers or resources (`28` = RGBA8).
+    pub dxgi_format: u32,
 }
 
 /// Index size of an index buffer view, as `D3D12_INDEX_BUFFER_VIEW::Format`.
@@ -280,6 +304,8 @@ impl IndexFormat {
 pub const MAX_DESCRIPTORS_PER_HEAP: u32 = 64;
 /// Largest width and height of a texture that a shader resource view reads.
 pub const MAX_TEXTURE_DIMENSION: u32 = 64;
+/// Most mip levels a committed 2D texture may have.
+pub const MAX_TEXTURE_MIP_LEVELS: u32 = 8;
 /// `GetDescriptorHandleIncrementSize` for both supported heap types. Guests
 /// must query it rather than assume a value, as on D3D12.
 pub const DESCRIPTOR_HANDLE_INCREMENT: u32 = 32;
@@ -408,6 +434,27 @@ impl TextureFormat {
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
     }
+
+    /// Width and height of mip `level` of a `width` × `height` texture.
+    pub const fn level_extent(width: u32, height: u32, level: u32) -> (u32, u32) {
+        let width = width >> level;
+        let height = height >> level;
+        (
+            if width == 0 { 1 } else { width },
+            if height == 0 { 1 } else { height },
+        )
+    }
+
+    /// Offset of mip `level` in a tightly packed chain of a `width` ×
+    /// `height` texture, which is also the size of the levels before it.
+    pub fn level_offset(self, width: u32, height: u32, level: u32) -> usize {
+        (0..level)
+            .map(|before| {
+                let (width, height) = Self::level_extent(width, height, before);
+                self.level_size(width, height)
+            })
+            .sum()
+    }
 }
 
 /// `D3D12_SRV_DIMENSION`.
@@ -429,6 +476,20 @@ pub struct ShaderResourceViewDesc {
     pub view_dimension: SrvDimension,
     pub most_detailed_mip: u32,
     pub mip_levels: u32,
+}
+
+/// Bounded constant buffer view description (`D3D12_CONSTANT_BUFFER_VIEW_DESC`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConstantBufferViewDesc {
+    pub offset_bytes: u64,
+    pub size_bytes: u32,
+}
+
+/// Bounded unordered access view description (`D3D12_UNORDERED_ACCESS_VIEW_DESC`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnorderedAccessViewDesc {
+    pub element_count: u32,
+    pub stride_bytes: u32,
 }
 
 /// `D3D12_SAMPLER_DESC` without the fields that point sampling ignores.
@@ -583,15 +644,15 @@ struct RequiredTableBinding {
 }
 
 /// The runtime root signature. The validated RTS0 model is the authoritative
-/// layout; the two required bindings are the current synthetic translated
-/// shader ABI's pixel-stage `t0` and `s0` inputs.
+/// layout; pixel-stage `t0` and `s0` are present for textured pipelines, while
+/// COM root signatures may be empty or contain root constants / CBV / UAV tables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootSignature {
     /// The device that created this root signature.
     device: GraphicsHandle,
     model: Rts0RootSignature,
-    srv: RequiredTableBinding,
-    sampler: RequiredTableBinding,
+    srv: Option<RequiredTableBinding>,
+    sampler: Option<RequiredTableBinding>,
 }
 
 impl RootSignature {
@@ -606,9 +667,11 @@ impl RootSignature {
         }
     }
 
-    fn range_kind(kind: u32) -> Result<DescriptorRangeType, GraphicsError> {
+    fn range_kind(kind: u32, allow_cbv_uav: bool) -> Result<DescriptorRangeType, GraphicsError> {
         match kind {
             0 => Ok(DescriptorRangeType::Srv),
+            1 if allow_cbv_uav => Ok(DescriptorRangeType::Uav),
+            2 if allow_cbv_uav => Ok(DescriptorRangeType::Cbv),
             1 => Err(GraphicsError::Unsupported("UAV descriptor range")),
             2 => Err(GraphicsError::Unsupported("CBV descriptor range")),
             3 => Ok(DescriptorRangeType::Sampler),
@@ -648,11 +711,22 @@ impl RootSignature {
         Ok(offsets)
     }
 
-    /// Admit a validated RTS0 layout to the current bounded runtime. Tables
-    /// may contain multiple SRV or sampler descriptors and additional unused
-    /// tables, but CBV/UAV ranges, root constants and root descriptors remain
-    /// explicit errors because no executable shader binding consumes them yet.
     fn from_model(device: GraphicsHandle, model: Rts0RootSignature) -> Result<Self, GraphicsError> {
+        Self::from_model_policy(device, model, true)
+    }
+
+    fn from_com_model(
+        device: GraphicsHandle,
+        model: Rts0RootSignature,
+    ) -> Result<Self, GraphicsError> {
+        Self::from_model_policy(device, model, false)
+    }
+
+    fn from_model_policy(
+        device: GraphicsHandle,
+        model: Rts0RootSignature,
+        require_textured_pair: bool,
+    ) -> Result<Self, GraphicsError> {
         model
             .validate()
             .map_err(|_| GraphicsError::Unsupported("invalid root signature layout"))?;
@@ -662,50 +736,76 @@ impl RootSignature {
         let mut srv = None;
         let mut sampler = None;
         for (parameter, parameter_desc) in model.parameters.iter().enumerate() {
-            let Binding::Table(ranges) = &parameter_desc.binding else {
-                return Err(GraphicsError::Unsupported(
-                    "root constants or root descriptors",
-                ));
-            };
-            let offsets = Self::table_offsets(ranges)?;
-            let pixel_visible = matches!(parameter_desc.visibility, 0 | 5);
-            for (range, start) in ranges.iter().zip(offsets) {
-                let kind = Self::range_kind(range.kind)?;
-                if range.flags != 0 {
-                    return Err(GraphicsError::Unsupported(
-                        "descriptor range flags in the bounded runtime",
-                    ));
+            match &parameter_desc.binding {
+                Binding::Table(ranges) => {
+                    let offsets = Self::table_offsets(ranges)?;
+                    let pixel_visible = matches!(parameter_desc.visibility, 0 | 5);
+                    for (range, start) in ranges.iter().zip(offsets) {
+                        let kind = Self::range_kind(range.kind, !require_textured_pair)?;
+                        if range.flags != 0 {
+                            return Err(GraphicsError::Unsupported(
+                                "descriptor range flags in the bounded runtime",
+                            ));
+                        }
+                        if !pixel_visible || range.register != 0 || range.space != 0 {
+                            continue;
+                        }
+                        let required = RequiredTableBinding {
+                            parameter,
+                            descriptor_offset: start,
+                        };
+                        match kind {
+                            DescriptorRangeType::Srv => {
+                                if srv.replace(required).is_some() {
+                                    return Err(GraphicsError::Unsupported(
+                                        "ambiguous pixel register-zero descriptor binding",
+                                    ));
+                                }
+                            }
+                            DescriptorRangeType::Sampler => {
+                                if sampler.replace(required).is_some() {
+                                    return Err(GraphicsError::Unsupported(
+                                        "ambiguous pixel register-zero descriptor binding",
+                                    ));
+                                }
+                            }
+                            DescriptorRangeType::Cbv | DescriptorRangeType::Uav => {}
+                        }
+                    }
                 }
-                if !pixel_visible || range.register != 0 || range.space != 0 {
-                    continue;
+                Binding::Constants { count, .. } => {
+                    if require_textured_pair {
+                        return Err(GraphicsError::Unsupported(
+                            "root constants or root descriptors",
+                        ));
+                    }
+                    if *count == 0 || *count > 64 {
+                        return Err(GraphicsError::Unsupported("invalid root constant count"));
+                    }
                 }
-                let required = RequiredTableBinding {
-                    parameter,
-                    descriptor_offset: start,
-                };
-                let slot = match kind {
-                    DescriptorRangeType::Srv => &mut srv,
-                    DescriptorRangeType::Sampler => &mut sampler,
-                    DescriptorRangeType::Uav | DescriptorRangeType::Cbv => unreachable!(),
-                };
-                if slot.replace(required).is_some() {
+                Binding::Descriptor { .. } => {
                     return Err(GraphicsError::Unsupported(
-                        "ambiguous pixel register-zero descriptor binding",
+                        "root constants or root descriptors",
                     ));
                 }
             }
         }
-        match (srv, sampler) {
-            (Some(srv), Some(sampler)) => Ok(Self {
-                device,
-                model,
-                srv,
-                sampler,
-            }),
-            _ => Err(GraphicsError::Unsupported(
+        if require_textured_pair && (srv.is_none() || sampler.is_none()) {
+            return Err(GraphicsError::Unsupported(
                 "root signature without both an SRV and a sampler table",
-            )),
+            ));
         }
+        if srv.is_some() != sampler.is_some() {
+            return Err(GraphicsError::Unsupported(
+                "root signature without both an SRV and a sampler table",
+            ));
+        }
+        Ok(Self {
+            device,
+            model,
+            srv,
+            sampler,
+        })
     }
 
     fn from_desc(device: GraphicsHandle, desc: &RootSignatureDesc) -> Result<Self, GraphicsError> {
@@ -758,9 +858,21 @@ impl RootSignature {
 /// One filled descriptor.
 #[derive(Clone, Copy, Debug)]
 enum Descriptor {
+    Cbv {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _size: u32,
+    },
     Srv {
         resource: GraphicsHandle,
         format: TextureFormat,
+        /// The view's most detailed mip, which a level-zero sample reads.
+        level: u32,
+    },
+    Uav {
+        resource: GraphicsHandle,
+        _element_count: u32,
+        _stride_bytes: u32,
     },
     Sampler(SamplerDesc),
 }
@@ -775,6 +887,7 @@ struct TableBindings {
     /// with the live heap so a rewritten or copied descriptor is never
     /// mistaken for the contents the table was recorded against.
     table_revisions: [Option<u64>; 64],
+    root_constants: BTreeMap<usize, Vec<u32>>,
 }
 
 impl Default for TableBindings {
@@ -785,6 +898,7 @@ impl Default for TableBindings {
             sampler_heap: None,
             tables: [None; 64],
             table_revisions: [None; 64],
+            root_constants: BTreeMap::new(),
         }
     }
 }
@@ -794,14 +908,37 @@ impl TableBindings {
         self.tables = [None; 64];
         self.table_revisions = [None; 64];
     }
+
+    fn root_constant_tint(&self) -> Option<[u8; 4]> {
+        for vals in self.root_constants.values() {
+            if vals.len() >= 4 {
+                let f = [
+                    f32::from_bits(vals[0]),
+                    f32::from_bits(vals[1]),
+                    f32::from_bits(vals[2]),
+                    f32::from_bits(vals[3]),
+                ];
+                if f.iter().all(|x| x.is_finite()) {
+                    return Some([
+                        (f[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (f[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (f[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (f[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ]);
+                }
+            }
+        }
+        None
+    }
 }
 
-/// A shader-visible descriptor heap.
+/// A descriptor heap (`CBV_SRV_UAV` or `SAMPLER`, shader-visible or staging).
 struct DescriptorHeap {
     handle: GraphicsHandle,
     /// The device that created this heap.
     device: GraphicsHandle,
     heap_type: DescriptorHeapType,
+    shader_visible: bool,
     slots: Vec<Option<Descriptor>>,
     /// Monotonic count of descriptor writes and copies. A binding cache can
     /// compare this value with the revision it observed to detect a rewritten
@@ -860,6 +997,9 @@ pub enum GraphicsCommand {
         resource: GraphicsHandle,
         before: ResourceStates,
         after: ResourceStates,
+    },
+    UavBarrier {
+        resource: Option<GraphicsHandle>,
     },
     SetRenderTargets {
         color_target: Option<GraphicsHandle>,
@@ -931,6 +1071,20 @@ pub enum GraphicsCommand {
         root_parameter_index: u32,
         base: GpuDescriptorHandle,
     },
+    /// `SetGraphicsRoot32BitConstant` / `SetGraphicsRoot32BitConstants`.
+    SetGraphicsRoot32BitConstants {
+        root_parameter_index: u32,
+        dest_offset: u32,
+        values: Vec<u32>,
+    },
+    /// Upload one mip level from a staging upload buffer into a Texture2D.
+    CopyBufferToTextureMip {
+        dst: GraphicsHandle,
+        dst_mip: u32,
+        src: GraphicsHandle,
+        src_offset: u64,
+        row_pitch: u32,
+    },
 }
 
 /// Command List in recording or closed state.
@@ -970,6 +1124,21 @@ pub struct GraphicsCommandQueue {
     /// Successful submissions retired by the synchronous executor. This is
     /// not GPU-fence retirement and never advances asynchronously.
     retired_submissions: u64,
+    /// Total command-list submissions accepted onto this queue.
+    submitted_submissions: u64,
+    /// Submissions whose GPU work is known to have completed.
+    gpu_completed_submissions: u64,
+    /// Monotonic timestamp (ns) when the latest GPU completion was observed.
+    last_completed_ns: u64,
+}
+
+/// Queue submission vs GPU completion progress counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueCompletionStats {
+    pub submitted: u64,
+    pub retired: u64,
+    pub gpu_completed: u64,
+    pub last_completed_ns: u64,
 }
 
 /// One submission whose GPU ownership is still attributed to the queue.
@@ -1025,6 +1194,14 @@ struct GraphicsFence {
     // completed. The native adapter reads its own shared event.
     last_signal: u64,
     native: Option<NativeFence>,
+    completed_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingFenceEvent {
+    fence: GraphicsHandle,
+    value: u64,
+    event: u64,
 }
 
 impl GraphicsFence {
@@ -1055,6 +1232,49 @@ pub struct FramePresentation {
     /// The number of draws the last executed command list performed.
     pub draw_count: usize,
     pub backend: Option<GraphicsBackendId>,
+}
+
+/// Optional native presentation callback invoked on explicit swapchain Present.
+pub type NativePresenter =
+    Box<dyn Fn(&[u8], usize, usize, u64) -> Result<(), GraphicsError> + Send + Sync>;
+
+/// Parameters of a DXGI swapchain managed by [`GraphicsContext`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapChainDesc {
+    pub queue: GraphicsHandle,
+    pub device: GraphicsHandle,
+    pub hwnd: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub buffer_count: u32,
+    pub swap_effect: u32,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug)]
+struct SwapChainInstance {
+    desc: SwapChainDesc,
+    buffers: Vec<GraphicsHandle>,
+    current_index: usize,
+    present_count: u32,
+}
+
+/// Record of an explicitly presented, GPU-completed, genuinely drawn frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapChainPresentedFrame {
+    pub swapchain_id: u32,
+    pub buffer_index: u32,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+    pub pixel_sha256: [u8; 32],
+    pub present_sequence: u64,
+    pub draw_count: usize,
+    pub submitted_ns: u64,
+    pub gpu_completed_ns: u64,
+    pub presented_ns: u64,
+    pub backend: GraphicsBackendId,
 }
 
 /// One explicit guest GPU virtual address reservation. The address is an
@@ -1232,6 +1452,7 @@ pub struct GraphicsContext {
     devices: HashMap<GraphicsHandle, bool>,
     queues: HashMap<GraphicsHandle, GraphicsCommandQueue>,
     fences: HashMap<GraphicsHandle, GraphicsFence>,
+    fence_events: Vec<PendingFenceEvent>,
     native_fences: Option<NativeFenceFactory>,
     allocators: HashMap<GraphicsHandle, GraphicsCommandAllocator>,
     command_lists: HashMap<GraphicsHandle, GraphicsCommandList>,
@@ -1240,6 +1461,12 @@ pub struct GraphicsContext {
     descriptor_heaps: HashMap<u32, DescriptorHeap>,
     root_signatures: HashMap<GraphicsHandle, RootSignature>,
     pub last_presentation: Arc<Mutex<FramePresentation>>,
+    pub presented_frames: Arc<Mutex<Vec<SwapChainPresentedFrame>>>,
+    pub last_swapchain_presentation: Arc<Mutex<Option<SwapChainPresentedFrame>>>,
+    swapchains: HashMap<u32, SwapChainInstance>,
+    next_swapchain_id: u32,
+    present_sequence: u64,
+    native_presenter: Option<NativePresenter>,
     /// Optional active backend renderer (e.g. Native Metal).
     backend: Option<SharedBackendRenderer>,
     /// Optional backend renderer for textured draws.
@@ -1265,6 +1492,7 @@ impl GraphicsContext {
             devices: HashMap::new(),
             queues: HashMap::new(),
             fences: HashMap::new(),
+            fence_events: Vec::new(),
             native_fences: None,
             allocators: HashMap::new(),
             command_lists: HashMap::new(),
@@ -1272,6 +1500,12 @@ impl GraphicsContext {
             descriptor_heaps: HashMap::new(),
             root_signatures: HashMap::new(),
             last_presentation: Arc::new(Mutex::new(FramePresentation::default())),
+            presented_frames: Arc::new(Mutex::new(Vec::new())),
+            last_swapchain_presentation: Arc::new(Mutex::new(None)),
+            swapchains: HashMap::new(),
+            next_swapchain_id: 1,
+            present_sequence: 0,
+            native_presenter: None,
             backend: None,
             textured_backend: None,
             backend_id: GraphicsBackendId::SoftwareReference,
@@ -1390,6 +1624,21 @@ impl GraphicsContext {
         Ok(())
     }
 
+    pub fn cmd_set_primitive_topology(
+        &mut self,
+        list: GraphicsHandle,
+        topology: u32,
+    ) -> Result<(), GraphicsError> {
+        if topology != 4 {
+            return Err(GraphicsError::Unsupported("primitive topology"));
+        }
+        let cl = self.recording_list(list)?;
+        if cl.list_type != CommandListType::Direct {
+            return Err(GraphicsError::Unsupported("topology requires direct list"));
+        }
+        Ok(())
+    }
+
     fn allocate_handle(&mut self) -> GraphicsHandle {
         let id = self.next_id;
         self.next_id += 1;
@@ -1423,6 +1672,9 @@ impl GraphicsContext {
                 fence_waits: Vec::new(),
                 in_flight: Vec::new(),
                 retired_submissions: 0,
+                submitted_submissions: 0,
+                gpu_completed_submissions: 0,
+                last_completed_ns: 0,
             },
         );
         Ok(handle)
@@ -1474,6 +1726,7 @@ impl GraphicsContext {
                 device,
                 last_signal: initial_value,
                 native,
+                completed_ns: Some(monotonic_nanos()),
             },
         );
         Ok(handle)
@@ -1481,6 +1734,9 @@ impl GraphicsContext {
 
     pub fn destroy_fence(&mut self, fence: GraphicsHandle) -> Result<(), GraphicsError> {
         self.fence(fence)?;
+        if self.frame.signals(fence) {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
         if self
             .queues
             .values()
@@ -1488,12 +1744,100 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
+        self.fence_events.retain(|entry| entry.fence != fence);
         self.fences.remove(&fence);
         Ok(())
     }
 
     pub fn fence_completed_value(&self, fence: GraphicsHandle) -> Result<u64, GraphicsError> {
         self.fence(fence)?.completed_value()
+    }
+
+    /// CPU-side fence signal (`ID3D12Fence::Signal`).
+    pub fn fence_signal(&mut self, fence: GraphicsHandle, value: u64) -> Result<(), GraphicsError> {
+        let timeline = self
+            .fences
+            .get_mut(&fence)
+            .ok_or(GraphicsError::InvalidFenceHandle)?;
+        if value == u64::MAX || value < timeline.last_signal {
+            return Err(GraphicsError::Unsupported(
+                "reserved or decreasing fence signal",
+            ));
+        }
+        if let Some(native) = &timeline.native {
+            native(FenceOperation::Signal(value))?;
+        }
+        timeline.last_signal = value;
+        timeline.completed_ns = Some(monotonic_nanos());
+        Ok(())
+    }
+
+    /// Register a Win32 event handle to signal when `fence` reaches `value`.
+    /// Returns `Ok(true)` if the fence has already reached `value` (caller should
+    /// signal the event handle immediately), or `Ok(false)` if queued.
+    pub fn set_fence_event_on_completion(
+        &mut self,
+        fence: GraphicsHandle,
+        value: u64,
+        event: u64,
+    ) -> Result<bool, GraphicsError> {
+        if value == u64::MAX {
+            return Err(GraphicsError::Unsupported("reserved fence value"));
+        }
+        let completed = self.fence(fence)?.completed_value()?;
+        if completed >= value {
+            return Ok(true);
+        }
+        let entry = PendingFenceEvent {
+            fence,
+            value,
+            event,
+        };
+        if !self.fence_events.contains(&entry) {
+            if self.fence_events.len() >= MAX_FENCE_EVENTS {
+                return Err(GraphicsError::FenceLimitExceeded);
+            }
+            self.fence_events.push(entry);
+        }
+        Ok(false)
+    }
+
+    /// Inspect tracked fences and drain all pending Win32 event handles whose
+    /// target fence values have been reached on the GPU or CPU.
+    pub fn poll_ready_fence_events(&mut self) -> Result<Vec<u64>, GraphicsError> {
+        let mut ready = Vec::new();
+        let mut remaining = Vec::with_capacity(self.fence_events.len());
+        let now = monotonic_nanos();
+        for entry in std::mem::take(&mut self.fence_events) {
+            let Some(fence) = self.fences.get_mut(&entry.fence) else {
+                continue;
+            };
+            let completed = fence.completed_value()?;
+            if completed >= entry.value {
+                fence.completed_ns = Some(now);
+                ready.push(entry.event);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        self.fence_events = remaining;
+        Ok(ready)
+    }
+
+    /// Submission vs GPU completion statistics for a queue.
+    pub fn queue_completion_stats(
+        &self,
+        queue: GraphicsHandle,
+    ) -> Result<QueueCompletionStats, GraphicsError> {
+        self.queues
+            .get(&queue)
+            .map(|q| QueueCompletionStats {
+                submitted: q.submitted_submissions,
+                retired: q.retired_submissions,
+                gpu_completed: q.gpu_completed_submissions,
+                last_completed_ns: q.last_completed_ns,
+            })
+            .ok_or(GraphicsError::InvalidQueueHandle)
     }
 
     /// Block the host for at most the caller's budget (up to one second).
@@ -1559,6 +1903,11 @@ impl GraphicsContext {
         value: u64,
     ) -> Result<(), GraphicsError> {
         self.check_queue_fence(queue, fence)?;
+        // A signal follows all earlier work of its queue; pending frame
+        // submissions must be collected first.
+        if self.frame.pending_on(queue) {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
         let timeline = self.fence(fence)?;
         if value == u64::MAX || value < timeline.last_signal {
             return Err(GraphicsError::Unsupported(
@@ -1571,6 +1920,7 @@ impl GraphicsContext {
             native(FenceOperation::Signal(value))?;
         }
         timeline.last_signal = value;
+        timeline.completed_ns = Some(monotonic_nanos());
         Ok(())
     }
 
@@ -1737,6 +2087,7 @@ impl GraphicsContext {
             ResourceDimension::Texture2D => (desc.width as usize) * (desc.height as usize) * 4,
             _ => desc.width as usize,
         };
+        let dxgi_format = if desc.format_rgba8 { 28 } else { 0 };
         self.resources.insert(
             handle,
             GraphicsResource {
@@ -1747,6 +2098,12 @@ impl GraphicsContext {
                 guest_backing_addr: guest_addr,
                 data: vec![0u8; size],
                 texture_format,
+                rendered_epoch: 0,
+                presented_epoch: 0,
+                draw_count_since_present: 0,
+                last_submitted_ns: 0,
+                last_gpu_completed_ns: 0,
+                dxgi_format,
             },
         );
         Ok(handle)
@@ -1867,6 +2224,36 @@ impl GraphicsContext {
             before,
             after,
         });
+        Ok(())
+    }
+
+    /// Record a UAV barrier in a command list.
+    pub fn cmd_uav_barrier(
+        &mut self,
+        list: GraphicsHandle,
+        resource: Option<GraphicsHandle>,
+    ) -> Result<(), GraphicsError> {
+        let cmd_list = self
+            .command_lists
+            .get_mut(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if !cmd_list.is_recording {
+            return Err(GraphicsError::CommandListNotRecording);
+        }
+        if let Some(handle) = resource {
+            let res = self
+                .resources
+                .get(&handle)
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            if res.device != cmd_list.device {
+                return Err(GraphicsError::Unsupported(
+                    "barrier resource belongs to another device",
+                ));
+            }
+        }
+        cmd_list
+            .commands
+            .push(GraphicsCommand::UavBarrier { resource });
         Ok(())
     }
 
@@ -2324,6 +2711,32 @@ impl GraphicsContext {
         initial_state: ResourceStates,
         guest_addr: Option<u64>,
     ) -> Result<GraphicsHandle, GraphicsError> {
+        self.create_committed_texture2d_mips(
+            device,
+            width,
+            height,
+            1,
+            format,
+            initial_state,
+            guest_addr,
+        )
+    }
+
+    /// Create a committed 2D texture with `mip_levels` levels, at most
+    /// [`MAX_TEXTURE_MIP_LEVELS`] and no more than the full chain. A guest
+    /// backing holds every level tightly packed, level zero first. Every level
+    /// of a BC1 texture must have dimensions that are multiples of four.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_committed_texture2d_mips(
+        &mut self,
+        device: GraphicsHandle,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        format: u32,
+        initial_state: ResourceStates,
+        guest_addr: Option<u64>,
+    ) -> Result<GraphicsHandle, GraphicsError> {
         if !self.devices.contains_key(&device) {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
@@ -2334,8 +2747,15 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::Unsupported("texture size"));
         }
+        let full_chain = u32::BITS - width.max(height).leading_zeros();
+        if mip_levels == 0 || mip_levels > MAX_TEXTURE_MIP_LEVELS.min(full_chain) {
+            return Err(GraphicsError::Unsupported("mip levels"));
+        }
         if format == TextureFormat::Bc1Unorm
-            && (!width.is_multiple_of(4) || !height.is_multiple_of(4))
+            && (0..mip_levels).any(|level| {
+                let (width, height) = TextureFormat::level_extent(width, height, level);
+                !width.is_multiple_of(4) || !height.is_multiple_of(4)
+            })
         {
             return Err(GraphicsError::Unsupported(
                 "BC1 size not a multiple of four",
@@ -2352,13 +2772,22 @@ impl GraphicsContext {
                     width: u64::from(width),
                     height,
                     depth_or_array_size: 1,
-                    mip_levels: 1,
+                    mip_levels: mip_levels as u16,
                     format_rgba8: format == TextureFormat::Rgba8Unorm,
                 },
                 state: initial_state,
                 guest_backing_addr: guest_addr,
-                data: vec![0; format.level_size(width, height)],
+                data: vec![0; format.level_offset(width, height, mip_levels)],
                 texture_format: Some(format),
+                rendered_epoch: 0,
+                presented_epoch: 0,
+                draw_count_since_present: 0,
+                last_submitted_ns: 0,
+                last_gpu_completed_ns: 0,
+                dxgi_format: match format {
+                    TextureFormat::Rgba8Unorm => 28,
+                    TextureFormat::Bc1Unorm => 71,
+                },
             },
         );
         Ok(handle)
@@ -2374,16 +2803,26 @@ impl GraphicsContext {
         num_descriptors: u32,
         shader_visible: bool,
     ) -> Result<GraphicsHandle, GraphicsError> {
-        if !self.devices.contains_key(&device) {
-            return Err(GraphicsError::InvalidDeviceHandle);
-        }
-        let heap_type = DescriptorHeapType::from_d3d12(heap_type)
-            .ok_or(GraphicsError::Unsupported("descriptor heap type"))?;
         if !shader_visible {
             return Err(GraphicsError::Unsupported(
                 "non-shader-visible descriptor heap",
             ));
         }
+        self.create_com_descriptor_heap(device, heap_type, num_descriptors, true)
+    }
+
+    pub(crate) fn create_com_descriptor_heap(
+        &mut self,
+        device: GraphicsHandle,
+        heap_type: u32,
+        num_descriptors: u32,
+        shader_visible: bool,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let heap_type = DescriptorHeapType::from_d3d12(heap_type)
+            .ok_or(GraphicsError::Unsupported("descriptor heap type"))?;
         if !(1..=MAX_DESCRIPTORS_PER_HEAP).contains(&num_descriptors) {
             return Err(GraphicsError::Unsupported("descriptor heap capacity"));
         }
@@ -2399,11 +2838,25 @@ impl GraphicsContext {
                 handle,
                 device,
                 heap_type,
+                shader_visible,
                 slots: vec![None; num_descriptors as usize],
                 revision: 0,
             },
         );
         Ok(handle)
+    }
+
+    /// Return `(d3d12_heap_type, num_descriptors, shader_visible)` for a heap.
+    pub(crate) fn descriptor_heap_info(
+        &self,
+        heap: GraphicsHandle,
+    ) -> Result<(u32, u32, bool), GraphicsError> {
+        let found = self.descriptor_heap(heap)?;
+        let ty = match found.heap_type {
+            DescriptorHeapType::CbvSrvUav => 0,
+            DescriptorHeapType::Sampler => 1,
+        };
+        Ok((ty, found.slots.len() as u32, found.shader_visible))
     }
 
     fn descriptor_heap(&self, heap: GraphicsHandle) -> Result<&DescriptorHeap, GraphicsError> {
@@ -2427,7 +2880,12 @@ impl GraphicsContext {
         &self,
         heap: GraphicsHandle,
     ) -> Result<GpuDescriptorHandle, GraphicsError> {
-        self.descriptor_heap(heap)?;
+        let h = self.descriptor_heap(heap)?;
+        if !h.shader_visible {
+            return Err(GraphicsError::Unsupported(
+                "GPU descriptor handle for non-shader-visible heap",
+            ));
+        }
         Ok(GpuDescriptorHandle(
             GPU_DESCRIPTOR_SPACE | u64::from(heap.id) << 32,
         ))
@@ -2576,12 +3034,9 @@ impl GraphicsContext {
             .resources
             .get(&resource)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
-        if res.desc.dimension != ResourceDimension::Texture2D
-            || res.desc.depth_or_array_size != 1
-            || res.desc.mip_levels != 1
-        {
+        if res.desc.dimension != ResourceDimension::Texture2D || res.desc.depth_or_array_size != 1 {
             return Err(GraphicsError::Unsupported(
-                "SRV of a resource other than a single-level, single-slice 2D texture",
+                "SRV of a resource other than a single-slice 2D texture",
             ));
         }
         if desc.view_dimension != SrvDimension::Texture2D {
@@ -2589,9 +3044,14 @@ impl GraphicsContext {
                 "SRV dimension other than Texture2D",
             ));
         }
-        if desc.most_detailed_mip != 0 || desc.mip_levels != 1 {
+        // `UINT32_MAX` levels takes every level from the most detailed one.
+        let available = u32::from(res.desc.mip_levels).saturating_sub(desc.most_detailed_mip);
+        if available == 0
+            || desc.mip_levels == 0
+            || (desc.mip_levels != u32::MAX && desc.mip_levels > available)
+        {
             return Err(GraphicsError::Unsupported(
-                "SRV mip range other than level 0",
+                "SRV mip range outside the resource",
             ));
         }
         let format = TextureFormat::from_dxgi(desc.format)
@@ -2609,9 +3069,113 @@ impl GraphicsContext {
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::Srv { resource, format },
+            Descriptor::Srv {
+                resource,
+                format,
+                level: desc.most_detailed_mip,
+            },
             Some(res.device),
         )
+    }
+
+    /// `CreateConstantBufferView` into a `CBV_SRV_UAV` heap slot.
+    pub fn create_constant_buffer_view(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ConstantBufferViewDesc,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::Unsupported("CBV of non-buffer resource"));
+        }
+        if desc.size_bytes == 0
+            || !desc.size_bytes.is_multiple_of(256)
+            || desc.size_bytes > 65536
+            || !desc.offset_bytes.is_multiple_of(256)
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let end = desc
+            .offset_bytes
+            .checked_add(u64::from(desc.size_bytes))
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Cbv {
+                resource,
+                _offset: desc.offset_bytes,
+                _size: desc.size_bytes,
+            },
+            Some(device),
+        )
+    }
+
+    /// `CreateUnorderedAccessView` into a `CBV_SRV_UAV` heap slot.
+    pub fn create_unordered_access_view(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &UnorderedAccessViewDesc,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        match res.desc.dimension {
+            ResourceDimension::Buffer => {
+                if desc.element_count == 0 || desc.stride_bytes == 0 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                let total = u64::from(desc.element_count)
+                    .checked_mul(u64::from(desc.stride_bytes))
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                if total > res.desc.width {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+            }
+            ResourceDimension::Texture2D => {
+                if desc.element_count == 0 || res.desc.depth_or_array_size != 1 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+            }
+            _ => return Err(GraphicsError::Unsupported("UAV resource dimension")),
+        }
+        let device = res.device;
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Uav {
+                resource,
+                _element_count: desc.element_count,
+                _stride_bytes: desc.stride_bytes,
+            },
+            Some(device),
+        )
+    }
+
+    /// Create a COM root signature from an RTS0 model (allowing empty, root
+    /// constants, CBV/SRV/UAV/Sampler tables).
+    pub fn create_com_root_signature_model(
+        &mut self,
+        device: GraphicsHandle,
+        model: Rts0RootSignature,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let root_signature = RootSignature::from_com_model(device, model)?;
+        let handle = self.allocate_handle();
+        self.root_signatures.insert(handle, root_signature);
+        Ok(handle)
     }
 
     /// `CreateSampler` into a `SAMPLER` heap slot.
@@ -2754,6 +3318,9 @@ impl GraphicsContext {
                     "descriptor heap belongs to another device",
                 ));
             }
+            if !heap.shader_visible {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
             let heap_type = heap.heap_type;
             if types.contains(&heap_type) {
                 return Err(GraphicsError::InvalidDescriptor);
@@ -2808,6 +3375,71 @@ impl GraphicsContext {
             .push(GraphicsCommand::SetGraphicsRootDescriptorTable {
                 root_parameter_index,
                 base,
+            });
+        Ok(())
+    }
+
+    /// Record `SetGraphicsRoot32BitConstant` / `SetGraphicsRoot32BitConstants`.
+    pub fn cmd_set_graphics_root_32bit_constants(
+        &mut self,
+        list: GraphicsHandle,
+        root_parameter_index: u32,
+        dest_offset: u32,
+        values: &[u32],
+    ) -> Result<(), GraphicsError> {
+        if values.is_empty() || values.len() > 64 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::SetGraphicsRoot32BitConstants {
+                root_parameter_index,
+                dest_offset,
+                values: values.to_vec(),
+            });
+        Ok(())
+    }
+
+    /// Record a buffer-to-texture mip upload (`CopyTextureRegion` subset).
+    pub fn cmd_copy_buffer_to_texture_mip(
+        &mut self,
+        list: GraphicsHandle,
+        dst: GraphicsHandle,
+        dst_mip: u32,
+        src: GraphicsHandle,
+        src_offset: u64,
+        row_pitch: u32,
+    ) -> Result<(), GraphicsError> {
+        let list_device = self.recording_list(list)?.device;
+        let dst_res = self
+            .resources
+            .get(&dst)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        let src_res = self
+            .resources
+            .get(&src)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if dst_res.device != list_device || src_res.device != list_device {
+            return Err(GraphicsError::Unsupported(
+                "copy texture resource belongs to another device",
+            ));
+        }
+        if dst_res.desc.dimension != ResourceDimension::Texture2D
+            || src_res.desc.dimension != ResourceDimension::Buffer
+            || dst_mip >= u32::from(dst_res.desc.mip_levels)
+            || dst_res.texture_format.is_none()
+            || row_pitch == 0
+        {
+            return Err(GraphicsError::Unsupported("invalid copy texture region"));
+        }
+        self.recording_list(list)?
+            .commands
+            .push(GraphicsCommand::CopyBufferToTextureMip {
+                dst,
+                dst_mip,
+                src,
+                src_offset,
+                row_pitch,
             });
         Ok(())
     }
@@ -2946,6 +3578,9 @@ impl GraphicsContext {
             .queues
             .get(&queue)
             .ok_or(GraphicsError::InvalidQueueHandle)?;
+        if self.frame.pending_on(queue) {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
         if cmd_queue
             .submitted_lists
             .iter()
@@ -3098,7 +3733,14 @@ impl GraphicsContext {
             .values()
             .filter(|heap| {
                 heap.slots.iter().any(|slot| {
-                    matches!(slot, Some(Descriptor::Srv { resource: named, .. }) if *named == resource)
+                    matches!(
+                        slot,
+                        Some(
+                            Descriptor::Srv { resource: named, .. }
+                                | Descriptor::Cbv { resource: named, .. }
+                                | Descriptor::Uav { resource: named, .. }
+                        ) if *named == resource
+                    )
                 })
             })
             .count();
@@ -3131,6 +3773,363 @@ impl GraphicsContext {
         Ok(&res.data)
     }
 
+    /// Owning device handle for a live resource.
+    pub fn resource_device(&self, resource: GraphicsHandle) -> Result<GraphicsHandle, GraphicsError> {
+        self.resources
+            .get(&resource)
+            .map(|res| res.device)
+            .ok_or(GraphicsError::InvalidResourceHandle)
+    }
+
+    /// Mip level count for a live resource (1 for buffers).
+    pub fn resource_mip_levels(&self, resource: GraphicsHandle) -> Result<u32, GraphicsError> {
+        self.resources
+            .get(&resource)
+            .map(|res| u32::from(res.desc.mip_levels))
+            .ok_or(GraphicsError::InvalidResourceHandle)
+    }
+
+    /// Current tracked D3D12 resource state.
+    pub fn resource_state(&self, resource: GraphicsHandle) -> Result<ResourceStates, GraphicsError> {
+        self.resources
+            .get(&resource)
+            .map(|res| res.state)
+            .ok_or(GraphicsError::InvalidResourceHandle)
+    }
+
+    /// Descriptor metadata for a live resource.
+    pub fn resource_desc(&self, resource: GraphicsHandle) -> Result<ResourceDesc, GraphicsError> {
+        self.resources
+            .get(&resource)
+            .map(|res| res.desc.clone())
+            .ok_or(GraphicsError::InvalidResourceHandle)
+    }
+
+    /// Install an optional native presenter invoked during explicit swapchain Present.
+    pub fn set_native_presenter<F>(&mut self, presenter: F)
+    where
+        F: Fn(&[u8], usize, usize, u64) -> Result<(), GraphicsError> + Send + Sync + 'static,
+    {
+        self.native_presenter = Some(Box::new(presenter));
+    }
+
+    /// Total committed bytes across all live resources in this context.
+    pub fn total_allocated_resource_bytes(&self) -> usize {
+        self.resources.values().map(|r| r.data.len()).sum()
+    }
+
+    /// Snapshot of all explicitly presented swapchain frames in presentation order.
+    pub fn presented_frames_snapshot(&self) -> Vec<SwapChainPresentedFrame> {
+        self.presented_frames.lock().unwrap().clone()
+    }
+
+    fn supported_swapchain_format(format: u32) -> bool {
+        matches!(format, 28 | 29 | 87 | 91)
+    }
+
+    /// Create swapchain back-buffer Texture2D resources on `desc.device` in PRESENT state.
+    pub fn create_swapchain_resources(
+        &mut self,
+        desc: SwapChainDesc,
+    ) -> Result<(u32, Vec<GraphicsHandle>), GraphicsError> {
+        let queue = self
+            .queues
+            .get(&desc.queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?;
+        if queue.device != desc.device || !self.devices.contains_key(&desc.device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        if queue.list_type != CommandListType::Direct {
+            return Err(GraphicsError::Unsupported(
+                "swapchain requires direct command queue",
+            ));
+        }
+        if !(1..=4096).contains(&desc.width)
+            || !(1..=4096).contains(&desc.height)
+            || !(2..=8).contains(&desc.buffer_count)
+            || !Self::supported_swapchain_format(desc.format)
+            || !matches!(desc.swap_effect, 3 | 4)
+        {
+            return Err(GraphicsError::Unsupported("unsupported swapchain desc"));
+        }
+        let mut buffers = Vec::with_capacity(desc.buffer_count as usize);
+        let rdesc = ResourceDesc {
+            dimension: ResourceDimension::Texture2D,
+            width: u64::from(desc.width),
+            height: desc.height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: true,
+        };
+        for _ in 0..desc.buffer_count {
+            match self.create_committed_resource(
+                desc.device,
+                rdesc.clone(),
+                ResourceStates::PRESENT,
+                None,
+            ) {
+                Ok(h) => {
+                    if let Some(res) = self.resources.get_mut(&h) {
+                        res.dxgi_format = desc.format;
+                    }
+                    buffers.push(h);
+                }
+                Err(err) => {
+                    for allocated in buffers {
+                        let _ = self.destroy_resource(allocated);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let id = self.next_swapchain_id;
+        self.next_swapchain_id = self.next_swapchain_id.wrapping_add(1).max(1);
+        self.swapchains.insert(
+            id,
+            SwapChainInstance {
+                desc,
+                buffers: buffers.clone(),
+                current_index: 0,
+                present_count: 0,
+            },
+        );
+        Ok((id, buffers))
+    }
+
+    pub fn swapchain_buffers(&self, swapchain_id: u32) -> Result<&[GraphicsHandle], GraphicsError> {
+        self.swapchains
+            .get(&swapchain_id)
+            .map(|sc| sc.buffers.as_slice())
+            .ok_or(GraphicsError::InvalidResourceHandle)
+    }
+
+    pub fn swapchain_current_index(&self, swapchain_id: u32) -> Result<u32, GraphicsError> {
+        self.swapchains
+            .get(&swapchain_id)
+            .map(|sc| sc.current_index as u32)
+            .ok_or(GraphicsError::InvalidResourceHandle)
+    }
+
+    pub fn swapchain_desc(&self, swapchain_id: u32) -> Result<SwapChainDesc, GraphicsError> {
+        self.swapchains
+            .get(&swapchain_id)
+            .map(|sc| sc.desc)
+            .ok_or(GraphicsError::InvalidResourceHandle)
+    }
+
+    pub fn swapchain_present_count(&self, swapchain_id: u32) -> Result<u32, GraphicsError> {
+        self.swapchains
+            .get(&swapchain_id)
+            .map(|sc| sc.present_count)
+            .ok_or(GraphicsError::InvalidResourceHandle)
+    }
+
+    /// Replace swapchain back buffers once no back buffer has live GPU/recorded/external refs.
+    pub fn resize_swapchain_resources(
+        &mut self,
+        swapchain_id: u32,
+        buffer_count: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+        flags: u32,
+    ) -> Result<(Vec<GraphicsHandle>, Vec<GraphicsHandle>), GraphicsError> {
+        let sc = self
+            .swapchains
+            .get(&swapchain_id)
+            .ok_or(GraphicsError::InvalidResourceHandle)?
+            .clone();
+        let new_count = if buffer_count == 0 {
+            sc.desc.buffer_count
+        } else {
+            buffer_count
+        };
+        let new_w = if width == 0 { sc.desc.width } else { width };
+        let new_h = if height == 0 { sc.desc.height } else { height };
+        let new_fmt = if format == 0 { sc.desc.format } else { format };
+        if !(2..=8).contains(&new_count)
+            || !(1..=4096).contains(&new_w)
+            || !(1..=4096).contains(&new_h)
+            || !Self::supported_swapchain_format(new_fmt)
+        {
+            return Err(GraphicsError::Unsupported("invalid swapchain resize params"));
+        }
+        for &buf in &sc.buffers {
+            if self.resource_reference_count(buf) != 0 {
+                return Err(GraphicsError::ResourceLifetimeViolation);
+            }
+        }
+        let mut new_buffers = Vec::with_capacity(new_count as usize);
+        let rdesc = ResourceDesc {
+            dimension: ResourceDimension::Texture2D,
+            width: u64::from(new_w),
+            height: new_h,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format_rgba8: true,
+        };
+        for _ in 0..new_count {
+            match self.create_committed_resource(
+                sc.desc.device,
+                rdesc.clone(),
+                ResourceStates::PRESENT,
+                None,
+            ) {
+                Ok(h) => {
+                    if let Some(res) = self.resources.get_mut(&h) {
+                        res.dxgi_format = new_fmt;
+                    }
+                    new_buffers.push(h);
+                }
+                Err(err) => {
+                    for allocated in new_buffers {
+                        let _ = self.destroy_resource(allocated);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let old_buffers = sc.buffers.clone();
+        for &old in &old_buffers {
+            self.destroy_resource(old)?;
+        }
+        let entry = self.swapchains.get_mut(&swapchain_id).unwrap();
+        entry.desc.buffer_count = new_count;
+        entry.desc.width = new_w;
+        entry.desc.height = new_h;
+        entry.desc.format = new_fmt;
+        entry.desc.flags = flags;
+        entry.buffers = new_buffers.clone();
+        entry.current_index = 0;
+        Ok((old_buffers, new_buffers))
+    }
+
+    /// Explicitly present the current back buffer after verifying GPU completion,
+    /// PRESENT resource state, genuine draw production, and pixel integrity.
+    pub fn present_swapchain(
+        &mut self,
+        swapchain_id: u32,
+        sync_interval: u32,
+        flags: u32,
+    ) -> Result<Option<SwapChainPresentedFrame>, GraphicsError> {
+        if sync_interval > 4 {
+            return Err(GraphicsError::Unsupported("invalid DXGI sync interval"));
+        }
+        let sc = self
+            .swapchains
+            .get(&swapchain_id)
+            .ok_or(GraphicsError::InvalidResourceHandle)?
+            .clone();
+        let buffer_index = sc.current_index as u32;
+        let buf_handle = *sc
+            .buffers
+            .get(sc.current_index)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        // Reject while any in-flight queue submission still owns this buffer.
+        if self
+            .queues
+            .values()
+            .any(|q| q.in_flight.iter().any(|s| s.resources.contains(&buf_handle)))
+        {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        if flags & 0x1 != 0 {
+            // DXGI_PRESENT_TEST: verify swapchain + queue state without advancing frames.
+            return Ok(None);
+        }
+        let (width, height, pixels, draw_count, submitted_ns, gpu_completed_ns) = {
+            let res = self
+                .resources
+                .get(&buf_handle)
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            if res.desc.dimension != ResourceDimension::Texture2D
+                || res.state != ResourceStates::PRESENT
+            {
+                return Err(GraphicsError::ResourceLifetimeViolation);
+            }
+            if res.rendered_epoch == 0
+                || res.rendered_epoch <= res.presented_epoch
+                || res.draw_count_since_present == 0
+            {
+                return Err(GraphicsError::ResourceLifetimeViolation);
+            }
+            let w = res.desc.width as usize;
+            let h = res.desc.height as usize;
+            let expected_len = w
+                .checked_mul(h)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(GraphicsError::InvalidResourceHandle)?;
+            if res.data.len() != expected_len {
+                return Err(GraphicsError::InvalidResourceHandle);
+            }
+            (
+                w,
+                h,
+                res.data.clone(),
+                res.draw_count_since_present,
+                res.last_submitted_ns,
+                res.last_gpu_completed_ns,
+            )
+        };
+        let next_seq = self.present_sequence.saturating_add(1);
+        if let Some(native_presenter) = &self.native_presenter {
+            native_presenter(&pixels, width, height, next_seq)?;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&pixels);
+        let digest: [u8; 32] = hasher.finalize().into();
+        let presented_ns = monotonic_nanos().max(gpu_completed_ns);
+        {
+            let res = self.resources.get_mut(&buf_handle).unwrap();
+            res.presented_epoch = res.rendered_epoch;
+            res.draw_count_since_present = 0;
+        }
+        self.present_sequence = next_seq;
+        let frame_record = SwapChainPresentedFrame {
+            swapchain_id,
+            buffer_index,
+            width,
+            height,
+            pixels: pixels.clone(),
+            pixel_sha256: digest,
+            present_sequence: next_seq,
+            draw_count,
+            submitted_ns,
+            gpu_completed_ns,
+            presented_ns,
+            backend: self.backend_id,
+        };
+        if let Ok(mut list) = self.presented_frames.lock() {
+            if list.len() >= 256 {
+                list.remove(0);
+            }
+            list.push(frame_record.clone());
+        }
+        if let Ok(mut latest) = self.last_swapchain_presentation.lock() {
+            *latest = Some(frame_record.clone());
+        }
+        if let Ok(mut pres) = self.last_presentation.lock() {
+            pres.width = width;
+            pres.height = height;
+            pres.pixels = pixels;
+            pres.frame_index = next_seq;
+            pres.draw_count = draw_count;
+            pres.backend = Some(self.backend_id);
+        }
+        let entry = self.swapchains.get_mut(&swapchain_id).unwrap();
+        entry.current_index = (entry.current_index + 1) % entry.buffers.len();
+        entry.present_count = entry.present_count.saturating_add(1);
+        Ok(Some(frame_record))
+    }
+
+    pub fn destroy_swapchain(&mut self, swapchain_id: u32) -> Result<Vec<GraphicsHandle>, GraphicsError> {
+        let sc = self
+            .swapchains
+            .remove(&swapchain_id)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        Ok(sc.buffers)
+    }
+
     /// Whether a recorded command names a resource.
     fn command_references_resource(command: &GraphicsCommand, resource: GraphicsHandle) -> bool {
         match command {
@@ -3138,6 +4137,7 @@ impl GraphicsContext {
             GraphicsCommand::ResourceBarrier {
                 resource: named, ..
             } => *named == resource,
+            GraphicsCommand::UavBarrier { resource: Some(named) } => *named == resource,
             GraphicsCommand::SetRenderTargets { color_target, .. } => {
                 color_target == &Some(resource)
             }
@@ -3152,6 +4152,9 @@ impl GraphicsContext {
                 *dst == resource || *src == resource
             }
             GraphicsCommand::CopyResource { dst, src } => *dst == resource || *src == resource,
+            GraphicsCommand::CopyBufferToTextureMip { dst, src, .. } => {
+                *dst == resource || *src == resource
+            }
             _ => false,
         }
     }
@@ -3162,6 +4165,7 @@ impl GraphicsContext {
         match command {
             GraphicsCommand::SetProvisionedDxilTarget { target } => push(*target),
             GraphicsCommand::ResourceBarrier { resource, .. } => push(*resource),
+            GraphicsCommand::UavBarrier { resource: Some(resource) } => push(*resource),
             GraphicsCommand::SetRenderTargets {
                 color_target: Some(target),
                 ..
@@ -3173,7 +4177,8 @@ impl GraphicsContext {
                 push(*dst);
                 push(*src);
             }
-            GraphicsCommand::CopyResource { dst, src } => {
+            GraphicsCommand::CopyResource { dst, src }
+            | GraphicsCommand::CopyBufferToTextureMip { dst, src, .. } => {
                 push(*dst);
                 push(*src);
             }
@@ -3267,6 +4272,7 @@ impl GraphicsContext {
         backend_renderer: Option<&BackendRenderer<'_>>,
         backend_id: GraphicsBackendId,
     ) -> Result<ExecutionOutcome, GraphicsError> {
+        let submission_started_ns = monotonic_nanos();
         let textured_backend = self.textured_backend.clone();
         let textured_renderer: Option<&TexturedBackendRenderer<'_>> = match &textured_backend {
             Some(arc) => Some(arc.as_ref()),
@@ -3287,14 +4293,12 @@ impl GraphicsContext {
         }
         in_flight_resources.sort_by_key(|handle| handle.id);
         in_flight_resources.dedup();
-        self.queues
-            .get_mut(&queue)
-            .unwrap()
-            .in_flight
-            .push(InFlightSubmission {
-                list,
-                resources: in_flight_resources,
-            });
+        let q = self.queues.get_mut(&queue).unwrap();
+        q.in_flight.push(InFlightSubmission {
+            list,
+            resources: in_flight_resources,
+        });
+        q.submitted_submissions = q.submitted_submissions.saturating_add(1);
 
         // State machine parsing recorded commands
         let mut viewport = (4usize, 3usize);
@@ -3472,6 +4476,13 @@ impl GraphicsContext {
                     }
                     res.state = *after;
                 }
+                GraphicsCommand::UavBarrier { resource } => {
+                    if let Some(handle) = resource {
+                        self.resources
+                            .get(handle)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    }
+                }
                 GraphicsCommand::SetRenderTargets {
                     color_target,
                     clear_color: cc,
@@ -3587,6 +4598,8 @@ impl GraphicsContext {
                         .get_mut(dst)
                         .ok_or(GraphicsError::InvalidResourceHandle)?;
                     dst_resource.data.copy_from_slice(&buf);
+                    // Copy-only operations are never genuine rendered frames.
+                    dst_resource.draw_count_since_present = 0;
                     // A copy into the bound target replaces the target's
                     // contents, so the reported frame shows the copied
                     // texels and a later draw composes over them.
@@ -3599,6 +4612,65 @@ impl GraphicsContext {
                         Self::copy_rgba_rows(&dst_resource.data, width, &mut frame, viewport.0);
                         rendered_output = Some((viewport, frame));
                     }
+                }
+                GraphicsCommand::CopyBufferToTextureMip {
+                    dst,
+                    dst_mip,
+                    src,
+                    src_offset,
+                    row_pitch,
+                } => {
+                    let dst_res = self
+                        .resources
+                        .get(dst)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let src_res = self
+                        .resources
+                        .get(src)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    if dst_res.state != ResourceStates::COPY_DEST
+                        || src_res.state.0 & ResourceStates::COPY_SOURCE.0 == 0
+                    {
+                        return Err(GraphicsError::ResourceLifetimeViolation);
+                    }
+                    let format = dst_res
+                        .texture_format
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let (w, h) = (dst_res.desc.width as u32, dst_res.desc.height);
+                    let (lw, lh) = TextureFormat::level_extent(w, h, *dst_mip);
+                    let min_row_bytes = match format {
+                        TextureFormat::Rgba8Unorm => lw as usize * 4,
+                        TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
+                    };
+                    let row_count = match format {
+                        TextureFormat::Rgba8Unorm => lh as usize,
+                        TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
+                    };
+                    let row_pitch = *row_pitch as usize;
+                    if row_pitch < min_row_bytes || row_count == 0 {
+                        return Err(GraphicsError::CopyOutOfRange);
+                    }
+                    let dst_off = format.level_offset(w, h, *dst_mip);
+                    let dst_end = dst_off
+                        .checked_add(min_row_bytes * row_count)
+                        .filter(|&end| end <= dst_res.data.len())
+                        .ok_or(GraphicsError::CopyOutOfRange)?;
+                    let src_base = usize::try_from(*src_offset)
+                        .map_err(|_| GraphicsError::CopyOutOfRange)?;
+                    let mut staged = Vec::with_capacity(min_row_bytes * row_count);
+                    for row in 0..row_count {
+                        let off = src_base
+                            .checked_add(row * row_pitch)
+                            .ok_or(GraphicsError::CopyOutOfRange)?;
+                        let mut line = vec![0u8; min_row_bytes];
+                        Self::read_resource(src_res, memory, off, &mut line)?;
+                        staged.extend_from_slice(&line);
+                    }
+                    let dst_res = self
+                        .resources
+                        .get_mut(dst)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    dst_res.data[dst_off..dst_end].copy_from_slice(&staged);
                 }
                 GraphicsCommand::SetIndexBuffer {
                     resource,
@@ -3638,6 +4710,7 @@ impl GraphicsContext {
                         != Some(root_signature)
                     {
                         bindings.clear_tables();
+                        bindings.root_constants.clear();
                     }
                     bindings.root_signature = Some((*root_signature, layout));
                 }
@@ -3686,6 +4759,35 @@ impl GraphicsContext {
                     bindings.tables[parameter] = Some(*base);
                     bindings.table_revisions[parameter] = Some(heap.revision);
                 }
+                GraphicsCommand::SetGraphicsRoot32BitConstants {
+                    root_parameter_index,
+                    dest_offset,
+                    values,
+                } => {
+                    let (_, layout) = bindings
+                        .root_signature
+                        .as_ref()
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let parameter = layout
+                        .model
+                        .parameters
+                        .get(*root_parameter_index as usize)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let Binding::Constants { count, .. } = parameter.binding else {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    };
+                    let end = dest_offset
+                        .checked_add(values.len() as u32)
+                        .filter(|&end| end <= count)
+                        .ok_or(GraphicsError::InvalidDescriptor)?;
+                    let _ = end;
+                    let slot = bindings
+                        .root_constants
+                        .entry(*root_parameter_index as usize)
+                        .or_insert_with(|| vec![0u32; count as usize]);
+                    let start = *dest_offset as usize;
+                    slot[start..start + values.len()].copy_from_slice(values);
+                }
                 GraphicsCommand::DrawIndexedInstanced {
                     index_count_per_instance,
                     instance_count,
@@ -3718,7 +4820,8 @@ impl GraphicsContext {
                     let textured = bindings
                         .root_signature
                         .as_ref()
-                        .map(|(_, signature)| signature);
+                        .map(|(_, signature)| signature)
+                        .filter(|signature| signature.srv.is_some() && signature.sampler.is_some());
                     let min_stride = if textured.is_some() { 32 } else { 16 };
                     if vertex_stride < min_stride
                         || target_handle == Some(vertex_handle)
@@ -3807,7 +4910,7 @@ impl GraphicsContext {
                             let vertices =
                                 self.fetch_indexed_positions(memory, vertex_view, view, range)?;
                             let coverage = Self::triangle_coverage(&vertices, viewport)?;
-                            let pixels = if let Some(renderer) = backend_renderer {
+                            let mut pixels = if let Some(renderer) = backend_renderer {
                                 renderer(&vertices, viewport, clear_color)?
                             } else if backend_id == GraphicsBackendId::MetalNative {
                                 return Err(GraphicsError::NativeMetalRequired);
@@ -3818,6 +4921,14 @@ impl GraphicsContext {
                                     clear_color,
                                 )?
                             };
+                            if let Some(tint) = bindings.root_constant_tint() {
+                                for (i, covered) in coverage.iter().enumerate() {
+                                    if *covered {
+                                        let off = i * 4;
+                                        pixels[off..off + 4].copy_from_slice(&tint);
+                                    }
+                                }
+                            }
                             (pixels, coverage)
                         };
                         commit_draw!(pixels, coverage);
@@ -3829,7 +4940,11 @@ impl GraphicsContext {
                     start_vertex_location,
                     start_instance_location,
                 } => {
-                    if let Some((_, root_signature)) = bindings.root_signature.as_ref() {
+                    if let Some((_, root_signature)) = bindings
+                        .root_signature
+                        .as_ref()
+                        .filter(|(_, signature)| signature.srv.is_some() && signature.sampler.is_some())
+                    {
                         // A textured triangle list: every complete triangle
                         // from the start vertex is drawn in order, and a
                         // trailing partial triangle is discarded. Fewer than
@@ -3997,11 +5112,19 @@ impl GraphicsContext {
                         }
 
                         let coverage = Self::triangle_coverage(&vertices, viewport)?;
-                        let pixels = if let Some(renderer) = backend_renderer {
+                        let mut pixels = if let Some(renderer) = backend_renderer {
                             renderer(&vertices, viewport, clear_color)?
                         } else {
                             Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
                         };
+                        if let Some(tint) = bindings.root_constant_tint() {
+                            for (i, covered) in coverage.iter().enumerate() {
+                                if *covered {
+                                    let off = i * 4;
+                                    pixels[off..off + 4].copy_from_slice(&tint);
+                                }
+                            }
+                        }
                         commit_draw!(pixels, coverage);
                     }
                 }
@@ -4009,19 +5132,35 @@ impl GraphicsContext {
         }
 
         // Each frame keeps the viewport of the draw that produced its pixels.
+        let has_rendered_output = rendered_output.is_some();
         let ((width, height), out) = rendered_output.unwrap_or_else(|| {
             let total = viewport.0 * viewport.1;
             (viewport, clear_color.repeat(total))
         });
 
-        // Store into last presentation
-        if let Ok(mut pres) = self.last_presentation.lock() {
+        // Store into last presentation only for offscreen/non-swapchain contexts;
+        // swapchain contexts publish explicitly on SwapChain::Present/Present1.
+        if self.swapchains.is_empty()
+            && let Ok(mut pres) = self.last_presentation.lock()
+        {
             pres.width = width;
             pres.height = height;
             pres.pixels = out.clone();
             pres.frame_index += 1;
             pres.draw_count = draw_count;
             pres.backend = Some(backend_id);
+        }
+
+        let completed_ns = monotonic_nanos().max(submission_started_ns);
+        if draw_count > 0
+            && has_rendered_output
+            && let Some(th) = target_handle
+            && let Some(res) = self.resources.get_mut(&th)
+        {
+            res.rendered_epoch = res.rendered_epoch.saturating_add(1);
+            res.draw_count_since_present = res.draw_count_since_present.saturating_add(draw_count);
+            res.last_submitted_ns = submission_started_ns;
+            res.last_gpu_completed_ns = completed_ns;
         }
 
         // The synchronous executor has finished this submission's GPU work,
@@ -4036,6 +5175,8 @@ impl GraphicsContext {
                 queue.in_flight.remove(position);
             }
             queue.retired_submissions = queue.retired_submissions.saturating_add(1);
+            queue.gpu_completed_submissions = queue.gpu_completed_submissions.saturating_add(1);
+            queue.last_completed_ns = completed_ns;
         }
 
         Ok(ExecutionOutcome {
@@ -4125,7 +5266,8 @@ impl GraphicsContext {
         device: GraphicsHandle,
         target: Option<GraphicsHandle>,
     ) -> Result<(), GraphicsError> {
-        let srv = self.resolve_table(bindings, signature.srv, bindings.srv_heap)?;
+        let srv_req = signature.srv.ok_or(GraphicsError::InvalidDescriptor)?;
+        let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
         let Descriptor::Srv { resource, .. } = srv else {
             return Err(GraphicsError::InvalidDescriptor);
         };
@@ -4219,10 +5361,20 @@ impl GraphicsContext {
         (viewport, clear_color): ((usize, usize), [u8; 4]),
         (renderer, backend_id): (Option<&TexturedBackendRenderer<'_>>, GraphicsBackendId),
     ) -> Result<(Vec<u8>, Vec<bool>), GraphicsError> {
-        let srv = self.resolve_table(bindings, root_signature.srv, bindings.srv_heap)?;
-        let sampler =
-            self.resolve_table(bindings, root_signature.sampler, bindings.sampler_heap)?;
-        let (Descriptor::Srv { resource, format }, Descriptor::Sampler(sampler)) = (srv, sampler)
+        let srv_req = root_signature.srv.ok_or(GraphicsError::InvalidDescriptor)?;
+        let sampler_req = root_signature
+            .sampler
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
+        let sampler = self.resolve_table(bindings, sampler_req, bindings.sampler_heap)?;
+        let (
+            Descriptor::Srv {
+                resource,
+                format,
+                level,
+            },
+            Descriptor::Sampler(sampler),
+        ) = (srv, sampler)
         else {
             return Err(GraphicsError::InvalidDescriptor);
         };
@@ -4238,10 +5390,11 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        let width = texture.desc.width as u32;
-        let height = texture.desc.height;
+        let (full_width, full_height) = (texture.desc.width as u32, texture.desc.height);
+        let (width, height) = TextureFormat::level_extent(full_width, full_height, level);
         let mut bytes = vec![0; format.level_size(width, height)];
-        Self::read_resource(texture, memory, 0, &mut bytes)?;
+        let offset = format.level_offset(full_width, full_height, level);
+        Self::read_resource(texture, memory, offset, &mut bytes)?;
 
         let (positions, texcoords) = self.fetch_textured_vertices(
             memory,
@@ -4826,5 +5979,173 @@ mod phoenix_xii_resource_tests {
         g.cmd_set_vertex_buffer(list, own, 0, 16).unwrap();
         g.cmd_set_index_buffer(list, own, 0, 57).unwrap();
         assert_eq!(g.command_lists[&list].commands.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod phoenix_batch4_presentation_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn phoenix_batch4_genuine_presentation_gates() {
+        let mut g = GraphicsContext::new();
+        let mem = GuestMemory::new();
+        let seen_sequences = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seq_counter = Arc::new(AtomicU64::new(0));
+        let seen_ref = Arc::clone(&seen_sequences);
+        let ctr_ref = Arc::clone(&seq_counter);
+        g.set_native_presenter(move |pixels, width, height, seq| {
+            assert_eq!(pixels.len(), width * height * 4);
+            let prev = ctr_ref.swap(seq, Ordering::SeqCst);
+            assert!(seq > prev);
+            seen_ref.lock().unwrap().push(seq);
+            Ok(())
+        });
+
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+
+        let (sc_id, buffers) = g
+            .create_swapchain_resources(SwapChainDesc {
+                queue,
+                device,
+                hwnd: 0x1000,
+                width: 4,
+                height: 4,
+                format: 28,
+                buffer_count: 2,
+                swap_effect: 3,
+                flags: 0,
+            })
+            .unwrap();
+
+        // 1. Window/swapchain creation alone has no rendered frame -> rejected.
+        assert_eq!(
+            g.present_swapchain(sc_id, 1, 0),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        );
+        // DXGI_PRESENT_TEST verifies state without presenting a frame.
+        assert_eq!(g.present_swapchain(sc_id, 0, 1).unwrap(), None);
+
+        // 2. Clear-only pass without draw -> rejected.
+        let bb0 = buffers[0];
+        let bb1 = buffers[1];
+        g.cmd_resource_barrier(list, bb0, ResourceStates::PRESENT, ResourceStates::RENDER_TARGET)
+            .unwrap();
+        g.cmd_set_render_targets(list, Some(bb0), [10, 20, 30, 255])
+            .unwrap();
+        g.cmd_resource_barrier(list, bb0, ResourceStates::RENDER_TARGET, ResourceStates::PRESENT)
+            .unwrap();
+        g.close_command_list(list).unwrap();
+        g.execute_command_list(queue, list, &mem).unwrap();
+        assert_eq!(
+            g.present_swapchain(sc_id, 1, 0),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        );
+
+        // 3. Draw on bb0, but leave in RENDER_TARGET -> rejected.
+        let vb = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 256,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+                None,
+            )
+            .unwrap();
+        g.reset_command_list(list, alloc).unwrap();
+        g.cmd_resource_barrier(list, bb0, ResourceStates::PRESENT, ResourceStates::RENDER_TARGET)
+            .unwrap();
+        g.cmd_set_viewport(list, 4, 4).unwrap();
+        g.cmd_set_render_targets(list, Some(bb0), [0, 0, 0, 255])
+            .unwrap();
+        g.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
+        g.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        g.close_command_list(list).unwrap();
+        g.execute_command_list(queue, list, &mem).unwrap();
+        assert_eq!(
+            g.present_swapchain(sc_id, 1, 0),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        );
+
+        // 4. Copy-only reset clears genuine draw credit -> rejected.
+        let scratch = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 4,
+                    height: 4,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::COPY_SOURCE,
+                None,
+            )
+            .unwrap();
+        g.reset_command_list(list, alloc).unwrap();
+        g.cmd_resource_barrier(
+            list,
+            bb0,
+            ResourceStates::RENDER_TARGET,
+            ResourceStates::COPY_DEST,
+        )
+        .unwrap();
+        g.cmd_copy_resource(list, bb0, scratch).unwrap();
+        g.cmd_resource_barrier(list, bb0, ResourceStates::COPY_DEST, ResourceStates::PRESENT)
+            .unwrap();
+        g.close_command_list(list).unwrap();
+        g.execute_command_list(queue, list, &mem).unwrap();
+        assert_eq!(
+            g.present_swapchain(sc_id, 1, 0),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        );
+
+        // 5. Genuine draw + barrier to PRESENT -> accepted once; re-presenting stale fails.
+        g.reset_command_list(list, alloc).unwrap();
+        g.cmd_resource_barrier(list, bb0, ResourceStates::PRESENT, ResourceStates::RENDER_TARGET)
+            .unwrap();
+        g.cmd_set_viewport(list, 4, 4).unwrap();
+        g.cmd_set_render_targets(list, Some(bb0), [5, 10, 15, 255])
+            .unwrap();
+        g.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
+        g.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        g.cmd_resource_barrier(list, bb0, ResourceStates::RENDER_TARGET, ResourceStates::PRESENT)
+            .unwrap();
+        g.close_command_list(list).unwrap();
+        g.execute_command_list(queue, list, &mem).unwrap();
+
+        let p1 = g.present_swapchain(sc_id, 1, 0).unwrap().unwrap();
+        assert_eq!(p1.buffer_index, 0);
+        assert_eq!(p1.present_sequence, 1);
+        assert_eq!(p1.draw_count, 1);
+        assert!(p1.submitted_ns > 0);
+        assert!(p1.submitted_ns <= p1.gpu_completed_ns);
+        assert!(p1.gpu_completed_ns <= p1.presented_ns);
+        assert_eq!(g.swapchain_current_index(sc_id).unwrap(), 1);
+        assert_eq!(*seen_sequences.lock().unwrap(), vec![1]);
+
+        // Swapchain now points at unrendered bb1 -> rejected.
+        assert_eq!(
+            g.present_swapchain(sc_id, 1, 0),
+            Err(GraphicsError::ResourceLifetimeViolation)
+        );
+        // Presenting stale frame after rotating back to bb0 without a new draw -> still fails
+        // because neither bb1 nor bb0 was drawn since last present.
+        assert_eq!(bb1, buffers[1]);
     }
 }

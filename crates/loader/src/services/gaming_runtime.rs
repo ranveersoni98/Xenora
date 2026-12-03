@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 const ACTIVE_OBJECTS: u64 = 0x8924_0105;
 const VERSION_MISMATCH: u64 = 0x8924_0102;
+const OPTIONS_NOT_SUPPORTED: u64 = 0x8924_010a;
+const INVALID_ARGUMENT: u64 = 0x8007_0057;
 
 /// Host-declared version of an independently authored synthetic interface.
 /// This is Xenora's fixture contract, NOT a private GDK wire structure.
@@ -99,6 +101,39 @@ fn register_lifecycle(
         "XGameRuntimeInitialize",
         ServiceStatus::Partial,
         move |_, _, _| Ok(init.lock().unwrap().initialize()),
+    );
+    let init_with_options = lifecycle.clone();
+    registry.register_with_status(
+        "xgameruntime.dll",
+        "XGameRuntimeInitializeWithOptions",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            // The public x64 layout is a 32-bit source at offset zero and a
+            // pointer at offset eight. Only the default source is modeled:
+            // inline and file sources require real package configuration.
+            if args.rcx == 0 {
+                return Ok(INVALID_ARGUMENT);
+            }
+            let source = match memory.read_u32(args.rcx) {
+                Ok(value) => value,
+                Err(_) => return Ok(INVALID_ARGUMENT),
+            };
+            let config = match args
+                .rcx
+                .checked_add(8)
+                .and_then(|at| memory.read_u64(at).ok())
+            {
+                Some(value) => value,
+                None => return Ok(INVALID_ARGUMENT),
+            };
+            if source != 0 {
+                return Ok(OPTIONS_NOT_SUPPORTED);
+            }
+            if config != 0 {
+                return Ok(INVALID_ARGUMENT);
+            }
+            Ok(init_with_options.lock().unwrap().initialize())
+        },
     );
     registry.register_with_status(
         "xgameruntime.dll",
@@ -206,6 +241,59 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn default_options_use_guest_layout_and_reject_unmodeled_config() {
+        use crate::cpu::CpuState;
+        use crate::imports::Win64Args;
+        use crate::memory::{GuestMemory, MemoryPermissions};
+
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        register_synthetic_lifecycle(&mut registry, state);
+        let handler = &registry
+            .binding("xgameruntime.dll", "XGameRuntimeInitializeWithOptions")
+            .unwrap()
+            .handler;
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut args = Win64Args {
+            rcx: 0x10000,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0x8000,
+        };
+        memory.write_u32(args.rcx, 0).unwrap();
+        memory.write_u64(args.rcx + 8, 0).unwrap();
+        assert_eq!(handler(&args, &mut cpu, &mut memory).unwrap(), 0);
+        memory.write_u32(args.rcx, 1).unwrap();
+        assert_eq!(
+            handler(&args, &mut cpu, &mut memory).unwrap(),
+            OPTIONS_NOT_SUPPORTED
+        );
+        memory.write_u32(args.rcx, 0).unwrap();
+        memory.write_u64(args.rcx + 8, 0x11000).unwrap();
+        assert_eq!(
+            handler(&args, &mut cpu, &mut memory).unwrap(),
+            INVALID_ARGUMENT
+        );
+        args.rcx = 0;
+        assert_eq!(
+            handler(&args, &mut cpu, &mut memory).unwrap(),
+            INVALID_ARGUMENT
+        );
+        args.rcx = 0x20000;
+        assert_eq!(
+            handler(&args, &mut cpu, &mut memory).unwrap(),
+            INVALID_ARGUMENT
+        );
     }
 
     #[test]

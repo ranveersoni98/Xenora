@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "evidence_date": "2026-12-03",
+  "checkpoint_guest_entry_steps": 186281459,
+  "checkpoint_result": "xgameruntime.dll not provisioned; ERROR_MOD_NOT_FOUND 126",
+  "apis": [
+    {"name":"XGameRuntimeInitialize","priority":0,"status":"opt_in_synthetic_partial","implementation":"crates/loader/src/services/gaming_runtime.rs"},
+    {"name":"XGameRuntimeInitializeWithOptions","priority":0,"status":"opt_in_default_only_partial","implementation":"crates/loader/src/services/gaming_runtime.rs"},
+    {"name":"XGameRuntimeUninitialize","priority":0,"status":"opt_in_synthetic_partial","implementation":"crates/loader/src/services/gaming_runtime.rs"},
+    {"name":"XSystemGetRuntimeInfo","priority":0,"status":"research","implementation":null},
+    {"name":"XAsyncBlock","priority":1,"status":"partial","implementation":"crates/loader/src/services/xasync.rs"},
+    {"name":"XTaskQueueCreate","priority":1,"status":"partial","implementation":"crates/loader/src/services/gdk_queue.rs"},
+    {"name":"D3D12_guest_ABI","priority":2,"status":"research","implementation":null},
+    {"name":"GameInput_guest_ABI","priority":3,"status":"research","implementation":null}
+  ]
+}

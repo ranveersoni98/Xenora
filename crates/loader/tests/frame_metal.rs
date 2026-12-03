@@ -81,8 +81,10 @@ fn upload_default_and_readback_heaps_drive_metal_draws() {
             TextureDesc {
                 width: WIDTH,
                 height: HEIGHT,
+                mip_levels: 1,
                 format: Format::Rgba8Unorm,
                 render_target: true,
+                depth_stencil: false,
             },
             ResourceStates::RENDER_TARGET,
         )
@@ -114,10 +116,7 @@ fn upload_default_and_readback_heaps_drive_metal_draws() {
     let pipeline = graphics
         .frame_create_pipeline(
             device,
-            PipelineDesc {
-                program: Program::Color,
-                color_format: Format::Rgba8Unorm,
-            },
+            PipelineDesc::color(Program::Color, Format::Rgba8Unorm),
         )
         .expect("pipeline");
     let list = graphics.frame_create_command_list(device).expect("list");
@@ -170,7 +169,10 @@ fn upload_default_and_readback_heaps_drive_metal_draws() {
             });
         }
         commands.extend([
-            Command::SetRenderTarget { target: rtv },
+            Command::SetRenderTargets {
+                color: Some(rtv),
+                depth: None,
+            },
             Command::SetViewport(Viewport {
                 x: 0.0,
                 y: 0.0,
@@ -180,8 +182,12 @@ fn upload_default_and_readback_heaps_drive_metal_draws() {
                 max_depth: 1.0,
             }),
             Command::SetPipeline(pipeline),
-            Command::SetDescriptorHeaps { views },
+            Command::SetDescriptorHeaps {
+                views,
+                samplers: None,
+            },
             Command::SetVertexBuffer {
+                input: 0,
                 resource: vertices,
                 offset: 0,
                 len: VERTICES,
@@ -212,6 +218,7 @@ fn upload_default_and_readback_heaps_drive_metal_draws() {
                 offset: 0,
                 row_pitch: PITCH,
                 texture: target,
+                level: 0,
             }),
         ]);
         if frame > 0 {

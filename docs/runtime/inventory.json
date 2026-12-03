@@ -29371,6 +29371,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "XenoraFrameClearDepthStencilView"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "XenoraFrameClearRenderTargetView"
     },
     {
@@ -29402,6 +29412,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XenoraFrameCopyBufferToTexture"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraFrameCopyBufferToTextureRegion"
     },
     {
       "data_import": false,
@@ -29451,6 +29471,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "XenoraFrameCreateDepthStencilView"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "XenoraFrameCreateDescriptorHeap"
     },
     {
@@ -29472,6 +29502,26 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XenoraFrameCreateRenderTargetView"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraFrameCreateSampler"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraFrameCreateShaderResourceView"
     },
     {
       "data_import": false,
@@ -29631,6 +29681,26 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "XenoraFrameSetGraphicsSampler"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraFrameSetGraphicsShaderResource"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "XenoraFrameSetIndexBuffer"
     },
     {
@@ -29662,6 +29732,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XenoraFrameSetScissorRect"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraFrameSetStencilRef"
     },
     {
       "data_import": false,
@@ -32867,13 +32947,13 @@
   "summary": {
     "aliases": 1210,
     "api_set_aliases": 990,
-    "canonical_services": 2057,
+    "canonical_services": 2065,
     "data_import_services": 23,
     "duplicate_registrations": 0,
-    "implemented": 411,
+    "implemented": 419,
     "implicit_status_services": 19,
     "libraries": 68,
-    "manual_services": 907,
+    "manual_services": 915,
     "ordinal_aliases": 36,
     "partial": 1567,
     "structural_consistency_findings": 6,

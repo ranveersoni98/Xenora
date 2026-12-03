@@ -568,7 +568,10 @@ fn stream_write_bytes(
         None => return E_INVALIDARG,
     };
     if end > *capacity as u64 {
-        let grown = end.next_power_of_two().max(256) as usize;
+        let Some(grown) = end.checked_next_power_of_two()
+            .and_then(|value| usize::try_from(value.max(256)).ok()) else {
+            return E_OUTOFMEMORY;
+        };
         match memory.resize_heap_allocation(PROCESS_HEAP, *base, grown, false) {
             Ok(new_base) => {
                 *base = new_base;
@@ -826,7 +829,7 @@ pub(crate) fn create_stream_on_hglobal(
         };
         (global, size.max(1), delete_on_release)
     };
-    let object = allocate_object(
+    let allocation = allocate_object(
         context.state,
         context.memory,
         Kind::Stream,
@@ -839,10 +842,17 @@ pub(crate) fn create_stream_on_hglobal(
             position: 0,
             release_memory,
         },
-    )?;
-    if object == 0 {
-        return Ok(E_OUTOFMEMORY);
-    }
+    );
+    let object = match allocation {
+        Ok(object) if object != 0 => object,
+        outcome => {
+            // Caller-supplied storage remains caller-owned on failure.
+            if global == 0 {
+                context.memory.release_heap_allocation(PROCESS_HEAP, base);
+            }
+            return outcome.map(|_| E_OUTOFMEMORY);
+        }
+    };
     context.memory.write_u64(output, object).map_err(fault)?;
     Ok(S_OK)
 }
@@ -983,7 +993,15 @@ pub(crate) fn co_marshal_inter_thread_interface_in_stream(
         MSHCTX_INPROC,
         0,
         MSHLFLAGS_NORMAL,
-    )?;
+    );
+    let result = match result {
+        Ok(hr) => hr,
+        Err(error) => {
+            let _ = release_object(context.state, context.memory, stream);
+            context.memory.write_u64(output, 0).map_err(fault)?;
+            return Err(error);
+        }
+    };
     if result != S_OK || !stream_rewind(context.state, stream) {
         let _ = release_object(context.state, context.memory, stream);
         context.memory.write_u64(output, 0).map_err(fault)?;
@@ -1054,11 +1072,11 @@ pub(crate) fn co_get_interface_and_release_stream(
     iid_address: u64,
     output: u64,
 ) -> Outcome<i32> {
-    let result = co_unmarshal_interface(context, stream, iid_address, output)?;
+    let result = co_unmarshal_interface(context, stream, iid_address, output);
     if stream != 0 {
         let _ = release_object(context.state, context.memory, stream);
     }
-    Ok(result)
+    result
 }
 
 /// CoReleaseMarshalData releases the reference owned by one in-proc marshal record.
@@ -1193,7 +1211,10 @@ fn stream_args(
             None => return Ok(E_INVALIDARG as u32 as u64),
         };
         if end > *capacity as u64 {
-            let grown = end.next_power_of_two().max(256) as usize;
+            let Some(grown) = end.checked_next_power_of_two()
+                .and_then(|value| usize::try_from(value.max(256)).ok()) else {
+                return Ok(E_OUTOFMEMORY as u32 as u64);
+            };
             match memory.resize_heap_allocation(PROCESS_HEAP, *base, grown, false) {
                 Ok(new_base) => {
                     *base = new_base;
@@ -1294,10 +1315,10 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     if !(0..=i64::MAX as i128).contains(&next) {
                         return Ok(E_INVALIDARG as u32 as u64);
                     }
-                    *position = next as u64;
                     if args.r9 != 0 {
-                        memory.write_u64(args.r9, *position).map_err(fault)?;
+                        memory.write_u64(args.r9, next as u64).map_err(fault)?;
                     }
+                    *position = next as u64;
                     Ok(0)
                 }
                 "StreamSetSize" => {
@@ -1308,7 +1329,6 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                         base,
                         capacity,
                         size,
-                        position,
                         ..
                     } = &mut object.data
                     else {
@@ -1316,7 +1336,10 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     };
                     let new_size = args.rdx;
                     if new_size > *capacity as u64 {
-                        let grown = new_size.next_power_of_two().max(256) as usize;
+                        let Some(grown) = new_size.checked_next_power_of_two()
+                            .and_then(|value| usize::try_from(value.max(256)).ok()) else {
+                            return Ok(E_OUTOFMEMORY as u32 as u64);
+                        };
                         match memory.resize_heap_allocation(PROCESS_HEAP, *base, grown, false) {
                             Ok(new_base) => {
                                 *base = new_base;
@@ -1325,8 +1348,8 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                             Err(_) => return Ok(E_OUTOFMEMORY as u32 as u64),
                         }
                     }
+                    // IStream::SetSize does not change the seek pointer.
                     *size = new_size;
-                    *position = (*position).min(new_size);
                     Ok(0)
                 }
                 "StreamCommit" | "StreamRevert" => Ok(0),
@@ -1672,5 +1695,77 @@ mod phoenix_com_v2_tests {
         assert!(matches!(co_wait_for_multiple_handles(
             &mut context, 0, 0, 1, 0x10000, 0x10008,
         ), Ok(RPC_S_CALLPENDING)));
+    }
+}
+
+#[cfg(test)]
+mod phoenix_xvii_batch03_tests {
+    use super::*;
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    fn setup() -> (Arc<ServicesState>, ImportRegistry, GuestMemory, u64) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        super::super::register_standard_services(&mut registry, state.clone());
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(create_stream_on_hglobal(&mut ctx, 0, true, 0x10000), Ok(S_OK));
+        let stream = memory.read_u64(0x10000).unwrap();
+        (state, registry, memory, stream)
+    }
+
+    fn call(registry: &ImportRegistry, memory: &mut GuestMemory, name: &str,
+            stream: u64, arg: u64, origin: u64, out: u64) -> Result<u64, ExitReason> {
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, stream);
+        cpu.set(Register::Rdx, arg);
+        cpu.set(Register::R8, origin);
+        cpu.set(Register::R9, out);
+        let service = registry.resolve(MODULE, &ImportName::Name(name.to_owned())).unwrap();
+        (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory)
+    }
+
+    #[test]
+    fn phoenix_xvii_batch03_size_preserves_position() {
+        let (state, registry, mut memory, stream) = setup();
+        assert_eq!(call(&registry, &mut memory, "StreamSeek", stream, 9, 0, 0), Ok(0));
+        assert_eq!(call(&registry, &mut memory, "StreamSetSize", stream, 2, 0, 0), Ok(0));
+        assert_eq!(stream_position(&state, stream), Some(9));
+        assert_eq!(call(&registry, &mut memory, "StreamSetSize", stream, u64::MAX, 0, 0),
+            Ok(E_OUTOFMEMORY as u32 as u64));
+        assert_eq!(stream_position(&state, stream), Some(9));
+        assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch03_seek_fault_preserves_position() {
+        let (state, registry, mut memory, stream) = setup();
+        assert_eq!(call(&registry, &mut memory, "StreamSeek", stream, 5, 0, 0), Ok(0));
+        assert!(call(&registry, &mut memory, "StreamSeek", stream, 9, 0, 0x20000).is_err());
+        assert_eq!(stream_position(&state, stream), Some(5));
+        assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch03_unmarshal_fault_releases_stream() {
+        let (state, _, mut memory, stream) = setup();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert!(co_get_interface_and_release_stream(&mut ctx, stream, 0x10010, 0x20000).is_err());
+        assert!(object_data(&state, stream).is_none());
+    }
+
+    #[test]
+    fn phoenix_xvii_batch03_stream_write_growth_does_not_overflow() {
+        let (state, registry, mut memory, stream) = setup();
+        stream_set_position(&state, stream, i64::MAX as u64);
+        assert_eq!(stream_write_bytes(&state, &mut memory, stream, &[1, 2]), E_OUTOFMEMORY);
+        assert_eq!(call(&registry, &mut memory, "StreamWrite", stream, 0x10020, 2, 0),
+            Ok(E_OUTOFMEMORY as u32 as u64));
+        assert_eq!(stream_position(&state, stream), Some(i64::MAX as u64));
+        assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
     }
 }

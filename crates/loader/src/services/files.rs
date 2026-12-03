@@ -3178,6 +3178,38 @@ pub(super) fn delete_file_typed(
     Ok(1)
 }
 
+
+// Narrow UTF-8 guest-drive counterpart of DeleteFileW.
+pub(super) fn delete_file_a_batch196(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    teb: u64,
+    path_ptr: u64,
+) -> Result<u64, ExitReason> {
+    let Some(path) = guest_path_a(memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
+        return state.fail(teb, INVALID_NAME, 0);
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if objects.directories.contains(&path) {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    let parent = parent(&path);
+    if !parent.is_empty() && !objects.directories.contains(parent) {
+        return state.fail(teb, PATH_NOT_FOUND, 0);
+    }
+    if objects
+        .handles
+        .values()
+        .any(|object| matches!(object, GuestObject::File(file) if file.path == path))
+    {
+        return state.fail(teb, SHARING_VIOLATION, 0);
+    }
+    if !objects.drive_remove(&path) {
+        return state.fail(teb, FILE_NOT_FOUND, 0);
+    }
+    Ok(1)
+}
+
 // Keep the documented ABI arguments explicit in the typed service bridge.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lock_file_ex_typed(

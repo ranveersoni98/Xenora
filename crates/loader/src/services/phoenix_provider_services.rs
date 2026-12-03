@@ -14,7 +14,7 @@ pub struct ClassicTraceRecord{
     pub sequence:u64,pub timestamp:u64,pub process:u32,pub thread:u32,
 }
 #[derive(Default)]
-struct TraceSession{capacity:usize,sequence:u64,records:VecDeque<ClassicTraceRecord>}
+struct TraceSession{capacity:usize,sequence:u64,records:VecDeque<ClassicTraceRecord>,enable_flags199:u32,enable_level199:u8}
 type NsiKey=([u8;24],u32,Vec<u8>);
 #[derive(Default)]
 pub(super) struct Providers{
@@ -139,4 +139,15 @@ pub(super) fn register(registry:&mut ImportRegistry,state:&Arc<ServicesState>){
         m.fetch_instruction_byte(entry).map_err(fault)?;
         Ok(CallbackStart::Call{task:Box::new(FactoryTask{out:a.r8}),entry,args:[object,a.rdx,a.r8,0]})
     });
+}
+
+// PHOENIX 199: guest-local trace controller configuration.
+impl ServicesState {
+    pub fn configure_classic_trace199(&self,handle:u64,flags:u32,level:u8)->bool{
+        let mut p=self.phoenix_providers.lock().expect("guest providers");
+        let Some(s)=p.traces.get_mut(&handle)else{return false;};s.enable_flags199=flags;s.enable_level199=level;true
+    }
+    pub(super) fn classic_trace_settings199(&self,handle:u64)->Option<(u32,u8)>{
+        self.phoenix_providers.lock().expect("guest providers").traces.get(&handle).map(|s|(s.enable_flags199,s.enable_level199))
+    }
 }

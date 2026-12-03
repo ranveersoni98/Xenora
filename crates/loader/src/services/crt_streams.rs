@@ -3563,3 +3563,14 @@ pub(super) fn register_phoenix_private_format(registry:&mut ImportRegistry) {
         });
     }
 }
+
+// PHOENIX 199: reuse the formatter, but use the public UCRT errno domain.
+pub(super) fn register_batch199(r:&mut ImportRegistry){
+    use crate::imports::ServiceStatus;
+    const M:&str="api-ms-win-crt-stdio-l1-1-0.dll";
+    if r.binding(M,"__stdio_common_vsnprintf_s").is_none(){r.register_with_status(M,"__stdio_common_vsnprintf_s",ServiceStatus::Partial,|a,c,m|{
+        let f=a.get(4,m).map_err(fault)?;let l=a.get(5,m).map_err(fault)?;let v=a.get(6,m).map_err(fault)?;
+        let result=phoenix_print_narrow_max(m,a.rcx,a.rdx,a.r8,a.r9,f,l,v)?;
+        let value=match result{Ok(value)=>value,Err(Failed(value,error))=>{super::crt::set_errno(m,c.gs_base,error)?;value}};Ok(value as u32 as u64)
+    });}
+}

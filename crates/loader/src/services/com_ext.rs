@@ -159,6 +159,7 @@ struct Object {
 
 #[derive(Default)]
 pub(crate) struct ComExt {
+    readonly202: std::collections::BTreeSet<u64>,
     methods: Option<BTreeMap<&'static str, u64>>,
     heap: Option<u64>,
     objects: BTreeMap<u64, Object>,
@@ -526,6 +527,7 @@ pub(super) fn release_object(
         {
             memory.release_heap_allocation(PROCESS_HEAP, base);
         }
+        ext.readonly202.remove(&canonical);
         let heap = ext.heap.ok_or(ExitReason::IllegalInstruction(0xfe))?;
         for allocation in views.iter().chain([canonical].iter()) {
             if !memory.release_heap_allocation(heap, *allocation) {
@@ -547,6 +549,7 @@ fn stream_write_bytes(
     bytes: &[u8],
 ) -> i32 {
     let mut ext = ext(state);
+    if canonical_address(&ext,stream).ok().is_some_and(|p|ext.readonly202.contains(&p)){return 0x80030005u32 as i32;}
     let Some(object) = ext.objects.get_mut(&stream) else {
         return E_INVALIDARG;
     };
@@ -1171,6 +1174,7 @@ fn stream_args(
     memory: &mut GuestMemory,
     write: bool,
 ) -> Outcome<u64> {
+    if write { let t=ext(state); if canonical_address(&t,args.rcx).ok().is_some_and(|p|t.readonly202.contains(&p)){return Ok(0x80030005);} }
     let (buffer, count, transferred) = (args.rdx, args.r8 as u32, args.r9);
     if count != 0 && buffer == 0 {
         return Ok(STG_E_INVALIDPOINTER as u32 as u64);
@@ -1303,6 +1307,7 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                 }
                 "StreamSetSize" => {
                     let mut ext = ext(&state);
+                    if canonical_address(&ext,args.rcx).ok().is_some_and(|p|ext.readonly202.contains(&p)){return Ok(0x80030005);}
                     let object = object_mut(&mut ext, args.rcx)?;
                     let Data::Stream {
                         base,
@@ -1625,4 +1630,21 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
         }
     }
     ext(state).methods = Some(methods);
+}
+
+
+// PHOENIX 202: read-only snapshot of a guest-provisioned file. Never opens a host path.
+pub(super) fn register_file_stream202(r:&mut ImportRegistry,s:&Arc<ServicesState>){
+    let st=s.clone();let module="api-ms-win-shcore-stream-l1-1-0.dll";
+    if r.binding(module,"SHCreateStreamOnFileW").is_some(){return;}
+    r.register_with_status(module,"SHCreateStreamOnFileW",ServiceStatus::Partial,move |a,_,m|{
+        if a.r8==0||a.rcx==0{return Ok(0x80070057);}m.check_write(a.r8,8).map_err(fault)?;m.write_u64(a.r8,0).map_err(fault)?;
+        // Read-only, deny-none or deny-write sharing; no create, truncate or host I/O.
+        if !matches!(a.rdx as u32,0x20|0x40){return Ok(0x80030001);}
+        let mut units=Vec::new();let mut ended=false;for i in 0..32768u64{let Some(p)=a.rcx.checked_add(2*i)else{return Ok(0x80070057);};let v=m.read_u16(p).map_err(fault)?;if v==0{ended=true;break;}units.push(v);}if !ended{return Ok(0x80070057);}let Ok(path)=String::from_utf16(&units)else{return Ok(0x80070057);};
+        let Some(data)=st.file_contents(&path)else{return Ok(0x80070002);};if data.len()>16*1024*1024{return Ok(0x8007000e);}
+        let cap=data.len().max(1);let Ok(base)=m.map_heap_allocation(PROCESS_HEAP,cap)else{return Ok(0x8007000e);};if let Err(e)=m.write_bytes(base,&data){m.release_heap_allocation(PROCESS_HEAP,base);return Err(fault(e));}
+        let obj=match allocate_object(&st,m,Kind::Stream,Data::Stream{base,capacity:cap,size:data.len() as u64,position:0,release_memory:true}){Ok(v) if v!=0=>v,Ok(_)=>{m.release_heap_allocation(PROCESS_HEAP,base);return Ok(0x8007000e);},Err(e)=>{m.release_heap_allocation(PROCESS_HEAP,base);return Err(e);}};
+        ext(&st).readonly202.insert(obj);m.write_u64(a.r8,obj).map_err(fault)?;Ok(0)
+    });
 }

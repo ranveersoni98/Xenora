@@ -31,6 +31,14 @@ mod crt_clock;
 mod crt_ctype;
 mod phoenix_private_crt;
 mod win32_compat_batch194;
+mod win32_compat_batch196;
+mod win32_compat_batch197;
+mod win32_compat_batch198;
+mod win32_compat_batch199;
+mod win32_compat_batch200;
+mod win32_compat_batch201;
+mod win32_compat_batch202;
+mod win32_compat_batch204;
 mod phoenix_final_queries;
 mod phoenix_desktop_queries;
 mod crt_files;
@@ -322,6 +330,9 @@ struct ObjectState {
     active_screen_buffer: u64,
     last_handle: u64,
     handles: BTreeMap<u64, GuestObject>,
+    power_requests200: BTreeMap<u64, (u32, [u32;4])>,
+    named_events200: BTreeMap<(u32,String), Weak<Mutex<events::Waitable>>>,
+    named_mappings203: BTreeMap<(u32,String),(u64,Weak<Mutex<Vec<u8>>>,u32)>,
     /// Pending launches and open handles own the process objects.
     child_processes: BTreeMap<u32, Weak<ChildProcess>>,
     files: BTreeMap<String, Vec<u8>>,
@@ -421,7 +432,7 @@ impl ObjectState {
     }
 
     fn handle_after(&self, count: usize) -> Option<u64> {
-        if count > MAX_OBJECT_HANDLES.saturating_sub(self.handles.len()) {
+        if count > MAX_OBJECT_HANDLES.saturating_sub(self.handles.len().saturating_add(self.power_requests200.len())) {
             return None;
         }
         self.last_handle.checked_add(4 * count as u64)
@@ -633,6 +644,7 @@ pub struct ServicesState {
     shares_object_table: bool,
     crt_startup: Mutex<crt_startup::CrtStartup>,
     winhttp: Mutex<winhttp::WinHttpHandles>,
+    messages202: Mutex<win32_compat_batch202::Messages202>,
     xinput: Mutex<xinput::Slots>,
     xinput_enabled: AtomicBool,
     winsock: Mutex<winsock::Winsock>,
@@ -832,6 +844,7 @@ impl ServicesState {
             shares_object_table: false,
             crt_startup: Mutex::default(),
             winhttp: Mutex::default(),
+            messages202: Mutex::default(),
             xinput: Mutex::default(),
             xinput_enabled: AtomicBool::new(true),
             winsock: Mutex::default(),
@@ -2184,6 +2197,23 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     phoenix_cert_wnf::register(registry, &state);
     modules::register(registry, &state);
     win32_compat_batch194::register(registry, &state);
+    win32_compat_batch196::register(registry, &state);
+    win32_compat_batch197::register(registry, &state);
+    registry::register_batch197(registry, &state);
+    win32_compat_batch198::register(registry, &state);
+    win32_compat_batch199::register(registry, &state);
+    win32_compat_batch200::register(registry, &state);
+    phoenix_cert_wnf::register_stores200(registry, &state);
+    events::register_named_event200(registry, &state);
+    win32_compat_batch201::register(registry, &state);
+    phoenix_cert_wnf::register_metadata201(registry, &state);
+    win32_compat_batch202::register(registry, &state);
+    com_ext::register_file_stream202(registry, &state);
+    file_mapping::register_named_mapping203(registry, &state);
+    win32_compat_batch204::register(registry, &state);
+    eventing::register_batch199(registry, &state);
+    crt_streams::register_batch199(registry);
+    phoenix_cert_wnf::register_batch198(registry, &state);
 }
 
 // msvcp_win.dll is the Windows-shipped import name for the same documented
@@ -4114,7 +4144,8 @@ pub(crate) mod handlers {
         name: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        let _ = (attrs, name);
+        if name!=0 {return super::file_mapping::create_named_mapping203(context.state,context.memory,teb,file,attrs,protect,size_high,size_low,name,true);}
+        let _ = attrs;
         super::file_mapping::create_file_mapping_typed(
             context.state,
             teb,
@@ -4136,7 +4167,8 @@ pub(crate) mod handlers {
         name: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        let _ = (attrs, name);
+        if name!=0 {return super::file_mapping::create_named_mapping203(context.state,context.memory,teb,file,attrs,protect,size_high,size_low,name,false);}
+        let _ = attrs;
         super::file_mapping::create_file_mapping_typed(
             context.state,
             teb,
@@ -6472,6 +6504,7 @@ pub(crate) mod handlers {
 
     pub fn close_handle(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<bool> {
         let mut objects = context.state.objects.lock().expect("guest object state");
+        if let Some((owner,_))=objects.power_requests200.get(&handle){if *owner!=context.state.process_id{return context.state.fail(context.teb,ERROR_INVALID_HANDLE,false);}objects.power_requests200.remove(&handle);return Ok(true);}
         if matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {
             return context.state.fail(context.teb, ERROR_INVALID_HANDLE, false);
         }
@@ -10604,6 +10637,15 @@ pub(crate) mod handlers {
     pub fn set_event(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<u64> {
         let teb = context.teb;
         super::events::set_or_reset_event_typed(context.state, teb, handle, true)
+    }
+
+
+    pub fn create_event_w200(context:&mut ServiceContext<'_>,attributes:u64,manual_reset:u64,signaled:u64,name:u64)->Outcome<u64>{
+        let flags=u32::from(manual_reset as u32!=0)|2*u32::from(signaled as u32!=0);
+        super::events::create_named_event200(context.state,context.memory,context.teb,attributes,name,flags,super::events::EVENT_ALL_ACCESS)
+    }
+    pub fn create_event_ex_w200(context:&mut ServiceContext<'_>,attributes:u64,name:u64,flags:u64,access:u64)->Outcome<u64>{
+        super::events::create_named_event200(context.state,context.memory,context.teb,attributes,name,flags as u32,access as u32)
     }
 
     pub fn create_event(

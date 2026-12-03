@@ -201,7 +201,7 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 // identity, so it is honestly unsupported.
 
 /// The machine's one token handle, shared with the token surface above.
-const MACHINE_TOKEN: u64 = 0x70C0DE;
+pub(super) const MACHINE_TOKEN: u64 = 0x70C0DE;
 /// The machine user's SID bytes: revision 1, one sub-authority, NT
 /// authority (5), RID 1000 - the layout GetTokenInformation answers.
 const MACHINE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 0xE8, 0x03, 0, 0];

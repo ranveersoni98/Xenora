@@ -106,6 +106,8 @@ struct Apartment {
     identity: ApartmentIdentity,
     /// Unique to this thread's admission, including a rejoin of a live MTA.
     membership: u64,
+    // Borrowed context; discarded with the apartment.
+    call_context206: u64,
     /// Outstanding successful initializations on the thread.
     references: u32,
 }
@@ -146,6 +148,15 @@ impl Com {
             .map(|apartment| (apartment.identity, apartment.membership))
     }
 
+    // PHOENIX 206: borrowed call context, scoped to apartment membership.
+    pub(super) fn call_context206(&self, teb: u64) -> Option<u64> {
+        self.apartments.get(&teb).map(|a| a.call_context206)
+    }
+    pub(super) fn switch_context206(&mut self, teb: u64, new: u64) -> Option<u64> {
+        let a = self.apartments.get_mut(&teb)?;
+        Some(std::mem::replace(&mut a.call_context206, new))
+    }
+
     pub(super) fn active_identities(&self) -> BTreeSet<ApartmentIdentity> {
         self.apartments
             .values()
@@ -180,6 +191,7 @@ impl Com {
                 identity,
                 membership,
                 references: 1,
+                call_context206: 0,
             },
         );
         Ok(S_OK)

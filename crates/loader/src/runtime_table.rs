@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1149] = [
+pub static SERVICES: [ServiceMetadata; 1151] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -6790,6 +6790,28 @@ pub static SERVICES: [ServiceMetadata; 1149] = [
         failure: "never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented",
         reference: "realtimeapiset.h QueryUnbiasedInterruptTime",
         tests: &["runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit", "runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_aligned_malloc",
+        parameters: &[Parameter { name: "size", kind: "u64" }, Parameter { name: "alignment", kind: "u64" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-heap-l1-1-0.dll"],
+        failure: "null with errno EINVAL for zero size or non-power-of-two alignment, ENOMEM for allocation failure; invalid-parameter callbacks are not modeled",
+        reference: "malloc.h _aligned_malloc",
+        tests: &["runtime_convergence::aligned_pair_preserves_distinct_live_storage_and_matching_release"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_aligned_free",
+        parameters: &[Parameter { name: "block", kind: "ptr" }],
+        result: "void",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-crt-heap-l1-1-0.dll"],
+        failure: "guest memory fault for a block not owned by the aligned allocator; null does nothing and preserves errno",
+        reference: "malloc.h _aligned_free",
+        tests: &["runtime_convergence::aligned_pair_preserves_distinct_live_storage_and_matching_release"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -18111,6 +18133,23 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::query_unbiased_interrupt_time(&mut context, a0)?;
         Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_aligned_malloc", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::crt_aligned_malloc(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_aligned_free", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::crt_aligned_free(&mut context, a0)?;
+        Ok(0)
     });
     let s = state.clone();
     registry.register_with_status("ucrtbase.dll", "malloc", ServiceStatus::Partial, move |args, cpu, memory| {

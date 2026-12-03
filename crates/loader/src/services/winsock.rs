@@ -2148,18 +2148,27 @@ fn register_lifecycle(registry: &mut ImportRegistry, state: &Arc<ServicesState>)
             let _ = memory;
             let result = (|| {
                 let mut net = shutdown.winsock.lock().expect("guest Winsock state");
-                if net.socket(args.rcx)?.peer.is_none() {
+                let socket = net.socket(args.rcx)?;
+                if (socket.stream && socket.stream_peer.is_none())
+                    || (!socket.stream && socket.peer.is_none())
+                {
                     return Err(WSAENOTCONN);
                 }
-                let socket = net.sockets.get_mut(&args.rcx).expect("validated socket");
-                match args.rdx as i32 {
-                    0 => socket.shutdown_receive = true,
-                    1 => socket.shutdown_send = true,
-                    2 => {
-                        socket.shutdown_receive = true;
-                        socket.shutdown_send = true;
-                    }
+                let (receive, send) = match args.rdx as i32 {
+                    0 => (true, false),
+                    1 => (false, true),
+                    2 => (true, true),
                     _ => return Err(WSAEINVAL),
+                };
+                let socket = net.sockets.get_mut(&args.rcx).expect("validated socket");
+                socket.shutdown_receive |= receive;
+                socket.shutdown_send |= send;
+                let peer = socket.stream_peer;
+                if send && let Some(peer) = peer {
+                    if let Some(endpoint) = net.sockets.get_mut(&peer) {
+                        endpoint.stream_eof = true;
+                    }
+                    fire_event(&shutdown, &mut net, peer, FD_CLOSE);
                 }
                 shutdown.winsock_changed.notify_all();
                 Ok(0)
@@ -2946,9 +2955,15 @@ fn register_socket_options(registry: &mut ImportRegistry, state: &Arc<ServicesSt
         move |args, cpu, memory| {
             let result = (|| {
                 let net = state.winsock.lock().expect("guest Winsock state");
-                net.socket(args.rcx)?;
+                let socket = net.socket(args.rcx)?;
                 let value = match (args.rdx as u32, args.r8 as u32) {
-                    (SOL_SOCKET, SO_TYPE) => SOCK_DGRAM,
+                    (SOL_SOCKET, SO_TYPE) => {
+                        if socket.stream {
+                            1
+                        } else {
+                            SOCK_DGRAM
+                        }
+                    }
                     (SOL_SOCKET, SO_MAX_MSG_SIZE) => MAX_DATAGRAM as u32,
                     _ => return Err(WSAENOPROTOOPT),
                 };

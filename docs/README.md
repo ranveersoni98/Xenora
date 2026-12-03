@@ -9,6 +9,8 @@ either path. The [changelog](../CHANGELOG.md) records notable changes. The
 retired prototype's fixture and coverage record is in
 [X1 retirement](testing/x1-retirement.md).
 
+- [System runtime integration](coordination/system-runtime-handoff.md) — PR #535 retained behavior, deferred host mounts, provenance and review blockers.
+
 ## Architecture and technical design
 
 - [Interface contracts](interfaces.md) — Translated shader stages, guest services, native command submission, and synthetic textures.

@@ -1624,13 +1624,17 @@ pub(super) fn crt_strncat(
     let end = dest
         .checked_add(length)
         .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-    copy_string(memory, end, source, count)?;
+    let copied = string_length(memory, source, count, StringUnit::Byte)?;
+    let mut bytes = transfer_buffer(copied, 0)?;
+    if copied != 0 {
+        memory
+            .read_bytes(source, &mut bytes)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    // strncat terminates the appended text without strncpy's count padding.
+    bytes.push(0);
     memory
-        .write_u8(
-            end.checked_add(string_length(memory, source, count, StringUnit::Byte)?)
-                .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?,
-            0,
-        )
+        .write_bytes(end, &bytes)
         .map_err(ExitReason::MemoryFault)?;
     Ok(dest)
 }

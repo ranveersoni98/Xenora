@@ -25,6 +25,7 @@ pub mod com_fixture;
 mod compare;
 mod console;
 pub(crate) mod crt;
+mod crt_aligned;
 mod crt_arguments;
 mod crt_callbacks;
 mod crt_clock;
@@ -488,6 +489,7 @@ pub struct ServicesState {
     /// The mode reported by AreFileApisANSI. The synthetic drive keeps its
     /// UTF-8 narrow paths in either mode.
     file_apis_ansi: AtomicBool,
+    crt_aligned_blocks: Mutex<std::collections::BTreeSet<u64>>,
     crt_arguments: Mutex<crt_arguments::CrtArguments>,
     console: Mutex<ConsoleState>,
     /// The COM apartment of each guest thread and the task allocator.
@@ -774,6 +776,7 @@ impl ServicesState {
             last_errors: Mutex::default(),
             error_mode: Mutex::new(0),
             file_apis_ansi: AtomicBool::new(true),
+            crt_aligned_blocks: Mutex::default(),
             crt_arguments: Mutex::default(),
             startup: Mutex::default(),
             synch: Mutex::default(),
@@ -9875,6 +9878,18 @@ pub(crate) mod handlers {
 
     pub fn crt_free(context: &mut ServiceContext<'_>, address: u64) -> Outcome<u64> {
         super::crt::crt_free(context.memory, address)
+    }
+
+    pub fn crt_aligned_malloc(
+        context: &mut ServiceContext<'_>,
+        size: u64,
+        alignment: u64,
+    ) -> Outcome<u64> {
+        super::crt_aligned::malloc(context.state, context.memory, context.teb, size, alignment)
+    }
+
+    pub fn crt_aligned_free(context: &mut ServiceContext<'_>, block: u64) -> Outcome<()> {
+        super::crt_aligned::free(context.state, context.memory, block)
     }
 
     pub fn crt_malloc(context: &mut ServiceContext<'_>, size: u64) -> Outcome<u64> {

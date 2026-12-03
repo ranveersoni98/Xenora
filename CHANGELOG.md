@@ -14,6 +14,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Reconcile the bounded UCRT aligned-allocation pair and heap API-set aliases from #535 with the current typed registry and allocator. Host-backed mounts and their quotas, host metadata and moves are deferred pending current-handle integration and independent human security review; the original implementation and sign-offs remain in history.
+
 - The synthetic guest frame pipeline renders to render-target and depth-stencil views (`R8G8B8A8`, `B8G8R8A8`, `R16G16B16A16_FLOAT`, `D32_FLOAT`, and `D24_UNORM_S8_UINT` kept as float depth on Apple GPUs) up to 1920 by 1080, with depth and a bounded stencil state, face culling, multi-pass render-to-texture and depth sampled in a later pass, real instanced draws with a per-instance stream and Direct3D `SV_InstanceID` semantics, and a shadowed program (#2648).
 
 - The synthetic guest frame pipeline samples textures: mip chains uploaded level by level or a rectangle at a time from upload buffers, shader resource views over a mip range, `D3D12_SAMPLER_DESC` samplers with point or linear filtering, wrap, mirror, clamp, border and mirror-once addressing and level-of-detail limits, and a textured program with explicit or implicit levels. `xenora-texture` gains a linear filter that `MetalSampler` maps to Metal. Thirty sampler combinations matched the software reference on an Apple M1 Max (point cases exactly, filtered cases within one 1/255 step) with Metal API and shader validation; independent acceptance is pending (#2648).
@@ -418,6 +420,8 @@ exact revision and known limitations.
 - Restricted WinHTTP's existing cleartext HTTP/1.1 transport to explicit IPv4/IPv6 loopback literals and exact case-insensitive `localhost` (#2620). Initial sends and followed redirects use typed loopback socket addresses without DNS. Nonlocal destinations and direct TLS requests return `ERROR_WINHTTP_CANNOT_CONNECT`; unsupported or malformed redirect targets fail explicitly, and disabled redirects still expose the original response. IPv4-mapped IPv6 and trailing-dot aliases are refused. Resolution timeout options remain queryable but require no resolver. All 60 focused WinHTTP tests passed locally on ARM64, including real local IPv4 and IPv6 responders; independent source review completed.
 
 ### Fixed
+
+- Retain short-source `strncat` exact-fit behavior and TCP half-close/socket-type corrections from #535 in the current handlers. Focused synthetic verification is separate from independent acceptance; no game or Xbox execution claim.
 
 - The app tests compile again with the macOS 26 SDK that CI uses. The GPU capability test named `MTLGPUFamily.apple11`, which exists only in newer SDKs, so the "Native app build and smoke" job failed to build its tests on every pull request after #2460. The test now spells out that family's raw value from Apple's header. Locally, the old and new lists were type-checked against the macOS 26.5 and 27.2 SDKs: the old list fails on 26.5 with the CI error, and the new one compiles on both. The 6 capability tests passed on an Apple M1 Max with none skipped.
 

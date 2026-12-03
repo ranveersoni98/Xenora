@@ -5226,6 +5226,22 @@ service kernel32.dll QueryUnbiasedInterruptTime(out: ptr) -> u64
     test runtime_clock::every_time_service_reports_the_same_elapsed_time_in_its_own_unit
     test runtime_clock::no_reading_decreases_up_to_and_past_the_end_of_the_clock
 
+service ucrtbase.dll _aligned_malloc(size: u64, alignment: u64) -> ptr
+    handler crt_aligned_malloc
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    fails null with errno EINVAL for zero size or non-power-of-two alignment, ENOMEM for allocation failure; invalid-parameter callbacks are not modeled
+    ref malloc.h _aligned_malloc
+    test runtime_convergence::aligned_pair_preserves_distinct_live_storage_and_matching_release
+
+service ucrtbase.dll _aligned_free(block: ptr) -> void
+    handler crt_aligned_free
+    status partial
+    alias api-ms-win-crt-heap-l1-1-0.dll
+    fails guest memory fault for a block not owned by the aligned allocator; null does nothing and preserves errno
+    ref malloc.h _aligned_free
+    test runtime_convergence::aligned_pair_preserves_distinct_live_storage_and_matching_release
+
 service ucrtbase.dll malloc(size: u64) -> u64
     handler crt_malloc
     status partial

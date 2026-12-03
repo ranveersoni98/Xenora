@@ -6444,6 +6444,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_aligned_free",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_aligned_free"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_aligned_malloc",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_aligned_malloc"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_expand",
       "kind": "name",
       "library": "api-ms-win-crt-heap-l1-1-0.dll",
@@ -22991,6 +23011,26 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "_aligned_free"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_aligned_malloc"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "_assert"
     },
     {
@@ -32925,9 +32965,9 @@
     }
   ],
   "summary": {
-    "aliases": 1209,
-    "api_set_aliases": 990,
-    "canonical_services": 2064,
+    "aliases": 1211,
+    "api_set_aliases": 992,
+    "canonical_services": 2066,
     "data_import_services": 23,
     "duplicate_registrations": 0,
     "implemented": 419,
@@ -32935,11 +32975,11 @@
     "libraries": 68,
     "manual_services": 915,
     "ordinal_aliases": 36,
-    "partial": 1566,
+    "partial": 1568,
     "structural_consistency_findings": 6,
     "stub": 79,
-    "typed_registry_entries": 1149,
-    "typed_services": 1149,
+    "typed_registry_entries": 1151,
+    "typed_services": 1151,
     "wanted_imports": null,
     "wanted_missing": null
   },

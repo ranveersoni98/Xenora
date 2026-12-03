@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1149 |
+| Services with a declared ABI | 1151 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1134 |
-| Unique handler implementations | 1056 |
+| Generated adapters | 1136 |
+| Unique handler implementations | 1058 |
 | Implemented | 295 |
-| Partial | 848 |
+| Partial | 850 |
 | Stub | 6 |
-| Conformance-tested through guest dispatch | 1149 |
-| API-set aliases (not services) | 962 |
+| Conformance-tested through guest dispatch | 1151 |
+| API-set aliases (not services) | 964 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -635,6 +635,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!FileTimeToSystemTime` | `(filetime: ptr, system_time: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for a file time out of range exactly as documented |
 | `kernel32.dll!SystemTimeToFileTime` | `(system_time: ptr, filetime: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for system-time fields out of range exactly as documented |
 | `kernel32.dll!QueryUnbiasedInterruptTime` | `(out: ptr) -> u64` | partial | never of its own: the answer is the elapsed unbiased interrupt time in 100-nanosecond units exactly as documented |
+| `ucrtbase.dll!_aligned_malloc` | `(size: u64, alignment: u64) -> ptr` | partial | null with errno EINVAL for zero size or non-power-of-two alignment, ENOMEM for allocation failure; invalid-parameter callbacks are not modeled |
+| `ucrtbase.dll!_aligned_free` | `(block: ptr) -> void` | partial | guest memory fault for a block not owned by the aligned allocator; null does nothing and preserves errno |
 | `ucrtbase.dll!malloc` | `(size: u64) -> u64` | partial | 0 with errno ENOMEM when the allocation cannot be satisfied, exactly as documented |
 | `ucrtbase.dll!calloc` | `(count: u64, size: u64) -> u64` | partial | 0 with errno ENOMEM when the product overflows or the allocation cannot be satisfied, exactly as documented |
 | `ucrtbase.dll!realloc` | `(address: ptr, size: u64) -> u64` | partial | 0 with errno ENOMEM when the resize cannot be satisfied; a null address allocates and a zero size frees, exactly as documented |

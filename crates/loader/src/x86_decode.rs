@@ -654,6 +654,17 @@ pub fn decode<E>(
     } else {
         None
     };
+    // Intel SDM Vol. 1, Appendix E.5.3: F2 on these near control
+    // transfers is BND, not REPNE. The guest capability model has no MPX
+    // state or CPUID MPX feature, so use ordinary control-transfer semantics.
+    // Keep the prefix in cursor.len for relative targets and return addresses.
+    let bnd_indirect = repne && !two_byte && opcode == 0xFF;
+    let bnd_direct = repne && three_byte.is_none()
+        && ((!two_byte && matches!(opcode, 0x70..=0x7F | 0xC2 | 0xC3 | 0xE8 | 0xE9))
+            || (two_byte && matches!(opcode, 0x80..=0x8F)));
+    if bnd_direct || bnd_indirect {
+        repne = false;
+    }
     let slot = usize::from(opcode);
     let table = if let Some(table) = three_byte {
         table
@@ -697,6 +708,10 @@ pub fn decode<E>(
             GROUPS[usize::from(index)][usize::from((modrm >> 3) & 7)]
         }
     };
+    // FF /2 and /4 are near CALL/JMP. Do not admit F2 on other FF groups.
+    if bnd_indirect && !matches!((modrm >> 3) & 7, 2 | 4) {
+        return Err(DecodeError::Unsupported(0xF2));
+    }
     let mut form = FORMS
         .get(usize::from(form_index))
         .ok_or(DecodeError::Unsupported(opcode))?;

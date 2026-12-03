@@ -58,11 +58,12 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--gdk-runtime <none|synthetic|image>] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
        --system-fixture admits an independently authored snapshot in the synthetic system location
-       --runtime-image admits an identity-checked DLL in that location; existing registry owners cannot be replaced
+       --runtime-image admits an identity-checked DLL in that location; its dynamic exports may share a name with synthetic services while already-bound static service imports stay intact
+       --gdk-runtime selects no Gaming Runtime, opt-in synthetic fixture services, or an explicitly provisioned xgameruntime.dll image; the default is none
        --env supplies one variable to the isolated guest environment and may be repeated
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
@@ -107,12 +108,48 @@ fn parse_provisioned_module(argument: &OsString) -> Result<ProvisionedModuleArg,
     })
 }
 
+
+// Explicit logical-module mapping, not a host path or registry discovery.
+fn parse_com_inproc(argument: &OsString) -> Result<xenora_loader::services::com_provider::GuestInprocModule, String> {
+    let text = argument.to_str().ok_or("--com-inproc needs UTF-8 CLSID=module.dll")?;
+    let (guid, module) = text.split_once('=').ok_or("--com-inproc needs CLSID=module.dll")?;
+    let guid = if guid.starts_with('{') && guid.ends_with('}') { &guid[1..guid.len()-1] } else { guid };
+    let b = guid.as_bytes();
+    if b.len() != 36 || [8,13,18,23].iter().any(|&i| b[i] != b'-') ||
+        b.iter().enumerate().any(|(i,c)| ![8,13,18,23].contains(&i) && !c.is_ascii_hexdigit()) {
+        return Err("--com-inproc requires a canonical GUID".into());
+    }
+    let mut clsid = [0u8;16];
+    let hex: Vec<u8> = b.iter().copied().filter(|&c| c != b'-').collect();
+    for (slot, pair) in clsid.iter_mut().zip(hex.chunks_exact(2)) {
+        let hi = (pair[0] as char).to_digit(16).ok_or("invalid GUID")?;
+        let lo = (pair[1] as char).to_digit(16).ok_or("invalid GUID")?;
+        *slot = (hi * 16 + lo) as u8;
+    }
+    // Windows GUID in-memory representation, not network byte order.
+    clsid[0..4].reverse(); clsid[4..6].reverse(); clsid[6..8].reverse();
+    let module = module.to_ascii_lowercase();
+    if clsid == [0;16] || module.len() < 5 || module.len() > 128 || !module.ends_with(".dll") ||
+        !module.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'.'|b'_'|b'-')) {
+        return Err("--com-inproc requires a nonzero CLSID and logical DLL basename".into());
+    }
+    Ok(xenora_loader::services::com_provider::GuestInprocModule { clsid, module })
+}
+
+fn com_inproc_arg(server: &xenora_loader::services::com_provider::GuestInprocModule) -> String {
+    let b = &server.clsid;
+    format!("{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}={}",
+        u32::from_le_bytes([b[0],b[1],b[2],b[3]]), u16::from_le_bytes([b[4],b[5]]),
+        u16::from_le_bytes([b[6],b[7]]), b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15],server.module)
+}
+
 struct Options {
     path: PathBuf,
     /// Explicit package modules loaded beside the entry executable.
     package: Vec<PathBuf>,
     /// Authorized module snapshots admitted to the closed-world store.
     modules: Vec<ProvisionedModuleArg>,
+    com_inproc: Vec<xenora_loader::services::com_provider::GuestInprocModule>,
     environment: EnvironmentOptions,
     max_steps: Option<usize>,
     wall_seconds: Option<u64>,
@@ -127,6 +164,7 @@ struct Options {
     report_fd: Option<RawFd>,
     export: Option<GuestExport>,
     graphics_backend: Option<graphics::Backend>,
+    gdk_runtime: xenora_loader::services::gaming_runtime::RuntimeBackend,
     hud: bool,
     /// If given, the file runs only when its SHA-256 is this.
     digest: Option<[u8; 32]>,
@@ -158,6 +196,7 @@ impl Options {
         let mut path = None;
         let mut package = Vec::new();
         let mut modules = Vec::new();
+        let mut com_inproc = Vec::<xenora_loader::services::com_provider::GuestInprocModule>::new();
         let mut environment = EnvironmentOptions::default();
         let mut max_steps = None;
         let mut digest = None;
@@ -168,6 +207,7 @@ impl Options {
         let mut report_fd = None;
         let mut export = None;
         let mut graphics_backend = None;
+        let mut gdk_runtime = None;
         let mut wall_seconds = None;
         let mut executable_budget = None;
         let mut mapped_image_budget = None;
@@ -190,6 +230,13 @@ impl Options {
                     module.system_fixture = arg.to_str() == Some("--system-fixture");
                     module.runtime_image = arg.to_str() == Some("--runtime-image");
                     modules.push(module);
+                }
+                Some("--com-inproc") => {
+                    let server = parse_com_inproc(&args.next().ok_or("missing --com-inproc CLSID=module.dll")?)?;
+                    if com_inproc.len() >= 64 || com_inproc.iter().any(|v| v.clsid == server.clsid) {
+                        return Err("--com-inproc allows at most 64 distinct CLSIDs".into());
+                    }
+                    com_inproc.push(server);
                 }
                 Some("--max-steps") if max_steps.is_none() => {
                     max_steps = Some(
@@ -241,6 +288,17 @@ impl Options {
                             .ok_or("--graphics-backend needs reference or metal")?,
                     );
                 }
+                Some("--gdk-runtime") if gdk_runtime.is_none() => {
+                    gdk_runtime = Some(
+                        args.next()
+                            .and_then(|arg| {
+                                xenora_loader::services::gaming_runtime::RuntimeBackend::parse(
+                                    arg.to_str()?,
+                                )
+                            })
+                            .ok_or("--gdk-runtime needs none, synthetic or image")?,
+                    );
+                }
                 Some("--guest-file-export-worker") if export.is_none() => {
                     export = Some(GuestExport::Worker {
                         guest_path: export_guest_path(args.next())?,
@@ -288,6 +346,9 @@ impl Options {
         if worker && !program && !environment.is_empty() {
             return Err("--env applies to a hosted program".into());
         }
+        if worker && !program && !com_inproc.is_empty() {
+            return Err("--com-inproc applies to a hosted program".into());
+        }
         environment.validate()?;
         if (worker && startup_report) || (!worker && report_fd.is_some()) {
             return Err("invalid startup report option for this runner".into());
@@ -307,6 +368,7 @@ impl Options {
             path: path.ok_or("missing --pe path")?,
             package,
             modules,
+            com_inproc,
             environment,
             max_steps,
             wall_seconds,
@@ -320,6 +382,7 @@ impl Options {
             report_fd,
             export,
             graphics_backend,
+            gdk_runtime: gdk_runtime.unwrap_or_default(),
             hud,
             digest,
             arguments,
@@ -331,6 +394,7 @@ impl Options {
     /// given: its wall deadline is what bounds it.
     fn limits(&self, program: bool) -> Result<(usize, Duration), String> {
         if !program {
+            if !self.com_inproc.is_empty() { return Err("--com-inproc applies to a hosted program".into()); }
             let steps = self.max_steps.unwrap_or(DEFAULT_STEPS);
             if !(1..=MAX_STEPS).contains(&steps) {
                 return Err(format!("--max-steps must be in 1..={MAX_STEPS}"));
@@ -381,6 +445,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             || !options.arguments.is_empty()
             || !options.package.is_empty()
             || !options.modules.is_empty()
+            || !options.com_inproc.is_empty()
             || !options.environment.is_empty()
             || verify_fixture(&options.path).is_err()
     };
@@ -466,6 +531,7 @@ fn launch_worker(
         if let Some(backend) = options.graphics_backend {
             command.arg("--graphics-backend").arg(backend.name());
         }
+        command.arg("--gdk-runtime").arg(options.gdk_runtime.name());
     } else {
         command.args(["--trace", "--metal-hud"]);
     }
@@ -511,6 +577,9 @@ fn launch_worker(
             argument.push("=");
             argument.push(&module.path);
             command.arg(module.flag()).arg(argument);
+        }
+        for server in &options.com_inproc {
+            command.arg("--com-inproc").arg(com_inproc_arg(server));
         }
         options.environment.forward(&mut command);
         command.arg("--").args(&options.arguments);
@@ -892,6 +961,14 @@ fn run_program(
     };
     state.set_standard_input(&input);
     let mut imports = ImportRegistry::new();
+    if options.gdk_runtime == xenora_loader::services::gaming_runtime::RuntimeBackend::Synthetic {
+        xenora_loader::services::gaming_runtime::select_runtime_backend(
+            &mut imports,
+            Arc::clone(&state),
+            &ProvisionedModuleStore::new(),
+            options.gdk_runtime,
+        )?;
+    }
     register_standard_services(&mut imports, Arc::clone(&state));
 
     let ModuleSnapshots {
@@ -899,6 +976,48 @@ fn run_program(
         provisioned,
     } = read_modules(options, name, &imports)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    let packaged_runtime = companions
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("xgameruntime.dll"));
+    if let Some((_, bytes)) = packaged_runtime {
+        if options.gdk_runtime
+            != xenora_loader::services::gaming_runtime::RuntimeBackend::ProvisionedImage
+        {
+            return Err("a packaged Gaming Runtime requires --gdk-runtime image".into());
+        }
+        // Reuse the runtime-image admission rule for a statically imported
+        // package DLL; the temporary store is discarded after identity check.
+        let mut identity = ProvisionedModuleStore::new();
+        identity.insert_runtime_image("xgameruntime.dll".to_owned(), bytes.clone(), &imports)?;
+    } else {
+        xenora_loader::services::gaming_runtime::select_runtime_backend(
+            &mut imports,
+            Arc::clone(&state),
+            &provisioned,
+            options.gdk_runtime,
+        )
+        .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    }
+    // Each configured class must name an explicitly admitted image, never an
+    // implicit host DLL. Provisioned modules must still be loaded by the guest.
+    for server in &options.com_inproc {
+        let admitted = companions.iter().any(|(name, _)| name.eq_ignore_ascii_case(&server.module))
+            || options.modules.iter().any(|m| m.name.eq_ignore_ascii_case(&server.module));
+        if !admitted {
+            let error = format!("--com-inproc module {:?} must be admitted via --package or --module", server.module);
+            reporter.failed(FailurePhase::Admission, &error);
+            return Err(error.into());
+        }
+    }
+    if !options.com_inproc.is_empty() {
+        if !xenora_loader::services::com_provider::register_guest_inproc_modules(
+            &mut imports, &state, &options.com_inproc) {
+            return Err("could not register explicit in-process COM mappings".into());
+        }
+        if options.trace {
+            eprintln!("trace com-inproc-configured={}", options.com_inproc.len());
+        }
+    }
     if options.trace && !provisioned.is_empty() {
         eprintln!(
             "trace provisioned-modules={} store-bytes={}",
@@ -911,8 +1030,11 @@ fn run_program(
     if let Some(graphics::Backend::Metal) = options.graphics_backend {
         graphics::install_metal(&state)
             .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
+        graphics::install_phoenix_fixture_dxil(&state, &bytes)
+            .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
     }
 
+    let phoenix_window_capture = phoenix_window_capture::Capture::start(&state);
     let packaged = !companions.is_empty();
     let mut entered = false;
     let mut left_entry = false;
@@ -1019,6 +1141,7 @@ fn run_program(
             result.execution
         })
     };
+    drop(phoenix_window_capture);
     // Whatever the program wrote is shown, however the run ended. From here
     // the deadline no longer writes it.
     let _turn = finishing.lock();
@@ -1035,6 +1158,16 @@ fn run_program(
     stdout.write_all(&state.standard_output())?;
     stdout.flush()?;
     std::io::stderr().write_all(&state.standard_error())?;
+    if entered
+        && (!packaged || left_entry)
+        && execution.is_ok()
+        && graphics::native_draw_completed(&state)
+    {
+        reporter.stage(Stage::NativeGuestDrawCompleted);
+        if graphics::native_frame_presented(&state) {
+            reporter.stage(Stage::NativeGuestFramePresented);
+        }
+    }
     if options.trace && options.graphics_backend.is_some() {
         graphics::trace(&state);
     }
@@ -1319,6 +1452,59 @@ mod tests {
     };
     use std::ffi::OsString;
 
+
+    #[test]
+    fn phoenix_xxii_com_cli_roundtrip_and_refusals() {
+        use super::{parse_com_inproc, com_inproc_arg};
+        let parse = |extra: &[&str]| Options::parse(
+            ["--pe", "authored.exe", "--experimental"].into_iter().chain(extra.iter().copied()).map(OsString::from));
+        let good = "12345678-1234-5678-90ab-cdef12345678=Authored.dll";
+        let parsed = parse_com_inproc(&OsString::from(good)).unwrap();
+        assert_eq!(parsed.clsid,[0x78,0x56,0x34,0x12,0x34,0x12,0x78,0x56,0x90,0xab,0xcd,0xef,0x12,0x34,0x56,0x78]);
+        assert_eq!(com_inproc_arg(&parsed),"12345678-1234-5678-90ab-cdef12345678=authored.dll");
+        let forwarded = com_inproc_arg(&parsed);
+        let opts = parse(&["--com-inproc", &forwarded, "--package", "Authored.dll"]).unwrap();
+        assert_eq!(opts.com_inproc.len(),1);
+        assert_eq!(opts.com_inproc[0].clsid,parsed.clsid);
+        assert!(parse(&["--com-inproc",good,"--com-inproc",good]).is_err());
+        for bad in ["bad=Authored.dll", "00000000-0000-0000-0000-000000000000=a.dll",
+            "12345678-1234-5678-90ab-cdef12345678=/tmp/a.dll",
+            "12345678-1234-5678-90ab-cdef12345678=a.exe"] {
+            assert!(parse(&["--com-inproc",bad]).is_err());
+        }
+        assert!(parse(&["--worker","--com-inproc",good]).is_err());
+        assert!(parse(&["--com-inproc",good]).unwrap().limits(false).is_err());
+    }
+
+    #[test]
+    fn gdk_backend_requires_an_explicit_valid_choice() {
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                ["--pe", "fixture.exe", "--experimental"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(OsString::from),
+            )
+        };
+        assert_eq!(parse(&[]).unwrap().gdk_runtime.name(), "none");
+        assert_eq!(
+            parse(&["--gdk-runtime", "synthetic"])
+                .unwrap()
+                .gdk_runtime
+                .name(),
+            "synthetic"
+        );
+        assert_eq!(
+            parse(&["--gdk-runtime", "image"])
+                .unwrap()
+                .gdk_runtime
+                .name(),
+            "image"
+        );
+        assert!(parse(&["--gdk-runtime", "auto"]).is_err());
+        assert!(parse(&["--gdk-runtime", "image", "--gdk-runtime", "synthetic"]).is_err());
+    }
+
     #[test]
     fn guest_export_options_keep_supervisor_worker_and_guest_arguments_distinct() {
         fn parse(extra: &[&str]) -> Result<Options, String> {
@@ -1480,5 +1666,82 @@ mod tests {
         ] {
             assert_eq!(parse_sha256(wrong), None, "{wrong:?}");
         }
+    }
+}
+
+
+// PHOENIX_PE_WINDOW_V1: opt-in host-only, bounded latest-draw transport.
+mod phoenix_window_capture {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use xenora_loader::{ServicesState, graphics::{FramePresentation, GraphicsBackendId}};
+
+    pub(super) struct Capture {
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Capture {
+        pub(super) fn start(state: &ServicesState) -> Option<Self> {
+            let directory = PathBuf::from(std::env::var_os("XENORA_HOST_FRAME_CAPTURE_DIR")?);
+            if !directory.is_absolute() || !directory.is_dir() { return None; }
+            let presentation = Arc::clone(&state.graphics.lock().ok()?.last_presentation);
+            let stop = Arc::new(AtomicBool::new(false));
+            let signal = Arc::clone(&stop);
+            let thread = thread::Builder::new().name("xenora-frame-capture".into()).spawn(move || {
+                let mut last = 0;
+                loop {
+                    if let Err(error) = capture(&presentation, &directory, &mut last) {
+                        eprintln!("[phoenix-window] capture stopped: {error}");
+                        break;
+                    }
+                    if signal.load(Ordering::Acquire) { break; }
+                    thread::sleep(Duration::from_millis(33));
+                }
+            }).ok()?;
+            Some(Self { stop, thread: Some(thread) })
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        }
+    }
+
+    fn capture(source: &Mutex<FramePresentation>, dir: &Path, last: &mut u64) -> std::io::Result<()> {
+        let frame = {
+            let Ok(frame) = source.lock() else { return Ok(()); };
+            if frame.frame_index <= *last || frame.draw_count == 0
+                || frame.backend != Some(GraphicsBackendId::MetalNative)
+                || frame.width == 0 || frame.height == 0
+                || frame.width > 4096 || frame.height > 4096 { return Ok(()); }
+            let size = frame.width.checked_mul(frame.height).and_then(|n| n.checked_mul(4));
+            if size != Some(frame.pixels.len()) || frame.pixels.len() > 16 * 1024 * 1024 {
+                return Ok(());
+            }
+            frame.clone()
+        };
+        let temp = dir.join("frame.pending");
+        let final_path = dir.join("frame.rgba");
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(b"XFW1")?;
+            file.write_all(&frame.frame_index.to_le_bytes())?;
+            file.write_all(&(frame.width as u32).to_le_bytes())?;
+            file.write_all(&(frame.height as u32).to_le_bytes())?;
+            file.write_all(&frame.pixels)?;
+            drop(file);
+            std::fs::rename(&temp, &final_path)?;
+            Ok(())
+        })();
+        if result.is_err() { let _ = std::fs::remove_file(&temp); }
+        result?;
+        *last = frame.frame_index;
+        Ok(())
     }
 }

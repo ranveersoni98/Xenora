@@ -2,6 +2,8 @@
 
 ## Getting started
 
+- [Public GDK contract matrix](research/gdk-contract-matrix.md), [startup blockers](research/gdk-startup-blockers.md), and [machine-readable coverage](research/gdk-api-coverage.json) — Documented startup contracts, local evidence and ranked follow-up work.
+
 Start with the [project README](../README.md) for scope and build commands,
 then read the [interface contracts](interfaces.md). Run the
 [independent validation suite](../tests/validation/README.md) before changing

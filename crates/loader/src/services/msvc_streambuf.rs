@@ -800,7 +800,93 @@ fn compat_wide_pninc(memory: &mut GuestMemory, object: u64) -> Result<u64, ExitR
     Ok(next)
 }
 
+
+/// snextc consumes one character, then peeks the next.
+/// Both virtual paths retain the guest callback contract.
+struct NextInputTask {
+    object: u64,
+    awaiting_peek: bool,
+}
+
+impl CallbackTask for NextInputTask {
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        let result = result & 0xffff_ffff;
+
+        if self.awaiting_peek || result == u64::from(EOF) {
+            return Ok(CallbackStep::Return(result));
+        }
+
+        let (cursor, count) = get_area(memory, self.object)?;
+
+        if cursor != 0 && count > 0 {
+            let value = memory.read_u8(cursor)
+                .map_err(ExitReason::MemoryFault)?;
+
+            return Ok(CallbackStep::Return(u64::from(value)));
+        }
+
+        let entry = stream_virtual(memory, self.object, 6)?;
+
+        if entry == 0 {
+            return Ok(CallbackStep::Return(u64::from(EOF)));
+        }
+
+        self.awaiting_peek = true;
+
+        Ok(CallbackStep::Call {
+            entry,
+            args: [self.object, 0, 0, 0],
+        })
+    }
+}
+
+fn narrow_next_char(
+    args: &crate::imports::Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<CallbackStart, ExitReason> {
+    let object = args.rcx;
+    compat_validate(memory, object)?;
+
+    let (cursor, count) = get_area(memory, object)?;
+
+    if cursor != 0 && count > 0 {
+        memory.read_u8(cursor)
+            .map_err(ExitReason::MemoryFault)?;
+
+        get_area_commit(memory, object)?;
+
+        return narrow_input_char(args, memory, false);
+    }
+
+    let entry = stream_virtual(memory, object, 7)?;
+
+    if entry == 0 {
+        return Ok(CallbackStart::Return(u64::from(EOF)));
+    }
+
+    Ok(CallbackStart::Call {
+        task: Box::new(NextInputTask {
+            object,
+            awaiting_peek: false,
+        }),
+        entry,
+        args: [object, 0, 0, 0],
+    })
+}
+
 fn register_wide_and_public_compatibility(registry: &mut ImportRegistry) {
+
+    registry.register_callback_task(
+        MODULE,
+        "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        ServiceStatus::Partial,
+        |args, _, memory, _| narrow_next_char(args, memory),
+    );
     registry.register_callback_task(
         MODULE,
         NARROW_SPUTC,

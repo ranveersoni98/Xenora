@@ -5,8 +5,9 @@
 //! The store holds authorized module images under bounded logical names. It is
 //! populated by the host before execution; a prepared load can only name one
 //! of those images and never turns a guest string into a host path. Registering
-//! a module whose canonical name is already a service-registry key is refused,
-//! so the merged resolver has one authoritative owner for each module identity.
+//! an ordinary module whose canonical name is already a service-registry key
+//! is refused. An identity-checked runtime image may claim that name for an
+//! explicit dynamic load; the image then owns its exports within that load.
 //!
 //! `prepare_runtime_load` collects a root's transitive package dependencies,
 //! checks their identities against the active registry, lays them out in a
@@ -300,8 +301,14 @@ impl ProvisionedModuleStore {
             }
         }
 
-        self.insert_at(ProvisionedModuleLocation::System, name, bytes, services)
-            .map_err(|error| error.to_string())?;
+        self.insert_at_checked(
+            ProvisionedModuleLocation::System,
+            name,
+            bytes,
+            services,
+            true,
+        )
+        .map_err(|error| error.to_string())?;
 
         self.runtime_images.insert(canonical);
         Ok(())
@@ -319,9 +326,9 @@ impl ProvisionedModuleStore {
 
     /// Admit one immutable image snapshot under a bounded logical name.
     ///
-    /// The registry is consulted only for collision detection. A service name
-    /// may never also name a provisioned module; that keeps resolution
-    /// deterministic when services are checked before package exports.
+    /// The registry is consulted for collision detection. Ordinary modules
+    /// cannot claim service names; `insert_runtime_image` is the explicit,
+    /// identity-checked exception.
     pub fn insert(
         &mut self,
         name: impl Into<String>,
@@ -344,6 +351,17 @@ impl ProvisionedModuleStore {
         bytes: impl Into<Arc<[u8]>>,
         services: &ImportRegistry,
     ) -> Result<(), ModuleStoreError> {
+        self.insert_at_checked(location, name, bytes, services, false)
+    }
+
+    fn insert_at_checked(
+        &mut self,
+        location: ProvisionedModuleLocation,
+        name: impl Into<String>,
+        bytes: impl Into<Arc<[u8]>>,
+        services: &ImportRegistry,
+        explicit_runtime_image: bool,
+    ) -> Result<(), ModuleStoreError> {
         let name = name.into();
         if let Err(reason) = validate_file_name(&name) {
             return Err(ModuleStoreError::InvalidName { name, reason });
@@ -355,9 +373,10 @@ impl ProvisionedModuleStore {
                 canonical_name,
             });
         }
-        if services
-            .iter_resolution_keys()
-            .any(|(module, _, _)| module.eq_ignore_ascii_case(&canonical_name))
+        if !explicit_runtime_image
+            && services
+                .iter_resolution_keys()
+                .any(|(module, _, _)| module.eq_ignore_ascii_case(&canonical_name))
         {
             return Err(ModuleStoreError::ServiceNameCollision {
                 name,

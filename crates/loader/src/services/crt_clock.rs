@@ -334,6 +334,33 @@ impl ClockServices {
         Ok(time as u64)
     }
 
+    pub(super) fn compose_time_private(
+        &mut self,
+        memory: &mut GuestMemory,
+        teb: u64,
+        tm_address: u64,
+    ) -> Result<u64, ExitReason> {
+        if tm_address == 0 {
+            let _ = super::phoenix_private_crt::set_errno(memory, teb, EINVAL);
+            return Ok(u64::MAX);
+        }
+        let tm = Tm::read(memory, tm_address).map_err(fault)?;
+        let year = i64::from(tm.year) + 1900 + i64::from(tm.mon).div_euclid(12);
+        if !(1970..=3000).contains(&year) {
+            let _ = super::phoenix_private_crt::set_errno(memory, teb, EINVAL);
+            return Ok(u64::MAX);
+        }
+        let time = tm.compose();
+        if !(0..=MAX_CRT_TIME).contains(&time) {
+            let _ = super::phoenix_private_crt::set_errno(memory, teb, EINVAL);
+            return Ok(u64::MAX);
+        }
+        // The CRT normalizes the caller's fields and fills in the day of
+        // the week and year.
+        break_down(time).write(memory, tm_address).map_err(fault)?;
+        Ok(time as u64)
+    }
+
     /// `asctime` into the shared static buffer. Out-of-range fields are
     /// `EINVAL` with a null return, per the Microsoft page.
     pub(super) fn ascii_time(

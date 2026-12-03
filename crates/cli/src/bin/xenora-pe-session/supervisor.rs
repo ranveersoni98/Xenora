@@ -46,6 +46,7 @@ impl WorkerProcess {
             .arg(&options.executable.path)
             .args(["--graphics-backend", options.backend.name(), "--max-steps"])
             .arg(options.steps.to_string())
+            .args(["--gdk-runtime", options.gdk_runtime.name()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if let Some(digest) = options.executable.digest_hex() {

@@ -171,6 +171,10 @@ impl SlotBinding {
 /// once handed out, and the cell's content can still change as the CRT
 /// startup runs.
 pub type DataProvider = Box<dyn Fn(&mut GuestMemory) -> Result<u64, MemoryError> + Send + Sync>;
+/// Opt-in providers whose entire allocation/cache state lives in GuestMemory.
+/// A function pointer avoids sharing closure-captured host caches across a
+/// transactional runtime preparation. Implementations must not mutate globals.
+pub(crate) type RuntimeDataProvider = fn(&mut GuestMemory) -> Result<u64, MemoryError>;
 
 /// Scope of a registered handler's implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,10 +397,10 @@ type TaskStart = Box<
 
 /// Stack the dispatcher reserves below the caller's return address for a
 /// callback frame: the callback's return address, its 32-byte home area,
-/// 16 bytes of service scratch and alignment padding. 72 keeps the callback
-/// entry RSP at 8 modulo 16, as after a CALL.
-const TASK_FRAME: u64 = 72;
-const TASK_SCRATCH: u64 = 40;
+/// five Win64 stack arguments and 32 bytes of service scratch. 120 keeps the
+/// callback entry RSP at 8 modulo 16, as after a CALL.
+const TASK_FRAME: u64 = 120;
+const TASK_SCRATCH: u64 = 80;
 
 #[derive(Clone)]
 pub(crate) struct CallbackFrame {
@@ -422,6 +426,7 @@ pub struct ImportRegistry {
     /// Services that are data objects, not functions: binding writes the
     /// variable cell's address into the IAT slot instead of a trampoline.
     data_providers: HashMap<usize, DataProvider>,
+    runtime_data_providers: HashMap<usize, RuntimeDataProvider>,
     dynamic_trampolines: DynamicTrampolines,
     trampoline_to_service: HashMap<u64, usize>, // Trampoline VA -> service_index
     /// Module identity/export catalog owned by this service registry. Kernel32
@@ -450,6 +455,7 @@ impl ImportRegistry {
             callback_tasks: HashMap::new(),
             context_services: Default::default(),
             data_providers: HashMap::new(),
+            runtime_data_providers: HashMap::new(),
             trampoline_to_service: HashMap::new(),
             dynamic_trampolines: DynamicTrampolines::default(),
             module_catalog: crate::services::modules::ModuleCatalog::default(),
@@ -529,6 +535,12 @@ impl ImportRegistry {
 
     pub(crate) fn dynamic_trampolines(&self) -> DynamicTrampolines {
         self.dynamic_trampolines.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn descriptor_at_trampoline(&self, address: u64) -> Option<&ServiceDescriptor> {
+        let index = self.dynamic_trampolines.get(address)?;
+        self.handlers.get(index)
     }
 
     pub(crate) fn service_index(&self, module: &str, symbol: &str) -> Option<usize> {
@@ -882,6 +894,22 @@ impl ImportRegistry {
         self.data_providers.insert(index, Box::new(provider));
     }
 
+    pub(crate) fn register_runtime_data(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        status: ServiceStatus,
+        provider: RuntimeDataProvider,
+    ) {
+        self.register_data(module, symbol, status, provider);
+        let index = self.service_index(module, symbol).expect("registered runtime data");
+        self.runtime_data_providers.insert(index, provider);
+    }
+
+    pub(crate) fn runtime_data_providers(&self) -> HashMap<usize, RuntimeDataProvider> {
+        self.runtime_data_providers.clone()
+    }
+
     /// Bind one import slot to the service registered for `module` and `name`.
     ///
     /// This is the single-slot form used by the multi-module startup path,
@@ -946,9 +974,10 @@ impl ImportRegistry {
             return Err(ImportError::Table(error));
         }
 
-        // Resolve everything first: a refused image must leave memory unbound.
-        let mut slots = Vec::with_capacity(entries.len());
-        for entry in entries {
+        // Report every unresolved slot before touching guest memory. Retain the
+        // first error for callers depending on the original error contract.
+        let mut first_missing = None;
+        for entry in &entries {
             if self.index(&entry.module, &entry.name).is_none() {
                 self.record_diagnostic(ImportDiagnostic {
                     module: entry.module.clone(),
@@ -958,11 +987,20 @@ impl ImportRegistry {
                     iat_rva: Some(entry.iat_rva),
                     status: ImportDiagnosticStatus::Missing,
                 });
-                return Err(ImportError::UnresolvedImport {
-                    module: entry.module,
-                    symbol: entry.name.to_string(),
-                });
+                if first_missing.is_none() {
+                    first_missing = Some(ImportError::UnresolvedImport {
+                        module: entry.module.clone(),
+                        symbol: entry.name.to_string(),
+                    });
+                }
             }
+        }
+        if let Some(error) = first_missing {
+            return Err(error);
+        }
+        // Preflight all mapped slots before performing any binding.
+        let mut slots = Vec::with_capacity(entries.len());
+        for entry in entries {
             let address = loaded_base
                 .checked_add(u64::from(entry.iat_rva))
                 .ok_or(MemoryError::Overflow)?;
@@ -997,6 +1035,24 @@ impl ImportRegistry {
             |_, _, _| Err(ExitReason::IllegalInstruction(0xff)),
             start,
         );
+    }
+
+
+    /// Nonmutating preflight for optional callback registration groups.
+    pub(crate) fn can_attach_phoenix_callback(&self, module: &str, symbol: &str) -> bool {
+        self.service_index(module, symbol).is_some_and(|index| !self.callback_tasks.contains_key(&index))
+    }
+
+    /// Add a callback task to an already registered, ordinary service.
+    /// Its direct handler remains available for non-dispatch unit probes.
+    pub(crate) fn attach_phoenix_callback(
+        &mut self, module: &str, symbol: &str,
+        start: impl Fn(&Win64Args, u64, &mut GuestMemory, u64) -> Result<CallbackStart, ExitReason>
+            + Send + Sync + 'static,
+    ) {
+        let index = self.service_index(module, symbol).expect("existing service");
+        assert!(!self.callback_tasks.contains_key(&index), "callback already installed");
+        self.callback_tasks.insert(index, Box::new(start));
     }
 
     /// A callback task with a direct host handler for invocations that need

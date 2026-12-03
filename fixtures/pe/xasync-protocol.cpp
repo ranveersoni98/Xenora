@@ -72,10 +72,17 @@ static long provider(unsigned int op, ProviderData* data) {
     if (op == 1) {
         // DoWork: the work is trivially done, completing with the payload
         // size the retrieval will ask about.
+#ifdef XENORA_NO_PAYLOAD
+        XAsyncComplete(data->async, 0, 0);
+#else
         XAsyncComplete(data->async, 0, 8);
+#endif
         return 0;
     }
     if (op == 2) {
+#ifdef XENORA_RESULT_ERROR
+        return (long)0x80070057;
+#endif
         // GetResult: copy the payload into the validated buffer.
         char* out = static_cast<char*>(data->buffer);
         unsigned long long count = data->bufferSize < 8 ? data->bufferSize : 8;
@@ -131,6 +138,11 @@ extern "C" void entry() {
     XAsyncCancel(&block);
     if (ops_seen[3] != 1) {
         ExitProcess(30);
+    }
+    XAsyncCancel(&block);
+    XAsyncComplete(&block, (long)0x80004004, 0);
+    if (ops_seen[3] != 1 || ops_seen[4] != 1 || !cleanup_seen) {
+        ExitProcess(34);
     }
     if ((unsigned long)XAsyncGetStatus(&block, false) != 0x80004004) {
         ExitProcess(31);
@@ -191,11 +203,28 @@ extern "C" void entry() {
     if (XAsyncGetStatus(&block, false) != 0) {
         ExitProcess(15);
     }
+#ifdef XENORA_NO_PAYLOAD
+    if (ops_seen[4] != 1 || !cleanup_seen) {
+        ExitProcess(60);
+    }
+    XTaskQueueCloseHandle(queue);
+    ExitProcess(0);
+#endif
     char buffer[8];
     for (int index = 0; index < 8; index++) {
         buffer[index] = 0;
     }
     unsigned long long used = 0;
+#ifdef XENORA_RESULT_ERROR
+    if ((unsigned long)XAsyncGetResult(&block, reinterpret_cast<const void*>(0x1234), 8, buffer, &used) != 0x80070057) {
+        ExitProcess(61);
+    }
+    if (ops_seen[4] != 1 || !cleanup_seen) {
+        ExitProcess(62);
+    }
+    XTaskQueueCloseHandle(queue);
+    ExitProcess(0);
+#else
     if (XAsyncGetResult(&block, reinterpret_cast<const void*>(0x1234), 8, buffer, &used) != 0) {
         ExitProcess(16);
     }
@@ -215,6 +244,7 @@ extern "C" void entry() {
     if (!cleanup_seen) {
         ExitProcess(20);
     }
+#endif
     XTaskQueueCloseHandle(queue);
 #ifdef XENORA_PROCESS_QUEUE
     XTaskQueueSetCurrentProcessTaskQueue(0);

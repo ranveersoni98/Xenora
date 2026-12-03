@@ -83,6 +83,14 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const MODULE_BASE: u64 = 0x0000_0007_e000_0000;
 const UCRT_HANDLE: u64 = MODULE_BASE + 0x10000;
 const KERNELBASE_HANDLE: u64 = MODULE_BASE + 0x20000;
+const PHOENIX_SHELL32_HANDLE: u64 = MODULE_BASE + 0x30000;
+const SYNTHETIC_GDK_HANDLE: u64 = MODULE_BASE + 0x40000;
+
+fn private_runtime_export(name: &ImportName) -> bool {
+    matches!(name, ImportName::Name(symbol) if matches!(symbol.as_str(),
+        "QueryApiImpl" | "InitializeApiImpl" | "InitializeApiImplEx" |
+        "InitializeApiImplEx2" | "XErrorReport" | "UninitializeApiImpl"))
+}
 
 /// `GET_MODULE_HANDLE_EX_FLAG_*`.
 const PIN: u32 = 1;
@@ -270,6 +278,7 @@ pub(crate) enum ModulePhase {
 }
 
 struct DynamicModule {
+    thread_notifications_disabled: bool,
     phase: ModulePhase,
     ready_epoch: u64,
     /// Logical closed-world file name, with its original ASCII casing.
@@ -553,6 +562,7 @@ impl Modules {
         dynamic.ready_epoch += 1;
         let ready_epoch = dynamic.ready_epoch;
         dynamic.modules.push(DynamicModule {
+            thread_notifications_disabled: false,
             phase: ModulePhase::Ready,
             ready_epoch,
             name: registration.name,
@@ -576,6 +586,13 @@ impl Modules {
             .expect("dynamic module catalog")
             .by_base
             .contains_key(&base)
+    }
+
+    fn is_runtime_image(&self, base: u64) -> bool {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        dynamic.by_base.get(&base).is_some_and(|&index| {
+            dynamic.modules[index].name.eq_ignore_ascii_case("xgameruntime.dll")
+        })
     }
 
     /// Transitioning modules remain visible to their own callbacks, but may
@@ -647,6 +664,9 @@ impl Modules {
         let reason = if attach_cutoff.is_some() { 2 } else { 3 };
         let mut calls = VecDeque::new();
         for module in modules {
+            if module.thread_notifications_disabled {
+                continue;
+            }
             if let Some(init) = &module.detach {
                 calls.extend(crate::module_runtime::notification_calls(
                     module.base,
@@ -822,6 +842,29 @@ impl Modules {
             dynamic.by_name.insert(name, index);
         }
         Some(removed.name)
+    }
+
+
+    /// Resolve a direct export from an initialized, explicitly selected guest
+    /// DLL and keep the module resident until process teardown. No forwarders,
+    /// service trampolines, implicit loading, or registry discovery.
+    pub(super) fn pin_com_server_export(&self, memory: &GuestMemory, name: &str) -> Option<u64> {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        if dynamic.notifying { return None; }
+        let index = *dynamic.by_name.get(name)?;
+        let module = &dynamic.modules[index];
+        if module.phase != ModulePhase::Ready || dynamic.cycle_batch_members.contains(&module.base) {
+            return None;
+        }
+        let target = export_target(module.exports.as_ref()?, &ExportKey::Name("DllGetClassObject".into()))?;
+        let ExportTarget::ExportRva(rva) = target else { return None; };
+        if rva >= module.size { return None; }
+        let entry = module.base.checked_add(u64::from(rva))?;
+        memory.fetch_instruction_byte(entry).ok()?;
+        let mut references = self.references.lock().expect("module references");
+        if !references.is_loaded(memory, module.base) { return None; }
+        references.pinned.insert(module.base);
+        Some(entry)
     }
 
     /// Resolve a procedure export. Guest-module direct exports are guest image
@@ -1017,6 +1060,11 @@ fn module_file_name(
     } else {
         capacity as usize - 1
     };
+    // Validate the whole destination, including its terminator, before writing.
+    let byte_count = (copied + 1) * width as usize;
+    if memory.check_write(buffer, byte_count).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
     for (index, unit) in units.iter().take(copied).enumerate() {
         let at = buffer + index as u64 * width;
         if wide {
@@ -1159,6 +1207,29 @@ pub fn rtl_pc_to_file_header(
     Ok(base.unwrap_or(0))
 }
 
+/// Decode the documented MODULEINFO metadata from a registered mapped image.
+/// No data-file handles, built-in identities or unregistered addresses enter here.
+fn dynamic_module_information(memory: &GuestMemory, base: u64, size: u32) -> Option<MainImage> {
+    let read16 = |offset: u64| {
+        if offset.checked_add(2)? > u64::from(size) { return None; }
+        memory.read_u16(base.checked_add(offset)?).ok()
+    };
+    let read32 = |offset: u64| {
+        if offset.checked_add(4)? > u64::from(size) { return None; }
+        memory.read_u32(base.checked_add(offset)?).ok()
+    };
+    if read16(0)? != 0x5a4d { return None; }
+    let nt = u64::from(read32(0x3c)?);
+    if nt < 0x40 || read32(nt)? != 0x0000_4550 { return None; }
+    if read16(nt + 4)? != 0x8664 || read16(nt + 20)? < 64 { return None; }
+    let optional = nt + 24;
+    if read16(optional)? != 0x20b || read32(optional + 56)? != size { return None; }
+    let rva = read32(optional + 16)?;
+    if rva >= size { return None; }
+    let entry_point = if rva == 0 { 0 } else { base.checked_add(u64::from(rva))? };
+    Some(MainImage { base, size, entry_point })
+}
+
 fn module_information(
     context: &mut ServiceContext<'_>,
     registry: &ModuleServiceContext,
@@ -1176,7 +1247,14 @@ fn module_information(
     if process != CURRENT_PROCESS {
         return fail(ERROR_INVALID_HANDLE);
     }
-    let image = memory.main_image.filter(|image| image.base == handle);
+    let image = memory.main_image.filter(|image| image.base == handle).or_else(|| {
+        let dynamic = modules.dynamic.lock().expect("dynamic module catalog");
+        let module = &dynamic.modules[*dynamic.by_base.get(&handle)?];
+        // Only registered executable images with a readable PE32+ header.
+        // The catalog bounds remain authoritative; do not trust arbitrary
+        // addresses supplied in guest header fields.
+        dynamic_module_information(memory, module.base, module.size)
+    });
     let Some(MainImage {
         base,
         size: image_size,
@@ -1230,6 +1308,9 @@ pub fn get_proc_address(
         references.is_loaded(memory, module)
     };
     if !loaded {
+        if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+            eprintln!("[proc-lookup] module={module:#x} result=invalid-handle last-error={ERROR_INVALID_HANDLE}");
+        }
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     }
     let export = if let Ok(ordinal) = u16::try_from(name) {
@@ -1243,9 +1324,38 @@ pub fn get_proc_address(
     // The program's own export table is not read. Dynamic guest exports
     // resolve to image addresses; only a chain ending in a built-in service
     // produces a service trampoline.
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        eprintln!(
+            "[proc-lookup] module={module:#x} export={export:?}"
+        );
+    }
     match modules.procedure_address(memory, module, &export, &registry.trampolines) {
-        Some(address) => Ok(address),
-        None => state.fail(teb, PROCEDURE_NOT_FOUND, 0),
+        Some(address) => {
+            if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                eprintln!("[proc-lookup] result=resolved guest-address={address:#x}");
+            }
+            Ok(address)
+        }
+        None => {
+            if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                eprintln!("[proc-lookup] result=missing-export last-error={PROCEDURE_NOT_FOUND}");
+                if private_runtime_export(&export)
+                    && (module == SYNTHETIC_GDK_HANDLE || modules.is_runtime_image(module)) {
+                    let provider = if module == SYNTHETIC_GDK_HANDLE {
+                        "synthetic"
+                    } else {
+                        "provisioned-image"
+                    };
+                    let reason = if provider == "synthetic" {
+                        "private-abi-unavailable"
+                    } else {
+                        "image-export-absent"
+                    };
+                    eprintln!("[runtime-interface] provider={provider} result={reason} export={export:?} last-error={PROCEDURE_NOT_FOUND}");
+                }
+            }
+            state.fail(teb, PROCEDURE_NOT_FOUND, 0)
+        }
     }
 }
 
@@ -1253,6 +1363,30 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let modules = registry.module_catalog.clone();
     state.set_thread_module_catalog(modules.clone());
     let catalog = |modules: &ModuleCatalog| modules.clone();
+
+    let notification_catalog = modules.clone();
+    let notification_state = Arc::clone(state);
+    registry.register_with_status(
+        KERNEL32,
+        "DisableThreadLibraryCalls",
+        ServiceStatus::Partial,
+        move |args, cpu, memory| {
+            let modules = notification_catalog.get().expect("module catalog");
+            let mut dynamic = modules.dynamic.lock().expect("dynamic module catalog");
+            let Some(&index) = dynamic.by_base.get(&args.rcx) else {
+                return notification_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+            };
+            if memory.module_has_runtime_tls(args.rcx) {
+                return notification_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+            }
+            if dynamic.notifying || dynamic.modules[index].phase == ModulePhase::Unloading {
+                return notification_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+            }
+            dynamic.modules[index].thread_notifications_disabled = true;
+            Ok(1)
+        },
+    );
+    registry.alias(LOADER_API, KERNEL32, "DisableThreadLibraryCalls");
 
     for (symbol, wide, extended) in [
         ("LoadLibraryA", false, false),
@@ -1274,14 +1408,31 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
                 }
                 let flags = if extended { args.r8 as u32 } else { 0 };
+                let diagnostic = std::env::var_os("XENORA_MODULE_TRACE").is_some();
+                if diagnostic {
+                    eprintln!(
+                        "[module-load] entry flags={flags:#x} file-handle={:#x} name-pointer={:#x}",
+                        args.rdx, args.rcx
+                    );
+                }
                 if extended
                     && (args.rdx != 0
                         || flags & (AS_DATAFILE | AS_DATAFILE_EXCLUSIVE)
                             == AS_DATAFILE | AS_DATAFILE_EXCLUSIVE)
                 {
+                    if diagnostic {
+                        eprintln!(
+                            "[module-load] result=invalid-parameter last-error={ERROR_INVALID_PARAMETER}"
+                        );
+                    }
                     return state.fail(teb, ERROR_INVALID_PARAMETER, CallbackStart::Return(0));
                 }
                 if flags & !(DATA_FLAGS | SEARCH_FLAGS) != 0 {
+                    if diagnostic {
+                        eprintln!(
+                            "[module-load] result=unsupported-flags last-error={ERROR_NOT_SUPPORTED}"
+                        );
+                    }
                     return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
                 }
                 let data_load = flags & DATA_FLAGS != 0;
@@ -1310,6 +1461,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     if !references.add(handle) {
                         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
                     }
+                    if diagnostic {
+                        eprintln!("[module-load] result=resident handle={handle:#x} flags={flags:#x}");
+                    }
                     return Ok(CallbackStart::Return(handle));
                 }
                 // Not loaded: the closed-world provisioned store is the only source.
@@ -1322,13 +1476,39 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                 };
                 let canonical = crate::module_graph::normalize_module_reference(&name);
+                if diagnostic {
+                    eprintln!(
+                        "[module-load] requested={name:?} normalized={canonical:?} flags={flags:#x} data_load={data_load}"
+                    );
+                }
                 let Some(store) = load_state.provisioned_modules() else {
+                    if diagnostic {
+                        eprintln!(
+                            "[module-load] result=missing-store last-error={MODULE_NOT_FOUND}"
+                        );
+                    }
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                 };
+                if diagnostic {
+                    eprintln!(
+                        "[module-load] provisioned={:?}",
+                        store.modules()
+                            .map(|module| (module.canonical_name(), module.location()))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 let Some(snapshot) = store
                     .get(&canonical)
                     .filter(|module| matches_search(module.location(), flags))
                 else {
+                    if diagnostic {
+                        let reason = if store.get(&canonical).is_some() {
+                            "search-location-rejected"
+                        } else {
+                            "module-not-provisioned"
+                        };
+                        eprintln!("[module-load] result={reason} last-error={MODULE_NOT_FOUND}");
+                    }
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                 };
                 if data_load {
@@ -1390,8 +1570,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         Ok(preparation) => preparation,
                         Err(error) => {
                             let code = match error {
+                        crate::module_runtime::RuntimeLoadError::BindingFailures { code, .. } => code,
                         crate::module_runtime::RuntimeLoadError::UnknownModule { .. } => {
                             MODULE_NOT_FOUND
+                        }
+                        crate::module_runtime::RuntimeLoadError::MissingImageExport { .. } => {
+                            PROCEDURE_NOT_FOUND
                         }
                         crate::module_runtime::RuntimeLoadError::UnsupportedDataImport { .. }
                         | crate::module_runtime::RuntimeLoadError::StubService { .. }
@@ -1401,6 +1585,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         }
                         _ => ERROR_DLL_INIT_FAILED,
                     };
+                            if diagnostic {
+                                eprintln!("[module-load] result=preparation-failed last-error={code} detail={error}");
+                            }
                             return state.fail(teb, code, CallbackStart::Return(0));
                         }
                     };
@@ -1613,6 +1800,22 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
 
+    // PHOENIX 186: The closed-world runtime has no host shell broker.
+    // Reject external launches with the documented ShellExecute error, not
+    // a fake HINSTANCE or an attempt to execute arbitrary host applications.
+    if !registry.has_binding("shell32.dll", "ShellExecuteW") {
+        let shell_state = Arc::clone(state);
+        registry.register_with_status("shell32.dll", "ShellExecuteW", ServiceStatus::Partial,
+            move |_, cpu, _| shell_state.fail(cpu.gs_base, 5, 5u64));
+    }
+    register_phoenix_delay(registry, state, &modules);
+}
+
+/// Finalize the built-in catalog only after every standard service and alias
+/// has been registered. The runtime binder must see the same completed table
+/// as the static binder, including late-registered data providers and status.
+pub(super) fn finalize_catalog214(registry: &ImportRegistry) {
+    let modules = registry.module_catalog.clone();
     let mut built_in = Modules::default();
     // Preserve the startup UCRT binding.
     let references = built_in.references.get_mut().expect("module references");
@@ -1643,12 +1846,69 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             .map(|(key, index)| (key.clone(), index))
             .collect(),
     );
+    // Use an actual registry export, not an image or executable address
+    // invented for the handle. An explicit runtime image remains authoritative.
+    let shell_exports: HashMap<ImportName, usize> = registry.canonical_exports("shell32.dll")
+        .filter(|(name, _)| matches!(name, ImportName::Name(n) if n == "ShellExecuteW"))
+        .map(|(name, index)| (name.clone(), index)).collect();
+    if !shell_exports.is_empty() {
+        built_in.names.insert("shell32.dll".to_owned(), PHOENIX_SHELL32_HANDLE);
+        built_in.exports.insert(PHOENIX_SHELL32_HANDLE, shell_exports);
+    }
+    // The opt-in fixture lifecycle is a discoverable built-in only when its
+    // initialization export was registered before catalog finalization.
+    if registry.has_binding("xgameruntime.dll", "XGameRuntimeInitialize") {
+        built_in.names.insert("xgameruntime.dll".to_owned(), SYNTHETIC_GDK_HANDLE);
+        built_in.exports.insert(
+            SYNTHETIC_GDK_HANDLE,
+            registry.canonical_exports("xgameruntime.dll")
+                .map(|(name, index)| (name.clone(), index))
+                .collect(),
+        );
+        built_in.references.get_mut().expect("module references")
+            .counts.insert(SYNTHETIC_GDK_HANDLE, 1);
+    }
+    // PHOENIX_PUBLIC_RTL_DISOWN: preserve the existing synthetic ntdll
+    // identity (which may share a handle with another built-in provider).
+    // Publish this specific real registry binding to dynamic lookup too.
+    if let (Some(&handle), Some(index)) = (
+        built_in.names.get("ntdll.dll"),
+        registry.service_index("ntdll.dll", "RtlDisownModuleHeapAllocation"),
+    ) {
+        built_in.exports.entry(handle).or_default().insert(
+            ImportName::Name("RtlDisownModuleHeapAllocation".to_owned()),
+            index,
+        );
+    }
     built_in.runtime_keys = Some(crate::module_runtime::RuntimeServiceKeys::capture(registry));
     assert!(modules.inner.set(built_in).is_ok());
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn phoenix_public_rtl_disown_is_nonmutating_and_discoverable() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_bytes(0x10000, b"ntdll.dll\0").unwrap();
+        memory.write_bytes(0x10100, b"RtlDisownModuleHeapAllocation\0").unwrap();
+        memory.write_u64(0x10200, 0x1122334455667788).unwrap();
+        let handle = call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0);
+        assert_ne!(handle, 0, "existing ntdll identity must be discoverable");
+        let address = call_service(&registry, &mut memory, "GetProcAddress", handle, 0x10100, 0);
+        assert_ne!(address, 0, "documented API must resolve dynamically");
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, 0);
+        cpu.set(Register::Rdx, 0x10200);
+        let service = registry.resolve("ntdll.dll", &ImportName::Name("RtlDisownModuleHeapAllocation".to_owned())).unwrap();
+        assert_eq!((service.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory), Ok(0));
+        assert_eq!(memory.read_u64(0x10200), Ok(0x1122334455667788));
+    }
+
     #[test]
     fn runtime_tls_templates_enter_and_leave_the_replication_list() {
         let state = crate::services::ServicesState::new(Arc::new(MockClock::new(0)));
@@ -1900,6 +2160,65 @@ mod tests {
         (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
     }
 
+
+    #[test]
+    fn phoenix214_dynamic_load_binds_late_service() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let module = "api-ms-win-core-com-l1-1-0.dll";
+        let symbol = "CoGetCallContext";
+        let index = registry.service_index(module, symbol).expect("late standard service");
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "phoenix214_fixture.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred.to_le_bytes());
+        // Original PE32+ import descriptor and one named 64-bit thunk.
+        // Keep them outside the export directory; no initializer is needed.
+        const DESC: u32 = 0x3200;
+        const DLL: u32 = 0x3240;
+        const LOOKUP: u32 = 0x3280;
+        const IAT: u32 = 0x32a0;
+        const NAME: u32 = 0x32c0;
+        put32(&mut bytes, OPTIONAL + 120, DESC);
+        put32(&mut bytes, OPTIONAL + 124, 40);
+        put32_rva(&mut bytes, DESC, LOOKUP);
+        put32_rva(&mut bytes, DESC + 12, DLL);
+        put32_rva(&mut bytes, DESC + 16, IAT);
+        put(&mut bytes, data_offset(DLL), module.as_bytes());
+        put(&mut bytes, data_offset(NAME) + 2, symbol.as_bytes());
+        put(&mut bytes, data_offset(LOOKUP), &u64::from(NAME).to_le_bytes());
+        put(&mut bytes, data_offset(IAT), &u64::from(NAME).to_le_bytes());
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        store.insert("phoenix214_fixture.dll", bytes, &registry).unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory.map_region(0, 0x1000, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map_region(0x10000, 0x3000, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_u64(crate::startup::TEB_TLS_POINTER, 0x12000).unwrap();
+        memory.write_bytes(0x10000, b"phoenix214_fixture.dll\0").unwrap();
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, 0x10000);
+        let result = registry.start_callback_task(
+            LOADER_API,
+            &ImportName::Name("LoadLibraryExA".to_owned()),
+            &Win64Args::new(&cpu),
+            cpu.gs_base,
+            &mut memory,
+            0x10f00,
+        ).unwrap();
+        let CallbackStart::Return(base) = result else {
+            panic!("fixture has no initializer");
+        };
+        assert_ne!(base, 0, "dynamic load failed: {}", state.last_error(0));
+        let bound = memory.read_u64(base + u64::from(IAT)).unwrap();
+        assert_eq!(bound, registry.dynamic_trampolines().expose(index));
+        assert_eq!(registry.module_catalog.get().unwrap()
+            .handle_for_normalized("phoenix214_fixture.dll"), Some(base));
+    }
+
     #[test]
     fn repeated_registration_keeps_catalogs_and_trampolines_independent() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
@@ -1962,6 +2281,90 @@ mod tests {
         assert!(second.is_service_trampoline(second_proc));
         assert!(!first.is_service_trampoline(second_proc));
         assert!(!second.is_service_trampoline(first_proc));
+    }
+
+
+    #[test]
+    fn phoenix_xxi_loaded_com_server_executes_guest_callbacks() {
+        use crate::cpu::Interpreter;
+        use crate::services::com_provider::{GuestInprocModule, register_guest_inproc_modules};
+        const BASE: u64 = 0x1_8000_0000;
+        const CODE: u64 = BASE + CODE_RVA as u64;
+        const CLSID: [u8;16] = [0x71;16];
+        const FACTORY: u64 = 0x10200;
+        const OBJECT: u64 = 0x10210;
+        const OUT: u64 = 0x10100;
+        const RELEASED: u64 = 0x10400;
+        const SP: u64 = 0x10f08;
+        const END: u64 = 0xdead;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state.clone());
+        let spec = [GuestInprocModule { clsid: CLSID, module: "AuthoredServer.dll".into() }];
+        assert!(register_guest_inproc_modules(&mut registry, &state, &spec));
+        assert!(!register_guest_inproc_modules(&mut registry, &state, &spec));
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000,4096,MemoryPermissions::READ_WRITE).unwrap();
+        // Original Win64 callbacks: DllGetClassObject and CreateInstance write
+        // their output pointer, while Release records its actual this pointer.
+        let mut code = vec![0xcc; 256];
+        let put_result = |buf: &mut [u8], value: u64, destination: u8| {
+            let mut bytes = vec![0x48,0xb8]; // mov rax, imm64
+            bytes.extend(value.to_le_bytes());
+            bytes.extend([0x49,0x89,destination,0x31,0xc0,0xc3]);
+            buf[..bytes.len()].copy_from_slice(&bytes);
+        };
+        put_result(&mut code[0..], FACTORY, 0x00); // [r8]
+        put_result(&mut code[0x40..], OBJECT, 0x01); // [r9]
+        let mut release = vec![0x48,0xb8];
+        release.extend(RELEASED.to_le_bytes());
+        release.extend([0x48,0x89,0x08,0x31,0xc0,0xc3]); // [rax] = rcx; return 0
+        code[0x80..0x80+release.len()].copy_from_slice(&release);
+        m.map_region_with_data(CODE,code.len(),MemoryPermissions::READ_EXECUTE,&code).unwrap();
+        m.write_bytes(0x10000,&CLSID).unwrap();
+        m.write_bytes(0x10020,&[0x72;16]).unwrap();
+        m.write_u64(FACTORY,0x10300).unwrap();
+        m.write_u64(OBJECT,0x10340).unwrap();
+        for i in 0..5u64 { m.write_u64(0x10300+i*8, if i==3 { CODE+0x40 } else { CODE+0x80 }).unwrap(); }
+        for i in 0..3u64 { m.write_u64(0x10340+i*8,CODE+0x80).unwrap(); }
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut m };
+        assert_eq!(super::super::com::co_initialize_ex(&mut ctx,0,2),Ok(0));
+        let slots = [slot(Target::Export,&["DllGetClassObject"])];
+        let spec = ExportSpec { module_name: "AuthoredServer.dll", slots: &slots };
+        let image = build_exports_image(&spec);
+        let exports = parsed_exports("AuthoredServer.dll",&image);
+        registry.module_catalog.register_dynamic_module(DynamicModuleRegistration {
+            name: "AuthoredServer.dll".into(),base: BASE,size: 0x6000,
+            exports: Some(exports),detach: None,batch_members: Vec::new(),
+        }).unwrap();
+        let trampoline = registry.bind_slot("combase.dll",&ImportName::Name("CoCreateInstance".into()),0x10500,&mut m).unwrap().address();
+        let run = |m: &mut GuestMemory| {
+            m.write_u64(SP,END).unwrap();
+            m.write_u64(SP+40,OUT).unwrap();
+            let mut cpu = CpuState::new(trampoline,SP);
+            cpu.gs_base=1;
+            cpu.set(Register::Rcx,0x10000); cpu.set(Register::Rdx,0);
+            cpu.set(Register::R8,1); cpu.set(Register::R9,0x10020);
+            let mut vm = Interpreter::new(cpu,m,128);
+            for _ in 0..128 {
+                let rip=vm.cpu.rip;
+                if rip==END { return vm.cpu.get(Register::Rax); }
+                if registry.is_service_trampoline(rip) {
+                    registry.dispatch(rip,&mut vm.cpu,vm.memory).unwrap();
+                } else { assert_eq!(vm.step().unwrap(),None); }
+            }
+            panic!("COM callback execution exceeded instruction budget");
+        };
+        let modules=registry.module_catalog.get().unwrap();
+        modules.set_dynamic_phase(BASE,ModulePhase::Initializing);
+        assert_eq!(run(&mut m),super::super::com::REGDB_E_CLASSNOTREG as u32 as u64);
+        assert_eq!(m.read_u64(OUT),Ok(0));
+        assert!(!modules.references.lock().unwrap().pinned.contains(&BASE));
+        modules.set_dynamic_phase(BASE,ModulePhase::Ready);
+        assert_eq!(run(&mut m),0);
+        assert_eq!(m.read_u64(OUT),Ok(OBJECT));
+        assert_eq!(m.read_u64(RELEASED),Ok(FACTORY));
+        assert!(modules.references.lock().unwrap().pinned.contains(&BASE));
     }
 
     #[test]
@@ -2712,6 +3115,86 @@ mod tests {
     }
 
     #[test]
+    fn wave108_runtime_image_identity_and_wide_scope() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "scope.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred_base = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred_base.to_le_bytes());
+        // Identity mismatch must not admit a snapshot or mark it as runtime.
+        assert!(store.insert_runtime_image("wrong.dll".to_owned(), bytes.clone(), &registry).is_err());
+        assert!(store.get("wrong.dll").is_none());
+        assert!(!store.is_runtime_image("wrong.dll"));
+        store.insert_runtime_image("scope.dll".to_owned(), bytes, &registry).unwrap();
+        assert!(store.is_runtime_image("SCOPE.DLL"));
+        assert!(!store.is_system_fixture("scope.dll"));
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .write_u64(crate::startup::TEB_TLS_POINTER, 0x12000)
+            .unwrap();
+        let wide: Vec<u8> = "scope.dll\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        memory.write_bytes(0x10000, &wide).unwrap();
+        let load = |memory: &mut GuestMemory, flags| {
+            let mut cpu = CpuState::default();
+            cpu.set(Register::Rcx, 0x10000);
+            cpu.set(Register::R8, flags);
+            match registry
+                .start_callback_task(
+                    LOADER_API,
+                    &ImportName::Name("LoadLibraryExW".to_owned()),
+                    &Win64Args::new(&cpu),
+                    cpu.gs_base,
+                    memory,
+                    0x10f00,
+                )
+                .unwrap()
+            {
+                CallbackStart::Return(value) => value,
+                CallbackStart::Call { .. } => panic!("fixture has no entry point"),
+            }
+        };
+        assert_eq!(load(&mut memory, 0x200), 0);
+        assert_eq!(state.last_error(0), 126);
+        assert_eq!(load(&mut memory, 0x200 | 0x2), 0);
+        assert_eq!(state.last_error(0), 126);
+        let data = load(&mut memory, 0x800 | 0x2);
+        assert_ne!(data, 0);
+        let executable = load(&mut memory, 0);
+        assert_eq!(executable, preferred_base);
+        // Existing executable reference takes precedence over search filters
+        // and data mappings, even if the requested search location differs.
+        assert_eq!(load(&mut memory, 0x200 | 0x40), executable);
+        assert_eq!(free_library_service(&registry, &mut memory, data), 1);
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleW", 0x10000, 0, 0),
+            executable
+        );
+        assert_eq!(free_library_service(&registry, &mut memory, executable), 1);
+        assert_eq!(
+            call_service(&registry, &mut memory, "GetModuleHandleW", 0x10000, 0, 0),
+            0
+        );
+        assert_eq!(load(&mut memory, 0x1000), preferred_base);
+        assert_eq!(
+            free_library_service(&registry, &mut memory, preferred_base),
+            1
+        );
+    }
+
+    #[test]
     fn guest_module_references_control_dynamic_export_lifetime() {
         let mut registry = ImportRegistry::new();
         registry.register(UCRT, "SyntheticOrdinalExport", |_, _, _| Ok(42));
@@ -2951,5 +3434,301 @@ mod tests {
         assert_eq!(small[7], 0);
         // A foreign module does not exist here.
         assert_eq!(foreign, 0);
+    }
+    #[test]
+    fn disable_thread_notifications_preserves_process_detach_and_rejects_tls() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+        let modules = registry.module_catalog.get().unwrap();
+        let base = 0x180000000;
+        modules.register_dynamic(DynamicModuleRegistration {
+            name: "notifications.dll".into(), base, size: 0x1000, exports: None,
+            detach: Some(DetachInit { tls_callbacks: Vec::new(), dll_main: base + 0x100 }),
+            batch_members: Vec::new(),
+        }).unwrap();
+        let mut memory = GuestMemory::new();
+        assert_eq!(modules.begin_thread_notification(Some(u64::MAX)).unwrap().len(), 1);
+        modules.end_thread_notification();
+        assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", base, 0, 0), 1);
+        assert!(modules.begin_thread_notification(Some(u64::MAX)).unwrap().is_empty());
+        assert!(modules.begin_thread_notification(None).unwrap().is_empty());
+        assert_eq!(modules.detach_init(base).unwrap().dll_main, base + 0x100);
+        memory.record_runtime_tls_slot(base, 0x30000, 0, None);
+        assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", base, 0, 0), 0);
+        assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", 0, 0, 0), 0);
+    }
+
+}
+
+
+// Bounded delay resolution for already resident modules. This does not
+// implicitly load a new image or bypass any normal admission/attach checks.
+fn phoenix_image_span(modules:&Modules, memory:&GuestMemory, base:u64, at:u64, len:u64)->bool {
+    len != 0 && modules.image_containing(memory,at)==Some(base)
+        && at.checked_add(len-1).is_some_and(|end|modules.image_containing(memory,end)==Some(base))
+}
+fn phoenix_delay_reject(reason:&str,base:u64,desc:u64,thunk:u64)->Result<Option<u64>,ExitReason>{
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some(){
+        eprintln!("[delay-load] rejected={reason} parent={base:#x} descriptor={desc:#x} thunk={thunk:#x}");
+    }
+    Ok(None)
+}
+fn phoenix_delay_resolve(
+    modules:&Modules, trampolines:&DynamicTrampolines, memory:&mut GuestMemory,
+    base:u64, desc:u64, thunk:u64,
+)->Result<Option<u64>,ExitReason>{
+    let fault=ExitReason::MemoryFault;
+    let span=|m:&GuestMemory,p:u64,n:u64|phoenix_image_span(modules,m,base,p,n);
+    if !span(memory,desc,32)||!span(memory,thunk,8)||thunk%8!=0 {return phoenix_delay_reject("descriptor/thunk outside parent or unaligned",base,desc,thunk);}
+    let mut bytes=[0u8;32];memory.read_bytes(desc,&mut bytes).map_err(fault)?;
+    let word=|off:usize|u32::from_le_bytes(bytes[off..off+4].try_into().expect("descriptor word"));
+    if word(0)!=1 || [4,8,12,16].into_iter().any(|off|word(off)==0) {return phoenix_delay_reject("unsupported descriptor attributes or zero field",base,desc,thunk);}
+    // Only RVA-based descriptors, with an actual name/ordinal table.
+    let rva=|off:usize|base.checked_add(u64::from(word(off))).ok_or(ExitReason::MemoryFault(MemoryError::Overflow));
+    let name=rva(4)?;let hmod=rva(8)?;let iat=rva(12)?;let names=rva(16)?;
+    if hmod%8!=0||iat%8!=0||names%8!=0||!span(memory,hmod,8)||!span(memory,iat,8)||!span(memory,names,8){return phoenix_delay_reject("invalid descriptor cell addresses",base,desc,thunk);}
+    let Some(delta)=thunk.checked_sub(iat) else{return phoenix_delay_reject("thunk precedes IAT",base,desc,thunk);};
+    if delta%8!=0||delta/8>=65536{return phoenix_delay_reject("invalid thunk index",base,desc,thunk);}
+    // Walk the lookup table through this index to reject an index beyond its terminator.
+    let mut raw=0;
+    for off in (0..=delta).step_by(8){
+        let p=names.checked_add(off).ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        if !span(memory,p,8){return phoenix_delay_reject("lookup slot outside image",base,desc,thunk);}
+        raw=memory.read_u64(p).map_err(fault)?;if raw==0{return phoenix_delay_reject("lookup terminator reached",base,desc,thunk);}
+    }
+    let Some(dll)=read_name(memory,name,false).map_err(fault)? else{return phoenix_delay_reject("unreadable DLL name",base,desc,thunk);};
+    if dll.is_empty()||!span(memory,name,dll.len() as u64+1){return phoenix_delay_reject("invalid DLL name span",base,desc,thunk);}
+    let export=if raw>>63!=0 {
+        if raw&0x7fff_ffff_ffff_0000!=0{return phoenix_delay_reject("invalid ordinal encoding",base,desc,thunk);}
+        ImportName::Ordinal(raw as u16)
+    } else {
+        if raw>u32::MAX as u64{return phoenix_delay_reject("invalid name RVA",base,desc,thunk);}
+        let p=base.checked_add(raw).and_then(|p|p.checked_add(2)).ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        if !span(memory,p-2,3){return phoenix_delay_reject("invalid name hint span",base,desc,thunk);}
+        let Some(symbol)=read_name(memory,p,false).map_err(fault)? else{return phoenix_delay_reject("unreadable export name",base,desc,thunk);};
+        if symbol.is_empty()||!span(memory,p,symbol.len() as u64+1){return phoenix_delay_reject("invalid export name span",base,desc,thunk);}
+        ImportName::Name(symbol)
+    };
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        eprintln!("[delay-load] dll={dll:?} export={export:?} parent={base:#x} descriptor={desc:#x} thunk={thunk:#x} named={:?}",modules.named(memory,name,false));
+    }
+    // Cold resolution is restricted to the registered shell provider.
+    // Do not implicitly load guest images or accept unregistered exports.
+    // The existing reference-count increment happens only after the IAT
+    // preflight and actual export lookup have succeeded.
+    let loaded=modules.loaded(memory,name,false).map_err(fault)?;
+    let cold=if loaded.is_none() && dll.eq_ignore_ascii_case("shell32.dll") {
+        modules.named(memory,name,false).map_err(fault)?
+            .filter(|&h| h==PHOENIX_SHELL32_HANDLE && modules.exports.get(&h)
+                .is_some_and(|exports|exports.contains_key(&export)))
+    } else {None};
+    let Some(handle)=loaded.or(cold) else{return phoenix_delay_reject("provider not resident or unknown",base,desc,thunk);};
+    if cold.is_some() && memory.read_u64(hmod).map_err(fault)?!=0 {
+        return phoenix_delay_reject("cold provider with stale cached handle",base,desc,thunk);
+    }
+    let existing=memory.read_u64(hmod).map_err(fault)?;
+    if existing!=0&&existing!=handle{return phoenix_delay_reject("cached module handle mismatch",base,desc,thunk);}
+    // Preflight both writes. Reject overlapping cells and descriptor mutation.
+    let overlap=|a:u64,n:u64,b:u64,k:u64|a<b.saturating_add(k)&&b<a.saturating_add(n);
+    if overlap(hmod,8,thunk,8)||overlap(hmod,8,desc,32)||overlap(thunk,8,desc,32)
+        ||overlap(hmod,8,names,delta+8)||overlap(thunk,8,names,delta+8){return phoenix_delay_reject("overlapping descriptor or cells",base,desc,thunk);}
+    memory.check_write(thunk,8).map_err(fault)?;
+    memory.check_write(hmod,8).map_err(fault)?;
+    if modules.is_dynamic_module(handle)&&!modules.can_acquire_dynamic_reference(handle){return phoenix_delay_reject("dynamic provider not ready",base,desc,thunk);}
+    let Some(target)=modules.procedure_address(memory,handle,&export,trampolines) else{return phoenix_delay_reject("export absent from provider catalog",base,desc,thunk);};
+    if existing==0&&!modules.increment_count(handle){return phoenix_delay_reject("reference count overflow",base,desc,thunk);}
+    memory.write_u64(hmod,handle).map_err(fault)?;
+    memory.write_u64(thunk,target).map_err(fault)?;
+    Ok(Some(target))
+}
+fn register_phoenix_delay(registry:&mut ImportRegistry,state:&Arc<ServicesState>,catalog:&ModuleCatalog){
+    let cat=catalog.clone();let trampolines=registry.dynamic_trampolines();let st=Arc::clone(state);
+    registry.register_with_status(KERNEL32,"ResolveDelayLoadedAPI",ServiceStatus::Partial,move |a,c,m|{
+        let thunk=a.get(4,m).map_err(ExitReason::MemoryFault)?;
+        let flags=a.get(5,m).map_err(ExitReason::MemoryFault)?;
+        if std::env::var_os("XENORA_MODULE_TRACE").is_some(){
+            eprintln!("[delay-load] parent={:#x} descriptor={:#x} dll_hook={:#x} system_hook={:#x} thunk={thunk:#x} flags={flags:#x}",a.rcx,a.rdx,a.r8,a.r9);
+        }
+        if flags!=0{return st.fail(c.gs_base,87,0);}
+        let modules=cat.get().expect("module catalog");
+        match phoenix_delay_resolve(modules,&trampolines,m,a.rcx,a.rdx,thunk)?{
+            Some(target)=>Ok(target),
+            // Full DLL failure callbacks and new-image loading are explicit
+            // boundaries, never a fake target or null pointer success.
+            None=>Err(ExitReason::IllegalInstruction(0xfe)),
+        }
+    });
+    registry.alias("api-ms-win-core-delayload-l1-1-1.dll",KERNEL32,"ResolveDelayLoadedAPI");
+    let st=Arc::clone(state);
+    registry.register_with_status(KERNEL32,"DelayLoadFailureHook",ServiceStatus::Partial,move |a,_,m|{
+        let Some(dll)=read_name(m,a.rcx,false).map_err(ExitReason::MemoryFault)? else{return Err(ExitReason::IllegalInstruction(0xfe));};
+        let proc=if a.rdx<=u16::MAX as u64 {format!("#{}",a.rdx)}else{
+            let Some(p)=read_name(m,a.rdx,false).map_err(ExitReason::MemoryFault)? else{return Err(ExitReason::IllegalInstruction(0xfe));};p
+        };
+        let Some(entry)=st.phoenix_delay_hook(&dll,&proc) else{return Err(ExitReason::IllegalInstruction(0xfe));};
+        m.fetch_instruction_byte(entry).map_err(ExitReason::MemoryFault)?;
+        Ok(entry)
+    });
+    registry.alias("api-ms-win-core-delayload-l1-1-0.dll",KERNEL32,"DelayLoadFailureHook");
+}
+
+#[cfg(test)]
+mod phoenix_delay_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    #[test]
+    fn resident_delay_thunk_resolves_without_rewriting_lookup_table() {
+        let mut registry=ImportRegistry::new();
+        let state=Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        super::super::register_standard_services(&mut registry,state);
+        let base=0x150000000;
+        let mut m=GuestMemory::new();
+        m.map_region(base,4096,MemoryPermissions::READ_WRITE).unwrap();
+        m.main_image=Some(MainImage{base,size:4096,entry_point:base});
+        let desc=base+0x100;
+        for (i,word) in [1u32,0x200,0x300,0x320,0x340,0,0,0].into_iter().enumerate(){
+            m.write_u32(desc+i as u64*4,word).unwrap();
+        }
+        m.write_bytes(base+0x200,b"kernel32.dll\0").unwrap();
+        m.write_bytes(base+0x382,b"GetCurrentProcessId\0").unwrap();
+        m.write_u64(base+0x340,0x380).unwrap();
+        let catalog=registry.module_catalog.get().unwrap();
+        let trampolines=registry.dynamic_trampolines();
+        let target=phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x320).unwrap().unwrap();
+        assert_ne!(target,0);
+        assert_eq!(m.read_u64(base+0x300).unwrap(),MODULE_BASE);
+        assert_eq!(m.read_u64(base+0x320).unwrap(),target);
+        assert_eq!(m.read_u64(base+0x340).unwrap(),0x380);
+        assert_eq!(phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x328).unwrap(),None);
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_shell_delay_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    #[test]
+    fn cold_shell_export_binds_and_missing_export_does_not_publish() {
+        let mut registry=ImportRegistry::new();
+        let state=Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        super::super::register_standard_services(&mut registry,state);
+        let base=0x150000000;
+        let mut m=GuestMemory::new();
+        m.map_region(base,4096,MemoryPermissions::READ_WRITE).unwrap();
+        m.main_image=Some(MainImage{base,size:4096,entry_point:base});
+        let desc=base+0x100;
+        for (i,word) in [1u32,0x200,0x300,0x320,0x340,0,0,0].into_iter().enumerate(){
+            m.write_u32(desc+i as u64*4,word).unwrap();
+        }
+        m.write_bytes(base+0x200,b"SHELL32.dll\0").unwrap();
+        m.write_bytes(base+0x382,b"NonexistentExport\0").unwrap();
+        m.write_u64(base+0x340,0x380).unwrap();
+        m.write_u64(base+0x320,0x1234).unwrap();
+        let catalog=registry.module_catalog.get().unwrap();
+        let trampolines=registry.dynamic_trampolines();
+        assert_eq!(catalog.loaded(&m,base+0x200,false).unwrap(),None);
+        assert_eq!(phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x320).unwrap(),None);
+        assert_eq!(m.read_u64(base+0x300).unwrap(),0);
+        assert_eq!(m.read_u64(base+0x320).unwrap(),0x1234);
+        assert_eq!(catalog.loaded(&m,base+0x200,false).unwrap(),None);
+        m.write_bytes(base+0x382,b"ShellExecuteW\0").unwrap();
+        let target=phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x320).unwrap().unwrap();
+        assert_eq!(catalog.loaded(&m,base+0x200,false).unwrap(),Some(PHOENIX_SHELL32_HANDLE));
+        assert_eq!(m.read_u64(base+0x300).unwrap(),PHOENIX_SHELL32_HANDLE);
+        assert_eq!(m.read_u64(base+0x320).unwrap(),target);
+        assert_eq!(m.read_u64(base+0x340).unwrap(),0x380);
+        assert_eq!(phoenix_delay_resolve(catalog,&trampolines,&mut m,base,desc,base+0x320).unwrap(),Some(target));
+        assert_eq!(catalog.references.lock().unwrap().counts.get(&PHOENIX_SHELL32_HANDLE),Some(&1));
+    }
+}
+
+#[cfg(test)]
+mod phoenix_xvii_batch02_module_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    #[test]
+    fn phoenix_xvii_batch02_module_name_fault_does_not_write_prefix() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        state.set_program_arguments(&["c:\\probe.exe"]).unwrap();
+        let mut registry = ImportRegistry::new();
+        super::super::register_standard_services(&mut registry, state.clone());
+        let modules = ModuleServiceContext::new(&registry);
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_bytes(0x10ffc, &[0x5a; 4]).unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(module_file_name(&mut ctx, &modules, 0, 0x10ffc, 64, false), Ok(0));
+        let mut bytes = [0; 4];
+        ctx.memory.read_bytes(0x10ffc, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x5a; 4]);
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_xvii_batch06_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+
+    fn setup() -> (Arc<ServicesState>, ImportRegistry, GuestMemory) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        super::super::register_standard_services(&mut registry, state.clone());
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        registry.module_catalog.register_dynamic_module(DynamicModuleRegistration {
+            name: "metadata-probe.dll".to_owned(), base: 0x20000, size: 4096,
+            exports: None, detach: None, batch_members: Vec::new(),
+        }).unwrap();
+        memory.write_u16(0x20000, 0x5a4d).unwrap();
+        memory.write_u32(0x2003c, 0x80).unwrap();
+        memory.write_u32(0x20080, 0x0000_4550).unwrap();
+        memory.write_u16(0x20084, 0x8664).unwrap();
+        memory.write_u16(0x20094, 0xf0).unwrap();
+        memory.write_u16(0x20098, 0x20b).unwrap();
+        memory.write_u32(0x200a8, 0x300).unwrap();
+        memory.write_u32(0x200d0, 4096).unwrap();
+        (state, registry, memory)
+    }
+
+    #[test]
+    fn phoenix_xvii_batch06_dynamic_module_metadata() {
+        let (state, registry, mut memory) = setup();
+        let modules = ModuleServiceContext::new(&registry);
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 24), Ok(true));
+        assert_eq!(ctx.memory.read_u64(0x10000), Ok(0x20000));
+        assert_eq!(ctx.memory.read_u32(0x10008), Ok(4096));
+        assert_eq!(ctx.memory.read_u64(0x10010), Ok(0x20300));
+        ctx.memory.write_u32(0x200a8, 0).unwrap();
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 24), Ok(true));
+        assert_eq!(ctx.memory.read_u64(0x10010), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch06_rejects_invalid_metadata_without_output() {
+        let (state, registry, mut memory) = setup();
+        let modules = ModuleServiceContext::new(&registry);
+        memory.write_bytes(0x10000, &[0x5a;24]).unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x21000, 0x10000, 24), Ok(false));
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 23), Ok(false));
+        ctx.memory.write_u32(0x200a8, 4096).unwrap();
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 24), Ok(false));
+        ctx.memory.write_u32(0x200a8, 0x300).unwrap();
+        ctx.memory.write_u32(0x200d0, 8192).unwrap();
+        assert_eq!(module_information(&mut ctx, &modules, CURRENT_PROCESS, 0x20000, 0x10000, 24), Ok(false));
+        let mut bytes = [0;24];
+        ctx.memory.read_bytes(0x10000, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x5a;24]);
     }
 }

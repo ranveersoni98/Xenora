@@ -1,0 +1,5 @@
+LIBRARY xgameruntime.dll
+EXPORTS
+    XSystemGetRuntimeInfo
+    XGameRuntimeInitialize
+    XGameRuntimeUninitialize

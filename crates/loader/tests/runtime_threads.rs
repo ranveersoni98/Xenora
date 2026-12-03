@@ -1605,7 +1605,7 @@ fn unsupported_task_queue_modes_fail_explicitly() {
         let run = run_with("main_tq_threadpool_unsupported_modes", quantum, BUDGET).halted();
         assert_eq!(
             run.outs(5),
-            [0x8007_0032, 0x8007_0032, 0x8007_0057, 0, 0x8007_0032],
+            [0, 0x8007_0032, 0x8007_0057, 0, 0x8007_0032],
             "quantum {quantum}"
         );
     }

@@ -13,9 +13,10 @@ mod execute;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use xenora_frame::{
     AddressMode, BackendKind, BorderColor, CONSTANT_BUFFER_ALIGNMENT, CompareFunction, CullMode,
@@ -43,6 +44,10 @@ pub const MAX_FRAME_PIPELINES: usize = 64;
 pub const MAX_FRAME_LISTS: usize = 16;
 /// Most commands one list may record.
 pub const MAX_FRAME_COMMANDS: usize = 4096;
+/// Most asynchronous submissions awaiting collection in one context.
+pub const MAX_PENDING_SUBMISSIONS: usize = 8;
+/// Longest a guest may block waiting for a fence.
+pub const MAX_FRAME_WAIT: Duration = Duration::from_secs(10);
 /// Row pitch alignment of a buffer that holds texels.
 pub const TEXTURE_PITCH_ALIGNMENT: u32 = 256;
 /// Offset alignment of a buffer that holds texels.
@@ -470,6 +475,8 @@ pub(super) struct FrameState {
     stats: ExecutionStats,
     /// The last content version handed to a default-heap buffer.
     version: u64,
+    /// Asynchronous submissions in submission order.
+    pending: VecDeque<execute::PendingSubmission>,
 }
 
 impl Default for FrameState {
@@ -483,6 +490,7 @@ impl Default for FrameState {
             memory: MemoryUsage::default(),
             stats: ExecutionStats::default(),
             version: 0,
+            pending: VecDeque::new(),
         }
     }
 }
@@ -494,6 +502,16 @@ impl FrameState {
             || self.heaps.values().any(|item| item.device == device)
             || self.pipelines.values().any(|item| item.device == device)
             || self.lists.values().any(|item| item.device == device)
+    }
+
+    /// Whether a pending submission was made on `queue`.
+    pub(super) fn pending_on(&self, queue: GraphicsHandle) -> bool {
+        self.pending.iter().any(|item| item.queue() == queue)
+    }
+
+    /// Whether a pending submission will signal `fence`.
+    pub(super) fn signals(&self, fence: GraphicsHandle) -> bool {
+        self.pending.iter().any(|item| item.signal().0 == fence)
     }
 
     fn texture(&self, handle: GraphicsHandle) -> Result<(&Resource, TextureDesc), FrameError> {
@@ -756,7 +774,8 @@ impl GraphicsContext {
     }
 
     /// Release a resource and the guest pages of a mapped buffer. Views of
-    /// it become stale; a list that is still recording must not name it.
+    /// it become stale; a list that is still recording must not name it, and
+    /// no pending submission may use it.
     ///
     /// # Errors
     ///
@@ -772,6 +791,11 @@ impl GraphicsContext {
             .recorded(|command| command.resources().contains(&Some(resource)))
         {
             return Err(FrameError::Lifetime("a recording list names the resource"));
+        }
+        if self.frame.pending.iter().any(|item| item.uses(resource)) {
+            return Err(FrameError::Lifetime(
+                "a pending submission uses the resource",
+            ));
         }
         let Some(entry) = self.frame.resources.remove(&resource) else {
             return Err(FrameError::InvalidHandle("resource"));

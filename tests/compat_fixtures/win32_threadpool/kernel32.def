@@ -1,0 +1,13 @@
+LIBRARY kernel32.dll
+EXPORTS
+ GetCurrentThreadId
+ Sleep
+ QueueUserWorkItem
+ CreateTimerQueueTimer
+ DeleteTimerQueueTimer
+ CreateThreadpoolWork
+ SubmitThreadpoolWork
+ WaitForThreadpoolWorkCallbacks
+ CloseThreadpoolWork
+ CallbackMayRunLong
+ DisassociateCurrentThreadFromCallback

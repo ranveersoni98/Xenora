@@ -1033,3 +1033,103 @@ mod tests {
         assert_eq!(actual, RECORDS);
     }
 }
+
+fn phoenix_private_table(
+    m:&mut GuestMemory, table:u64,
+) -> Result<Option<(u64,[u64;3])>,ExitReason> {
+    m.validate_access(table,ONEXIT_TABLE_SIZE,"write").map_err(fault)?;
+    let p=read_onexit_table(m,table)?;
+    let [first,last,end]=p;
+    if first==0 {
+        if last!=0 || end!=0 {return unsupported();}
+        return Ok(None);
+    }
+    let Some(heap)=m.phoenix_private_heap(false) else {return unsupported();};
+    let Some(size)=m.heap_allocation_size(heap,first) else {return unsupported();};
+    if size==0 || size as u64 > MAX_ONEXIT_ENTRIES*8 || size%8!=0 ||
+        first.checked_add(size as u64)!=Some(end) || last<first || last>end ||
+        (last-first)%8!=0 {return unsupported();}
+    Ok(Some((heap,p)))
+}
+
+struct PhoenixPrivateCexit {
+    pending:Arc<std::sync::Mutex<Vec<u64>>>,
+}
+impl PhoenixPrivateCexit {
+    fn next(&mut self)->CallbackStep {
+        match self.pending.lock().expect("private exit functions").pop() {
+            Some(entry)=>CallbackStep::Call{entry,args:[0;4]},
+            None=>CallbackStep::Return(0),
+        }
+    }
+    fn start(mut self)->CallbackStart {
+        match self.next() {
+            CallbackStep::Call{entry,args}=>CallbackStart::Call{task:Box::new(self),entry,args},
+            CallbackStep::Return(v)=>CallbackStart::Return(v),
+        }
+    }
+}
+impl CallbackTask for PhoenixPrivateCexit {
+    fn resume(&mut self,_:u64,_:u64,_:&mut GuestMemory)->Result<CallbackStep,ExitReason>{
+        Ok(self.next())
+    }
+}
+
+pub(super) fn register_phoenix_private_cleanup(registry:&mut ImportRegistry) {
+    const P:&str="api-ms-win-crt-private-l1-1-0.dll";
+    registry.register_with_status(P,"_o__initialize_onexit_table",ServiceStatus::Partial,|a,_,m|{
+        if a.rcx==0 {return Ok(CRT_FAILURE);}
+        let p=read_onexit_table(m,a.rcx)?;
+        // Preserve an already-initialized table; reset an empty header.
+        if p[0]==0 {
+            write_onexit_table(m,a.rcx,[0;3])?;
+        } else {phoenix_private_table(m,a.rcx)?;}
+        Ok(0)
+    });
+    registry.register_with_status(P,"_o__register_onexit_function",ServiceStatus::Partial,|a,_,m|{
+        if a.rcx==0 || a.rdx==0 {return Ok(CRT_FAILURE);}
+        let prior=phoenix_private_table(m,a.rcx)?;
+        let (heap,mut first,mut last,mut end)=if let Some((h,[f,l,e]))=prior {(h,f,l,e)} else {
+            let Some(h)=m.phoenix_private_heap(false) else {return Ok(CRT_FAILURE);};
+            let n=(ONEXIT_INITIAL_ENTRIES*8) as usize;
+            let Ok(f)=m.map_heap_allocation(h,n) else {return Ok(CRT_FAILURE);};
+            (h,f,f,f+n as u64)
+        };
+        if last==end {
+            let capacity=(end-first)/8;
+            if capacity>=MAX_ONEXIT_ENTRIES {return Ok(CRT_FAILURE);}
+            let n=(capacity*2).min(MAX_ONEXIT_ENTRIES)*8;
+            let Ok(f)=m.resize_heap_allocation(heap,first,n as usize,false) else {return Ok(CRT_FAILURE);};
+            first=f; last=f+capacity*8; end=f+n;
+        }
+        m.write_u64(last,a.rdx).map_err(fault)?;
+        write_onexit_table(m,a.rcx,[first,last+8,end])?;
+        Ok(0)
+    });
+    registry.register_callback_task(P,"_o__execute_onexit_table",ServiceStatus::Partial,|a,_,m,_|{
+        if a.rcx==0 {return Ok(CallbackStart::Return(CRT_FAILURE));}
+        let Some((heap,[first,last,_]))=phoenix_private_table(m,a.rcx)? else {
+            return Ok(CallbackStart::Return(0));
+        };
+        let mut pending=Vec::with_capacity(((last-first)/8) as usize);
+        for slot in (first..last).step_by(8) {
+            let entry=m.read_u64(slot).map_err(fault)?;
+            if entry!=0 {pending.push(entry);}
+        }
+        write_onexit_table(m,a.rcx,[0;3])?;
+        if !m.release_heap_allocation(heap,first) {return unsupported();}
+        Ok(ExitFunctions{pending}.start())
+    });
+    let pending=Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let register=Arc::clone(&pending);
+    registry.register_with_status(P,"_o__crt_atexit",ServiceStatus::Partial,move |a,_,_|{
+        let mut list=register.lock().expect("private exit functions");
+        if a.rcx==0 || list.len() as u64>=MAX_ONEXIT_ENTRIES {return Ok(CRT_FAILURE);}
+        list.push(a.rcx); Ok(0)
+    });
+    registry.register_callback_task(P,"_o__cexit",ServiceStatus::Partial,move |_,_,_,_|{
+        // Standard streams are unbuffered in this model. Private TLS cleanup
+        // registration is not part of this bounded exit-list contract.
+        Ok(PhoenixPrivateCexit{pending:Arc::clone(&pending)}.start())
+    });
+}

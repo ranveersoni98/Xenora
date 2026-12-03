@@ -241,11 +241,12 @@ void main_tq_threadpool_termination_wait(void) {
     S->out[5] = S->counter;
 }
 
-// SerializedThreadPool and Immediate remain explicit errors. Delayed
+// SerializedThreadPool is supported; Immediate remains an explicit error. Delayed
 // ThreadPool submission is also refused rather than silently becoming immediate.
 void main_tq_threadpool_unsupported_modes(void) {
     HANDLE queue = 0;
     S->out[0] = XTaskQueueCreate(2, 0, &queue);
+    if (S->out[0] == 0) XTaskQueueCloseHandle(queue);
     S->out[1] = XTaskQueueCreate(0, 3, &queue);
     S->out[2] = XTaskQueueCreate(4, 0, &queue);
     S->out[3] = XTaskQueueCreate(1, 0, (HANDLE *)(void *)&S->queue);

@@ -172,10 +172,16 @@ pub(super) fn crt_memset(
     value: u64,
     count: u64,
 ) -> Result<u64, ExitReason> {
+    if std::env::var_os("XENORA_MEMORY_TRACE").is_some() {
+        eprintln!(
+            "[memset] dest={:#x} byte={:#x} count={:#x}",
+            dest, value as u8, count
+        );
+    }
+
     if count != 0 {
-        if memory.is_sparse_fill_span(dest, count) {
-            memory
-                .wave51_fill_bytes(dest, count, value as u8)
+        if count > SCAN_BUDGET || memory.is_sparse_fill_span(dest, count) {
+            memory.wave51_fill_bytes(dest, count, value as u8)
                 .map_err(ExitReason::MemoryFault)?;
         } else {
             let buffer = transfer_buffer(count, value as u8)?;
@@ -338,6 +344,9 @@ fn parse_integer(
     signed: bool,
     wide_result: bool,
     unit: StringUnit,
+    errno_sink: fn(
+        &mut GuestMemory, u64, u32
+    ) -> Result<(), ExitReason>,
 ) -> Result<u64, ExitReason> {
     if address == 0 || (radix != 0 && !(2..=36).contains(&radix)) {
         if end != 0 {
@@ -345,7 +354,7 @@ fn parse_integer(
                 .write_u64(end, address)
                 .map_err(ExitReason::MemoryFault)?;
         }
-        set_errno(memory, teb, EINVAL)?;
+        errno_sink(memory, teb, EINVAL)?;
         return Ok(0);
     }
 
@@ -410,7 +419,7 @@ fn parse_integer(
             .map_err(ExitReason::MemoryFault)?;
     }
     if overflow {
-        set_errno(memory, teb, ERANGE)?;
+        errno_sink(memory, teb, ERANGE)?;
         value = limit;
     }
     if negative && (!overflow || signed) {
@@ -445,6 +454,7 @@ macro_rules! integer_conversion {
                 $signed,
                 $wide_result,
                 $unit,
+                set_errno,
             )
         }
     };
@@ -2223,4 +2233,55 @@ fn spawn_round_trip_consumes_the_caller_quote_layer() {
     let plain = vec!["sh".to_owned(), "--fs".to_owned(), "0000000C".to_owned()];
     let line = flatten_command_line(&plain);
     assert_eq!(super::process::parse_command_line(&line), plain);
+}
+
+
+fn private_integer_errno(
+    memory: &mut GuestMemory,
+    teb: u64,
+    error: u32,
+) -> Result<(), ExitReason> {
+    let address = memory.private_crt_errno_address(teb)
+        .map_err(ExitReason::MemoryFault)?;
+
+    memory.write_u32(address, error)
+        .map_err(ExitReason::MemoryFault)
+}
+
+pub(super) fn register_private_integer(
+    registry: &mut ImportRegistry
+) {
+    const PRIVATE: &str =
+        "api-ms-win-crt-private-l1-1-0.dll";
+
+    for (name, signed, wide_result, wide_input) in [
+        ("_o_strtol", true, false, false),
+        ("_o__wcstoi64", true, true, true),
+        ("_o__wcstoui64", false, true, true),
+        ("_o_wcstoul", false, false, true),
+        ("_o_wcstoull", false, true, true),
+    ] {
+        registry.register_with_status(
+            PRIVATE,
+            name,
+            ServiceStatus::Partial,
+            move |args, cpu, memory| {
+                parse_integer(
+                    memory,
+                    args.rcx,
+                    args.rdx,
+                    args.r8 as u32,
+                    cpu.gs_base,
+                    signed,
+                    wide_result,
+                    if wide_input {
+                        StringUnit::Wide
+                    } else {
+                        StringUnit::Byte
+                    },
+                    private_integer_errno,
+                )
+            },
+        );
+    }
 }

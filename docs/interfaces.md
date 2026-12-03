@@ -2656,9 +2656,21 @@ dependency and the deterministic software reference rasteriser remains the
 default on a host without a GPU.
 
 Destruction is ordered and enforced: a device outlives its queues, allocators,
-command lists and resources, an allocator outlives its command lists, a
-resource outlives the recording lists that reference it, and a recording list
-must be closed before it is destroyed. A refusal is an explicit error.
+command lists, resources, descriptor heaps, root signatures, fences and GPU
+address reservations; an allocator outlives its command lists; a resource
+outlives the recorded lists, descriptor views, mappings and failed submissions
+that reference it; and a recording list must be closed before it is destroyed.
+A descriptor heap or root signature still bound by a live list is held, and
+destroying a heap clears its slots so the views stop holding textures. A failed
+submission must be reset before the list runs again. A refusal is an explicit
+error.
+
+Descriptor heaps carry a monotonic revision. A descriptor rewritten or copied
+after a table is recorded is the descriptor the draw reads at execution, and a
+descriptor copied between heaps requires the same type and device. Guest GPU
+virtual addresses are an explicit reservation and mapping model with bounds,
+overlap, alignment and translation checks; no guest address is cast to a host
+pointer and the model makes no Xbox page-table claim.
 
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).
@@ -3328,7 +3340,108 @@ A null, unmapped or partially unwritable output pointer returns `HRESULT_FROM_WI
 
 Sources: [XNetworkingGetConnectivityHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkinggetconnectivityhint), [XNetworkingConnectivityHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/structs/xnetworkingconnectivityhint), [XNetworkingConnectivityLevelHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingconnectivitylevelhint), [XNetworkingQueryStatistics](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingquerystatistics), [XNetworkingStatisticsType](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingstatisticstype), [XNetworkingTcpQueuedReceivedBufferUsageStatistics](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/structs/xnetworkingtcpqueuedreceivedbufferusagestatistics), [XNetworkingQueryConfigurationSetting](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingqueryconfigurationsetting), [XNetworkingConfigurationSetting](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingconfigurationsetting), [XNetworkingQueryPreferredLocalUdpMultiplayerPort](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingquerypreferredlocaludpmultiplayerport), and [network initialization and connectivity](https://docs.xbox.com/build/console-features/networking/initialization-connectivity-networking).
 
+## Runtime UTF-16 string handles
+
+The standard registry exposes ten bounded `combase.dll` HSTRING services and
+`api-ms-win-core-winrt-string-l1-1-0.dll` aliases: creation, duplication,
+deletion, length, raw buffer, emptiness, ordinal comparison, concatenation,
+and trimming at either end. Null represents the empty string. Owned strings
+preserve embedded NULs and UTF-16 code units, keep a terminating zero, and
+release guest backing storage after the final reference. Unknown handles
+stop the guest rather than aliasing reused storage. Limits are 4096 live
+strings and 1,048,576 UTF-16 units per string; exhaustion returns
+`E_OUTOFMEMORY`. A raw buffer is borrowed and must not be modified or retained
+past the string lifetime. Caller-owned string references and mutable
+preallocation buffers are not implemented. The opt-in COM fixture retains
+its separate runtime class and activation contract. Original PE tests provide
+local synthetic evidence only.
+
+Sources: [HSTRING](https://learn.microsoft.com/en-us/windows/win32/winrt/hstring),
+[WindowsCreateString](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowscreatestring),
+[WindowsDuplicateString](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowsduplicatestring),
+[WindowsCompareStringOrdinal](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowscomparestringordinal),
+and [WindowsTrimStringStart](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowstrimstringstart).
+
+## Dynamic module lookup diagnostics
+
+For dynamic module investigations, set `XENORA_MODULE_TRACE=1` on an
+experimental run. The diagnostic writes loader flags, the requested DLL name,
+its normalized lookup key, provisioned module locations, normalized
+`GetFileAttributesW` paths and missing-lookup error codes to standard error.
+It does not change service results. A module name in this trace records a
+guest request; it does not prove that the module was admitted or initialized.
+
+A local startup trace at 186,281,459 guest entry steps requests
+`xgameruntime.dll` with `LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x800`). The
+provisioned store is empty, so lookup returns `ERROR_MOD_NOT_FOUND` (126);
+the preceding `GetFileAttributesW` returns `ERROR_FILE_NOT_FOUND` (2) for
+the same normalized name. These are local observations, not evidence of
+DLL initialization or Xbox execution. Xenora's standard registry already
+owns `xgameruntime.dll` service names.
+
+Ordinary `--module` and `--system-fixture` admission still rejects any
+same-name image. Explicit `--runtime-image` admission checks that the PE is a
+DLL and that its export-table module name matches the requested identity;
+only this path may overlap a synthetic service module. A dynamic load selects
+the provisioned image as the sole owner of its PE exports and gives it an
+image-base handle after successful dependency binding and initialization.
+`GetProcAddress` on that handle reads the image export table. A missing image
+export fails the load with `ERROR_PROC_NOT_FOUND` (127) even when a synthetic
+service has the same name and symbol. Earlier static imports remain bound to
+their synthetic services. Reference counting, dependency release, TLS and
+initializer rollback follow the ordinary runtime-module lifecycle. An empty
+store still cannot produce a module handle. This policy is verified with
+original byte-built PE fixtures, not with the supplied runtime DLL or Xbox
+hardware. The supplied DLL's wider dependency coverage remains unverified.
+
+## Serialized task-queue dispatch
+
+`XTaskQueueDispatchMode::SerializedThreadPool` (2) queues callbacks for a
+guest worker, with at most one active callback per port and queue owner.
+Nested submissions wait for the active callback to return. A sleeping worker
+does not let the nested callback's ready time pin the scheduler clock: the
+scheduler uses the actual sleeping thread deadline until the port is free.
+The prior failed fixture stopped at guest RIP `0x7f0003a10`, which resolves to
+`kernel32.dll!Sleep` in the standard registry (service index `0x3a1`). The
+authored PE fixture now exits zero at quanta 64, 1024 and 1,000,000 with the
+same 2,000,000-step budget. It verifies non-main-thread execution and that
+the second callback starts only after the first has released the port. It also
+checks XAsync provider and completion arguments on serialized and ordinary
+ThreadPool workers, followed by synchronous termination of both queues. This
+follows the public [dispatch-mode contract](https://docs.xbox.com/reference/system/xtaskqueue/enums/xtaskqueuedispatchmode).
+The ordinary `ThreadPool` mode remains parallel; Immediate mode and delayed
+ordinary ThreadPool callbacks remain unsupported.
+
+The local fixture run measured 1,031 guest instructions at quantum 64 and
+1,033 at quanta 1,024 and 1,000,000. These are synthetic guest counts, not
+performance or game-startup measurements.
+
+## XAsync terminal cleanup
+
+The bounded XAsync provider now calls `Cleanup` after cancellation, failed or
+payload-free completion, and after either successful or failed payload
+retrieval. A duplicate `XAsyncCancel` or `XAsyncComplete` after terminal
+completion does not call the provider again. Completion checks the active
+operation before reading the block callback and reserves callback delivery
+before publishing the result. This follows the public [XAsync operation
+codes](https://docs.xbox.com/reference/system/xasyncprovider/enums/xasyncop)
+and [completion contract](https://docs.xbox.com/reference/system/xasyncprovider/functions/xasynccomplete).
+The authored PE fixtures exercise the cancellation and no-payload paths and
+a provider-side GetResult failure. A successful payload-bearing operation
+that the caller never retrieves still retains its context; full cleanup of
+abandoned payloads remains unresolved.
+
 ## Opt-in synthetic Gaming Runtime lifecycle
+
+The opt-in synthetic runtime also binds `XSystemGetRuntimeInfo`. The public
+`XSystemRuntimeInfo` return value is 16 bytes: an 8-byte current version and
+an 8-byte available version. Native ARM64 Clang targeting MSVC x64 emits a
+hidden destination pointer in RCX for this aggregate return. Xenora writes
+zero to both fields and returns that pointer in RAX. The fixture represents
+no installed Gaming Runtime service version, even after its synthetic
+`XGameRuntimeInitialize` succeeds. An original PE guest calls the query both
+before and after initialization. This is not real service discovery.
+
 
 `services::gaming_runtime::register_synthetic_lifecycle` registers partial
 `XGameRuntimeInitialize` and `XGameRuntimeUninitialize` services separately
@@ -3339,8 +3452,10 @@ Open GDK queue handles make teardown terminal; future initialization returns
 
 Microsoft documents two layers: library initialization is idempotent, while
 the underlying DLL counts references from libraries. Xenora does not load
-that DLL, implement multi-library reference counts, or expose
-InitializeWithOptions. Existing queue operations retain their separate
+that DLL or implement multi-library reference counts. Its
+`XGameRuntimeInitializeWithOptions` path accepts only default configuration;
+inline and file configuration remain explicitly unsupported. Existing queue
+operations retain their separate
 bounded contract. Leaked queue handles remain usable under that contract.
 Concurrent initialization and teardown remain unverified. The queue lock is
 held through teardown so the active-object snapshot stays consistent during

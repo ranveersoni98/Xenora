@@ -11,7 +11,9 @@ use xenora_loader::graphics::frame::{
     BackendKind, Command, Footprint, Format, HeapType, PipelineDesc, Program, TextureDesc,
     ViewHeapType, Viewport,
 };
-use xenora_loader::graphics::{CommandListType, GraphicsContext, GraphicsError, ResourceStates};
+use xenora_loader::graphics::{
+    CommandListType, FenceOperation, GraphicsContext, GraphicsError, NativeFence, ResourceStates,
+};
 use xenora_metal::{MetalFrameBackend, NativeCompute};
 
 const WIDTH: u32 = 512;
@@ -246,4 +248,134 @@ fn upload_default_and_readback_heaps_drive_metal_draws() {
     assert_eq!((stats.submissions, stats.draws), (2, 4));
     let cache = graphics.frame_pipeline_cache();
     assert_eq!((cache.misses, cache.hits), (1, 3));
+}
+
+#[test]
+fn asynchronous_metal_submissions_signal_a_native_fence() {
+    let gpu = std::sync::Arc::new(NativeCompute::new().expect("native Metal device"));
+    let mut graphics = GraphicsContext::new();
+    graphics.set_metal_backend(|_, _, _| {
+        Err(GraphicsError::Unsupported("the legacy path is not used"))
+    });
+    let fences = std::sync::Arc::clone(&gpu);
+    graphics
+        .set_native_fence_factory(move |initial| {
+            let backend =
+                |error: xenora_metal::MetalError| GraphicsError::BackendError(error.to_string());
+            let fence = fences.new_render_fence(initial).map_err(backend)?;
+            let adapter: NativeFence = Box::new(move |operation| {
+                match operation {
+                    FenceOperation::CompletedValue => fence.completed_value(),
+                    FenceOperation::Signal(value) => fence.signal(value),
+                    FenceOperation::QueueWait { value, timeout } => {
+                        fence.queue_wait(value, timeout)
+                    }
+                    FenceOperation::HostWait { value, timeout } => fence.host_wait(value, timeout),
+                }
+                .map_err(backend)
+            });
+            Ok(adapter)
+        })
+        .expect("fence factory");
+    graphics
+        .set_frame_backend(MetalFrameBackend::new(&gpu).expect("frame backend"))
+        .expect("install");
+    let mut memory = GuestMemory::new();
+    let device = graphics.create_device().expect("device");
+    let queue = graphics
+        .create_command_queue(device, CommandListType::Direct)
+        .expect("queue");
+    let fence = graphics.create_fence(device, 0).expect("fence");
+    let target = graphics
+        .frame_create_texture(
+            device,
+            TextureDesc {
+                width: 1280,
+                height: 720,
+                mip_levels: 1,
+                format: Format::Rgba8Unorm,
+                render_target: true,
+                depth_stencil: false,
+            },
+            ResourceStates::RENDER_TARGET,
+        )
+        .expect("target");
+    let pitch = 1280 * 4;
+    let buffers: Vec<_> = (0..4)
+        .map(|_| {
+            let buffer = graphics
+                .frame_create_buffer(device, HeapType::Readback, pitch * 720, &mut memory)
+                .expect("readback");
+            let address = graphics.frame_map(buffer).expect("map");
+            (buffer, address)
+        })
+        .collect();
+    let targets = graphics
+        .frame_create_view_heap(device, ViewHeapType::Rtv, 1)
+        .expect("targets");
+    graphics
+        .frame_create_render_target_view(targets, 0, target)
+        .expect("view");
+    let rtv = graphics.frame_render_target(targets, 0).expect("view");
+    // Four frames in flight, each clearing to its own grey.
+    for (index, &(buffer, _)) in buffers.iter().enumerate() {
+        let list = graphics.frame_create_command_list(device).expect("list");
+        let shade = (index as f32 + 1.0) / 8.0;
+        let before = if index == 0 {
+            ResourceStates::RENDER_TARGET
+        } else {
+            ResourceStates::COPY_SOURCE
+        };
+        let mut commands = Vec::new();
+        if before == ResourceStates::COPY_SOURCE {
+            commands.push(Command::Barrier {
+                resource: target,
+                before,
+                after: ResourceStates::RENDER_TARGET,
+            });
+        }
+        commands.extend([
+            Command::ClearRenderTarget {
+                target: rtv,
+                color: [shade, shade, shade, 1.0],
+            },
+            Command::Barrier {
+                resource: target,
+                before: ResourceStates::RENDER_TARGET,
+                after: ResourceStates::COPY_SOURCE,
+            },
+            Command::CopyTextureToBuffer(Footprint {
+                buffer,
+                offset: 0,
+                row_pitch: pitch as u32,
+                texture: target,
+                level: 0,
+            }),
+        ]);
+        for command in commands {
+            graphics.frame_record(list, command).expect("record");
+        }
+        graphics.frame_close_command_list(list).expect("close");
+        graphics
+            .frame_execute_async(queue, list, fence, index as u64 + 1, &mut memory)
+            .expect("submit");
+    }
+    graphics
+        .frame_wait_fence(fence, 4, std::time::Duration::from_secs(10), &mut memory)
+        .expect("wait");
+    assert_eq!(graphics.fence_completed_value(fence), Ok(4));
+    assert_eq!(graphics.frame_pending_submissions(), 0);
+    for (index, &(_, address)) in buffers.iter().enumerate() {
+        let shade = ((index as f32 + 1.0) / 8.0 * 255.0 + 0.5) as u8;
+        let mut bytes = vec![0; (pitch * 720) as usize];
+        memory.read_bytes(address, &mut bytes).expect("readback");
+        assert!(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|texel| *texel == [shade, shade, shade, 255]),
+            "frame {index}"
+        );
+    }
 }

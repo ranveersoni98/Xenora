@@ -884,3 +884,44 @@ fn a_shadow_map_rendered_on_the_gpu_darkens_the_floor() {
         assert_eq!(*depth, expected, "occluder depth {index}");
     }
 }
+
+#[test]
+fn submissions_stay_ordered_on_the_timeline_and_poll_without_blocking() {
+    let mut backend = metal();
+    let (width, height) = (1920, 1080);
+    backend
+        .create_texture(TARGET, target(width, height))
+        .expect("target");
+    let clear = |shade: f32| Op::ClearColor {
+        id: TARGET,
+        color: [shade, 0.0, 0.0, 1.0],
+    };
+    let mut first = backend
+        .submit(&[clear(0.25), read_target()])
+        .expect("first");
+    let mut second = backend
+        .submit(&[clear(0.75), read_target()])
+        .expect("second");
+    // Waiting on the later submission first still sees both in order.
+    let later = second
+        .wait(Duration::from_secs(20))
+        .expect("execution")
+        .expect("complete");
+    let earlier = loop {
+        if let Some(results) = first.wait(Duration::ZERO).expect("execution") {
+            break results;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    for (results, red) in [(&earlier, 64u8), (&later, 191)] {
+        let bytes: &[u8] = (*results[0]).as_ref();
+        assert!(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|t| *t == [red, 0, 0, 255])
+        );
+    }
+    assert!(first.wait(Duration::ZERO).is_err(), "results once");
+}

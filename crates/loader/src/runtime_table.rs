@@ -10405,9 +10405,9 @@ pub static SERVICES: [ServiceMetadata; 1150] = [
         symbol: "UnhandledExceptionFilter",
         parameters: &[Parameter { name: "exception_pointers", kind: "ptr" }],
         result: "u64",
-        status: ServiceStatus::Stub,
+        status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-errorhandling-l1-1-0.dll"],
-        failure: "never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act",
+        failure: "invalid exception storage faults; registered application filters are explicitly unsupported here; the non-debugged headless path selects EXCEPTION_EXECUTE_HANDLER",
         reference: "errhandlingapi.h UnhandledExceptionFilter",
         tests: &["runtime_errors::the_error_reporting_tail_answers_its_constant_zero"],
     },
@@ -17909,7 +17909,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::create_event(&mut context, a0, a1, a2, a3)?;
+        let result: u64 = handlers::create_event_w200(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -17931,7 +17931,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a2 = call.u64(2)?;
         let a3 = call.u64(3)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
-        let result: u64 = handlers::create_event_ex(&mut context, a0, a1, a2, a3)?;
+        let result: u64 = handlers::create_event_ex_w200(&mut context, a0, a1, a2, a3)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -21030,7 +21030,7 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
-    registry.register_with_status("kernel32.dll", "UnhandledExceptionFilter", ServiceStatus::Stub, move |args, cpu, memory| {
+    registry.register_with_status("kernel32.dll", "UnhandledExceptionFilter", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };

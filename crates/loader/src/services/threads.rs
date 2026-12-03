@@ -754,6 +754,7 @@ impl ServicesState {
         self.abandon_mutexes(thread.teb);
         self.retire_thread_last_error(thread.teb);
         self.com().retire_thread(thread.teb);
+        self.tokens208.lock().expect("guest tokens").retire(thread.teb);
         self.wasapi
             .lock()
             .expect("WASAPI state")

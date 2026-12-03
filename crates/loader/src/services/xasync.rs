@@ -217,6 +217,34 @@ struct ProviderCallTask {
     answer: u64,
 }
 
+/// A terminal operation without a result payload has no GetResult phase.
+/// Retain its final status for the caller while releasing provider context.
+struct CompleteCleanupTask {
+    state: Arc<ServicesState>,
+    block: u64,
+}
+
+impl CallbackTask for CompleteCleanupTask {
+    fn resume(
+        &mut self,
+        _result: u64,
+        _teb: u64,
+        _memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        if let Some(op) = self
+            .state
+            .xasync_ops
+            .lock()
+            .expect("XAsync operation table")
+            .ops
+            .get_mut(&self.block)
+        {
+            op.provider = 0;
+        }
+        Ok(CallbackStep::Return(0))
+    }
+}
+
 impl CallbackTask for ProviderCallTask {
     fn resume(
         &mut self,
@@ -280,52 +308,72 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // completion port with the block as its argument. The buffer size is
     // recorded for a success and ignored for an error, as the page states.
     let complete = Arc::clone(state);
-    registry.register_with_status(
+    registry.register_callback_task(
         MODULE,
         "XAsyncComplete",
         ServiceStatus::Partial,
-        move |args, cpu, memory| {
+        move |args, teb, memory, _scratch| {
             let block = args.rcx;
             let result = args.rdx & 0xffff_ffff;
             let size = args.r8;
             if result == E_PENDING {
-                return Ok(0);
+                return Ok(CallbackStart::Return(0));
             }
-            let callback = memory
-                .read_u64(block_field(block, BLOCK_CALLBACK)?)
-                .map_err(ExitReason::MemoryFault)?;
-            let queue = {
-                let mut ops = complete.xasync_ops.lock().expect("XAsync operation table");
-                let Some(op) = ops.ops.get_mut(&block) else {
-                    return Ok(0);
+            let callback_address = block_field(block, BLOCK_CALLBACK)?;
+            let (provider, context, queue) = {
+                let ops = complete.xasync_ops.lock().expect("XAsync operation table");
+                let Some(op) = ops.ops.get(&block) else {
+                    return Ok(CallbackStart::Return(0));
                 };
                 if op.result.is_some() {
-                    return Ok(0);
+                    return Ok(CallbackStart::Return(0));
                 }
-                op.result = Some(result);
-                if (result as u32 as i32) >= 0 {
-                    op.result_size = size;
-                }
-                op.queue
+                (op.provider, op.context, op.queue)
             };
-            if callback != 0
-                && memory.fetch_instruction_byte(callback).is_ok()
-                && super::gdk_queue::schedule_async_callback(
+            let callback = memory
+                .read_u64(callback_address)
+                .map_err(ExitReason::MemoryFault)?;
+            if callback != 0 {
+                let scheduled = super::gdk_queue::schedule_async_callback(
                     &complete,
-                    cpu.gs_base,
+                    teb,
                     memory,
                     queue,
                     1,
                     callback,
                     [block, 0, 0, 0],
                     0,
-                )?
-                .is_ok()
-            {
+                )?;
+                if scheduled.is_err() {
+                    return Err(ExitReason::ServiceAbiViolation);
+                }
                 complete.gdk_queue_changed.notify_all();
             }
+            {
+                let mut ops = complete.xasync_ops.lock().expect("XAsync operation table");
+                let op = ops
+                    .ops
+                    .get_mut(&block)
+                    .ok_or(ExitReason::ServiceAbiViolation)?;
+                op.result = Some(result);
+                if (result as u32 as i32) >= 0 {
+                    op.result_size = size;
+                }
+            }
             complete.hooks.signal();
-            Ok(0)
+            if provider != 0 && ((result as u32 as i32) < 0 || size == 0) {
+                let data = write_provider_data(memory, block, 0, 0, context)?;
+                Ok(CallbackStart::Call {
+                    task: Box::new(CompleteCleanupTask {
+                        state: Arc::clone(&complete),
+                        block,
+                    }),
+                    entry: provider,
+                    args: [OP_CLEANUP, data, 0, 0],
+                })
+            } else {
+                Ok(CallbackStart::Return(0))
+            }
         },
     );
 
@@ -502,9 +550,6 @@ impl CallbackTask for GetResultTask {
     ) -> Result<CallbackStep, ExitReason> {
         if self.step == 0 {
             self.answer = result & 0xffff_ffff;
-            if (self.answer as u32 as i32) < 0 {
-                return Ok(CallbackStep::Return(self.answer));
-            }
             // Cleanup is the operation's final provider invocation.
             let data = write_provider_data(memory, self.block, 0, 0, self.context)?;
             self.step = 1;
@@ -576,15 +621,21 @@ mod tests {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut registry = ImportRegistry::new();
         register_standard_services(&mut registry, state);
-        let complete = registry
-            .resolve(MODULE, &ImportName::Name("XAsyncComplete".into()))
-            .unwrap();
-        let mut cpu = CpuState::new(0, 0);
-        let mut args = Win64Args::new(&cpu);
+        let args_cpu = CpuState::new(0, 0);
+        let mut args = Win64Args::new(&args_cpu);
         args.rcx = u64::MAX;
         assert_eq!(
-            (complete.handler)(&args, &mut cpu, &mut GuestMemory::new()),
-            Err(ExitReason::MemoryFault(MemoryError::Overflow))
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XAsyncComplete".into()),
+                    &args,
+                    0,
+                    &mut GuestMemory::new(),
+                    0,
+                )
+                .err(),
+            Some(ExitReason::MemoryFault(MemoryError::Overflow))
         );
     }
 
@@ -626,9 +677,16 @@ mod tests {
         let status = registry
             .resolve(MODULE, &ImportName::Name("XAsyncGetStatus".into()))
             .unwrap();
-        let complete = registry
-            .resolve(MODULE, &ImportName::Name("XAsyncComplete".into()))
-            .unwrap();
+        let complete = |args: &Win64Args, memory: &mut GuestMemory| {
+            registry.start_callback_task(
+                MODULE,
+                &ImportName::Name("XAsyncComplete".into()),
+                args,
+                0,
+                memory,
+                0,
+            )
+        };
         let mut cpu = CpuState::new(0, args.rsp);
         memory.write_u64(block, queue).unwrap();
         args.rcx = block;
@@ -653,14 +711,29 @@ mod tests {
         );
         args.rcx = block;
         args.rdx = E_PENDING;
-        assert_eq!((complete.handler)(&args, &mut cpu, &mut memory), Ok(0));
+        assert!(matches!(
+            complete(&args, &mut memory),
+            Ok(CallbackStart::Return(0))
+        ));
         args.rdx = 1;
         assert_eq!(
             (status.handler)(&args, &mut cpu, &mut memory),
             Err(ExitReason::GuestBlocked)
         );
         args.rdx = E_INVALIDARG;
-        assert_eq!((complete.handler)(&args, &mut cpu, &mut memory), Ok(0));
+        let CallbackStart::Call {
+            mut task,
+            args: callback_args,
+            ..
+        } = complete(&args, &mut memory).unwrap()
+        else {
+            panic!("failed operation must invoke Cleanup");
+        };
+        assert_eq!(callback_args[0], OP_CLEANUP);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Ok(CallbackStep::Return(0))
+        ));
         for wait in [0, 1] {
             args.rdx = wait;
             assert_eq!(

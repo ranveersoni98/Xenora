@@ -207,3 +207,35 @@ mod tests {
         );
     }
 }
+
+pub(super) fn register_phoenix_ctype(registry:&mut crate::imports::ImportRegistry){
+    use crate::imports::{ServiceStatus,CallbackStart,CallbackStep,CallbackTask};
+    struct ResultTask(bool);
+    impl CallbackTask for ResultTask {
+        fn resume(&mut self,result:u64,_:u64,_:&mut GuestMemory)->Result<CallbackStep,ExitReason>{
+            Ok(CallbackStep::Return(if self.0 {result & 0xff} else {result}))
+        }
+    }
+    const DLL:&str="msvcp_win.dll";
+    for (name,slot,scalar) in [
+        ("?tolower@?$ctype@D@std@@QEBADD@Z",3u64,true),
+        ("?tolower@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z",4u64,false),
+    ]{
+        registry.register_callback_task(DLL,name,ServiceStatus::Partial,move |a,_,m,_|{
+            let table=m.read_u64(a.rcx).map_err(ExitReason::MemoryFault)?;
+            let at=table.checked_add(slot*8).ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+            let entry=m.read_u64(at).map_err(ExitReason::MemoryFault)?;
+            if entry==0||m.fetch_instruction_byte(entry).is_err(){return Err(LIMIT);}
+            if !scalar && a.r8.checked_sub(a.rdx).filter(|n|*n<=1_048_576).is_none(){return Err(LIMIT);}
+            Ok(CallbackStart::Call{task:Box::new(ResultTask(scalar)),entry,args:[a.rcx,if scalar{a.rdx&0xff}else{a.rdx},if scalar{0}else{a.r8},0]})
+        });
+    }
+    registry.register_with_status(DLL,"?is@?$ctype@D@std@@QEBA_NFD@Z",ServiceStatus::Partial,|a,_,m|{
+        let at=a.rcx.checked_add(24).ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        let table=m.read_u64(at).map_err(ExitReason::MemoryFault)?;
+        if table==0{return Err(LIMIT);}
+        let at=table.checked_add(2*(a.r8&0xff)).ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        let bits=m.read_u16(at).map_err(ExitReason::MemoryFault)?;
+        Ok(u64::from(bits & a.rdx as u16 !=0))
+    });
+}

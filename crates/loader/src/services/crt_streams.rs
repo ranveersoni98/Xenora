@@ -50,6 +50,8 @@ pub const MAX_CAPTURED_OUTPUT: usize = 16 << 20;
 /// engine formats. The other two say how floating point is written. Any
 /// other bit stops the guest.
 const LEGACY_WIDE_SPECIFIERS: u64 = 0x04;
+// PHOENIX 188: corecrt_stdio_config.h bit 3; bounded legacy wide-buffer support.
+const LEGACY_MSVCRT_COMPATIBILITY: u64 = 0x08;
 const LEGACY_THREE_DIGIT_EXPONENTS: u64 = 0x10;
 const STANDARD_ROUNDING: u64 = 0x20;
 /// `__stdio_common_vsprintf` only: which termination and result rules of the
@@ -484,9 +486,26 @@ pub(super) fn print_to_wide_buffer(
     locale: u64,
     arguments: u64,
 ) -> Outcome<i32> {
+    // PHOENIX 187: wide-format diagnostics
+    let known = KNOWN_OPTIONS | LEGACY_MSVCRT_COMPATIBILITY;
+    let legacy_msvcrt = options & LEGACY_MSVCRT_COMPATIBILITY != 0;
+    let diagnostic = std::env::var_os("XENORA_CRT_FORMAT_TRACE").is_some();
+    let report = |reason: &str, memory: &GuestMemory| {
+        if !diagnostic { return; }
+        let mut preview = Vec::new();
+        for i in 0..256u64 {
+            let Some(addr) = format.checked_add(i * 2) else { break; };
+            match memory.read_u16(addr) {
+                Ok(0) | Err(_) => break,
+                Ok(unit) => preview.push(unit),
+            }
+        }
+        eprintln!("[wide-format] reason={reason} options={options:#x} unknown={:#x} buffer={buffer:#x} count={count:#x} format={format:#x} locale={locale:#x} va={arguments:#x} template={:?}", options & !known, String::from_utf16_lossy(&preview));
+    };
     let standard = options & STANDARD_SNPRINTF_BEHAVIOR != 0;
     let legacy = options & LEGACY_VSPRINTF_NULL_TERMINATION != 0;
     if standard && legacy {
+        report("conflicting-termination-options", memory);
         return Err(RUNTIME_LIMIT);
     }
     // Default vswprintf and the explicit sizing mode accept a null buffer
@@ -495,10 +514,17 @@ pub(super) fn print_to_wide_buffer(
     if invalid {
         return Ok(Err(Failed(-1, EINVAL)));
     }
-    if options & !KNOWN_OPTIONS != 0 || locale != 0 {
+    // The current wide parser models legacy wide character/string defaults.
+    // Do not claim the other default-width policy in this compatibility mode.
+    if options & !known != 0 || locale != 0
+        || (legacy_msvcrt && options & LEGACY_WIDE_SPECIFIERS == 0) {
+        report("unsupported-options-or-locale", memory);
         return Err(RUNTIME_LIMIT);
     }
-    let template = wide_format_string(memory, format)?;
+    let template = wide_format_string(memory, format).map_err(|error| {
+        report("format-string-read-or-limit", memory);
+        error
+    })?;
     let mut source = WideVaList {
         memory,
         next: arguments,
@@ -507,10 +533,15 @@ pub(super) fn print_to_wide_buffer(
         three_digit_exponents: options & LEGACY_THREE_DIGIT_EXPONENTS != 0,
         standard_rounding: options & STANDARD_ROUNDING != 0,
     };
-    let mut units = match super::crt_wformat::wformat(&template, &mut source, floats) {
+    let mut units = match super::crt_wformat::wformat_with_legacy(&template, &mut source, floats, legacy_msvcrt) {
         Ok(units) => units,
         Err(crt_format::FormatError::Invalid) => return Ok(Err(Failed(-1, EINVAL))),
-        Err(crt_format::FormatError::Unsupported | crt_format::FormatError::TooLong) => {
+        Err(crt_format::FormatError::Unsupported) => {
+            report("formatter-unsupported", memory);
+            return Err(RUNTIME_LIMIT);
+        }
+        Err(crt_format::FormatError::TooLong) => {
+            report("formatter-output-limit", memory);
             return Err(RUNTIME_LIMIT);
         }
         Err(crt_format::FormatError::Fault(error)) => return Err(fault(error)),
@@ -3463,4 +3494,82 @@ mod tests {
             .expect("parent continues");
         assert_eq!(read, b"45");
     }
+}
+
+fn phoenix_print_narrow_max(
+    memory: &mut GuestMemory, options:u64, buffer:u64, count:u64,
+    maximum:u64, format:u64, locale:u64, arguments:u64,
+) -> Outcome<i32> {
+    if maximum == 0 && buffer == 0 && count == 0 { return Ok(Ok(0)); }
+    if buffer == 0 || count == 0 { return Ok(Err(Failed(-1, EINVAL))); }
+    if format == 0 {
+        memory.write_u8(buffer,0).map_err(fault)?;
+        return Ok(Err(Failed(-1, EINVAL)));
+    }
+    let mut text = match formatted(memory,options,format,locale,arguments,true)? {
+        Formatted::Invalid => {
+            memory.write_u8(buffer,0).map_err(fault)?;
+            return Ok(Err(Failed(-1, EINVAL)));
+        }
+        Formatted::Text(text) => text,
+    };
+    let len = text.len() as u64;
+    if len >= count && maximum != u64::MAX && maximum >= count {
+        memory.write_u8(buffer,0).map_err(fault)?;
+        return Ok(Err(Failed(-1, ERANGE)));
+    }
+    let capacity = maximum.min(count-1);
+    text.truncate(len.min(capacity) as usize);
+    text.push(0);
+    memory.write_bytes(buffer,&text).map_err(fault)?;
+    Ok(Ok(if len > capacity {-1} else {len as i32}))
+}
+
+pub(super) fn register_phoenix_private_format(registry:&mut ImportRegistry) {
+    use crate::imports::ServiceStatus;
+    const P:&str="api-ms-win-crt-private-l1-1-0.dll";
+    for (name, kind) in [
+        ("_o___stdio_common_vswprintf_s",0),
+        ("_o___stdio_common_vswprintf",1),
+        ("_o___stdio_common_vsprintf_s",2),
+        ("_o___stdio_common_vsprintf",3),
+        ("_o___stdio_common_vsnprintf_s",4),
+    ] {
+        registry.register_with_status(P,name,ServiceStatus::Partial,move |a,c,m| {
+            let result = if kind == 4 {
+                let f=a.get(4,m).map_err(fault)?;
+                let l=a.get(5,m).map_err(fault)?;
+                let v=a.get(6,m).map_err(fault)?;
+                phoenix_print_narrow_max(m,a.rcx,a.rdx,a.r8,a.r9,f,l,v)
+            } else {
+                let l=a.get(4,m).map_err(fault)?;
+                let v=a.get(5,m).map_err(fault)?;
+                match kind {
+                    0=>print_to_wide_secure(m,a.rcx,a.rdx,a.r8,None,a.r9,l,v),
+                    1=>print_to_wide_buffer(m,a.rcx,a.rdx,a.r8,a.r9,l,v),
+                    2=>print_to_buffer_secure(m,a.rcx,a.rdx,a.r8,a.r9,l,v),
+                    _=>print_to_buffer(m,a.rcx,a.rdx,a.r8,a.r9,l,v),
+                }
+            }?;
+            let value=match result {
+                Ok(value)=>value,
+                Err(Failed(value,error))=>{
+                    super::phoenix_private_crt::set_errno(m,c.gs_base,error)?;
+                    value
+                }
+            };
+            Ok(u64::from(value as u32))
+        });
+    }
+}
+
+// PHOENIX 199: reuse the formatter, but use the public UCRT errno domain.
+pub(super) fn register_batch199(r:&mut ImportRegistry){
+    use crate::imports::ServiceStatus;
+    const M:&str="api-ms-win-crt-stdio-l1-1-0.dll";
+    if r.binding(M,"__stdio_common_vsnprintf_s").is_none(){r.register_with_status(M,"__stdio_common_vsnprintf_s",ServiceStatus::Partial,|a,c,m|{
+        let f=a.get(4,m).map_err(fault)?;let l=a.get(5,m).map_err(fault)?;let v=a.get(6,m).map_err(fault)?;
+        let result=phoenix_print_narrow_max(m,a.rcx,a.rdx,a.r8,a.r9,f,l,v)?;
+        let value=match result{Ok(value)=>value,Err(Failed(value,error))=>{super::crt::set_errno(m,c.gs_base,error)?;value}};Ok(value as u32 as u64)
+    });}
 }

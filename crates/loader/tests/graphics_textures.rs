@@ -1737,3 +1737,70 @@ fn image_sample_lz_ps() -> Vec<u8> {
     ]
     .concat()
 }
+
+/// A mip chain is bounded by the full chain, eight levels and BC1's block
+/// size, and a view selects any level inside it (#2564).
+#[test]
+fn mip_chains_and_view_levels_are_bounded() {
+    let mut rig = rig();
+    let create = |rig: &mut Rig, size, levels, format| {
+        rig.ctx.create_committed_texture2d_mips(
+            rig.device,
+            size,
+            size,
+            levels,
+            format,
+            ResourceStates::COMMON,
+            None,
+        )
+    };
+    for (size, levels, format, ok) in [
+        (4, 3, DXGI_FORMAT_R8G8B8A8_UNORM, true),
+        (4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, false),
+        (4, 0, DXGI_FORMAT_R8G8B8A8_UNORM, false),
+        (64, 7, DXGI_FORMAT_R8G8B8A8_UNORM, true),
+        (64, 8, DXGI_FORMAT_R8G8B8A8_UNORM, false),
+        (16, 3, DXGI_FORMAT_BC1_UNORM, true),
+        // Level 3 of a 16 by 16 BC1 texture is 2 by 2.
+        (16, 4, DXGI_FORMAT_BC1_UNORM, false),
+    ] {
+        assert_eq!(
+            create(&mut rig, size, levels, format).is_ok(),
+            ok,
+            "{levels} levels of {size} in format {format}"
+        );
+    }
+    let texture = create(&mut rig, 4, 3, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+    assert_eq!(
+        rig.ctx.resource_bytes(texture).unwrap().len(),
+        (16 + 4 + 1) * 4
+    );
+    let dest = rig
+        .ctx
+        .cpu_descriptor_handle_for_heap_start(rig.srv_heap)
+        .unwrap();
+    for (most_detailed_mip, mip_levels, ok) in [
+        (0, 3, true),
+        (2, 1, true),
+        (1, u32::MAX, true),
+        (3, 1, false),
+        (3, u32::MAX, false),
+        (1, 3, false),
+        (0, 0, false),
+    ] {
+        let result = rig.ctx.create_shader_resource_view(
+            texture,
+            &ShaderResourceViewDesc {
+                most_detailed_mip,
+                mip_levels,
+                ..srv_desc(DXGI_FORMAT_R8G8B8A8_UNORM)
+            },
+            dest,
+        );
+        assert_eq!(
+            result.is_ok(),
+            ok,
+            "levels {mip_levels} from {most_detailed_mip}"
+        );
+    }
+}

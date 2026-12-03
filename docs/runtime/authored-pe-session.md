@@ -44,6 +44,49 @@ renderer. `--graphics-backend metal` uses the native offscreen Metal
 adapter and surfaces backend failures. Both backends report the same RGBA8
 format and use the same session protocol.
 
+`--gdk-runtime synthetic` opts an authored guest into Xenora's limited
+Gaming Runtime fixture services. The default, `none`, leaves the public
+Gaming Runtime lifecycle imports unresolved. The fixture
+`authored-session-gdk.exe` calls `XSystemGetRuntimeInfo` before and after
+initialization, initializes with documented default options, renders through
+the native Metal backend, presents a frame and uninitializes at shutdown.
+The two runtime versions are zero because no installed Gaming Runtime service
+is represented. The session worker does not accept a real runtime image.
+This is an authored PE regression, not evidence that a Microsoft runtime image
+or an Xbox game executes.
+
+For a separate compatibility run against a user-supplied executable, use
+`scripts/gdk-compat.sh --pe PATH --gdk-runtime synthetic`. The harness pins
+the executable snapshot by SHA-256, enables startup diagnostics and writes
+`summary.txt`, `stdout.log` and `stderr.log` under ignored `artifacts/`.
+`--gdk-runtime image --runtime-image PATH` selects an identity-checked,
+explicitly supplied `xgameruntime.dll` snapshot for dynamic module loading.
+The image's own guest exports are used; Xenora does not substitute synthetic
+lifecycle or version responses in that mode. `--package PATH` can be repeated
+for independently supplied companion modules. These options do not bypass
+authentication, package, licensing or entitlement checks.
+
+Use `--release` to build and run the optimized host executable. Cargo reuses
+an up-to-date build. The harness records `build_time_ms`,
+`executable_hash_time_ms`, `guest_execution_time_ms`, the requested runtime
+backend, and the observed graphics backend in `summary.txt`; build output is
+in `build.log`. `--graphics-backend metal` requests native Metal, but a
+successful process exit alone does not establish a submitted or presented
+frame. The summary reports graphics submission and frame presentation
+separately from the guest compatibility report. The general run command does
+not present session frames; use the session worker and its terminal `done`
+record to verify presentation.
+
+The independently authored runtime image fixture can be built with
+`sh tests/compat_fixtures/gdk_runtime_image/build.sh artifacts/gdk-runtime-image`.
+Its `gdk-dynamic.exe` uses `--runtime-image
+artifacts/gdk-runtime-image/xgameruntime.dll`; `gdk-static.exe` uses
+`--package artifacts/gdk-runtime-image/xgameruntime.dll`. The former exercises
+dynamic lookup and the latter exercises static imports. Both use the same
+authored DLL source. Missing and mismatched DLL variants provide negative
+coverage. These fixture interfaces do not grant access to services that need
+authentication or entitlements.
+
 The same command can read lines from a terminal. Each line contains one
 unsigned 32-bit decimal input followed by a newline. Closing stdin sends
 Stop. The launcher writes `ready` after startup, a numbered `frame` line

@@ -5012,7 +5012,7 @@ service kernel32.dll CreateEventA(attributes: ptr, manual_reset: u64, signaled: 
     test runtime_x15::test_guest_event_signaling_through_iat
 
 service kernel32.dll CreateEventW(attributes: ptr, manual_reset: u64, signaled: u64, name: ptr) -> u64
-    handler create_event
+    handler create_event_w200
     status partial
     fails 0 with ERROR_NOT_SUPPORTED for security attributes or a name exactly as documented
     alias api-ms-win-core-synch-l1-1-0.dll
@@ -5032,7 +5032,7 @@ service kernel32.dll CreateEventExA(attributes: ptr, name: ptr, flags: u64, acce
     test event_rights::rejected_event_creation_leaves_the_live_handle_table_unchanged
 
 service kernel32.dll CreateEventExW(attributes: ptr, name: ptr, flags: u64, access: u64) -> u64
-    handler create_event_ex
+    handler create_event_ex_w200
     status partial
     fails 0 with ERROR_NOT_SUPPORTED for security attributes, a name or access bits beyond the event set, and with ERROR_INVALID_PARAMETER for unknown flags, exactly as documented
     alias api-ms-win-core-synch-l1-1-0.dll
@@ -7850,8 +7850,8 @@ service kernel32.dll SetNamedPipeHandleState(handle: ptr, mode: ptr, max_collect
 
 service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
     handler unhandled_exception_filter
-    status stub
-    fails never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act
+    status partial
+    fails invalid exception storage faults; registered application filters are explicitly unsupported here; the non-debugged headless path selects EXCEPTION_EXECUTE_HANDLER
     ref errhandlingapi.h UnhandledExceptionFilter
     alias api-ms-win-core-errorhandling-l1-1-0.dll
     test runtime_errors::the_error_reporting_tail_answers_its_constant_zero

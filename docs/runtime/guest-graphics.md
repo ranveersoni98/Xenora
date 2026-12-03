@@ -50,6 +50,8 @@ before creating the object.
 | `XenoraDestroyFence` | `fence` | Destroys a fence once all applicable queue waits have been consumed. |
 | `XenoraCreateCommandAllocator` | `device`, `listType`, `ppAllocator` | Creates a command allocator. `listType` must be `0`. |
 | `XenoraCreateCommandList` | `device`, `allocator`, `listType`, `ppList` | Creates a recording command list. `listType` must be `0`. |
+| `XenoraResetCommandList` | `list`, `allocator` | Resets a list onto an allocator of the same device and type, clears its commands and reopens recording. |
+| `XenoraResetCommandAllocator` | `allocator` | Marks an allocator reusable once every list that uses it is closed and no failed submission is in flight. |
 | `XenoraCreateBuffer` | `device`, `guestAddr`, `byteLength`, `ppResource` | Creates a buffer whose contents are the `byteLength` guest bytes at `guestAddr`. |
 | `XenoraCreateRenderTarget` | `device`, `width`, `height`, `ppResource` | Creates an `R8G8B8A8_UNORM` two-dimensional render target. |
 | `XenoraCreateTexture2D` | `device`, `width`, `height`, `format`, `guestAddr`, `ppResource` | Creates a single-level 2D texture from tightly packed `R8G8B8A8_UNORM` texels (28) or `BC1_UNORM` blocks (71) at `guestAddr`. `guestAddr` may be `0` for a texture with no guest backing. |
@@ -64,6 +66,9 @@ before creating the object.
 | `XenoraReadbackResource` | `resource`, `guestAddr`, `byteLength` | Copies exactly `byteLength` bytes from the start of a resource into guest memory at `guestAddr`. A zero length, a length beyond the resource, or an unwritable output span returns `E_INVALIDARG` without writing bytes. |
 | `XenoraGetLastFrameInfo` | `ppInfo` | Writes four `u32`s: backend, width, height, draw count. |
 | `XenoraCreateDescriptorHeap` | `device`, `heapType`, `numDescriptors`, `ppHeap` | Creates a descriptor heap. `heapType` is `0` (`CBV_SRV_UAV`) or `1` (`SAMPLER`). |
+| `XenoraCopyDescriptors` | `dstHeap`, `dstSlot`, `srcHeap`, `srcSlot`, `count` | Copies `count` descriptors between heaps of the same type and device. Zero is a successful no-op; an out-of-range slot or mismatched heap returns `E_INVALIDARG` and writes nothing. |
+| `XenoraCopyDescriptorsSimple` | `heap`, `dstSlot`, `srcSlot`, `count` | Copies `count` descriptors within one heap. Overlapping ranges are allowed and read the source snapshot. |
+| `XenoraGetDescriptorHandleIncrementSize` | `heapType`, `pIncrement` | Writes the 32-byte increment for heap type `0` or `1` to four writable guest bytes. Other heap types return `E_INVALIDARG`. |
 | `XenoraCreateShaderResourceView` | `device`, `heap`, `slot`, `resource`, `format` | Writes a shader resource view over `resource` into the heap slot. The format must equal the resource's. |
 | `XenoraCreateSampler` | `device`, `heap`, `slot`, `filter`, `addressU`, `addressV`, `addressW` | Writes a sampler into the heap slot. The filter must be `0` (point). U and V each accept clamp (`1` or `3`), mirror (`2`), or mirror-once (`5`); W must be clamp. |
 | `XenoraCreateSamplerFromDesc` | `device`, `heap`, `slot`, `guestDesc` | Reads one aligned 52-byte `D3D12_SAMPLER_DESC` from guest memory. Unlike the legacy call, U/V value `1` means wrap; border (`4`) uses the supplied colour. |
@@ -72,7 +77,14 @@ before creating the object.
 | `XenoraSetDescriptorHeaps` | `list`, `srvHeap`, `samplerHeap` | Binds at most one heap of each type. A heap of `0` means no heap of that type. |
 | `XenoraSetGraphicsRootSignature` | `list`, `rootSignature` | Binds the root signature. |
 | `XenoraSetGraphicsRootDescriptorTable` | `list`, `rootParameterIndex`, `heap`, `slot` | Binds the descriptor table for one root parameter. |
-| `XenoraDestroyResource` | `resource` | Destroys a resource. |
+| `XenoraReserveGpuAddress` | `device`, `base`, `size` | Reserves a nonzero, 4-byte-aligned, non-overlapping guest GPU virtual address range. |
+| `XenoraMapGpuAddress` | `device`, `base`, `size`, `resource`, `offset` | Maps a resource range into an exact reservation. The mapped range must stay inside the resource and `offset` must be 4-byte aligned. |
+| `XenoraUnmapGpuAddress` | `device`, `base` | Removes the resource from a reservation without releasing the range. |
+| `XenoraReleaseGpuAddress` | `device`, `base` | Releases an unmapped reservation. A mapped reservation returns `E_ACCESSDENIED`. |
+| `XenoraTranslateGpuAddress` | `device`, `address`, `length`, `pResource`, `pOffset` | Translates a range inside one mapped reservation to a resource handle and byte offset. The whole range must stay inside the reservation. |
+| `XenoraDestroyDescriptorHeap` | `heap` | Destroys a heap no live command list binds. Its slots are cleared, releasing the shader resource views that held textures. |
+| `XenoraDestroyRootSignature` | `rootSignature` | Destroys a root signature no live command list binds. |
+| `XenoraDestroyResource` | `resource` | Destroys a resource no live list, descriptor slot, mapping or in-flight submission references. |
 | `XenoraDestroyCommandList` | `list` | Destroys a command list. |
 | `XenoraDestroyCommandAllocator` | `allocator` | Destroys a command allocator. |
 | `XenoraDestroyCommandQueue` | `queue` | Destroys a command queue. |
@@ -100,19 +112,65 @@ destroyed. Those refusals return `E_ACCESSDENIED`.
 
 ## Resource lifetime
 
-Destruction is ordered, and the order is enforced rather than assumed.
+Destruction is ordered, and the order is enforced rather than assumed. The
+runtime distinguishes three kinds of reference: a recorded reference in a
+recording or closed command list, a descriptor reference from a shader resource
+view in a heap, and a mapping reference from a guest GPU virtual address range.
+A resource may be destroyed only when all three are gone.
 
-- A device cannot be destroyed while a queue, allocator, command list or
-  resource created from it is still alive.
+- A device cannot be destroyed while a queue, allocator, command list,
+  resource, descriptor heap, root signature, fence or GPU address reservation
+  created on it is still alive.
 - A command allocator cannot be destroyed while a command list created from it
-  is still alive.
-- A command list cannot be destroyed while it is still recording. Close it
-  first.
-- A resource cannot be destroyed while a recording command list references it.
+  is still alive. `XenoraResetCommandAllocator` refuses while any such list is
+  recording or a failed submission has not been retired.
+- A command list cannot be destroyed while it is still recording or while its
+  failed submission awaits a reset. Close it first.
+- A resource cannot be destroyed while any live command list, recording or
+  closed, names it; while a descriptor heap slot views it; while it is mapped
+  into a GPU address range; or while a failed submission still attributes it to
+  a queue. Reset the list or destroy the heap to release those holds.
+- A descriptor heap cannot be destroyed while a live command list binds it.
+  Destroying the heap clears its slots, so the shader resource views stop
+  holding their textures.
+- A root signature cannot be destroyed while a live command list binds it.
 - A command queue cannot be destroyed while a command list it submitted is
-  still alive.
+  still alive or a submission has not retired.
 
-Each refusal is an explicit error, not a silent success and not a use-after-free.
+Each refusal is an explicit error, not a silent success and not a
+use-after-free.
+
+A failed submission is not retried implicitly. The synchronous executor
+retires in-flight ownership only when `XenoraExecuteCommandLists` returns
+success; after a validation or backend failure the list must be reset before it
+can run again, and its resources stay in flight until then. This counter is not
+a GPU-fence completion signal. Fence waits that fail before submission starts,
+such as an unsatisfied `XenoraQueueWait`, remain retryable and do not poison the
+list.
+
+## Descriptor tables
+
+Each shader-visible heap carries a monotonic revision that advances when a slot
+is written or copied. A bound table records the revision it was recorded
+against. At execution the draw reads the live slot, so a descriptor rewritten
+or copied after recording is the one the draw observes; no host binding from an
+earlier revision is reused. A zero-length copy succeeds without advancing the
+revision.
+
+`XenoraCopyDescriptors` requires heaps of the same type and device and a
+destination and source range that fit. `XenoraCopyDescriptorsSimple` allows an
+overlapping range because the source is snapshotted before the destination is
+written.
+
+## Guest GPU virtual addresses
+
+The address model is caller-chosen and neutral. It makes no claim about the
+Xbox GPU page-table layout, mapping granularity or physical placement. A
+reservation is a nonzero, 4-byte-aligned range that does not overlap another
+live reservation. Mapping requires an exact reservation and a 4-byte-aligned
+resource offset. Translation returns a resource handle and byte offset and
+never a host pointer. `XenoraTranslateGpuAddress` requires the whole requested
+range to lie inside one mapped reservation.
 
 ## Vertex layout
 

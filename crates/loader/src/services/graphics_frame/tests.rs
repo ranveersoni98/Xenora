@@ -361,3 +361,50 @@ fn pipeline_descriptions_map_to_targets_depth_and_culling() {
         assert!(parse(words).is_err(), "{words:?}");
     }
 }
+
+#[test]
+fn a_guest_waits_on_a_fence_for_asynchronous_work() {
+    let mut guest = Guest::new();
+    let device = guest.create("XenoraCreateDevice", &[]);
+    let queue = guest.create("XenoraCreateCommandQueue", &[device, 0]);
+    let fence = guest.create("XenoraCreateFence", &[device, 0]);
+    let upload = guest.create("XenoraFrameCreateBuffer", &[device, 2, 256]);
+    guest.ok("XenoraFrameMap", &[upload, OUT]);
+    let source = guest.memory.read_u64(OUT).expect("address");
+    guest
+        .memory
+        .write_u64(source, 0x1122_3344_5566_7788)
+        .expect("write");
+    let readback = guest.create("XenoraFrameCreateBuffer", &[device, 3, 256]);
+    guest.ok("XenoraFrameMap", &[readback, OUT]);
+    let destination = guest.memory.read_u64(OUT).expect("address");
+    let list = guest.create("XenoraFrameCreateCommandList", &[device]);
+    guest.ok(
+        "XenoraFrameCopyBufferRegion",
+        &[list, readback, 0, upload, 0, 8],
+    );
+    guest.ok("XenoraFrameCloseCommandList", &[list]);
+    guest.ok("XenoraFrameExecuteAsync", &[queue, list, fence, 3]);
+    assert_eq!(guest.memory.read_u64(destination), Ok(0), "not collected");
+    guest.ok("XenoraGetFenceCompletedValue", &[fence, OUT]);
+    assert_eq!(guest.memory.read_u64(OUT), Ok(3));
+    assert_eq!(
+        guest.memory.read_u64(destination),
+        Ok(0x1122_3344_5566_7788)
+    );
+
+    guest.memory.write_u64(source, 9).expect("write");
+    guest.ok("XenoraFrameExecuteAsync", &[queue, list, fence, 4]);
+    // A signal on the queue follows the pending submission.
+    guest.ok("XenoraQueueSignal", &[queue, fence, 5]);
+    assert_eq!(guest.memory.read_u64(destination), Ok(9));
+    guest.ok("XenoraFrameWaitFence", &[fence, 5, 0]);
+    assert_eq!(
+        guest.call("XenoraFrameWaitFence", &[fence, 6, 1]),
+        0x8007_05b4
+    );
+    assert_eq!(
+        guest.call("XenoraFrameWaitFence", &[fence, 5, 60_000]),
+        E_INVALIDARG
+    );
+}

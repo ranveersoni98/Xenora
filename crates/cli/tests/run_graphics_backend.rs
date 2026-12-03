@@ -317,3 +317,33 @@ fn reference_samples_guest_wrap_and_border_desc() {
 fn metal_samples_guest_wrap_and_border_desc() {
     check_guest_sampler_desc("metal");
 }
+
+/// Every pixel samples the view's most detailed level at `(0.25, 0.5)`; the
+/// texel values follow `guest_textured.c`: level `L` texel `i` is
+/// `(10 + 60L + i, 200 - 60L, 5i, 255)`.
+fn check_exported_mip_frames(backend: &str) {
+    for (fixture, expected) in [
+        // 4 by 4: texel (1, 2), index 9.
+        ("guest-textured-mip0-O1.exe", [19, 200, 45, 255]),
+        // 2 by 2: texel (0, 1), index 2.
+        ("guest-textured-mip1-O2.exe", [72, 140, 10, 255]),
+        // 1 by 1.
+        ("guest-textured-mip2-O1.exe", [130, 80, 0, 255]),
+        // Level 1 of the BC1 chain is the red block.
+        ("guest-textured-mip-bc1-O1.exe", [255, 0, 0, 255]),
+    ] {
+        let frame = exported_texture_frame(backend, fixture, r"C:\mip-frame.rgba");
+        assert_eq!(frame, expected.repeat(64), "{backend} {fixture}");
+    }
+}
+
+#[test]
+fn reference_samples_guest_mip_levels() {
+    check_exported_mip_frames("reference");
+}
+
+#[test]
+#[ignore = "requires native Metal and BC texture support"]
+fn metal_samples_guest_mip_levels() {
+    check_exported_mip_frames("metal");
+}

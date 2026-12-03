@@ -6,6 +6,60 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
+
+- Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:
+  - D3D12 synchronization and barriers: implement `ID3D12CommandQueue::Wait`, `ID3D12Fence::SetEventOnCompletion` and `Signal` integrated with Win32 event waitables, queue completion statistics, UAV barriers, and multi-command-list submission on native Metal and reference backends.
+  - DXGI COM layer: add `CreateDXGIFactory2`, `IDXGIFactory4` (`EnumAdapters`/`EnumAdapters1`/`EnumAdapterByLuid`/`CreateSwapChainForHwnd`), `IDXGIAdapter3` (`GetDesc1`/`QueryVideoMemoryInfo`), and `IDXGISwapChain3` (`GetBuffer` with COM identity preservation, `GetCurrentBackBufferIndex`, `ResizeBuffers`/`ResizeBuffers1` reference/in-flight guards, `Present`/`Present1`).
+  - Graphics descriptors, roots, draws and mipmaps: support all four `D3D12_DESCRIPTOR_HEAP_TYPE` values, CBV/SRV/UAV/Sampler creation and copy descriptors, RTS0 COM root signatures with descriptor tables and 32-bit root constants, `DrawIndexedInstanced`, instanced draws, mipmapped `Texture2D` upload copies and views, and resource lifetime/cross-device checks.
+  - Genuine presentation pipeline: separate command submission from GPU completion and rendering from explicit `Present`/`Present1`, verify rendered state and pixel integrity (rejecting clear-only, copy-only, stale, or window-creation frames), upload completed swapchain frames through `MetalPresenter` (`PresentFrame::encode_upload_rgba8`) with readback verification and SHA-256 frame records, and emit `NativeGuestFramePresented` (`frame_presentation`) session diagnostics.
+  - Independently authored acceptance PE32+ fixture (`fixtures/pe/phoenix-d3d12-dxgi-present.exe` via `build-phoenix-d3d12-dxgi-present.sh`) executing three distinct guest-generated frames across mipmapped indexed draws, `ResizeBuffers`, and root-constant instanced draws with clean shutdown on reference and native Apple Silicon Metal backends.
+- Add explicit host COM provider group registration, atomic visibility changes and revocation, with synthetic lifecycle tests. No guest class-registration exports, private Gaming Services interfaces or SCM transport are provided by this change.
+
+- Extend current-process GetModuleInformation to registered executable guest DLLs with bounded, validated PE32+ metadata reads. Built-in identities, data-file mappings and invalid image headers remain unsupported; add focused authored metadata witnesses.
+
+- Implement ISequentialStream identity and a bounded IStream::CopyTo path between distinct Xenora-owned stream backings; preserve both transfer counts and positions on successful copies. Foreign streams, shared backing, and copies above 16 MiB remain unsupported.
+
+- Interpret dynamic DLL attach results as Win64 BOOL values, avoid extending streams on empty writes, preflight stream transfer outputs and critical-section spin-count writes, and add focused original regression tests.
+
+- Correct the bounded COM stream seek and size contracts, reject unrepresentable stream growth, and release temporary stream storage on failed allocation or marshaling. Add focused regression tests; no private runtime ABI is added.
+
+- Harden public module-path writes, COM provider multi-interface admission, ETW payload and activity validation, critical-section ownership updates and InitOnce callback preflight against invalid guest memory; add focused regression witnesses. No private runtime ABI is added.
+
+- Preserve explicitly supplied authored-session companion DLLs when starting or restarting the same guest in the live display; clear them when a different executable is selected.
+
+- Allow the opt-in native authored-first-frame window launcher to pass explicitly named companion DLLs into the existing authored PE session worker. The window path remains separate from DXGI swapchain presentation.
+
+- Recover bounded multi-list D3D12 guest submission, cross-device resource checks and opt-in authored DXIL fixture execution in the CLI. Native guest graphics fixtures pass on Apple M5; this does not establish DXGI swapchain presentation or application frame output.
+
+- Extend explicit COM providers with a bounded `CoCreateInstanceEx` interface-array path. A provider must supply views of one object with shared `IUnknown` identity; mixed available and unavailable views return per-interface results and `CO_S_NOTALLINTERFACES`. No private class is registered by default.
+
+- Recover the opt-in, session-scoped COM and authored Gaming Runtime provider routing, bounded event notifications, and the public `RtlDisownModuleHeapAllocation` no-op contract for hosts without Application Verifier. Provider activation still requires a real guest-backed interface and does not implement private Gaming Services classes.
+
+- Schedule delayed ordinary GDK ThreadPool callbacks on guest worker threads through the existing scheduler deadline path, including XAsync provider work. An original PE queue fixture checks delayed delivery and callback thread identity; synthetic validation does not establish external Gaming Runtime behavior.
+
+- Add pending original XMem import witnesses for the argument-order and null-free defects reported by the Oracle audit. The statistics source is NDA gated, so these witnesses do not certify a public contract or an implementation fix.
+
+- Add an offline startup trace summary that groups observed COM activation results and compares guest instruction counts while leaving runtime initialization and presentation unknown when not established.
+
+- Classify missing private Gaming Runtime exports in module diagnostics as unavailable in the synthetic backend or absent from a supplied image, while preserving Win32 error 127. Synthetic lifecycle logs now distinguish successful initialization, unsupported interface versions, unavailable configuration providers and terminal shutdown failures. Independently authored PE probes exercise all six names from the external trace without inventing their guest ABI. This does not advance external rendering.
+
+- Bind the public `D3D12CreateDevice` guest entry point with Win64 argument and output validation. It explicitly returns an unsupported capability error for `ID3D12Device` rather than advertising a feature level before shader ingestion and the device COM interface are implemented. This is a negative admission boundary, not graphics submission.
+
+- Resolve documented Gaming Runtime exports through synthetic `LoadLibraryExW` and `GetProcAddress`, while preserving image-backed static imports and dynamic lookup from the supplied DLL. Independently authored PE fixtures cover lifecycle, default options, zero unavailable versions, unsupported exports, missing exports and image identity refusal. The compatibility harness adds a release build option and separate build, executable hash and guest execution timings, with observed graphics state. These are local fixture results, not a real GDK or Xbox title boot.
+
+- Add explicit Gaming Runtime backend selection to hosted runs and authored PE sessions. The default leaves lifecycle imports unresolved; `synthetic` registers the bounded default-options lifecycle and truthful zero runtime versions, while hosted `image` mode requires an identity-checked provisioned `xgameruntime.dll` and does not inject synthetic exports. An authored PE fixture now initializes the synthetic runtime, renders and presents exact RGBA8 pixels through native Metal, then uninitializes. Add `scripts/gdk-compat.sh` for user-supplied executables with pinned snapshots and local diagnostic logs. Local authored tests do not establish execution of a real Gaming Runtime image or Xbox title.
+
+- Use the native ARM64 Win64 linker resolver when building the authored Scarlett lifecycle fixture, so its test no longer depends on a Rust toolchain path that may not contain `rust-lld`.
+
+- Add scheduler-backed `SerializedThreadPool` task-queue ports. Queued callbacks start on guest worker threads one at a time per port; a nested submission waits for the active callback to return. The scheduler now ignores a queued callback's ready time while that port has an active worker, allowing sleeping guest threads to advance the clock. An authored PE fixture checks nested order, non-main-thread execution, XAsync provider/completion callbacks and synchronous queue termination on serialized and ordinary ThreadPool ports at quanta 64, 1024 and 1,000,000. Immediate dispatch and delayed ordinary ThreadPool callbacks remain unsupported.
+
+- Complete the bounded XAsync provider's terminal cleanup for canceled, failed and payload-free operations, and run cleanup after a failed payload retrieval. Completion now checks that an operation exists before reading its guest callback address and reserves callback scheduling before publishing a terminal result. Authored PE variants verify one cleanup after cancellation, no-payload completion and failed result retrieval. Payload-bearing operations that are never retrieved still retain provider context; wider queue dispatch modes remain separate work.
+
+- Added an opt-in `XSystemGetRuntimeInfo` guest return path for the synthetic Gaming Runtime fixture. An independently authored MSVC x64 PE verifies the hidden return pointer in RCX, and the handler writes two zero versions because no installed Gaming Runtime service version is available. The result makes no claim about a real runtime image or Xbox hardware.
+
+- Added a public GDK startup contract matrix, ranked blocker record and machine-readable coverage inventory. The opt-in synthetic Gaming Runtime lifecycle now accepts the documented default `XGameRuntimeInitializeWithOptions` guest layout and explicitly refuses inline or file configuration without package support. Local synthetic verification does not demonstrate progress beyond the recorded 186,281,459-step runtime-image lookup failure.
+
 - Implemented the advanced Win32 virtual memory and section-mapping runtime contracts (`#2502`): `VirtualAlloc`, `VirtualAlloc2`, `VirtualFree`, `VirtualProtect` and `VirtualQuery` now support large sparse virtual reservations, sub-range commit and `MEM_DECOMMIT`, `MEM_FREE` queries, `MEM_EXTENDED_PARAMETER` address-requirement placement (`LowestStartingAddress`, inclusive `HighestEndingAddress` and power-of-two alignment), and one-shot `PAGE_GUARD` consumption across both the ARM64 DBT and x86-64 interpreter. Anonymous and sparse synthetic `C:` file-backed `CreateFileMappingA`/`W` sections and `MapViewOfFile`/`Ex` views now map directly into `GuestMemory` as coherent shared, read-only, placed or page-local copy-on-write views preserving offsets above 4 GiB sparsely. All 9 active tests in `runtime_advanced_memory_contract` and its ignored >4 GiB sparse witness passed locally; executable protections in `VirtualAlloc`/`VirtualProtect` and hardware SEH exception dispatch on guard traps remain unsupported boundaries.
 
 - Added bounded pixel depth exports `EXP MRTZ` to the translated gfx1030 graphics pipeline. The decoder and compiler accept uncompressed VM-marked depth exports with depth in the X component, require DONE only on the final color-or-depth export in program order, and generate a Metal `[[depth(any)]]` pixel output. The new fixture passed native Apple Silicon Metal validation with exact red color and Depth32Float readback. Stencil, sample-mask, compressed exports and Xbox hardware verification remain unsupported.
@@ -15,6 +69,43 @@ exact revision and known limitations.
 - Added a live standalone RTS0 root-signature creation path for guest graphics and generalized its bounded descriptor-table runtime. `xenora_graphics.dll!XenoraCreateRootSignatureRts0` reads an aligned, bounded RTS0 payload from guest memory, decodes it through the shared root-signature codec, rejects malformed trailing or gapped bytes, and admits root signatures whose pixel-visible `t0` SRV and `s0` sampler bindings are unambiguous. Tables may use multi-descriptor SRV/sampler ranges with explicit or `APPEND` offsets and additional unused non-pixel tables; execution validates that each whole declared table fits the bound 64-descriptor heap and resolves register zero through the declared offset. Cross-device descriptor heaps, views and root signatures are rejected. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags remain explicit errors. Loader tests cover RTS0 creation validation, appended-range resolution, heap-capacity rejection, cross-device rejection and end-to-end textured execution; Metal reflection now validates the fixed translated texture/sampler binding contract, but arbitrary guest root-signature reflection is not yet implemented.
 
 ### Added
+- Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
+
+- Propagate a failed native or validation submission to the caller and refuse to re-execute the command list until it is reset, so partially applied work is never silently repeated. Fence waits that fail before submission remain retryable. A failed submission keeps its resources in flight until reset. Tests: `graphics_failed_submission`.
+
+- Expand the guest graphics ABI with `XenoraReserveGpuAddress`, `XenoraMapGpuAddress`, `XenoraUnmapGpuAddress`, `XenoraReleaseGpuAddress` and `XenoraTranslateGpuAddress`, plus the descriptor, reset and destroy exports above. All take Win64 arguments, validate writable outputs before writing and return their documented HRESULT. A guest-ABI unit test drives reserve, map, translate, rejection, unmap and release against independently authored guest memory. The runtime inventory is regenerated.
+
+### Fixed
+
+- Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.
+
+### Added
+
+- Split resource ownership into recorded references (live command lists), descriptor references (shader resource views in heaps), guest GPU mappings, and in-flight submissions. `destroy_resource` refuses while any category is live, and a failed submission keeps its resources attributed until the list is reset. In-flight ownership is retired only when the synchronous executor returns successfully; `queue_retired_submissions` is explicitly not a GPU-fence signal. Tests: `graphics_resource_lifetime`.
+
+- Add `destroy_descriptor_heap` and `destroy_root_signature` with negative controls for a binding recorded by a live command list. Destroying a heap clears its slots, so shader resource views stop holding textures and device teardown can finish. Guest exports `XenoraDestroyDescriptorHeap` and `XenoraDestroyRootSignature` also drop the guest heap inventory. Tests: `graphics_resource_lifetime`.
+
+- Add an explicit guest GPU virtual address model with bounded reserve, map, unmap, release and translate operations. Ranges must be nonzero, 4-byte aligned and non-overlapping; a mapped resource or a live reservation blocks resource and device destruction. The model is caller-chosen and makes no claim about the Xbox GPU page-table layout. Tests: `graphics_gpu_virtual`.
+
+- Track a monotonic revision for every shader-visible descriptor heap and reopen bound descriptor tables against the live slots at draw execution. Add bounded `CopyDescriptors`/`CopyDescriptorsSimple` ranges with heap-type, device and slot-capacity validation. A descriptor copied or rewritten after a table is recorded is the descriptor the draw observes, so a host binding from an earlier revision is never reused. Tests: `graphics_descriptors`.
+
+- Add bounded standard HSTRING services for immutable UTF-16 creation, duplication, release, length, raw buffer, emptiness, ordinal comparison, concatenation and character-set trimming. API-set aliases share the same owned storage; original PE tests cover embedded NULs, lifetime and invalid outputs. Caller-owned references, mutable string buffers and COM activation remain separate (#2541).
+
+- Resolve the process/token API-set names for OpenProcess, OpenProcessToken and GetTokenInformation through existing checked handlers. An import inventory records all 225 observed missing entries without claiming execution support; original PE calls verify error propagation (#2541).
+
+- Add bounded DisableThreadLibraryCalls for runtime-loaded DLLs: suppress thread notifications while retaining process detach, and reject static TLS, invalid handles and unsupported transitions (#2541).
+
+- Expose existing bounded RegCreateKeyExW and RegSetValueExW handlers through the registry API-set contract, preserving their Win32 failure results. Original PE calls cover invalid arguments (#2541).
+
+- Runtime module preparation reports all unresolved import categories before mapping instead of silently skipping missing bindings and later reporting only an IAT write-count mismatch. Failed loads retain transactional rollback (#2541).
+
+- Correct the bounded non-debugged `UnhandledExceptionFilter` path to validate guest exception storage and select the enclosing handler. The API-set alias shares the partial implementation; registered application filters at this direct API remain explicitly unsupported (#2541).
+
+- Explicitly provisioned, identity-checked PE runtime images may share a module name with synthetic service providers. Dynamic loading uses the image's own exports, rejects missing image exports without service fallback, and retains the existing initialization, dependency and unload lifecycle; already-bound static service imports continue to work. Original PE fixtures cover image handles, export addresses, dependency binding, missing exports, failed attach rollback and release. An opt-in `XENORA_MODULE_TRACE` diagnostic reports requests and lookup failures. The supplied 186,281,459-step trace identifies `xgameruntime.dll` with system-search flags and no provisioned snapshot; execution past that checkpoint is unverified (#2541).
+
+- Recover additional MSVCP, WinRT, COM, ETW and OLE import bindings using existing bounded implementations. Dynamic runtime initialization remains unverified.
+
+- Synchronize the Phoenix recovery branch with current main, retaining sparse reservation promotion/decommit, the large dense memset path and the merged task-queue implementation. Regenerate the combined runtime inventory; execution checkpoint reproduction remains pending.
 
 - The synthetic guest frame pipeline renders to render-target and depth-stencil views (`R8G8B8A8`, `B8G8R8A8`, `R16G16B16A16_FLOAT`, `D32_FLOAT`, and `D24_UNORM_S8_UINT` kept as float depth on Apple GPUs) up to 1920 by 1080, with depth and a bounded stencil state, face culling, multi-pass render-to-texture and depth sampled in a later pass, real instanced draws with a per-instance stream and Direct3D `SV_InstanceID` semantics, and a shadowed program (#2648).
 

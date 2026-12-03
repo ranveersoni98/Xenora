@@ -1296,7 +1296,7 @@ impl StandardStreams {
                     Err(errno) => return Ok(Err(Failed(EOF, errno))),
                 };
                 let mut source = Bytes {
-                    bytes,
+                    bytes: &bytes,
                     at: start,
                     text,
                 };
@@ -3054,11 +3054,7 @@ impl StandardStreams {
         let path = drive.drive_follow(&path, true).unwrap_or(path);
         let entry = drive.drive_entry(&path);
         let (present, directory, size) = match entry {
-            DriveEntry::File => (
-                true,
-                false,
-                drive.drive_file(&path).map_or(0, |f| f.len() as u64),
-            ),
+            DriveEntry::File => (true, false, drive.drive_file_len(&path).unwrap_or(0)),
             DriveEntry::Directory => (true, true, 0),
             DriveEntry::Link | DriveEntry::Missing { .. } => (false, false, 0),
         };
@@ -3422,7 +3418,10 @@ mod tests {
             .expect("write")
             .expect("no errno");
         assert!(streams.output().is_empty());
-        assert_eq!(drive.drive_file("target"), Some(&b"directredirected"[..]));
+        assert_eq!(
+            drive.drive_file_bytes("target").as_deref(),
+            Some(&b"directredirected"[..])
+        );
         // Restoring the standard wiring - `_dup2` of a saved copy of the
         // standard stream back onto 1 - returns the writes to the capture.
         streams

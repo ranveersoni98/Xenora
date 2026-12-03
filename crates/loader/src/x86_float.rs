@@ -506,7 +506,7 @@ fn lanes(
 /// `old` with its low lane converted from a general register or memory.
 pub(crate) fn from_general(
     cpu: &mut CpuState,
-    memory: &GuestMemory,
+    memory: &mut GuestMemory,
     insn: &Insn,
     old: u128,
 ) -> Result<u128, ExitReason> {
@@ -630,7 +630,7 @@ pub(crate) fn half_precision(
 /// Execute a floating-point instruction, or return `false` if it is not one.
 pub(crate) fn execute(
     cpu: &mut CpuState,
-    memory: &GuestMemory,
+    memory: &mut GuestMemory,
     insn: &Insn,
 ) -> Result<bool, ExitReason> {
     let control = Control::from_mxcsr(cpu.mxcsr.0);

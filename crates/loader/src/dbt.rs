@@ -3750,7 +3750,7 @@ extern "C" fn write_u64_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
         }
         note_store(ctx, addr, 8);
         let mem = &mut *(*ctx).memory_ptr;
-        if let Err(e) = mem.write_u64(addr, val) {
+        if let Err(e) = mem.guest_write_u64(addr, val) {
             fault(ctx, ExitReason::MemoryFault(e));
         }
     }
@@ -3765,8 +3765,8 @@ extern "C" fn read_u64_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         if !check_guest_address(ctx, addr, 8) {
             return 0;
         }
-        let mem = &*(*ctx).memory_ptr;
-        match mem.read_u64(addr) {
+        let mem = &mut *(*ctx).memory_ptr;
+        match mem.guest_read_u64(addr) {
             Ok(v) => v,
             Err(e) => {
                 fault(ctx, ExitReason::MemoryFault(e));
@@ -3819,9 +3819,9 @@ extern "C" fn read_u128_helper(ctx: *mut BlockContext, addr: u64) -> u128 {
     if !check_guest_address(ctx, addr, 16) {
         return 0;
     }
-    let memory = unsafe { &*(*ctx).memory_ptr };
+    let memory = unsafe { &mut *(*ctx).memory_ptr };
     let mut bytes = [0; 16];
-    if let Err(error) = memory.read_bytes(addr, &mut bytes) {
+    if let Err(error) = memory.guest_read_bytes(addr, &mut bytes) {
         fault(ctx, ExitReason::MemoryFault(error));
     }
     u128::from_le_bytes(bytes)
@@ -3843,7 +3843,7 @@ extern "C" fn write_u128_helper(ctx: *mut BlockContext, addr: u64, value: u128) 
     }
     note_store(ctx, addr, 16);
     let memory = unsafe { &mut *(*ctx).memory_ptr };
-    if let Err(error) = memory.write_bytes(addr, &value.to_le_bytes()) {
+    if let Err(error) = memory.guest_write_bytes(addr, &value.to_le_bytes()) {
         fault(ctx, ExitReason::MemoryFault(error));
     }
 }
@@ -3864,9 +3864,9 @@ extern "C" fn read_u256_helper(ctx: *mut BlockContext, addr: u64) {
     if !check_guest_address(ctx, addr, 32) {
         return;
     }
-    let memory = unsafe { &*(*ctx).memory_ptr };
+    let memory = unsafe { &mut *(*ctx).memory_ptr };
     let mut bytes = [0; 32];
-    if let Err(error) = memory.read_bytes(addr, &mut bytes) {
+    if let Err(error) = memory.guest_read_bytes(addr, &mut bytes) {
         fault(ctx, ExitReason::MemoryFault(error));
         return;
     }
@@ -3894,7 +3894,7 @@ extern "C" fn write_u256_helper(ctx: *mut BlockContext, addr: u64) {
     bytes[..16].copy_from_slice(&low.to_le_bytes());
     bytes[16..].copy_from_slice(&high.to_le_bytes());
     let memory = unsafe { &mut *(*ctx).memory_ptr };
-    if let Err(error) = memory.write_bytes(addr, &bytes) {
+    if let Err(error) = memory.guest_write_bytes(addr, &bytes) {
         fault(ctx, ExitReason::MemoryFault(error));
     }
 }
@@ -3943,7 +3943,7 @@ extern "C" fn write_u16_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
         }
         note_store(ctx, addr, 2);
         let mem = &mut *(*ctx).memory_ptr;
-        if let Err(e) = mem.write_u16(addr, val as u16) {
+        if let Err(e) = mem.guest_write_u16(addr, val as u16) {
             fault(ctx, ExitReason::MemoryFault(e));
         }
     }
@@ -3960,7 +3960,7 @@ extern "C" fn write_u32_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
         }
         note_store(ctx, addr, 4);
         let mem = &mut *(*ctx).memory_ptr;
-        if let Err(e) = mem.write_u32(addr, val as u32) {
+        if let Err(e) = mem.guest_write_u32(addr, val as u32) {
             fault(ctx, ExitReason::MemoryFault(e));
         }
     }
@@ -3975,8 +3975,8 @@ extern "C" fn read_u32_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         if !check_guest_address(ctx, addr, 4) {
             return 0;
         }
-        let mem = &*(*ctx).memory_ptr;
-        match mem.read_u32(addr) {
+        let mem = &mut *(*ctx).memory_ptr;
+        match mem.guest_read_u32(addr) {
             Ok(v) => u64::from(v),
             Err(e) => {
                 fault(ctx, ExitReason::MemoryFault(e));
@@ -3997,7 +3997,7 @@ extern "C" fn write_u8_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
         }
         note_store(ctx, addr, 1);
         let mem = &mut *(*ctx).memory_ptr;
-        if let Err(e) = mem.write_u8(addr, val as u8) {
+        if let Err(e) = mem.guest_write_u8(addr, val as u8) {
             fault(ctx, ExitReason::MemoryFault(e));
         }
     }
@@ -4012,8 +4012,8 @@ extern "C" fn read_u8_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         if !check_guest_address(ctx, addr, 1) {
             return 0;
         }
-        let mem = &*(*ctx).memory_ptr;
-        match mem.read_u8(addr) {
+        let mem = &mut *(*ctx).memory_ptr;
+        match mem.guest_read_u8(addr) {
             Ok(v) => v as u64,
             Err(e) => {
                 fault(ctx, ExitReason::MemoryFault(e));
@@ -4032,8 +4032,8 @@ extern "C" fn read_u16_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
         if !check_guest_address(ctx, addr, 2) {
             return 0;
         }
-        let mem = &*(*ctx).memory_ptr;
-        match mem.read_u16(addr) {
+        let mem = &mut *(*ctx).memory_ptr;
+        match mem.guest_read_u16(addr) {
             Ok(v) => v as u64,
             Err(e) => {
                 fault(ctx, ExitReason::MemoryFault(e));

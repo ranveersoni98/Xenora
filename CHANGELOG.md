@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add explicit original XMem import witnesses for working-set argument order and null frees. The witnesses remain pending while the shared service implementation is coordinated; they do not claim the defects are fixed.
+
 - Add an offline startup trace summary that groups observed COM activation results and compares guest instruction counts while leaving runtime initialization and presentation unknown when not established.
 
 - Classify missing private Gaming Runtime exports in module diagnostics as unavailable in the synthetic backend or absent from a supplied image, while preserving Win32 error 127. Synthetic lifecycle logs now distinguish successful initialization, unsupported interface versions, unavailable configuration providers and terminal shutdown failures. Independently authored PE probes exercise all six names from the external trace without inventing their guest ABI. This does not advance external rendering.

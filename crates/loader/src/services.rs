@@ -3142,8 +3142,8 @@ pub(crate) mod handlers {
     pub(crate) use super::com_ext::{
         co_create_free_threaded_marshaler, co_decrement_mta_usage, co_get_apartment_type,
         co_get_interface_and_release_stream, co_get_marshal_size_max, co_increment_mta_usage,
-        co_marshal_inter_thread_interface_in_stream, co_marshal_interface, co_release_marshal_data,
-        co_unmarshal_interface, co_wait_for_multiple_handles, create_stream_on_hglobal,
+        co_lock_object_external, co_marshal_inter_thread_interface_in_stream, co_marshal_interface,
+        co_release_marshal_data, co_unmarshal_interface, co_wait_for_multiple_handles, create_stream_on_hglobal,
         ro_get_agile_reference,
     };
 

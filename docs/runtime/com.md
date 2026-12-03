@@ -55,6 +55,16 @@ changing either. Arrays, vectors, by-reference values, BSTRs and interface
 references remain unsupported.
 The ordinary registry supplies bounded WinRT activation, HSTRING, BSTR and
 scalar VARIANT operations as described in [Windows platform infrastructure](windows-platform-infrastructure.md).
+
+`CoLockObjectExternal` implements the process-local strong-lock part of its
+public contract for canonical objects Xenora itself created. Locking adds one
+reference and records it as an external lock; unlocking without a matching
+lock, or naming a foreign or unknown object, returns `E_INVALIDARG`. The final
+unlock releases the lock reference, so an object can remain alive after its
+ordinary references are gone. Xenora has no ORPC stub manager or weak
+references yet, so both `fLastUnlockReleases` values currently have the same
+bounded behavior. Remote handler semantics remain unsupported.
+
 The explicit fixture registration supplies independent synthetic implementations
 including one-dimensional SAFEARRAY operations. General COM cross-apartment
 dispatch remains tracked in #2385.

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1150] = [
+pub static SERVICES: [ServiceMetadata; 1151] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -11571,6 +11571,17 @@ pub static SERVICES: [ServiceMetadata; 1150] = [
     },
     ServiceMetadata {
         library: "combase.dll",
+        symbol: "CoLockObjectExternal",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "lock", kind: "bool32" }, Parameter { name: "last_unlock_releases", kind: "bool32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "CO_E_NOTINITIALIZED before COM initialization and E_INVALIDARG for null, foreign or unknown objects or an unlock without a matching lock; only strong process-local locks on Xenora-owned objects are represented, not ORPC stub-manager weak references",
+        reference: "combaseapi.h CoLockObjectExternal",
+        tests: &["runtime_com_extensions::external_lock_keeps_canonical_object_alive_until_unlock"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
         symbol: "CoMarshalInterface",
         parameters: &[Parameter { name: "stream", kind: "ptr" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "destination", kind: "u32" }, Parameter { name: "reserved", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }],
         result: "i32",
@@ -22135,6 +22146,16 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a1 = call.u64(1)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_create_free_threaded_marshaler(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoLockObjectExternal", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.bool32(1)?;
+        let a2 = call.bool32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_lock_object_external(&mut context, a0, a1, a2)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

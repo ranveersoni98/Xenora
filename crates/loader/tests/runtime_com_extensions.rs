@@ -18,6 +18,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoWaitForMultipleHandles"),
     (COM, "CreateStreamOnHGlobal"),
     (COM, "CoCreateFreeThreadedMarshaler"),
+    (COM, "CoLockObjectExternal"),
     (COM, "CoMarshalInterface"),
     (COM, "CoGetMarshalSizeMax"),
     (COM, "CoReleaseMarshalData"),
@@ -291,6 +292,43 @@ fn inproc_marshaling_round_trips_host_objects_and_releases_streams() {
         CO_E_NOT_SUPPORTED
     );
     assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
+    guest.call("CoUninitialize", &[]);
+}
+
+#[test]
+fn external_lock_keeps_canonical_object_alive_until_unlock() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    let stream = create_stream(&mut guest);
+    assert_eq!(guest.call("CoLockObjectExternal", &[0, 1, 0]), E_INVALIDARG);
+    assert_eq!(
+        guest.call("CoLockObjectExternal", &[stream, 1, 0]),
+        CO_E_NOTINITIALIZED
+    );
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK);
+    assert_eq!(
+        guest.call("CoLockObjectExternal", &[stream, 0, 0]),
+        E_INVALIDARG,
+        "unlock without a matching lock is rejected"
+    );
+    assert_eq!(
+        guest.call("CoLockObjectExternal", &[0xdead_beef, 1, 0]),
+        E_INVALIDARG
+    );
+
+    assert_eq!(guest.call("CoLockObjectExternal", &[stream, 1, 0]), S_OK);
+    // The ordinary reference may go away while the external strong lock keeps
+    // the canonical object alive.
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 1);
+    assert!(guest.memory.read_u64(stream).is_ok());
+
+    assert_eq!(guest.call("CoLockObjectExternal", &[stream, 1, 1]), S_OK);
+    assert_eq!(guest.call("CoLockObjectExternal", &[stream, 0, 0]), S_OK);
+    assert!(guest.memory.read_u64(stream).is_ok());
+    assert_eq!(guest.call("CoLockObjectExternal", &[stream, 0, 1]), S_OK);
+    assert!(
+        guest.memory.read_u64(stream).is_err(),
+        "the final unlock releases the last reference"
+    );
     guest.call("CoUninitialize", &[]);
 }
 

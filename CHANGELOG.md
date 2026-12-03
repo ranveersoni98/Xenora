@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add bounded `CoLockObjectExternal` strong-lock lifetime handling for Xenora-owned COM objects, including matching-lock validation and final-unlock release semantics. ORPC stub-manager weak references, foreign objects and remote handler behavior remain unsupported (#2752).
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

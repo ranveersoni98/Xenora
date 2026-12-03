@@ -157,6 +157,7 @@ pub(super) enum Kind {
 struct Object {
     kind: Kind,
     references: u32,
+    external_locks: u32,
     data: Data,
     owner: Option<u64>,
 }
@@ -333,6 +334,7 @@ pub(super) fn allocate_object(
         Object {
             kind,
             references: 1,
+            external_locks: 0,
             data,
             owner: None,
         },
@@ -931,6 +933,57 @@ pub(crate) fn co_create_free_threaded_marshaler(
         return Ok(E_OUTOFMEMORY);
     }
     context.memory.write_u64(output, object).map_err(fault)?;
+    Ok(S_OK)
+}
+
+/// CoLockObjectExternal applies Xenora's bounded process-local strong-lock form.
+///
+/// The system-level lock is represented as a reference on the canonical object
+/// plus a separate count of locks taken through this API. Xenora has no ORPC
+/// stub manager or weak references yet, so both `fLastUnlockReleases` values
+/// have the same bounded behavior here.
+pub(crate) fn co_lock_object_external(
+    context: &mut ServiceContext<'_>,
+    object: u64,
+    lock: bool,
+    _last_unlock_releases: bool,
+) -> Outcome<i32> {
+    if object == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    if context.state.com().apartment_type(context.teb).is_none() {
+        return Ok(CO_E_NOTINITIALIZED);
+    }
+    let canonical = {
+        let ext = ext(context.state);
+        let Some(entry) = ext.objects.get(&object) else {
+            return Ok(E_INVALIDARG);
+        };
+        entry.owner.unwrap_or(object)
+    };
+    if lock {
+        let mut ext = ext(context.state);
+        let Some(target) = ext.objects.get_mut(&canonical) else {
+            return Ok(E_INVALIDARG);
+        };
+        if target.references == u32::MAX || target.external_locks == u32::MAX {
+            return Ok(E_OUTOFMEMORY);
+        }
+        target.references += 1;
+        target.external_locks += 1;
+        return Ok(S_OK);
+    }
+    {
+        let mut ext = ext(context.state);
+        let Some(target) = ext.objects.get_mut(&canonical) else {
+            return Ok(E_INVALIDARG);
+        };
+        if target.external_locks == 0 {
+            return Ok(E_INVALIDARG);
+        }
+        target.external_locks -= 1;
+    }
+    let _ = release_object(context.state, context.memory, canonical)?;
     Ok(S_OK)
 }
 

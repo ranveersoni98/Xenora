@@ -8811,6 +8811,15 @@ service combase.dll CoCreateFreeThreadedMarshaler(outer: ptr, marshaler: ptr) ->
     ref combaseapi.h CoCreateFreeThreadedMarshaler
     test runtime_com_extensions::free_threaded_marshaler_has_guest_vtable_lifetime
 
+service combase.dll CoLockObjectExternal(object: ptr, lock: bool32, last_unlock_releases: bool32) -> i32
+    handler co_lock_object_external
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails CO_E_NOTINITIALIZED before COM initialization and E_INVALIDARG for null, foreign or unknown objects or an unlock without a matching lock; only strong process-local locks on Xenora-owned objects are represented, not ORPC stub-manager weak references
+    ref combaseapi.h CoLockObjectExternal
+    test runtime_com_extensions::external_lock_keeps_canonical_object_alive_until_unlock
+
 service combase.dll CoMarshalInterface(stream: ptr, iid: ptr, object: ptr, destination: u32, reserved: ptr, flags: u32) -> i32
     handler co_marshal_interface
     status partial

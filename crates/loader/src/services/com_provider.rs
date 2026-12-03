@@ -628,3 +628,218 @@ mod phoenix_xix_validation_tests {
         assert_eq!(ctx.memory.read_u32(0x10330), Ok(E_UNEXPECTED as u32));
     }
 }
+
+
+// PHOENIX XX: explicitly configured in-process guest COM server activation.
+// The embedding application must keep the actual initialized server image
+// mapped for the entire session. No module discovery, SCM or local proxy.
+#[derive(Clone, Copy, Debug)]
+pub struct GuestInprocServer {
+    pub clsid: [u8; 16],
+    pub dll_get_class_object: u64,
+}
+
+use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, Win64Args};
+
+/// Install callbacks once, after the standard service registry is populated.
+/// Entries are explicit, session-local and limited to in-process activation.
+/// The caller must supply executable exports from authorized, initialized
+/// guest modules and retain their mappings. Ordinary registries are unchanged.
+pub fn register_guest_inproc_servers(
+    registry: &mut ImportRegistry,
+    state: &Arc<ServicesState>,
+    servers: &[GuestInprocServer],
+) -> bool {
+    if servers.is_empty() || servers.len() > MAX_CLASSES
+        || !registry.has_binding("combase.dll", "CoCreateInstance")
+        || !registry.has_binding("combase.dll", "CoGetClassObject") {
+        return false;
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    for server in servers {
+        if server.clsid == [0; 16] || server.dll_get_class_object == 0
+            || entries.insert(server.clsid, server.dll_get_class_object).is_some() {
+            return false;
+        }
+    }
+    let entries = Arc::new(entries);
+    for (symbol, factory) in [("CoGetClassObject", true), ("CoCreateInstance", false)] {
+        let entries = Arc::clone(&entries);
+        let state = Arc::clone(state);
+        registry.attach_phoenix_callback("combase.dll", symbol, move |args, teb, memory, scratch| {
+            begin_inproc(&state, &entries, factory, args, teb, memory, scratch)
+        });
+    }
+    true
+}
+
+fn callback_hr(hr: i32) -> CallbackStart { CallbackStart::Return(hr as u32 as u64) }
+fn step_hr(hr: i32) -> CallbackStep { CallbackStep::Return(hr as u32 as u64) }
+
+fn begin_inproc(
+    state: &Arc<ServicesState>, entries: &std::collections::BTreeMap<[u8;16], u64>,
+    factory: bool, args: &Win64Args, teb: u64, memory: &mut GuestMemory, scratch: u64,
+) -> Result<CallbackStart, ExitReason> {
+    let output = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
+    let contexts = if factory { args.rdx as u32 } else { args.r8 as u32 };
+    let fallback = |memory: &mut GuestMemory| {
+        let mut ctx = ServiceContext { state, teb, memory };
+        let hr = if factory {
+            super::com::co_get_class_object(&mut ctx, args.rcx, contexts, args.r8, args.r9, output)?
+        } else {
+            super::com::co_create_instance(&mut ctx, args.rcx, args.rdx, contexts, args.r9, output)?
+        };
+        Ok(callback_hr(hr))
+    };
+    // Only in-process contexts, not remote/SCM, and preserve the ordinary
+    // handlers for unconfigured identities and unsupported call shapes.
+    if contexts & 1 == 0 || contexts & !0x5 != 0 || (factory && args.r8 != 0)
+        || args.rcx == 0 || args.r9 == 0 || output == 0
+        || state.com().identity(teb).is_none() {
+        return fallback(memory);
+    }
+    let mut clsid = [0;16];
+    memory.read_bytes(args.rcx, &mut clsid).map_err(ExitReason::MemoryFault)?;
+    let Some(&entry) = entries.get(&clsid) else { return fallback(memory); };
+    let mut iid = [0;16];
+    memory.read_bytes(args.r9, &mut iid).map_err(ExitReason::MemoryFault)?;
+    memory.check_write(output, 8).map_err(ExitReason::MemoryFault)?;
+    memory.write_u64(output, 0).map_err(ExitReason::MemoryFault)?;
+    // Explicitly reject aggregation in this bounded in-process subset.
+    if !factory && args.rdx != 0 { return Ok(callback_hr(0x8004_0110u32 as i32)); }
+    if memory.fetch_instruction_byte(entry).is_err() { return Ok(callback_hr(E_UNEXPECTED)); }
+    memory.write_bytes(scratch, if factory { &iid } else { &IID_ICLASSFACTORY })
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(CallbackStart::Call {
+        task: Box::new(InprocActivation { output, scratch, iid, factory_only: factory,
+            phase: InprocPhase::GetFactory }),
+        entry, args: [args.rcx, scratch, output, 0],
+    })
+}
+
+enum InprocPhase {
+    GetFactory,
+    Create { factory: u64, release: u64 },
+    Release { object: u64, hr: i32 },
+    Done,
+}
+struct InprocActivation {
+    output: u64,
+    scratch: u64,
+    iid: [u8;16],
+    factory_only: bool,
+    phase: InprocPhase,
+}
+impl CallbackTask for InprocActivation {
+    fn resume(&mut self, result: u64, _teb: u64, memory: &mut GuestMemory)
+        -> Result<CallbackStep, ExitReason> {
+        let hr = result as u32 as i32;
+        match std::mem::replace(&mut self.phase, InprocPhase::Done) {
+            InprocPhase::GetFactory => {
+                let pointer = memory.read_u64(self.output).map_err(ExitReason::MemoryFault)?;
+                memory.write_u64(self.output, 0).map_err(ExitReason::MemoryFault)?;
+                if hr < 0 { return Ok(step_hr(hr)); }
+                let required = if self.factory_only { &self.iid } else { &IID_ICLASSFACTORY };
+                if !validate_interface(memory, pointer, required) {
+                    return Ok(step_hr(E_UNEXPECTED));
+                }
+                if self.factory_only {
+                    memory.write_u64(self.output, pointer).map_err(ExitReason::MemoryFault)?;
+                    return Ok(step_hr(hr));
+                }
+                let vtable = memory.read_u64(pointer).map_err(ExitReason::MemoryFault)?;
+                let release = memory.read_u64(vtable + 16).map_err(ExitReason::MemoryFault)?;
+                let create = memory.read_u64(vtable + 24).map_err(ExitReason::MemoryFault)?;
+                memory.write_bytes(self.scratch, &self.iid).map_err(ExitReason::MemoryFault)?;
+                self.phase = InprocPhase::Create { factory: pointer, release };
+                Ok(CallbackStep::Call { entry: create, args: [pointer, 0, self.scratch, self.output] })
+            }
+            InprocPhase::Create { factory, release } => {
+                let pointer = memory.read_u64(self.output).map_err(ExitReason::MemoryFault)?;
+                memory.write_u64(self.output, 0).map_err(ExitReason::MemoryFault)?;
+                let (object, hr) = if hr < 0 { (0, hr) }
+                    else if validate_interface(memory, pointer, &self.iid) { (pointer, hr) }
+                    else { (0, E_UNEXPECTED) };
+                self.phase = InprocPhase::Release { object, hr };
+                Ok(CallbackStep::Call { entry: release, args: [factory, 0, 0, 0] })
+            }
+            InprocPhase::Release { object, hr } => {
+                // Release returns ULONG, not HRESULT. Publish only the retained
+                // object's owned reference after the factory has been released.
+                let (object, hr) = if hr >= 0 && !validate_interface(memory, object, &self.iid) {
+                    (0, E_UNEXPECTED)
+                } else { (object, hr) };
+                memory.write_u64(self.output, object).map_err(ExitReason::MemoryFault)?;
+                Ok(step_hr(hr))
+            }
+            InprocPhase::Done => Ok(step_hr(E_UNEXPECTED)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod phoenix_xx_inproc_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    const OUT: u64 = 0x10040;
+    const SCRATCH: u64 = 0x10080;
+    const FACTORY: u64 = 0x10100;
+    const OBJECT: u64 = 0x10110;
+    const ENTRY: u64 = 0x20000;
+    fn setup() -> (Arc<ServicesState>, GuestMemory, Win64Args, std::collections::BTreeMap<[u8;16],u64>) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m.map_region_with_data(ENTRY, 16, MemoryPermissions::READ_EXECUTE, &[0xc3;16]).unwrap();
+        m.write_bytes(0x10000, &[0x67;16]).unwrap();
+        m.write_bytes(0x10020, &[0x68;16]).unwrap();
+        m.write_u64(0x10400+40, OUT).unwrap();
+        m.write_u64(FACTORY, 0x10200).unwrap();
+        m.write_u64(OBJECT, 0x10300).unwrap();
+        for i in 0..5 { m.write_u64(0x10200+i*8, ENTRY+i).unwrap(); }
+        for i in 0..3 { m.write_u64(0x10300+i*8, ENTRY+i).unwrap(); }
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut m };
+        assert_eq!(super::super::com::co_initialize_ex(&mut ctx, 0, 2), Ok(0));
+        let args = Win64Args { rcx: 0x10000, rdx: 0, r8: 1, r9: 0x10020, rsp: 0x10400 };
+        (state, m, args, std::collections::BTreeMap::from([([0x67;16],ENTRY)]))
+    }
+    #[test]
+    fn factory_create_release_preserves_owned_object() {
+        let (state, mut m, args, entries) = setup();
+        let CallbackStart::Call { mut task, entry, args: call } = begin_inproc(&state,&entries,false,&args,1,&mut m,SCRATCH).unwrap() else { panic!("expected DllGetClassObject") };
+        assert_eq!((entry,call), (ENTRY,[0x10000,SCRATCH,OUT,0]));
+        let mut iid = [0;16]; m.read_bytes(SCRATCH,&mut iid).unwrap(); assert_eq!(iid,IID_ICLASSFACTORY);
+        m.write_u64(OUT,FACTORY).unwrap();
+        assert!(matches!(task.resume(0,1,&mut m).unwrap(), CallbackStep::Call { entry, args } if entry == ENTRY+3 && args == [FACTORY,0,SCRATCH,OUT]));
+        m.read_bytes(SCRATCH,&mut iid).unwrap(); assert_eq!(iid,[0x68;16]);
+        m.write_u64(OUT,OBJECT).unwrap();
+        assert!(matches!(task.resume(0,1,&mut m).unwrap(), CallbackStep::Call { entry, args } if entry == ENTRY+2 && args[0] == FACTORY));
+        assert_eq!(m.read_u64(OUT),Ok(0));
+        assert!(matches!(task.resume(0,1,&mut m).unwrap(),CallbackStep::Return(0)));
+        assert_eq!(m.read_u64(OUT),Ok(OBJECT));
+    }
+    #[test]
+    fn failed_creation_still_releases_factory() {
+        let (state, mut m, args, entries) = setup();
+        let CallbackStart::Call { mut task, .. } = begin_inproc(&state,&entries,false,&args,1,&mut m,SCRATCH).unwrap() else { panic!() };
+        m.write_u64(OUT,FACTORY).unwrap();
+        assert!(matches!(task.resume(0,1,&mut m).unwrap(),CallbackStep::Call{..}));
+        assert!(matches!(task.resume(E_NOINTERFACE as u32 as u64,1,&mut m).unwrap(),CallbackStep::Call{entry,..} if entry==ENTRY+2));
+        assert!(matches!(task.resume(7,1,&mut m).unwrap(),CallbackStep::Return(hr) if hr==E_NOINTERFACE as u32 as u64));
+        assert_eq!(m.read_u64(OUT),Ok(0));
+    }
+    #[test]
+    fn class_lookup_transfers_factory_and_unregistered_is_unchanged() {
+        let (state, mut m, mut args, entries) = setup();
+        args.rdx=1; args.r8=0;
+        m.write_bytes(args.r9,&IID_ICLASSFACTORY).unwrap();
+        let CallbackStart::Call { mut task, .. } = begin_inproc(&state,&entries,true,&args,1,&mut m,SCRATCH).unwrap() else { panic!() };
+        m.write_u64(OUT,FACTORY).unwrap();
+        assert!(matches!(task.resume(0,1,&mut m).unwrap(),CallbackStep::Return(0)));
+        assert_eq!(m.read_u64(OUT),Ok(FACTORY));
+        m.write_bytes(args.rcx,&[0x69;16]).unwrap();
+        assert!(matches!(begin_inproc(&state,&entries,true,&args,1,&mut m,SCRATCH).unwrap(),CallbackStart::Return(hr) if hr==super::super::com::REGDB_E_CLASSNOTREG as u32 as u64));
+        assert_eq!(m.read_u64(OUT),Ok(0));
+    }
+}

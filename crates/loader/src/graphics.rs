@@ -3074,11 +3074,10 @@ impl GraphicsContext {
         let mut push = |handle: GraphicsHandle| out.push(handle);
         match command {
             GraphicsCommand::ResourceBarrier { resource, .. } => push(*resource),
-            GraphicsCommand::SetRenderTargets { color_target, .. } => {
-                if let Some(target) = color_target {
-                    push(*target);
-                }
-            }
+            GraphicsCommand::SetRenderTargets {
+                color_target: Some(target),
+                ..
+            } => push(*target),
             GraphicsCommand::ClearRenderTarget { target, .. } => push(*target),
             GraphicsCommand::SetVertexBuffer { resource, .. } => push(*resource),
             GraphicsCommand::SetIndexBuffer { resource, .. } => push(*resource),

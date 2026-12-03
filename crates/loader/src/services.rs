@@ -1938,7 +1938,69 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     // Last: the module catalog lists every service registered before it.
     wave87_register_api_sets(registry);
     wave87b_crt::register(registry);
+    register_msvcp_win_aliases(registry);
     modules::register(registry, &state);
+
+    // PHOENIX II: Wave 110 API-set recovery
+    registry.alias("api-ms-win-core-com-l1-1-0.dll", "combase.dll", "CoWaitForMultipleHandles");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "RoTransformError");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "RoOriginateError");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "SetRestrictedErrorInfo");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "GetRestrictedErrorInfo");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-0.dll", "combase.dll", "RoOriginateErrorW");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-1.dll", "combase.dll", "RoGetMatchingRestrictedErrorInfo");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-1.dll", "combase.dll", "IsErrorPropagationEnabled");
+    registry.alias("api-ms-win-core-winrt-error-l1-1-1.dll", "combase.dll", "RoReportFailedDelegate");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventUnregister");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventSetInformation");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventWriteTransfer");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventRegister");
+    registry.alias("api-ms-win-eventing-provider-l1-1-0.dll", "advapi32.dll", "EventActivityIdControl");
+    registry.alias("api-ms-win-core-winrt-l1-1-0.dll", "combase.dll", "RoActivateInstance");
+    registry.alias("api-ms-win-core-winrt-l1-1-0.dll", "combase.dll", "RoGetActivationFactory");
+    registry.alias("api-ms-win-core-winrt-robuffer-l1-1-0.dll", "wintypes.dll", "RoGetBufferMarshaler");
+
+    // PHOENIX II: Wave 111 OLE ordinal recovery
+    registry.try_ordinal_alias("oleaut32.dll", "SysAllocString", 2).expect("OLE ordinal 2");
+    registry.try_ordinal_alias("oleaut32.dll", "SysFreeString", 6).expect("OLE ordinal 6");
+    registry.try_ordinal_alias("oleaut32.dll", "SysStringLen", 7).expect("OLE ordinal 7");
+    registry.try_ordinal_alias("oleaut32.dll", "VariantInit", 8).expect("OLE ordinal 8");
+    registry.try_ordinal_alias("oleaut32.dll", "VariantClear", 9).expect("OLE ordinal 9");
+}
+
+// msvcp_win.dll is the Windows-shipped import name for the same documented
+// MSVC STL ABI implemented by the existing msvcp140 services.  Alias only
+// symbols with a concrete implementation; unsupported exports remain errors.
+fn register_msvcp_win_aliases(registry: &mut ImportRegistry) {
+    let symbols = [
+        "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+        "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+        "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+        "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+        "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+        "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+        "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+        "?_Incref@facet@locale@std@@UEAAXXZ",
+        "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+        "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
+        "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ",
+        "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+        "??1_Locinfo@std@@QEAA@XZ",
+        "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+        "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z",
+        "??1_Lockit@std@@QEAA@XZ",
+        "??0_Lockit@std@@QEAA@H@Z",
+        "_Cnd_broadcast", "_Cnd_wait", "_Cnd_destroy_in_situ", "_Cnd_init_in_situ",
+        "_Mtx_unlock", "_Mtx_lock", "_Mtx_destroy_in_situ",
+        "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ",
+        "_Mtx_init_in_situ",
+        "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
+    ];
+    for symbol in symbols {
+        registry.alias("msvcp_win.dll", "msvcp140.dll", symbol);
+    }
 }
 
 /// Implementations behind the generated adapters. A failure the guest can
@@ -3785,13 +3847,23 @@ pub(crate) mod handlers {
         Ok(true)
     }
 
-    /// UnhandledExceptionFilter answers the fail-safe zero.
+    /// Bounded non-debugged unhandled filter; registered callbacks are refused.
     pub fn unhandled_exception_filter(
         context: &mut ServiceContext<'_>,
         exception_pointers: u64,
     ) -> Outcome<u64> {
-        let _ = (context, exception_pointers);
-        super::errors::unhandled_exception_filter_typed()
+        let record = context.memory.read_u64(exception_pointers).map_err(ExitReason::MemoryFault)?;
+        let registers = context.memory.read_u64(exception_pointers.checked_add(8).ok_or(ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?).map_err(ExitReason::MemoryFault)?;
+        let mut record_bytes = [0u8; 152];
+        context.memory.read_bytes(record, &mut record_bytes).map_err(ExitReason::MemoryFault)?;
+        let mut context_bytes = [0u8; 1232];
+        context.memory.read_bytes(registers, &mut context_bytes).map_err(ExitReason::MemoryFault)?;
+        if context.memory.unhandled_filter != 0 {
+            return Err(ExitReason::IllegalInstruction(0xfe));
+        }
+        // No guest debugger or host error dialog is attached. Select the
+        // enclosing exception handler; this does not resume faulting code.
+        Ok(1)
     }
 
     /// CreateFileMappingW creates a paging-file-backed mapping object.
@@ -11605,6 +11677,11 @@ pub(crate) mod handlers {
 }
 
 const WAVE87_API_SETS: &[(&str, &str, &str)] = &[
+    ("api-ms-win-core-processthreads-l1-1-0.dll", "advapi32.dll", "OpenProcessToken"),
+    ("api-ms-win-core-processthreads-l1-1-1.dll", "kernel32.dll", "OpenProcess"),
+    ("api-ms-win-security-base-l1-1-0.dll", "advapi32.dll", "GetTokenInformation"),
+    ("api-ms-win-core-registry-l1-1-0.dll", "advapi32.dll", "RegCreateKeyExW"),
+    ("api-ms-win-core-registry-l1-1-0.dll", "advapi32.dll", "RegSetValueExW"),
     (
         "api-ms-win-core-synch-ansi-l1-1-0.dll",
         "kernel32.dll",

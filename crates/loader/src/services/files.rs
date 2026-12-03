@@ -2942,6 +2942,13 @@ pub(super) fn get_file_attributes_typed(
     let Some(path) = reader(state, memory, path_ptr).map_err(ExitReason::MemoryFault)? else {
         return state.fail(teb, INVALID_NAME, INVALID_ATTRIBUTES);
     };
+    let diagnostic = std::env::var_os("XENORA_MODULE_TRACE").is_some();
+    if diagnostic {
+        eprintln!(
+            "[file-attributes] normalized-path={path:?} wide={}",
+            !narrow
+        );
+    }
     let objects = state.objects.lock().expect("guest object state");
     if objects.directories.contains(&path) {
         return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
@@ -2958,6 +2965,9 @@ pub(super) fn get_file_attributes_typed(
     } else {
         PATH_NOT_FOUND
     };
+    if diagnostic {
+        eprintln!("[file-attributes] result=missing last-error={error}");
+    }
     state.fail(teb, error, INVALID_ATTRIBUTES)
 }
 

@@ -654,6 +654,92 @@ fn xenora_create_descriptor_heap(
     Ok(ok())
 }
 
+/// Copy a contiguous range of descriptors between two guest heaps.
+fn xenora_copy_descriptors(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let dst_heap = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let dst_slot = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
+    let src_heap = args.get(2, memory).map_err(ExitReason::MemoryFault)?;
+    let src_slot = args.get(3, memory).map_err(ExitReason::MemoryFault)? as u32;
+    let count = args.get(4, memory).map_err(ExitReason::MemoryFault)? as u32;
+    let Some((dst_handle, dst_info)) = named_heap(state, dst_heap, memory) else {
+        return Ok(invalid_arg());
+    };
+    let Some((src_handle, src_info)) = named_heap(state, src_heap, memory) else {
+        return Ok(invalid_arg());
+    };
+    if dst_info.heap_type != src_info.heap_type
+        || dst_info.device != src_info.device
+        || dst_slot
+            .checked_add(count)
+            .is_none_or(|end| end > dst_info.num_descriptors)
+        || src_slot
+            .checked_add(count)
+            .is_none_or(|end| end > src_info.num_descriptors)
+    {
+        return Ok(invalid_arg());
+    }
+    let mut graphics = lock_graphics(state)?;
+    match graphics.copy_descriptors(dst_handle, dst_slot, src_handle, src_slot, count) {
+        Ok(()) => Ok(ok()),
+        Err(error) => Ok(binding_hresult(&error)),
+    }
+}
+
+/// Copy descriptors within one heap, the `CopyDescriptorsSimple` shape.
+fn xenora_copy_descriptors_simple(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let heap = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
+    let dst_slot = args.get(1, memory).map_err(ExitReason::MemoryFault)? as u32;
+    let src_slot = args.get(2, memory).map_err(ExitReason::MemoryFault)? as u32;
+    let count = args.get(3, memory).map_err(ExitReason::MemoryFault)? as u32;
+    let Some((heap_handle, info)) = named_heap(state, heap, memory) else {
+        return Ok(invalid_arg());
+    };
+    if dst_slot
+        .checked_add(count)
+        .is_none_or(|end| end > info.num_descriptors)
+        || src_slot
+            .checked_add(count)
+            .is_none_or(|end| end > info.num_descriptors)
+    {
+        return Ok(invalid_arg());
+    }
+    let mut graphics = lock_graphics(state)?;
+    match graphics.copy_descriptors_simple(heap_handle, dst_slot, src_slot, count) {
+        Ok(()) => Ok(ok()),
+        Err(error) => Ok(binding_hresult(&error)),
+    }
+}
+
+/// Write the increment size for a `D3D12_DESCRIPTOR_HEAP_TYPE` to `pOut`.
+fn xenora_get_descriptor_handle_increment_size(
+    state: &Arc<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let heap_type = args.get(0, memory).map_err(ExitReason::MemoryFault)? as u32;
+    let out = args.get(1, memory).map_err(ExitReason::MemoryFault)?;
+    if out == 0 || !memory.check_write(out, 4).is_ok() {
+        return Ok(invalid_arg());
+    }
+    let graphics = lock_graphics(state)?;
+    let increment = match graphics.descriptor_handle_increment_size(heap_type) {
+        Ok(increment) => increment,
+        Err(error) => return Ok(binding_hresult(&error)),
+    };
+    if memory.write_u32(out, increment).is_err() {
+        return Ok(invalid_arg());
+    }
+    Ok(ok())
+}
+
 /// Write a shader resource view over a texture into a heap slot.
 fn xenora_create_shader_resource_view(
     state: &Arc<ServicesState>,
@@ -1483,6 +1569,15 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     export!("XenoraCreateRenderTarget", xenora_create_render_target);
     export!("XenoraCreateTexture2D", xenora_create_texture2d);
     export!("XenoraCreateDescriptorHeap", xenora_create_descriptor_heap);
+    export!("XenoraCopyDescriptors", xenora_copy_descriptors);
+    export!(
+        "XenoraCopyDescriptorsSimple",
+        xenora_copy_descriptors_simple
+    );
+    export!(
+        "XenoraGetDescriptorHandleIncrementSize",
+        xenora_get_descriptor_handle_increment_size
+    );
     export!(
         "XenoraCreateShaderResourceView",
         xenora_create_shader_resource_view

@@ -15,9 +15,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod formats;
 mod reference;
+mod sampling;
 
 pub use reference::SoftwareBackend;
+pub use xenora_texture::{AddressMode, BorderColor, FilterMode, SamplerDesc};
 
 /// Largest render-target width.
 pub const MAX_RENDER_WIDTH: u32 = 1920;
@@ -35,6 +38,8 @@ pub const MIN_VERTEX_STRIDE: u32 = 32;
 pub const MAX_VERTEX_STRIDE: u32 = 2048;
 /// Most vertices or indices one draw may fetch.
 pub const MAX_DRAW_ELEMENTS: u32 = 1 << 18;
+/// Most instances one draw may emit.
+pub const MAX_DRAW_INSTANCES: u32 = 4096;
 /// Most draws one render pass may hold.
 pub const MAX_PASS_DRAWS: usize = 256;
 /// Fragments one software reference submission may shade.
@@ -45,13 +50,27 @@ pub const MAX_REFERENCE_FRAGMENTS: u64 = 64 << 20;
 pub enum Format {
     /// `DXGI_FORMAT_R8G8B8A8_UNORM`.
     Rgba8Unorm,
+    /// `DXGI_FORMAT_B8G8R8A8_UNORM`.
+    Bgra8Unorm,
+    /// `DXGI_FORMAT_R16G16B16A16_FLOAT`.
+    Rgba16Float,
+    /// `DXGI_FORMAT_D32_FLOAT`.
+    D32Float,
+    /// `DXGI_FORMAT_D24_UNORM_S8_UINT`. Apple GPUs have no 24-bit depth
+    /// format, so both backends keep the depth as `float` and convert to the
+    /// 24-bit layout only when the texture is read back.
+    D24UnormS8Uint,
 }
 
 impl Format {
     /// The format a DXGI code names, if the pipeline supports it.
     pub const fn from_dxgi(value: u32) -> Option<Self> {
         match value {
+            10 => Some(Self::Rgba16Float),
             28 => Some(Self::Rgba8Unorm),
+            40 => Some(Self::D32Float),
+            45 => Some(Self::D24UnormS8Uint),
+            87 => Some(Self::Bgra8Unorm),
             _ => None,
         }
     }
@@ -59,40 +78,67 @@ impl Format {
     /// The DXGI code of the format.
     pub const fn dxgi(self) -> u32 {
         match self {
+            Self::Rgba16Float => 10,
             Self::Rgba8Unorm => 28,
+            Self::D32Float => 40,
+            Self::D24UnormS8Uint => 45,
+            Self::Bgra8Unorm => 87,
         }
     }
 
-    /// Bytes of one texel.
+    /// Bytes of one texel as a readback or upload lays it out.
     pub const fn bytes_per_texel(self) -> usize {
         match self {
-            Self::Rgba8Unorm => 4,
+            Self::Rgba8Unorm | Self::Bgra8Unorm | Self::D32Float | Self::D24UnormS8Uint => 4,
+            Self::Rgba16Float => 8,
         }
+    }
+
+    /// Whether the format is a depth format.
+    pub const fn is_depth(self) -> bool {
+        matches!(self, Self::D32Float | Self::D24UnormS8Uint)
+    }
+
+    /// Whether the format carries a stencil plane.
+    pub const fn has_stencil(self) -> bool {
+        matches!(self, Self::D24UnormS8Uint)
     }
 }
 
-/// A single-level, single-slice two-dimensional texture.
+/// A single-slice two-dimensional texture with a mip chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureDesc {
-    /// Width in texels.
+    /// Width of level 0 in texels.
     pub width: u32,
-    /// Height in texels.
+    /// Height of level 0 in texels.
     pub height: u32,
+    /// Levels, from 1 to the full chain down to one texel.
+    pub mip_levels: u32,
     /// Texel format.
     pub format: Format,
-    /// Whether the texture may be bound as a render target.
+    /// Whether level 0 may be bound as a render target.
     pub render_target: bool,
+    /// Whether the texture may be bound as a depth-stencil target. Depth
+    /// formats require it and have one level.
+    pub depth_stencil: bool,
 }
 
 impl TextureDesc {
-    /// Check the extent against the pipeline limits. A render target is also
-    /// bounded by [`MAX_RENDER_WIDTH`] and [`MAX_RENDER_HEIGHT`].
+    /// Check the extent and the level count against the pipeline limits. A
+    /// render target is also bounded by [`MAX_RENDER_WIDTH`] and
+    /// [`MAX_RENDER_HEIGHT`].
     ///
     /// # Errors
     ///
-    /// Returns [`FrameError::Invalid`] for an empty or oversized extent.
+    /// Returns [`FrameError::Invalid`] for an empty or oversized extent, or a
+    /// level count outside the chain of that extent.
     pub fn validate(&self) -> Result<(), FrameError> {
-        let (max_width, max_height) = if self.render_target {
+        if self.depth_stencil != self.format.is_depth()
+            || (self.depth_stencil && (self.render_target || self.mip_levels != 1))
+        {
+            return Err(FrameError::Invalid("texture usage of the format"));
+        }
+        let (max_width, max_height) = if self.render_target || self.depth_stencil {
             (MAX_RENDER_WIDTH, MAX_RENDER_HEIGHT)
         } else {
             (MAX_TEXTURE_DIMENSION, MAX_TEXTURE_DIMENSION)
@@ -101,18 +147,94 @@ impl TextureDesc {
         {
             return Err(FrameError::Invalid("texture extent"));
         }
+        if self.mip_levels == 0 || self.mip_levels > Self::full_chain(self.width, self.height) {
+            return Err(FrameError::Invalid("mip levels"));
+        }
         Ok(())
     }
 
-    /// Bytes of one tightly packed row.
-    pub const fn row_bytes(&self) -> usize {
-        self.width as usize * self.format.bytes_per_texel()
+    /// Levels of the full mip chain of an extent.
+    pub const fn full_chain(width: u32, height: u32) -> u32 {
+        let larger = if width > height { width } else { height };
+        u32::BITS - larger.leading_zeros()
     }
 
-    /// Bytes of the tightly packed texture.
-    pub const fn byte_len(&self) -> usize {
-        self.row_bytes() * self.height as usize
+    /// Width and height of `level`; each halves, rounding down, to at least
+    /// one texel.
+    pub fn level_extent(&self, level: u32) -> (u32, u32) {
+        let halve = |size: u32| size.checked_shr(level).unwrap_or(0).max(1);
+        (halve(self.width), halve(self.height))
     }
+
+    /// Bytes of one tightly packed row of `level`.
+    pub fn row_bytes(&self, level: u32) -> usize {
+        self.level_extent(level).0 as usize * self.format.bytes_per_texel()
+    }
+
+    /// Bytes of the tightly packed `level`.
+    pub fn level_bytes(&self, level: u32) -> usize {
+        self.row_bytes(level) * self.level_extent(level).1 as usize
+    }
+
+    /// Bytes of every level together.
+    pub fn byte_len(&self) -> usize {
+        (0..self.mip_levels)
+            .map(|level| self.level_bytes(level))
+            .sum()
+    }
+}
+
+/// A rectangle of texels in one mip level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    /// Mip level.
+    pub level: u32,
+    /// First column.
+    pub x: u32,
+    /// First row.
+    pub y: u32,
+    /// Columns.
+    pub width: u32,
+    /// Rows.
+    pub height: u32,
+}
+
+impl Region {
+    /// The whole of `level` of a texture.
+    pub fn whole(desc: &TextureDesc, level: u32) -> Self {
+        let (width, height) = desc.level_extent(level);
+        Self {
+            level,
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    /// Whether the rectangle is non-empty and inside its level of `desc`.
+    pub fn fits(&self, desc: &TextureDesc) -> bool {
+        if self.level >= desc.mip_levels {
+            return false;
+        }
+        let (width, height) = desc.level_extent(self.level);
+        let inside = |start: u32, length: u32, limit: u32| {
+            length > 0 && start.checked_add(length).is_some_and(|end| end <= limit)
+        };
+        inside(self.x, self.width, width) && inside(self.y, self.height, height)
+    }
+}
+
+/// The levels of a texture a draw samples, as a shader resource view names
+/// them. Level 0 of the view is `first_level` of the texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureBinding {
+    /// Texture.
+    pub id: u64,
+    /// Most detailed level.
+    pub first_level: u32,
+    /// Levels in the view.
+    pub levels: u32,
 }
 
 /// The viewport of a draw, as in `D3D12_VIEWPORT`.
@@ -285,14 +407,123 @@ impl Elements {
 /// The fixed programs of the pipeline.
 ///
 /// Every program reads a vertex stream of `{float4 position, float4
-/// attribute}` records and two constant buffers. Vertex constants (b0): four
-/// `float4` rows of a matrix at byte 0. Pixel constants (b1): `float4 tint`
-/// at byte 0. The clip-space position is `float4(dot(row0, p), dot(row1, p),
-/// dot(row2, p), dot(row3, p))` for the vertex position `p`.
+/// attribute}` records, an optional instance stream of `{float4 offset and
+/// scale, float4 tint}` records, and two constant buffers. Vertex constants
+/// (b0): four `float4` rows of the matrix at byte 0, a `float4` instance step
+/// at byte 64 and four rows of a light matrix at byte 80. Pixel constants
+/// (b1): `float4 tint` at byte 0 and `float4 sampling` at byte 16.
+///
+/// For instance `i` (`SV_InstanceID`) with record `r` (offset zero, scale one
+/// and white tint without a stream) and vertex position `p`, the local
+/// position is `(p.xyz * r.w + r.xyz + i * step.xyz, p.w)`; the clip and
+/// light positions are the dot products of the matrix rows with it. Every
+/// program multiplies its result by the instance tint and the pixel tint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Program {
     /// The pixel is the interpolated attribute multiplied by the tint.
     Color,
+    /// The pixel is texture t0 sampled with sampler s0 at the attribute's
+    /// `xy`, multiplied by the tint. A non-negative `sampling.x` is an
+    /// explicit level of detail (`SampleLevel`); a negative one selects the
+    /// implicit level from the screen-space derivatives (`Sample`).
+    Textured,
+    /// As [`Self::Textured`], then shadowed against depth texture t1: the
+    /// light-space position `l` (the vertex constants' light matrix applied
+    /// to the vertex) is divided by `l.w`, and when its texel of t1 holds a
+    /// depth less than `l.z - sampling.y`, the colour is multiplied by
+    /// `sampling.z`. Positions outside the light's view are lit.
+    Shadowed,
+}
+
+/// A `D3D12_COMPARISON_FUNC`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompareFunction {
+    /// Never passes.
+    Never,
+    /// Passes when the new depth is less.
+    Less,
+    /// Passes when the depths are equal.
+    Equal,
+    /// Passes when the new depth is less or equal.
+    LessEqual,
+    /// Passes when the new depth is greater.
+    Greater,
+    /// Passes when the depths differ.
+    NotEqual,
+    /// Passes when the new depth is greater or equal.
+    GreaterEqual,
+    /// Always passes.
+    Always,
+}
+
+impl CompareFunction {
+    /// The function a D3D12 code names.
+    pub const fn from_d3d12(value: u32) -> Option<Self> {
+        Some(match value {
+            1 => Self::Never,
+            2 => Self::Less,
+            3 => Self::Equal,
+            4 => Self::LessEqual,
+            5 => Self::Greater,
+            6 => Self::NotEqual,
+            7 => Self::GreaterEqual,
+            8 => Self::Always,
+            _ => return None,
+        })
+    }
+
+    /// Whether `new` passes against `held`.
+    pub fn passes(self, new: f32, held: f32) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Less => new < held,
+            Self::Equal => new == held,
+            Self::LessEqual => new <= held,
+            Self::Greater => new > held,
+            Self::NotEqual => new != held,
+            Self::GreaterEqual => new >= held,
+            Self::Always => true,
+        }
+    }
+}
+
+/// What the stencil plane does, a bounded subset of the D3D12 stencil state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StencilMode {
+    /// The stencil plane is ignored.
+    Disabled,
+    /// A pixel that passes the depth test replaces the stencil value with the
+    /// reference.
+    Replace,
+    /// A pixel passes only where the stencil value equals the reference; the
+    /// plane is unchanged.
+    TestEqual,
+}
+
+/// Depth and stencil state of a pipeline that has a depth target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DepthState {
+    /// Format of the depth target.
+    pub format: Format,
+    /// Whether the depth test runs.
+    pub test: bool,
+    /// Whether passing pixels write their depth. Requires the test.
+    pub write: bool,
+    /// The comparison.
+    pub compare: CompareFunction,
+    /// The stencil behaviour; needs a stencil plane unless disabled.
+    pub stencil: StencilMode,
+}
+
+/// Which faces a pipeline discards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CullMode {
+    /// None.
+    None,
+    /// Front faces.
+    Front,
+    /// Back faces.
+    Back,
 }
 
 /// Everything a backend compiles into one pipeline state.
@@ -300,8 +531,50 @@ pub enum Program {
 pub struct PipelineDesc {
     /// The program.
     pub program: Program,
-    /// Format of the colour target.
-    pub color_format: Format,
+    /// Format of the colour target; `None` renders depth only.
+    pub color_format: Option<Format>,
+    /// Depth and stencil state; `None` when no depth target is bound.
+    pub depth: Option<DepthState>,
+    /// Face culling.
+    pub cull: CullMode,
+    /// Whether counter-clockwise triangles on screen face front.
+    pub front_counter_clockwise: bool,
+}
+
+impl PipelineDesc {
+    /// A pipeline of `program` into one colour target, without depth or
+    /// culling.
+    pub const fn color(program: Program, format: Format) -> Self {
+        Self {
+            program,
+            color_format: Some(format),
+            depth: None,
+            cull: CullMode::None,
+            front_counter_clockwise: false,
+        }
+    }
+
+    /// Check that the targets and states agree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError::Invalid`] otherwise.
+    pub fn validate(&self) -> Result<(), FrameError> {
+        if self.color_format.is_some_and(Format::is_depth) {
+            return Err(FrameError::Invalid("depth format as a colour target"));
+        }
+        if self.color_format.is_none() && (self.depth.is_none() || self.program != Program::Color) {
+            return Err(FrameError::Invalid("pipeline without a colour target"));
+        }
+        if let Some(depth) = self.depth
+            && (!depth.format.is_depth()
+                || (depth.write && !depth.test)
+                || (depth.stencil != StencilMode::Disabled && !depth.format.has_stencil()))
+        {
+            return Err(FrameError::Invalid("depth-stencil state"));
+        }
+        Ok(())
+    }
 }
 
 /// One draw of a triangle list.
@@ -321,37 +594,67 @@ pub struct Draw {
     pub vertex_constants: BufferSlice,
     /// Pixel constant buffer (b1).
     pub pixel_constants: BufferSlice,
+    /// Texture t0, for the programs that sample one.
+    pub texture: Option<TextureBinding>,
+    /// Sampler s0, for the programs that sample.
+    pub sampler: Option<SamplerDesc>,
+    /// Depth texture t1 of the shadowed program.
+    pub occluders: Option<TextureBinding>,
+    /// Per-instance records `{float4 offset and scale, float4 tint}`.
+    pub instances: Option<VertexStream>,
+    /// Instances, from 1.
+    pub instance_count: u32,
+    /// First record of the instance stream. `SV_InstanceID` still starts at
+    /// zero, as in Direct3D.
+    pub start_instance: u32,
+    /// Stencil reference value.
+    pub stencil_reference: u8,
 }
 
 /// One step of a submission. Ops execute in order.
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// Replace the whole contents of a texture with tightly packed rows.
+    /// Replace a rectangle of one level with tightly packed rows.
     UploadTexture {
         /// Texture.
         id: u64,
+        /// Rectangle.
+        region: Region,
         /// Texels.
         bytes: Arc<Vec<u8>>,
     },
-    /// Fill a render target with one colour.
+    /// Fill level 0 of a render target with one colour.
     ClearColor {
         /// Texture.
         id: u64,
         /// Linear colour.
         color: [f32; 4],
     },
-    /// Draw into a render target, preserving what it held.
+    /// Fill the planes of a depth-stencil target that are given.
+    ClearDepthStencil {
+        /// Texture.
+        id: u64,
+        /// Depth value in `[0, 1]`.
+        depth: Option<f32>,
+        /// Stencil value.
+        stencil: Option<u8>,
+    },
+    /// Draw into targets, preserving what they held. At least one is given.
     RenderPass {
         /// Colour target.
-        color: u64,
+        color: Option<u64>,
+        /// Depth-stencil target.
+        depth: Option<u64>,
         /// Draws in order.
         draws: Vec<Draw>,
     },
-    /// Copy the whole contents of a texture out, tightly packed. Each such op
+    /// Copy a whole level of a texture out, tightly packed. Each such op
     /// appends one entry to the submission's results.
     ReadTexture {
         /// Texture.
         id: u64,
+        /// Mip level.
+        level: u32,
     },
 }
 
@@ -454,8 +757,17 @@ pub fn validate_op(
 ) -> Result<(), FrameError> {
     let named = |id| texture(id).ok_or(FrameError::Invalid("unknown texture"));
     match op {
-        Op::UploadTexture { id, bytes } => {
-            if bytes.len() != named(*id)?.byte_len() {
+        Op::UploadTexture { id, region, bytes } => {
+            let desc = named(*id)?;
+            if desc.depth_stencil {
+                return Err(FrameError::Invalid("upload into a depth texture"));
+            }
+            if !region.fits(&desc) {
+                return Err(FrameError::OutOfRange("texture upload region"));
+            }
+            let length =
+                region.width as usize * region.height as usize * desc.format.bytes_per_texel();
+            if bytes.len() != length {
                 return Err(FrameError::OutOfRange("texture upload length"));
             }
         }
@@ -467,28 +779,111 @@ pub fn validate_op(
                 return Err(FrameError::Invalid("clear colour"));
             }
         }
-        Op::RenderPass { color, draws } => {
-            let target = named(*color)?;
-            if !target.render_target {
-                return Err(FrameError::Invalid("draw into a non-render-target"));
+        Op::ClearDepthStencil { id, depth, stencil } => {
+            let desc = named(*id)?;
+            if !desc.depth_stencil
+                || (depth.is_none() && stencil.is_none())
+                || (stencil.is_some() && !desc.format.has_stencil())
+                || depth.is_some_and(|value| !(0.0..=1.0).contains(&value))
+            {
+                return Err(FrameError::Invalid("depth-stencil clear"));
+            }
+        }
+        Op::RenderPass {
+            color,
+            depth,
+            draws,
+        } => {
+            let color_desc = color.map(&named).transpose()?;
+            let depth_desc = depth.map(&named).transpose()?;
+            if color_desc.is_none() && depth_desc.is_none() {
+                return Err(FrameError::Invalid("pass without a target"));
+            }
+            if color_desc.is_some_and(|desc| !desc.render_target)
+                || depth_desc.is_some_and(|desc| !desc.depth_stencil)
+            {
+                return Err(FrameError::Invalid("draw into a non-target"));
+            }
+            if let (Some(color), Some(depth)) = (color_desc, depth_desc)
+                && (color.width, color.height) != (depth.width, depth.height)
+            {
+                return Err(FrameError::Invalid("targets of different extents"));
             }
             if draws.is_empty() || draws.len() > MAX_PASS_DRAWS {
                 return Err(FrameError::OutOfRange("draws in a pass"));
             }
             for draw in draws {
-                validate_draw(draw, target)?;
+                if draw.pipeline.color_format != color_desc.map(|desc| desc.format)
+                    || draw.pipeline.depth.map(|state| state.format)
+                        != depth_desc.map(|desc| desc.format)
+                {
+                    return Err(FrameError::Invalid("pipeline formats differ from targets"));
+                }
+                validate_draw(draw)?;
+                let bound = [(draw.texture, false), (draw.occluders, true)];
+                for (binding, occluder) in bound {
+                    let Some(binding) = binding else { continue };
+                    if Some(binding.id) == *color || Some(binding.id) == *depth {
+                        return Err(FrameError::Invalid("sampling a bound target"));
+                    }
+                    let desc = named(binding.id)?;
+                    let end = binding.first_level.checked_add(binding.levels);
+                    if binding.levels == 0 || end.is_none_or(|end| end > desc.mip_levels) {
+                        return Err(FrameError::OutOfRange("shader resource view levels"));
+                    }
+                    // Only depth textures occlude, and only colour textures
+                    // are filtered.
+                    if occluder && desc.format != Format::D32Float
+                        || !occluder && desc.format.is_depth()
+                    {
+                        return Err(FrameError::Invalid("shader resource view format"));
+                    }
+                }
             }
         }
-        Op::ReadTexture { id } => {
-            named(*id)?;
+        Op::ReadTexture { id, level } => {
+            if *level >= named(*id)?.mip_levels {
+                return Err(FrameError::OutOfRange("texture readback level"));
+            }
         }
     }
     Ok(())
 }
 
-fn validate_draw(draw: &Draw, target: TextureDesc) -> Result<(), FrameError> {
-    if draw.pipeline.color_format != target.format {
-        return Err(FrameError::Invalid("pipeline format differs from target"));
+fn validate_draw(draw: &Draw) -> Result<(), FrameError> {
+    draw.pipeline.validate()?;
+    let (samples, shadows) = match draw.pipeline.program {
+        Program::Color => (false, false),
+        Program::Textured => (true, false),
+        Program::Shadowed => (true, true),
+    };
+    if draw.texture.is_some() != samples
+        || draw.sampler.is_some() != samples
+        || draw.occluders.is_some() != shadows
+    {
+        return Err(FrameError::Invalid("resources of the program"));
+    }
+    if !(1..=MAX_DRAW_INSTANCES).contains(&draw.instance_count) {
+        return Err(FrameError::OutOfRange("instances in a draw"));
+    }
+    if let Some(instances) = &draw.instances {
+        let stride = instances.stride;
+        if !(MIN_VERTEX_STRIDE..=MAX_VERTEX_STRIDE).contains(&stride)
+            || !stride.is_multiple_of(4)
+            || !instances.data.in_bounds()
+            || !instances.data.offset.is_multiple_of(4)
+        {
+            return Err(FrameError::Invalid("instance stream"));
+        }
+        let last = u64::from(draw.start_instance) + u64::from(draw.instance_count) - 1;
+        if !instances.holds(last) {
+            return Err(FrameError::OutOfRange("instance outside its stream"));
+        }
+    }
+    if let Some(sampler) = draw.sampler
+        && (sampler.validate().is_err() || sampler.explicit_mip.is_some())
+    {
+        return Err(FrameError::Invalid("sampler"));
     }
     draw.viewport.validate()?;
     if let Some(rect) = draw.scissor

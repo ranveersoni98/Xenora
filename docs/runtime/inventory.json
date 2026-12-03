@@ -174,6 +174,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoWaitForMultipleHandles",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoWaitForMultipleHandles"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CreateStreamOnHGlobal",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -877,7 +887,7 @@
       "canonical_symbol": "UnhandledExceptionFilter",
       "kind": "name",
       "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
-      "status": "stub",
+      "status": "partial",
       "symbol": "UnhandledExceptionFilter"
     },
     {
@@ -2524,6 +2534,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "DisableThreadLibraryCalls",
+      "kind": "name",
+      "library": "api-ms-win-core-libraryloader-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "DisableThreadLibraryCalls"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FreeLibrary",
       "kind": "name",
       "library": "api-ms-win-core-libraryloader-l1-2-0.dll",
@@ -3663,6 +3683,16 @@
     {
       "api_set": true,
       "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "OpenProcessToken",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "OpenProcessToken"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
       "canonical_symbol": "OpenThread",
       "kind": "name",
@@ -3839,6 +3869,16 @@
       "library": "api-ms-win-core-processthreads-l1-1-1.dll",
       "status": "partial",
       "symbol": "IsProcessorFeaturePresent"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "OpenProcess",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "OpenProcess"
     },
     {
       "api_set": true,
@@ -4184,6 +4224,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "advapi32.dll",
+      "canonical_symbol": "RegCreateKeyExW",
+      "kind": "name",
+      "library": "api-ms-win-core-registry-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RegCreateKeyExW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
       "canonical_symbol": "RegOpenKeyExA",
       "kind": "name",
       "library": "api-ms-win-core-registry-l1-1-0.dll",
@@ -4219,6 +4269,16 @@
       "library": "api-ms-win-core-registry-l1-1-0.dll",
       "status": "partial",
       "symbol": "RegQueryValueExW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "RegSetValueExW",
+      "kind": "name",
+      "library": "api-ms-win-core-registry-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RegSetValueExW"
     },
     {
       "api_set": true,
@@ -5519,6 +5579,116 @@
       "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
       "status": "partial",
       "symbol": "WerRegisterFile"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "GetRestrictedErrorInfo",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-error-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "GetRestrictedErrorInfo"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoOriginateError",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-error-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "RoOriginateError"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoOriginateErrorW",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-error-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "RoOriginateErrorW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoTransformError",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-error-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "RoTransformError"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "SetRestrictedErrorInfo",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-error-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "SetRestrictedErrorInfo"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "IsErrorPropagationEnabled",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-error-l1-1-1.dll",
+      "status": "implemented",
+      "symbol": "IsErrorPropagationEnabled"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoGetMatchingRestrictedErrorInfo",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-error-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "RoGetMatchingRestrictedErrorInfo"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoReportFailedDelegate",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-error-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "RoReportFailedDelegate"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoActivateInstance",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RoActivateInstance"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoGetActivationFactory",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RoGetActivationFactory"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "wintypes.dll",
+      "canonical_symbol": "RoGetBufferMarshaler",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-robuffer-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RoGetBufferMarshaler"
     },
     {
       "api_set": true,
@@ -9831,6 +10001,66 @@
       "symbol": "LoadLibraryW"
     },
     {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "EventActivityIdControl",
+      "kind": "name",
+      "library": "api-ms-win-eventing-provider-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "EventActivityIdControl"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "EventRegister",
+      "kind": "name",
+      "library": "api-ms-win-eventing-provider-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "EventRegister"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "EventSetInformation",
+      "kind": "name",
+      "library": "api-ms-win-eventing-provider-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "EventSetInformation"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "EventUnregister",
+      "kind": "name",
+      "library": "api-ms-win-eventing-provider-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "EventUnregister"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "EventWriteTransfer",
+      "kind": "name",
+      "library": "api-ms-win-eventing-provider-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "EventWriteTransfer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "GetTokenInformation",
+      "kind": "name",
+      "library": "api-ms-win-security-base-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetTokenInformation"
+    },
+    {
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "d3d12.dll",
@@ -10059,6 +10289,296 @@
       "library": "kernelbase.dll",
       "status": "partial",
       "symbol": "LoadLibraryW"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??0_Lockit@std@@QEAA@H@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "??0_Lockit@std@@QEAA@H@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??1_Locinfo@std@@QEAA@XZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "??1_Locinfo@std@@QEAA@XZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??1_Lockit@std@@QEAA@XZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "??1_Lockit@std@@QEAA@XZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Incref@facet@locale@std@@UEAAXXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Incref@facet@locale@std@@UEAAXXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "_Cnd_broadcast",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "implemented",
+      "symbol": "_Cnd_broadcast"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "_Cnd_destroy_in_situ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "implemented",
+      "symbol": "_Cnd_destroy_in_situ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "_Cnd_init_in_situ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "implemented",
+      "symbol": "_Cnd_init_in_situ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "_Cnd_wait",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "implemented",
+      "symbol": "_Cnd_wait"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "_Mtx_destroy_in_situ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "implemented",
+      "symbol": "_Mtx_destroy_in_situ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "_Mtx_init_in_situ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "implemented",
+      "symbol": "_Mtx_init_in_situ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "_Mtx_lock",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "implemented",
+      "symbol": "_Mtx_lock"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "_Mtx_unlock",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "implemented",
+      "symbol": "_Mtx_unlock"
     },
     {
       "api_set": false,
@@ -11649,6 +12169,56 @@
       "library": "ole32.dll",
       "status": "partial",
       "symbol": "StringFromGUID2"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "SysAllocString",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "implemented",
+      "symbol": "Ordinal#2"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "SysFreeString",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "implemented",
+      "symbol": "Ordinal#6"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "SysStringLen",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "implemented",
+      "symbol": "Ordinal#7"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "VariantInit",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "implemented",
+      "symbol": "Ordinal#8"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "VariantClear",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "partial",
+      "symbol": "Ordinal#9"
     },
     {
       "api_set": false,
@@ -14611,6 +15181,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "DisableThreadLibraryCalls"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "DuplicateHandle"
     },
     {
@@ -17499,7 +18079,7 @@
       "kind": "name",
       "library": "kernel32.dll",
       "source": "typed",
-      "status": "stub",
+      "status": "partial",
       "status_explicit": true,
       "symbol": "UnhandledExceptionFilter"
     },
@@ -29161,6 +29741,26 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "XenoraCopyDescriptors"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraCopyDescriptorsSimple"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "XenoraCreateBuffer"
     },
     {
@@ -29331,6 +29931,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "XenoraDestroyDescriptorHeap"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "XenoraDestroyDevice"
     },
     {
@@ -29352,6 +29962,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XenoraDestroyResource"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraDestroyRootSignature"
     },
     {
       "data_import": false,
@@ -29801,6 +30421,16 @@
       "source": "manual",
       "status": "implemented",
       "status_explicit": true,
+      "symbol": "XenoraGetDescriptorHandleIncrementSize"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
       "symbol": "XenoraGetFenceCompletedValue"
     },
     {
@@ -29812,6 +30442,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XenoraGetLastFrameInfo"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraMapGpuAddress"
     },
     {
       "data_import": false,
@@ -29842,6 +30482,46 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XenoraReadbackResource"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraReleaseGpuAddress"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraReserveGpuAddress"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraResetCommandAllocator"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraResetCommandList"
     },
     {
       "data_import": false,
@@ -29912,6 +30592,26 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "XenoraSetViewport"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraTranslateGpuAddress"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_graphics.dll",
+      "source": "manual",
+      "status": "implemented",
+      "status_explicit": true,
+      "symbol": "XenoraUnmapGpuAddress"
     },
     {
       "data_import": false,
@@ -32965,19 +33665,19 @@
     }
   ],
   "summary": {
-    "aliases": 1209,
-    "api_set_aliases": 990,
-    "canonical_services": 2068,
+    "aliases": 1266,
+    "api_set_aliases": 1013,
+    "canonical_services": 2081,
     "data_import_services": 23,
     "duplicate_registrations": 0,
-    "implemented": 419,
+    "implemented": 431,
     "implicit_status_services": 19,
     "libraries": 68,
-    "manual_services": 919,
-    "ordinal_aliases": 36,
-    "partial": 1570,
+    "manual_services": 932,
+    "ordinal_aliases": 41,
+    "partial": 1572,
     "structural_consistency_findings": 6,
-    "stub": 79,
+    "stub": 78,
     "typed_registry_entries": 1149,
     "typed_services": 1149,
     "wanted_imports": null,

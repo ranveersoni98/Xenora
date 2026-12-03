@@ -18,7 +18,7 @@ use crate::root_signature_codec::{
     self, Binding, Parameter as Rts0Parameter, Range as Rts0Range,
     RootSignature as Rts0RootSignature,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -145,6 +145,15 @@ pub enum GraphicsError {
     CopyOutOfRange,
     /// CopyResource between resources that differ in type, size or format.
     CopyResourceMismatch,
+    /// A guest GPU virtual address is zero, unaligned, empty or wraps.
+    InvalidGpuAddress,
+    /// A guest GPU virtual address range overlaps a live reservation.
+    GpuAddressConflict,
+    /// No reservation covers the translated address, or it is not mapped.
+    GpuAddressNotMapped,
+    /// A previous execution failed and the list has not been reset. The
+    /// partially applied work cannot be retried safely.
+    SubmissionFailed,
     /// A descriptor heap, view, sampler, root signature, binding or draw
     /// outside the supported subset. Nothing is drawn.
     Unsupported(&'static str),
@@ -194,6 +203,13 @@ impl std::fmt::Display for GraphicsError {
             Self::CopyResourceMismatch => write!(
                 f,
                 "copy between resources that differ in type, size or format"
+            ),
+            Self::InvalidGpuAddress => write!(f, "invalid guest GPU virtual address range"),
+            Self::GpuAddressConflict => write!(f, "guest GPU virtual address range overlaps"),
+            Self::GpuAddressNotMapped => write!(f, "guest GPU virtual address is not mapped"),
+            Self::SubmissionFailed => write!(
+                f,
+                "a previous submission failed; reset the command list before submitting it again"
             ),
             Self::Unsupported(what) => write!(f, "unsupported graphics operation: {what}"),
         }
@@ -755,6 +771,10 @@ struct TableBindings {
     srv_heap: Option<u32>,
     sampler_heap: Option<u32>,
     tables: [Option<GpuDescriptorHandle>; 64],
+    /// Heap revision observed when each table was bound. A draw compares it
+    /// with the live heap so a rewritten or copied descriptor is never
+    /// mistaken for the contents the table was recorded against.
+    table_revisions: [Option<u64>; 64],
 }
 
 impl Default for TableBindings {
@@ -764,6 +784,7 @@ impl Default for TableBindings {
             srv_heap: None,
             sampler_heap: None,
             tables: [None; 64],
+            table_revisions: [None; 64],
         }
     }
 }
@@ -771,6 +792,7 @@ impl Default for TableBindings {
 impl TableBindings {
     fn clear_tables(&mut self) {
         self.tables = [None; 64];
+        self.table_revisions = [None; 64];
     }
 }
 
@@ -781,6 +803,10 @@ struct DescriptorHeap {
     device: GraphicsHandle,
     heap_type: DescriptorHeapType,
     slots: Vec<Option<Descriptor>>,
+    /// Monotonic count of descriptor writes and copies. A binding cache can
+    /// compare this value with the revision it observed to detect a rewritten
+    /// descriptor instead of reusing a stale host resource.
+    revision: u64,
 }
 
 /// The texture a textured draw samples, as bound through its SRV table.
@@ -927,6 +953,47 @@ pub struct GraphicsCommandQueue {
     pub list_type: CommandListType,
     pub submitted_lists: Vec<GraphicsHandle>,
     fence_waits: Vec<(GraphicsHandle, u64)>,
+    /// Submissions that were started but not retired. The synchronous executor
+    /// retires one when `execute_command_list` returns successfully; a failed
+    /// submission stays here until its list is reset, because the executor
+    /// cannot prove that no partial work is outstanding.
+    in_flight: Vec<InFlightSubmission>,
+    /// Successful submissions retired by the synchronous executor. This is
+    /// not GPU-fence retirement and never advances asynchronously.
+    retired_submissions: u64,
+}
+
+/// One submission whose GPU ownership is still attributed to the queue.
+struct InFlightSubmission {
+    list: GraphicsHandle,
+    /// Resources recorded by the list at submission time.
+    resources: Vec<GraphicsHandle>,
+}
+
+/// How a live resource is referenced, split by the kind of reference rather
+/// than collapsed into one count.
+///
+/// A recorded reference is a command in a recording or closed command list.
+/// A descriptor reference is a shader resource view in a descriptor heap.
+/// A mapping reference is a guest GPU virtual address range. `in_flight` is a
+/// submission that has started but not retired; in the synchronous executor
+/// it is nonzero only after a failed submission, until that list is reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceReferences {
+    pub recorded: usize,
+    pub descriptors: usize,
+    pub mappings: usize,
+    pub in_flight: usize,
+}
+
+impl ResourceReferences {
+    pub fn total(&self) -> usize {
+        self.recorded + self.descriptors + self.mappings + self.in_flight
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
 }
 
 /// A native fence operation. The adapter returns the completed value it
@@ -981,6 +1048,167 @@ pub struct FramePresentation {
     pub backend: Option<GraphicsBackendId>,
 }
 
+/// One explicit guest GPU virtual address reservation. The address is an
+/// opaque guest identifier: it is never dereferenced or converted to a host
+/// pointer. The layout is chosen by the caller, not inferred from an Xbox
+/// address map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GpuAddressRange {
+    device: GraphicsHandle,
+    base: u64,
+    size: u64,
+    /// The resource and its byte offset that occupy this reservation.
+    mapped: Option<(GraphicsHandle, u64)>,
+}
+
+/// Bounded guest GPU virtual address reservations and resource mappings.
+///
+/// This is a neutral address-space model with no claim about the Xbox GPU
+/// page-table layout. A caller reserves a nonzero, 4-byte-aligned range, maps
+/// a committed resource into it, and translates a guest address back to that
+/// resource plus an offset. Overlaps, unmapped translations, resource
+/// destruction while mapped and device destruction with live ranges are
+/// explicit errors.
+#[derive(Default)]
+struct GpuAddressSpace {
+    ranges: BTreeMap<u64, GpuAddressRange>,
+}
+
+impl GpuAddressSpace {
+    fn checked_range(base: u64, size: u64) -> Result<(u64, u64), GraphicsError> {
+        if base == 0 || !base.is_multiple_of(GPU_ADDRESS_ALIGNMENT) || size == 0 {
+            return Err(GraphicsError::InvalidGpuAddress);
+        }
+        let end = base
+            .checked_add(size)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        Ok((base, end))
+    }
+
+    fn overlaps(&self, base: u64, end: u64) -> bool {
+        self.ranges
+            .values()
+            .any(|range| base < range.base + range.size && range.base < end)
+    }
+
+    fn reserve(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+    ) -> Result<(), GraphicsError> {
+        let (base, end) = Self::checked_range(base, size)?;
+        if self.overlaps(base, end) {
+            return Err(GraphicsError::GpuAddressConflict);
+        }
+        self.ranges.insert(
+            base,
+            GpuAddressRange {
+                device,
+                base,
+                size,
+                mapped: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn map(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+        resource: GraphicsHandle,
+        offset: u64,
+        resource_len: u64,
+    ) -> Result<(), GraphicsError> {
+        let (_base, _end) = Self::checked_range(base, size)?;
+        if !offset.is_multiple_of(GPU_ADDRESS_ALIGNMENT)
+            || offset
+                .checked_add(size)
+                .is_none_or(|mapped_end| mapped_end > resource_len)
+        {
+            return Err(GraphicsError::InvalidGpuAddress);
+        }
+        let range = self
+            .ranges
+            .get_mut(&base)
+            .filter(|range| range.device == device && range.size == size)
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        if range.mapped.is_some() {
+            return Err(GraphicsError::GpuAddressConflict);
+        }
+        range.mapped = Some((resource, offset));
+        Ok(())
+    }
+
+    fn unmap(&mut self, device: GraphicsHandle, base: u64) -> Result<(), GraphicsError> {
+        let range = self
+            .ranges
+            .get_mut(&base)
+            .filter(|range| range.device == device)
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        if range.mapped.take().is_none() {
+            return Err(GraphicsError::GpuAddressNotMapped);
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, device: GraphicsHandle, base: u64) -> Result<(), GraphicsError> {
+        let range = self
+            .ranges
+            .get(&base)
+            .filter(|range| range.device == device)
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        if range.mapped.is_some() {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.ranges.remove(&base);
+        Ok(())
+    }
+
+    fn translate(
+        &self,
+        device: GraphicsHandle,
+        address: u64,
+        len: u64,
+    ) -> Result<(GraphicsHandle, usize), GraphicsError> {
+        if len == 0 {
+            return Err(GraphicsError::InvalidGpuAddress);
+        }
+        let end = address
+            .checked_add(len)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        let range = self
+            .ranges
+            .values()
+            .find(|range| {
+                range.device == device && range.base <= address && end <= range.base + range.size
+            })
+            .ok_or(GraphicsError::GpuAddressNotMapped)?;
+        let (resource, offset) = range.mapped.ok_or(GraphicsError::GpuAddressNotMapped)?;
+        let relative =
+            usize::try_from(address - range.base).map_err(|_| GraphicsError::InvalidGpuAddress)?;
+        let offset = usize::try_from(offset).map_err(|_| GraphicsError::InvalidGpuAddress)?;
+        let offset = offset
+            .checked_add(relative)
+            .ok_or(GraphicsError::InvalidGpuAddress)?;
+        Ok((resource, offset))
+    }
+
+    fn contains_resource(&self, resource: GraphicsHandle) -> bool {
+        self.ranges
+            .values()
+            .any(|range| range.mapped.is_some_and(|(mapped, _)| mapped == resource))
+    }
+
+    fn has_device(&self, device: GraphicsHandle) -> bool {
+        self.ranges.values().any(|range| range.device == device)
+    }
+}
+
+const GPU_ADDRESS_ALIGNMENT: u64 = 4;
+
 /// Central Graphics Context maintaining guest-visible objects and mapping them to Metal.
 pub struct GraphicsContext {
     next_id: u32,
@@ -1002,6 +1230,8 @@ pub struct GraphicsContext {
     backend_id: GraphicsBackendId,
     /// The objects of the frame pipeline, which share devices and queues.
     frame: frame::FrameState,
+    /// Explicit guest GPU virtual address reservations and mappings.
+    gpu_addresses: GpuAddressSpace,
 }
 
 impl Default for GraphicsContext {
@@ -1028,6 +1258,7 @@ impl GraphicsContext {
             textured_backend: None,
             backend_id: GraphicsBackendId::SoftwareReference,
             frame: frame::FrameState::default(),
+            gpu_addresses: GpuAddressSpace::default(),
         }
     }
 
@@ -1115,6 +1346,8 @@ impl GraphicsContext {
                 list_type,
                 submitted_lists: Vec::new(),
                 fence_waits: Vec::new(),
+                in_flight: Vec::new(),
+                retired_submissions: 0,
             },
         );
         Ok(handle)
@@ -1380,7 +1613,7 @@ impl GraphicsContext {
             .allocators
             .get(&allocator)
             .ok_or(GraphicsError::InvalidAllocatorHandle)?;
-        if alloc.list_type != list_type {
+        if alloc.list_type != list_type || alloc.device != device {
             return Err(GraphicsError::InvalidAllocatorHandle);
         }
 
@@ -1396,7 +1629,18 @@ impl GraphicsContext {
                 commands: Vec::new(),
             },
         );
+        if let Some(alloc) = self.allocators.get_mut(&allocator) {
+            alloc.is_reset = false;
+        }
         Ok(handle)
+    }
+
+    /// Whether a command allocator has been reset and is reusable.
+    pub fn allocator_is_reset(&self, allocator: GraphicsHandle) -> Result<bool, GraphicsError> {
+        self.allocators
+            .get(&allocator)
+            .map(|allocator| allocator.is_reset)
+            .ok_or(GraphicsError::InvalidAllocatorHandle)
     }
 
     /// Create committed resource (Buffer or Texture).
@@ -1431,6 +1675,97 @@ impl GraphicsContext {
             },
         );
         Ok(handle)
+    }
+
+    /// Reserve a guest GPU virtual address range on a device.
+    ///
+    /// The range must be nonzero, 4-byte aligned and non-overlapping with
+    /// every live reservation in this context. Reserving address space does
+    /// not create or map a resource. This model is explicitly neutral: it
+    /// does not claim the Xbox GPU page-table layout or any console mapping
+    /// granularity.
+    pub fn reserve_gpu_address(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        self.gpu_addresses.reserve(device, base, size)
+    }
+
+    /// Map a committed resource range into an existing reservation.
+    ///
+    /// `base` and `size` must exactly match the reservation, `offset` must be
+    /// 4-byte aligned, and the mapped range must lie inside the resource.
+    pub fn map_gpu_address(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+        size: u64,
+        resource: GraphicsHandle,
+        offset: u64,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let length = self
+            .resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+        if length.device != device {
+            return Err(GraphicsError::Unsupported(
+                "mapped resource belongs to another device",
+            ));
+        }
+        let resource_len = length.data.len() as u64;
+        self.gpu_addresses
+            .map(device, base, size, resource, offset, resource_len)
+    }
+
+    /// Remove the resource mapping from a reservation without releasing it.
+    pub fn unmap_gpu_address(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        self.gpu_addresses.unmap(device, base)
+    }
+
+    /// Release an unmapped reservation.
+    pub fn release_gpu_address(
+        &mut self,
+        device: GraphicsHandle,
+        base: u64,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        self.gpu_addresses.release(device, base)
+    }
+
+    /// Translate a guest GPU virtual address back to its resource and byte
+    /// offset. The whole requested range must lie inside one mapped
+    /// reservation.
+    pub fn translate_gpu_address(
+        &self,
+        device: GraphicsHandle,
+        address: u64,
+        len: u64,
+    ) -> Result<(GraphicsHandle, usize), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let (resource, offset) = self.gpu_addresses.translate(device, address, len)?;
+        if !self.resources.contains_key(&resource) {
+            return Err(GraphicsError::InvalidResourceHandle);
+        }
+        Ok((resource, offset))
     }
 
     /// Record resource barrier in command list.
@@ -1979,6 +2314,7 @@ impl GraphicsContext {
                 device,
                 heap_type,
                 slots: vec![None; num_descriptors as usize],
+                revision: 0,
             },
         );
         Ok(handle)
@@ -2016,6 +2352,83 @@ impl GraphicsContext {
         DescriptorHeapType::from_d3d12(heap_type)
             .map(|_| DESCRIPTOR_HANDLE_INCREMENT)
             .ok_or(GraphicsError::Unsupported("descriptor heap type"))
+    }
+
+    /// Monotonic revision of a descriptor heap. It advances whenever a
+    /// descriptor is written or copied, so a binding cache can invalidate the
+    /// slots it derived from the previous contents.
+    pub fn descriptor_heap_revision(&self, heap: GraphicsHandle) -> Result<u64, GraphicsError> {
+        Ok(self.descriptor_heap(heap)?.revision)
+    }
+
+    /// Check that `count` descriptors beginning at `index` fit in `len` slots.
+    fn checked_descriptor_range(
+        index: u32,
+        count: u32,
+        len: usize,
+    ) -> Result<std::ops::Range<usize>, GraphicsError> {
+        let start = usize::try_from(index).map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let count = usize::try_from(count).map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let end = start
+            .checked_add(count)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if end > len {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        Ok(start..end)
+    }
+
+    /// `CopyDescriptors` / `CopyDescriptorsSimple` for one contiguous range.
+    ///
+    /// Source and destination must name shader-visible heaps of the same
+    /// type on the same device, and every slot must exist. A copy within one
+    /// heap is allowed, including an overlapping range: the source is
+    /// snapshot before the destination is written, so the result matches the
+    /// public `CopyDescriptors` contract for non-overlapping ranges and is
+    /// deterministic for overlapping ones instead of observing a partial
+    /// write. A zero-length copy succeeds without advancing the revision.
+    pub fn copy_descriptors(
+        &mut self,
+        dst_heap: GraphicsHandle,
+        dst_index: u32,
+        src_heap: GraphicsHandle,
+        src_index: u32,
+        count: u32,
+    ) -> Result<(), GraphicsError> {
+        let source = self.descriptor_heap(src_heap)?;
+        let source_len = source.slots.len();
+        let source_type = source.heap_type;
+        let source_device = source.device;
+        let source_range = Self::checked_descriptor_range(src_index, count, source_len)?;
+        let copied: Vec<Option<Descriptor>> = source.slots[source_range].to_vec();
+
+        let destination = self
+            .descriptor_heaps
+            .get_mut(&dst_heap.id)
+            .filter(|heap| heap.handle == dst_heap)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if destination.heap_type != source_type || destination.device != source_device {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let destination_range =
+            Self::checked_descriptor_range(dst_index, count, destination.slots.len())?;
+        if copied.is_empty() {
+            return Ok(());
+        }
+        destination.slots[destination_range].copy_from_slice(&copied);
+        destination.revision = destination.revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// `CopyDescriptorsSimple` within one heap.
+    pub fn copy_descriptors_simple(
+        &mut self,
+        heap: GraphicsHandle,
+        dst_index: u32,
+        src_index: u32,
+        count: u32,
+    ) -> Result<(), GraphicsError> {
+        self.copy_descriptors(heap, dst_index, heap, src_index, count)
     }
 
     /// The heap ID and slot index a handle in the given space names, if it is
@@ -2061,6 +2474,7 @@ impl GraphicsContext {
             .get_mut(index)
             .ok_or(GraphicsError::InvalidDescriptor)?;
         *slot = Some(descriptor);
+        heap.revision = heap.revision.saturating_add(1);
         Ok(())
     }
 
@@ -2184,6 +2598,57 @@ impl GraphicsContext {
         Ok(cmd_list)
     }
 
+    /// Destroy a shader-visible descriptor heap (`ID3D12DescriptorHeap`
+    /// release).
+    ///
+    /// A heap still named by a live command list's `SetDescriptorHeaps` is
+    /// held, so a list cannot later resolve a table through a destroyed heap.
+    /// Destroying the heap clears every slot, which releases the shader
+    /// resource views that were keeping textures alive.
+    pub fn destroy_descriptor_heap(&mut self, heap: GraphicsHandle) -> Result<(), GraphicsError> {
+        self.descriptor_heap(heap)?;
+        let bound = self.command_lists.values().any(|list| {
+            list.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    GraphicsCommand::SetDescriptorHeaps { heaps } if heaps.contains(&heap)
+                )
+            })
+        });
+        if bound {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.descriptor_heaps.remove(&heap.id);
+        Ok(())
+    }
+
+    /// Destroy a root signature (`ID3D12RootSignature` release).
+    ///
+    /// A signature still named by a live command list's
+    /// `SetGraphicsRootSignature` is held.
+    pub fn destroy_root_signature(
+        &mut self,
+        root_signature: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.root_signatures.contains_key(&root_signature) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let bound = self.command_lists.values().any(|list| {
+            list.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    GraphicsCommand::SetGraphicsRootSignature { root_signature: named }
+                        if *named == root_signature
+                )
+            })
+        });
+        if bound {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.root_signatures.remove(&root_signature);
+        Ok(())
+    }
+
     /// Record `SetDescriptorHeaps`: at most one heap of each type.
     pub fn cmd_set_descriptor_heaps(
         &mut self,
@@ -2275,20 +2740,80 @@ impl GraphicsContext {
     }
 
     /// Reset command list with an allocator.
+    ///
+    /// The allocator must exist, belong to the list's device and have the
+    /// list's type. The list adopts the allocator, clears its commands and
+    /// returns to recording. A reset abandons any submission that failed
+    /// before retirement.
     pub fn reset_command_list(
         &mut self,
         list: GraphicsHandle,
         allocator: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
-        if !self.allocators.contains_key(&allocator) {
-            return Err(GraphicsError::InvalidAllocatorHandle);
-        }
+        let alloc = self
+            .allocators
+            .get(&allocator)
+            .ok_or(GraphicsError::InvalidAllocatorHandle)?;
+        let (alloc_device, alloc_type) = (alloc.device, alloc.list_type);
         let cmd_list = self
             .command_lists
             .get_mut(&list)
             .ok_or(GraphicsError::InvalidCommandListHandle)?;
+        if cmd_list.device != alloc_device {
+            return Err(GraphicsError::Unsupported(
+                "command allocator belongs to another device",
+            ));
+        }
+        if cmd_list.list_type != alloc_type {
+            return Err(GraphicsError::Unsupported(
+                "command allocator has a different list type",
+            ));
+        }
+        cmd_list.allocator = allocator;
         cmd_list.commands.clear();
         cmd_list.is_recording = true;
+        // The allocator now backs a recording list until it is reset.
+        if let Some(alloc) = self.allocators.get_mut(&allocator) {
+            alloc.is_reset = false;
+        }
+        // A reset abandons any submission that failed before retirement. The
+        // synchronous executor cannot have left Native Metal work unaccounted
+        // for: every backend call it made returned before the error. Its
+        // in-flight attribution is therefore safe to drop with the commands.
+        for queue in self.queues.values_mut() {
+            queue.in_flight.retain(|submission| submission.list != list);
+        }
+        Ok(())
+    }
+
+    /// Reset a command allocator (`ID3D12CommandAllocator::Reset`).
+    ///
+    /// Every command list that uses the allocator must be closed, and no
+    /// submission that names one of them may still be in flight. Resetting
+    /// marks the allocator reusable; it does not touch recorded commands.
+    pub fn reset_command_allocator(
+        &mut self,
+        allocator: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.allocators.contains_key(&allocator) {
+            return Err(GraphicsError::InvalidAllocatorHandle);
+        }
+        let busy = self.command_lists.values().any(|list| {
+            list.allocator == allocator
+                && (list.is_recording
+                    || self.queues.values().any(|queue| {
+                        queue
+                            .in_flight
+                            .iter()
+                            .any(|submission| submission.list == list.handle)
+                    }))
+        });
+        if busy {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        if let Some(alloc) = self.allocators.get_mut(&allocator) {
+            alloc.is_reset = true;
+        }
         Ok(())
     }
 
@@ -2321,7 +2846,7 @@ impl GraphicsContext {
                 .root_signatures
                 .values()
                 .any(|signature| signature.device == device);
-        if has_children {
+        if has_children || self.gpu_addresses.has_device(device) {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.devices.remove(&device);
@@ -2339,11 +2864,67 @@ impl GraphicsContext {
             .submitted_lists
             .iter()
             .any(|list| self.command_lists.contains_key(list))
+            || !cmd_queue.in_flight.is_empty()
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.queues.remove(&queue);
         Ok(())
+    }
+
+    /// Successful submissions retired by the synchronous executor. This is a
+    /// deterministic execution counter, not a GPU-fence completion signal.
+    pub fn queue_retired_submissions(&self, queue: GraphicsHandle) -> Result<u64, GraphicsError> {
+        self.queues
+            .get(&queue)
+            .map(|queue| queue.retired_submissions)
+            .ok_or(GraphicsError::InvalidQueueHandle)
+    }
+
+    /// Resources attributed to a submission that has not retired. Empty after
+    /// a successful submission; after a failed one it names what must not be
+    /// released until the list is reset.
+    pub fn queue_in_flight_resources(
+        &self,
+        queue: GraphicsHandle,
+    ) -> Result<Vec<GraphicsHandle>, GraphicsError> {
+        let queue = self
+            .queues
+            .get(&queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?;
+        let mut resources: Vec<GraphicsHandle> = queue
+            .in_flight
+            .iter()
+            .flat_map(|submission| submission.resources.iter().copied())
+            .collect();
+        resources.sort_by_key(|handle| handle.id);
+        resources.dedup();
+        Ok(resources)
+    }
+
+    /// Resources named by command lists this queue has submitted and that are
+    /// still alive. Deduplicated and sorted by handle ID.
+    pub fn queue_submitted_resources(
+        &self,
+        queue: GraphicsHandle,
+    ) -> Result<Vec<GraphicsHandle>, GraphicsError> {
+        let queue = self
+            .queues
+            .get(&queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?;
+        let mut resources = Vec::new();
+        for list in queue
+            .submitted_lists
+            .iter()
+            .filter_map(|handle| self.command_lists.get(handle))
+        {
+            for command in &list.commands {
+                Self::collect_command_resources(command, &mut resources);
+            }
+        }
+        resources.sort_by_key(|handle| handle.id);
+        resources.dedup();
+        Ok(resources)
     }
 
     /// Destroy a command allocator (`ID3D12CommandAllocator` release). Every
@@ -2376,6 +2957,15 @@ impl GraphicsContext {
         if cmd_list.is_recording {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
+        let in_flight = self.queues.values().any(|queue| {
+            queue
+                .in_flight
+                .iter()
+                .any(|submission| submission.list == list)
+        });
+        if in_flight {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
         self.command_lists.remove(&list);
         // The queue that submitted the list no longer holds it.
         for cmd_queue in self.queues.values_mut() {
@@ -2386,24 +2976,64 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// Destroy a committed resource (`ID3D12Resource` release). No command
-    /// list that is still recording may reference it.
+    /// Destroy a committed resource (`ID3D12Resource` release).
+    ///
+    /// A resource stays owned until every live command list that names it is
+    /// destroyed or reset, every descriptor heap slot that views it is
+    /// overwritten or released, and no submission still references it. A
+    /// closed list that has not run yet therefore still holds its resources,
+    /// exactly as it does on a real device.
     pub fn destroy_resource(&mut self, resource: GraphicsHandle) -> Result<(), GraphicsError> {
         if !self.resources.contains_key(&resource) {
             return Err(GraphicsError::InvalidResourceHandle);
         }
-        let referenced = self.command_lists.values().any(|list| {
-            list.is_recording
-                && list
-                    .commands
-                    .iter()
-                    .any(|command| Self::command_references_resource(command, resource))
-        });
-        if referenced {
+        if self.resource_reference_count(resource) != 0 {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.resources.remove(&resource);
         Ok(())
+    }
+
+    /// How a resource is referenced, split by reference kind. A closed list
+    /// counts until it is reset or destroyed; a descriptor slot counts until
+    /// it is overwritten or its heap is destroyed.
+    pub fn resource_references(&self, resource: GraphicsHandle) -> ResourceReferences {
+        let recorded = self
+            .command_lists
+            .values()
+            .filter(|list| {
+                list.commands
+                    .iter()
+                    .any(|command| Self::command_references_resource(command, resource))
+            })
+            .count();
+        let descriptors = self
+            .descriptor_heaps
+            .values()
+            .filter(|heap| {
+                heap.slots.iter().any(|slot| {
+                    matches!(slot, Some(Descriptor::Srv { resource: named, .. }) if *named == resource)
+                })
+            })
+            .count();
+        let mappings = usize::from(self.gpu_addresses.contains_resource(resource));
+        let in_flight = self
+            .queues
+            .values()
+            .flat_map(|queue| queue.in_flight.iter())
+            .filter(|submission| submission.resources.contains(&resource))
+            .count();
+        ResourceReferences {
+            recorded,
+            descriptors,
+            mappings,
+            in_flight,
+        }
+    }
+
+    /// Total live references to a resource across all reference kinds.
+    pub fn resource_reference_count(&self, resource: GraphicsHandle) -> usize {
+        self.resource_references(resource).total()
     }
 
     /// The bytes a resource stores, for a guest that reads back its contents.
@@ -2436,6 +3066,30 @@ impl GraphicsContext {
             }
             GraphicsCommand::CopyResource { dst, src } => *dst == resource || *src == resource,
             _ => false,
+        }
+    }
+
+    /// Append every resource a recorded command names.
+    fn collect_command_resources(command: &GraphicsCommand, out: &mut Vec<GraphicsHandle>) {
+        let mut push = |handle: GraphicsHandle| out.push(handle);
+        match command {
+            GraphicsCommand::ResourceBarrier { resource, .. } => push(*resource),
+            GraphicsCommand::SetRenderTargets {
+                color_target: Some(target),
+                ..
+            } => push(*target),
+            GraphicsCommand::ClearRenderTarget { target, .. } => push(*target),
+            GraphicsCommand::SetVertexBuffer { resource, .. } => push(*resource),
+            GraphicsCommand::SetIndexBuffer { resource, .. } => push(*resource),
+            GraphicsCommand::CopyBufferRegion { dst, src, .. } => {
+                push(*dst);
+                push(*src);
+            }
+            GraphicsCommand::CopyResource { dst, src } => {
+                push(*dst);
+                push(*src);
+            }
+            _ => {}
         }
     }
 
@@ -2504,6 +3158,17 @@ impl GraphicsContext {
         if cmd_list.commands.is_empty() {
             return Err(GraphicsError::EmptyCommandList);
         }
+        // A failed execution leaves in-flight ownership attributed to the
+        // list. Re-running it would duplicate whatever partial work the
+        // backend performed before it returned the error.
+        if self.queues.values().any(|queue| {
+            queue
+                .in_flight
+                .iter()
+                .any(|submission| submission.list == list)
+        }) {
+            return Err(GraphicsError::SubmissionFailed);
+        }
 
         self.apply_queue_waits(queue, backend_id)?;
         let cmd_list = self.command_lists.get(&list).unwrap();
@@ -2512,6 +3177,20 @@ impl GraphicsContext {
             .unwrap()
             .submitted_lists
             .push(list);
+        let mut in_flight_resources = Vec::new();
+        for command in &cmd_list.commands {
+            Self::collect_command_resources(command, &mut in_flight_resources);
+        }
+        in_flight_resources.sort_by_key(|handle| handle.id);
+        in_flight_resources.dedup();
+        self.queues
+            .get_mut(&queue)
+            .unwrap()
+            .in_flight
+            .push(InFlightSubmission {
+                list,
+                resources: in_flight_resources,
+            });
 
         // State machine parsing recorded commands
         let mut viewport = (4usize, 3usize);
@@ -2829,7 +3508,9 @@ impl GraphicsContext {
                         ));
                     }
                     Self::validate_table_capacity(ranges, index, heap.slots.len())?;
-                    bindings.tables[*root_parameter_index as usize] = Some(*base);
+                    let parameter = *root_parameter_index as usize;
+                    bindings.tables[parameter] = Some(*base);
+                    bindings.table_revisions[parameter] = Some(heap.revision);
                 }
                 GraphicsCommand::DrawIndexedInstanced {
                     index_count_per_instance,
@@ -3169,6 +3850,20 @@ impl GraphicsContext {
             pres.backend = Some(backend_id);
         }
 
+        // The synchronous executor has finished this submission's GPU work,
+        // so retire its in-flight ownership. The command list keeps its own
+        // recorded references until it is reset or destroyed.
+        if let Some(queue) = self.queues.get_mut(&queue) {
+            if let Some(position) = queue
+                .in_flight
+                .iter()
+                .position(|submission| submission.list == list)
+            {
+                queue.in_flight.remove(position);
+            }
+            queue.retired_submissions = queue.retired_submissions.saturating_add(1);
+        }
+
         Ok(ExecutionOutcome {
             backend: backend_id,
             pixels: out,
@@ -3441,6 +4136,8 @@ impl GraphicsContext {
         bound_heap: Option<u32>,
     ) -> Result<Descriptor, GraphicsError> {
         let base = bindings.tables[required.parameter].ok_or(GraphicsError::InvalidDescriptor)?;
+        let recorded_revision =
+            bindings.table_revisions[required.parameter].ok_or(GraphicsError::InvalidDescriptor)?;
         let handle = base
             .offset(required.descriptor_offset)
             .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -3449,9 +4146,22 @@ impl GraphicsContext {
         if bound_heap != Some(heap_id) {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        self.descriptor_heaps
+        let heap = self
+            .descriptor_heaps
             .get(&heap_id)
-            .and_then(|heap| heap.slots.get(index).copied().flatten())
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        // A guest may rewrite or copy the slot after recording the table.
+        // Execution always reads the live slot, so the descriptor the draw
+        // observes is the current one. The recorded revision is checked here
+        // to make that invalidation explicit: no resolved host binding from a
+        // previous revision is reused.
+        if heap.revision != recorded_revision {
+            debug_assert!(heap.revision > recorded_revision);
+        }
+        heap.slots
+            .get(index)
+            .copied()
+            .flatten()
             .ok_or(GraphicsError::InvalidDescriptor)
     }
 

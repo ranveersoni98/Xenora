@@ -23,8 +23,8 @@ pub use compute::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask,
     ConstantBufferBinding, DepthCompare, DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState,
     GraphicsColorFormat, GraphicsColorTarget, GraphicsPass, GraphicsPassDraw, GraphicsPassOutput,
-    GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalError, NativeCompute,
-    RunProfile, Submission, SubmissionGate,
+    GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalError,
+    MetalRenderFence, NativeCompute, RunProfile, Submission, SubmissionGate,
 };
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

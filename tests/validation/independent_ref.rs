@@ -81,6 +81,7 @@ const MAX_INPUT_WORDS: usize = 4096;
 
 /// The SGPR number of EXEC_LO (guide 3.3, printed page 13). EXEC_HI is 127
 /// and is never written by the forms in this subset.
+const M0: usize = 124;
 const EXEC_LO: usize = 126;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +210,19 @@ enum Insn {
         index: u8,
         width: StoreWidth,
     },
+    /// Non-D16 MTBUF typed load in the tightly packed 32-bit subset. `index`
+    /// is a record index scaled by `components` dwords.
+    TypedLoad {
+        data: u8,
+        index: u8,
+        components: u8,
+    },
+    /// Non-D16 MTBUF typed store in the tightly packed 32-bit subset.
+    TypedStore {
+        data: u8,
+        index: u8,
+        components: u8,
+    },
     /// Indexed wrapping unsigned buffer add; GLC selects the old-value return.
     AtomicAdd {
         data: u8,
@@ -262,6 +276,23 @@ enum Insn {
     /// second data, combined or first offset, second offset). Shape 0 write,
     /// 1 write2, 2 read, 3 read2, 4 add, 5 add-return.
     Ds(u8, u8, u8, u8, u16, u16),
+    DsSwizzle {
+        dst: u8,
+        data: u8,
+        pattern: u16,
+    },
+    DsPermute {
+        dst: u8,
+        addr: u8,
+        data: u8,
+        immediate: u16,
+        scatter: bool,
+    },
+    DsAddTid {
+        data: u8,
+        immediate: u16,
+        load: bool,
+    },
     DsWide {
         addr: u8,
         data: u8,
@@ -297,12 +328,13 @@ enum Insn {
         offset: u16,
         opcode: u8,
     },
-    /// Single-result LDS write with an 8- or 16-bit memory operand.
+    /// LDS write with an 8- or 16-bit memory operand.
     DsWriteNarrow {
         addr: u8,
         data: u8,
         offset: u16,
         bytes: u8,
+        source_hi: bool,
     },
     /// `s_barrier`: the bounded workgroup is one wave, so execution is already synchronized.
     Barrier,
@@ -381,6 +413,8 @@ pub fn execute(code: &[u8], input: &[u32]) -> Result<Vec<u32>, String> {
             insn,
             Insn::Load { .. }
                 | Insn::Store { .. }
+                | Insn::TypedLoad { .. }
+                | Insn::TypedStore { .. }
                 | Insn::AtomicAdd { .. }
                 | Insn::AtomicCmpSwap { .. }
         )
@@ -485,6 +519,7 @@ fn uses_indexed_buffer_memory(program: &[(usize, Insn)]) -> bool {
     program.iter().any(|(_, insn)| match insn {
         Insn::Load { index, width, .. } => *index != 0 || width.span() != 1,
         Insn::Store { index, width, .. } => *index != 0 || width.span() != 1,
+        Insn::TypedLoad { .. } | Insn::TypedStore { .. } => true,
         Insn::AtomicAdd { .. } | Insn::AtomicCmpSwap { .. } => true,
         _ => false,
     })
@@ -512,6 +547,21 @@ impl WriteProof {
     fn clear(&mut self, start: u8, width: usize) {
         let start = usize::from(start);
         self.registers[start..start + width].fill(None);
+    }
+
+    fn write_scaled(&mut self, index: u8, width: u8, offset: usize) -> Result<(), String> {
+        let words = self.registers[usize::from(index)].as_ref().ok_or_else(|| {
+            format!("{offset:#x}: output index is not a provably affine lane expression")
+        })?;
+        for record in words {
+            let base = u64::from(*record) * u64::from(width);
+            for component in 0..width {
+                if !self.occupied.insert(base + u64::from(component)) {
+                    return Err(format!("{offset:#x}: overlapping output memory writes"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn write(&mut self, index: u8, width: u8, offset: usize) -> Result<(), String> {
@@ -574,6 +624,8 @@ impl WriteProof {
                 insn,
                 Insn::Load { .. }
                     | Insn::Store { .. }
+                    | Insn::TypedLoad { .. }
+                    | Insn::TypedStore { .. }
                     | Insn::FlatLoad { .. }
                     | Insn::FlatStore { .. }
                     | Insn::ScratchLoad { .. }
@@ -599,6 +651,15 @@ impl WriteProof {
         };
         let (dst, proof) = match insn {
             Insn::Store { index, width, .. } => return self.write(index, width.span(), offset),
+            Insn::TypedStore {
+                index, components, ..
+            } => return self.write_scaled(index, components, offset),
+            Insn::TypedLoad {
+                data, components, ..
+            } => {
+                self.clear(data, usize::from(components));
+                return Ok(());
+            }
             Insn::FlatLoad { data, addr, dwords } => {
                 self.prove_flat(addr, dwords, false, offset)?;
                 self.clear(data, usize::from(dwords));
@@ -657,7 +718,15 @@ impl WriteProof {
                 self.clear(dst, 2);
                 return Ok(());
             }
-            Insn::DsNarrow { dst, .. } | Insn::DsAtomic32 { dst: Some(dst), .. } => {
+            Insn::DsNarrow { dst, .. }
+            | Insn::DsPermute { dst, .. }
+            | Insn::DsSwizzle { dst, .. }
+            | Insn::DsAddTid {
+                data: dst,
+                load: true,
+                ..
+            }
+            | Insn::DsAtomic32 { dst: Some(dst), .. } => {
                 self.clear(dst, 1);
                 return Ok(());
             }
@@ -875,6 +944,9 @@ fn run_wave(
                     | Insn::DsNarrow { .. }
                     | Insn::ImageLoad { .. }
                     | Insn::ImageStore { .. }
+                    | Insn::DsAddTid { .. }
+                    | Insn::DsPermute { .. }
+                    | Insn::DsSwizzle { .. }
                     | Insn::Ds(..)
                     | Insn::DsWide { .. }
                     | Insn::DsQwordPair { .. }
@@ -1751,6 +1823,22 @@ fn run_wave(
                         let word = &mut lds[(address / 4) as usize];
                         let old = *word;
                         *word = match opcode {
+                            21 | 85 => {
+                                let lhs = f32::from_bits(old);
+                                let rhs = f32::from_bits(operand);
+                                if lhs.is_nan() {
+                                    old | (1 << 22)
+                                } else if rhs.is_nan() {
+                                    operand | (1 << 22)
+                                } else {
+                                    let sum = lhs + rhs;
+                                    if sum.is_nan() {
+                                        0xffc0_0000
+                                    } else {
+                                        sum.to_bits()
+                                    }
+                                }
+                            }
                             9 | 41 => old & operand,
                             10 | 42 => old | operand,
                             11 | 43 => old ^ operand,
@@ -1763,6 +1851,10 @@ fn run_wave(
                             }
                             16 | 48 if old == operand => second.expect("CMPST has a replacement"),
                             16 | 48 => old,
+                            17 | 49 if f32::from_bits(old) == f32::from_bits(operand) => {
+                                second.expect("CMPST F32 has a replacement")
+                            }
+                            17 | 49 => old,
                             45 => operand,
                             _ => unreachable!("only DS dword atomics decode here"),
                         };
@@ -1780,11 +1872,103 @@ fn run_wave(
                 }
                 Ok(None)
             }
+            Insn::DsPermute { .. } | Insn::DsSwizzle { .. } if execution_mask == 0 => Ok(None),
+            Insn::DsPermute { dst, .. } | Insn::DsSwizzle { dst, .. } => {
+                let (address, data, immediate, scatter) = match insn {
+                    Insn::DsPermute {
+                        addr,
+                        data,
+                        immediate,
+                        scatter,
+                        ..
+                    } => (Some(addr), data, immediate, scatter),
+                    Insn::DsSwizzle { data, pattern, .. } => (None, data, pattern, false),
+                    _ => unreachable!(),
+                };
+                let mut sends = [None; 32];
+                for (index, lane) in lanes.iter().enumerate() {
+                    if (execution_mask & (1 << index)) == 0 {
+                        continue;
+                    }
+                    let chosen = if let Some(addr) = address {
+                        let raw = read_vgpr(lane, addr, offset)?;
+                        // Only the low seven bits can survive the Wave32 reduction.
+                        let reduced = (raw as u8).wrapping_add(immediate as u8) & 127;
+                        usize::from(reduced / 4)
+                    } else {
+                        swizzle_lane(immediate, index)
+                    };
+                    sends[index] = Some((chosen, read_vgpr(lane, data, offset)?));
+                }
+                for (index, lane) in lanes.iter_mut().enumerate() {
+                    if lane.pending_ds.is_some() {
+                        return Err(format!("{offset:#x}: overlapping data-share return"));
+                    }
+                    check_destination(dst, lane.pending_read, lane.pending_ds, offset)?;
+                    let value = match sends[index] {
+                        None => read_vgpr(lane, dst, offset)?,
+                        Some(_) if scatter => sends
+                            .iter()
+                            .rev()
+                            .flatten()
+                            .find(|(target, _)| *target == index)
+                            .map_or(0, |(_, payload)| *payload),
+                        Some((selected, _)) => sends[selected].map_or(0, |(_, payload)| payload),
+                    };
+                    lane.vgpr[usize::from(dst)] = None;
+                    lane.pending_ds = Some((dst, [Some(value), None, None, None]));
+                }
+                Ok(None)
+            }
+            Insn::DsAddTid {
+                data,
+                immediate,
+                load,
+            } => {
+                if execution_mask != u32::MAX {
+                    return Err(wave_error(
+                        &mut lanes,
+                        format!("{offset:#x}: incomplete EXEC on a data-share instruction"),
+                    ));
+                }
+                let raw = sgpr[M0]
+                    .filter(|_| !scalar_dynamic[M0])
+                    .ok_or_else(|| format!("{offset:#x}: ADDTID M0 must be statically known"))?;
+                let [low, high, _, _] = raw.to_le_bytes();
+                let base_bytes = u16::from_le_bytes([low, high]);
+                if base_bytes % 4 != 0 || immediate % 4 != 0 {
+                    return Err(format!("{offset:#x}: misaligned ADDTID address"));
+                }
+                let first = usize::from(base_bytes / 4) + usize::from(immediate / 4);
+                let words = lds.get_mut(first..first + 32).ok_or_else(|| {
+                    format!("{offset:#x}: ADDTID address exceeds the Wave32 LDS allocation")
+                })?;
+                for (lane, word) in lanes.iter_mut().zip(words) {
+                    if lane.error.is_some() {
+                        continue;
+                    }
+                    if load {
+                        if lane.pending_ds.is_some() {
+                            return Err(format!("{offset:#x}: overlapping data-share return"));
+                        }
+                        check_destination(data, lane.pending_read, lane.pending_ds, offset)?;
+                        lane.vgpr[usize::from(data)] = None;
+                        lane.pending_ds = Some((data, [Some(*word), None, None, None]));
+                    } else {
+                        *word = read_vgpr(lane, data, offset)?;
+                    }
+                }
+                if let Some(error) = first_error(&lanes) {
+                    return Err(error);
+                }
+                Ok(None)
+            }
             Insn::DsWriteNarrow {
                 addr,
                 data,
                 offset: immediate,
                 bytes,
+                source_hi,
             } => {
                 if execution_mask != u32::MAX {
                     return Err(wave_error(
@@ -1812,7 +1996,9 @@ fn run_wave(
                     let word = &mut lds[address / 4];
                     let mut contents = word.to_le_bytes();
                     let byte = address % 4;
-                    contents[byte..byte + count].copy_from_slice(&value.to_le_bytes()[..count]);
+                    let start = if source_hi { 2 } else { 0 };
+                    contents[byte..byte + count]
+                        .copy_from_slice(&value.to_le_bytes()[start..start + count]);
                     *word = u32::from_le_bytes(contents);
                 }
                 if let Some(error) = first_error(&lanes) {
@@ -1838,7 +2024,7 @@ fn run_wave(
                     }
                     check_destination(dst, lane.pending_read, lane.pending_ds, offset)?;
                     let address = u64::from(read_vgpr(lane, addr, offset)?) + u64::from(immediate);
-                    let halfword = matches!(opcode, 59 | 60);
+                    let halfword = matches!(opcode, 59 | 60 | 166 | 167);
                     if halfword && address & 1 != 0 {
                         return Err(format!("{offset:#x}: misaligned data-share halfword"));
                     }
@@ -1848,16 +2034,27 @@ fn run_wave(
                         let word = lds[address / 4].to_le_bytes();
                         let byte = address % 4;
                         match opcode {
-                            57 => i32::from(i8::from_ne_bytes([word[byte]])) as u32,
-                            58 => u32::from(word[byte]),
+                            57 | 164 | 165 => i32::from(i8::from_ne_bytes([word[byte]])) as u32,
+                            58 | 162 | 163 => u32::from(word[byte]),
                             59 => {
                                 i32::from(i16::from_le_bytes([word[byte], word[byte + 1]])) as u32
                             }
-                            60 => u32::from(u16::from_le_bytes([word[byte], word[byte + 1]])),
+                            60 | 166 | 167 => {
+                                u32::from(u16::from_le_bytes([word[byte], word[byte + 1]]))
+                            }
                             _ => unreachable!("only narrow LDS opcodes decode"),
                         }
                     } else {
                         0
+                    };
+                    let value = if opcode >= 162 {
+                        let mut destination = read_vgpr(lane, dst, offset)?.to_le_bytes();
+                        let halfword_start = usize::from(opcode & 1) * 2;
+                        destination[halfword_start..halfword_start + 2]
+                            .copy_from_slice(&(value as u16).to_le_bytes());
+                        u32::from_le_bytes(destination)
+                    } else {
+                        value
                     };
                     lane.vgpr[usize::from(dst)] = None;
                     lane.pending_ds = Some((dst, [Some(value), None, None, None]));
@@ -3269,6 +3466,8 @@ fn lane_step(
         match insn {
             Insn::Load { .. }
             | Insn::Store { .. }
+            | Insn::TypedLoad { .. }
+            | Insn::TypedStore { .. }
             | Insn::FlatLoad { .. }
             | Insn::FlatStore { .. }
             | Insn::AtomicAdd { .. }
@@ -3407,6 +3606,71 @@ fn lane_step(
     let read_v = |reg: u8| read_vgpr(lane, reg, offset);
     let pending_read = lane.pending_read;
     let value = match insn {
+        Insn::TypedLoad {
+            data,
+            index,
+            components,
+        } => {
+            if data == 0 || pending_read.is_some() {
+                return Err(format!("{offset:#x}: invalid or overlapping load"));
+            }
+            for component in 0..components {
+                check_destination(data + component, pending_read, lane.pending_ds, offset)?;
+            }
+            let record = if index == 0 {
+                (wave_start + lane_index) as u32
+            } else {
+                read_v(index)?
+            };
+            let base = u64::from(record.wrapping_mul(u32::from(components)));
+            let in_range = base + u64::from(components) <= input.len() as u64;
+            let mut values = [0_u32; 4];
+            for component in 0..components {
+                if in_range {
+                    values[usize::from(component)] = input[(base + u64::from(component)) as usize];
+                }
+            }
+            lane.pending_read = Some(PendingRead {
+                base: data,
+                width: match components {
+                    1 => LoadWidth::Dword,
+                    2 => LoadWidth::Dwordx2,
+                    _ => LoadWidth::Dwordx4,
+                },
+                values,
+            });
+            return Ok(());
+        }
+        Insn::TypedStore {
+            data,
+            index,
+            components,
+        } => {
+            if lane.store_executed {
+                return Err(format!("{offset:#x}: multiple output writes"));
+            }
+            let record = if index == 0 {
+                (wave_start + lane_index) as u32
+            } else {
+                read_v(index)?
+            };
+            let base = u64::from(record.wrapping_mul(u32::from(components)));
+            let in_range = base + u64::from(components) <= memory.len() as u64;
+            for component in 0..components {
+                let value = read_v(data + component)?;
+                if in_range {
+                    let word = (base + u64::from(component)) as usize;
+                    if normal_writes[word] || atomic_writes[word] {
+                        return Err(format!("{offset:#x}: overlapping output memory writes"));
+                    }
+                    normal_writes[word] = true;
+                    memory[word] = value;
+                }
+            }
+            lane.pending_write = true;
+            lane.store_executed = true;
+            return Ok(());
+        }
         Insn::Load { data, index, width } => {
             if data == 0 || pending_read.is_some() {
                 return Err(format!("{offset:#x}: invalid or overlapping load"));
@@ -4396,6 +4660,35 @@ fn ds_arithmetic_word(opcode: u8, old: u32, operand: u32) -> Option<u32> {
     }
 }
 
+fn swizzle_lane(pattern: u16, lane: usize) -> usize {
+    let lane = lane as u8;
+    let [low, high] = pattern.to_le_bytes();
+    let selected = match high >> 5 {
+        7 => {
+            let reversed = (0..5).fold(0, |result, bit| 2 * result + ((lane >> bit) & 1));
+            (reversed >> (low & 31).count_ones()) | (lane & low & 31)
+        }
+        6 => {
+            let distance = ((pattern >> 5) & 31) as i16;
+            let delta = if high & 4 == 0 { distance } else { -distance };
+            (i16::from(lane) + delta).rem_euclid(32) as u8
+        }
+        4 | 5 => {
+            let quad = lane / 4;
+            let field = lane % 4;
+            quad * 4 + ((low >> (2 * field)) % 4)
+        }
+        _ => (0..5).fold(0, |result, bit| {
+            let lane_bit = lane >> bit & 1 != 0;
+            let keep = pattern >> bit & 1 != 0;
+            let set = pattern >> (bit + 5) & 1 != 0;
+            let toggle = pattern >> (bit + 10) & 1 != 0;
+            result | (u8::from((lane_bit && keep || set) ^ toggle) << bit)
+        }),
+    };
+    usize::from(selected)
+}
+
 fn check_destination(
     dst: u8,
     load: Option<PendingRead>,
@@ -4999,6 +5292,58 @@ fn decode(code: &[u8]) -> Result<Vec<(usize, Insn)>, String> {
 fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
     let first = word(code, offset)?;
     let fail = |detail: &str| format!("{offset:#x}: {detail}");
+
+    // MTBUF encoding 111010: non-D16 x/xy/xyzw typed forms with IDXEN alone,
+    // zero offsets and cache-control bits clear. The initial subset accepts
+    // only component-count-matched 32-bit UINT/SINT/FLOAT formats.
+    if first >> 26 == 0b111010 {
+        let second = word(code, offset + 4)?;
+        let opcode = ((first >> 16) & 7) | (((second >> 21) & 1) << 3);
+        let format = (first >> 19) & 0x7f;
+        let components = match opcode & 3 {
+            0 => 1_u8,
+            1 => 2,
+            3 => 4,
+            _ => 0,
+        };
+        let supported_format = matches!(
+            (components, format),
+            (1, 20..=22) | (2, 62..=64) | (4, 75..=77)
+        );
+        if opcode >= 8
+            || matches!(opcode, 2 | 6)
+            || first & 0xffff != 1 << 13
+            || second & 0xffe0_0000 != 0x8000_0000
+            || !supported_format
+        {
+            return Err(fail("typed buffer operand outside synthetic ABI"));
+        }
+        let index = second as u8;
+        let data = (second >> 8) as u8;
+        let resource = ((second >> 16) & 0x1f) * 4;
+        let load = opcode < 4;
+        if (load && resource != 0)
+            || (!load && resource != 4)
+            || !data.is_multiple_of(components)
+            || data.checked_add(components - 1).is_none()
+        {
+            return Err(fail("typed buffer operand outside synthetic ABI"));
+        }
+        let insn = if load {
+            Insn::TypedLoad {
+                data,
+                index,
+                components,
+            }
+        } else {
+            Insn::TypedStore {
+                data,
+                index,
+                components,
+            }
+        };
+        return Ok((insn, 8));
+    }
 
     // MUBUF: the bounded synthetic ABI uses IDXEN with zero immediate,
     // vector and scalar offsets. Loads and stores require GLC=0; for atomics
@@ -5827,7 +6172,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
     }
     if first & 0xff80_ff00 == 0xbe80_0300 {
         let dst = ((first >> 16) & 0x7f) as u8;
-        if dst > 107 && dst < 126 {
+        if !matches!(dst, 0..=107 | 124 | 126..=127) {
             return Err(fail("unsupported SOP1 destination"));
         }
         let (src, len) = scalar_source(code, offset, first as u8)?;
@@ -6039,7 +6384,15 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                     opcode,
                 }
             }
-            12 | 16 | 44 | 48 if opcode >= 44 || vdst == 0 => Insn::DsAtomic32 {
+            21 | 85 if data1 == 0 && (opcode == 85 || vdst == 0) => Insn::DsAtomic32 {
+                addr,
+                data: data0,
+                extra: None,
+                dst: (opcode == 85).then_some(vdst),
+                offset: combined,
+                opcode,
+            },
+            12 | 16 | 17 | 44 | 48 | 49 if opcode >= 44 || vdst == 0 => Insn::DsAtomic32 {
                 addr,
                 data: data0,
                 extra: Some(data1),
@@ -6105,17 +6458,12 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
                 u16::from(off0) << 8,
                 u16::from(off1) << 8,
             ),
-            30 if data1 == 0 && vdst == 0 => Insn::DsWriteNarrow {
+            30 | 31 | 160 | 161 if data1 == 0 && vdst == 0 => Insn::DsWriteNarrow {
                 addr,
                 data: data0,
                 offset: combined,
-                bytes: 1,
-            },
-            31 if data1 == 0 && vdst == 0 => Insn::DsWriteNarrow {
-                addr,
-                data: data0,
-                offset: combined,
-                bytes: 2,
+                bytes: 1 + (opcode & 1),
+                source_hi: opcode >= 160,
             },
             32 => Insn::Ds(5, addr, vdst, data0, combined, 0),
             54 => Insn::Ds(2, addr, vdst, 0, combined, 0),
@@ -6134,7 +6482,34 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
             56 if vdst != u8::MAX && data0 == 0 && data1 == 0 => {
                 Insn::Ds(3, addr, vdst, 0, u16::from(off0) << 8, u16::from(off1) << 8)
             }
-            57..=60 if data0 == 0 && data1 == 0 => Insn::DsNarrow {
+            53 if data0 == 0 && data1 == 0 => {
+                if combined & 0xe000 == 0xc000 && combined & 0x1f != 0 {
+                    return Err(fail("unsupported masked DS_SWIZZLE rotate"));
+                }
+                Insn::DsSwizzle {
+                    dst: vdst,
+                    data: addr,
+                    pattern: combined,
+                }
+            }
+            178 | 179 if data1 == 0 => Insn::DsPermute {
+                dst: vdst,
+                addr,
+                data: data0,
+                immediate: combined,
+                scatter: opcode == 178,
+            },
+            176 if addr == 0 && data1 == 0 && vdst == 0 => Insn::DsAddTid {
+                data: data0,
+                immediate: combined,
+                load: false,
+            },
+            177 if addr == 0 && data0 == 0 && data1 == 0 => Insn::DsAddTid {
+                data: vdst,
+                immediate: combined,
+                load: true,
+            },
+            57..=60 | 162..=167 if data0 == 0 && data1 == 0 => Insn::DsNarrow {
                 addr,
                 dst: vdst,
                 offset: combined,

@@ -39,14 +39,15 @@ impl MetalSampler {
         autoreleasepool(|_| {
             let descriptor = MTLSamplerDescriptor::new();
 
-            let min_filter = match desc.min_filter {
+            let min_mag = |filter| match filter {
                 FilterMode::Nearest => MTLSamplerMinMagFilter::Nearest,
+                FilterMode::Linear => MTLSamplerMinMagFilter::Linear,
             };
-            let mag_filter = match desc.mag_filter {
-                FilterMode::Nearest => MTLSamplerMinMagFilter::Nearest,
-            };
+            let min_filter = min_mag(desc.min_filter);
+            let mag_filter = min_mag(desc.mag_filter);
             let mip_filter = match desc.mip_filter {
                 FilterMode::Nearest => MTLSamplerMipFilter::Nearest,
+                FilterMode::Linear => MTLSamplerMipFilter::Linear,
             };
 
             let s_address = match desc.address_u {

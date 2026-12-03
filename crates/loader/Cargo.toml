@@ -17,6 +17,7 @@ gpu-tests = []
 libc = "0.2"
 sha2 = "0.10"
 xenora-texture = { path = "../texture" }
+xenora-frame = { path = "../frame" }
 xenora-xaudio2 = { path = "../xaudio2" }
 xenora-audio = { path = "../audio" }
 sha1 = "0.10.6"

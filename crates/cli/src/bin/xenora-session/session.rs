@@ -10,6 +10,7 @@ use xenora_loader::services::{MockClock, ServicesState, register_standard_servic
 use xenora_loader::startup::{StartupLayout, run_synthetic_startup};
 use xenora_loader::{ExitReason, ImportRegistry};
 use xenora_metal::NativeCompute;
+use xenora_metal::frame::MetalFrameBackend;
 use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
 
 #[cfg(test)]
@@ -534,23 +535,27 @@ fn install_metal(services: &ServicesState, native_draws: Arc<AtomicUsize>) -> Re
     let msl = compile_graphics(Architecture::Gfx1030, VERTEX_SHADER, PIXEL_SHADER)
         .map_err(|error| format!("translate application graphics: {error}"))?
         .msl;
-    services
+    let frame = MetalFrameBackend::new(&gpu).map_err(|error| format!("Metal frame: {error}"))?;
+    let mut graphics = services
         .graphics
         .lock()
-        .map_err(|_| "guest graphics state is poisoned")?
-        .set_metal_backend(move |vertices, (width, height), clear| {
-            let pixels = gpu
-                .render_rgba8(
-                    &msl,
-                    [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
-                    vertices,
-                    &[[0.0; 4]; 3],
-                    [width, height],
-                    clear,
-                )
-                .map_err(|error| GraphicsError::BackendError(format!("Metal draw: {error}")))?;
-            native_draws.fetch_add(1, Ordering::Relaxed);
-            Ok(pixels)
-        });
+        .map_err(|_| "guest graphics state is poisoned")?;
+    graphics
+        .set_frame_backend(frame)
+        .map_err(|error| format!("Metal frame: {error}"))?;
+    graphics.set_metal_backend(move |vertices, (width, height), clear| {
+        let pixels = gpu
+            .render_rgba8(
+                &msl,
+                [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT],
+                vertices,
+                &[[0.0; 4]; 3],
+                [width, height],
+                clear,
+            )
+            .map_err(|error| GraphicsError::BackendError(format!("Metal draw: {error}")))?;
+        native_draws.fetch_add(1, Ordering::Relaxed);
+        Ok(pixels)
+    });
     Ok(())
 }

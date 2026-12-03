@@ -43,10 +43,24 @@ the end of the synthetic allocation. A fully out-of-range wide read returns
 zero in every destination and a fully out-of-range write leaves LDS unchanged.
 The compiler requires the complete transfer to fit before emitting Metal.
 
-DS instructions and `s_barrier` require full Wave32 EXEC. `ds_write_b8`
+Memory accesses and `s_barrier` require full Wave32 EXEC. `ds_write_b8`
 replaces one byte with the low eight bits of DATA0. `ds_write_b16` replaces
-one halfword with the low sixteen bits. GDS mode and swizzled forms remain
-outside the synthetic contract.
+one halfword with the low sixteen bits. `ds_write_b8_d16_hi` writes bits
+23–16 of DATA0 and `ds_write_b16_d16_hi` writes bits 31–16. Global Data Share
+(GDS) mode remains outside the synthetic contract.
+
+The D16 forms of `ds_read_u8`, `ds_read_i8` and `ds_read_u16` write the low
+half of the destination vector general-purpose register (VGPR). The D16_HI
+forms write the high half. Unsigned bytes zero-extend to 16 bits and signed
+bytes sign-extend to 16 bits. The other half comes from the initialized
+register at issue time, including when that register also supplies the LDS
+address. The combined word becomes available at `s_waitcnt lgkmcnt(0)`.
+The upper-half behavior of `ds_read_u16_d16_hi` follows the RDNA2 guide's
+masked-read heading and LLVM's gfx1030 lowering of a load into the upper half
+of an initialized VGPR. The RDNA4 guide explicitly assigns the loaded value
+to bits 31–16 for the corresponding opcode.
+[AMD RDNA2 ISA, section 12.13](https://docs.amd.com/api/khub/documents/Et~wpu9g~Ffl7d9q0QZ~Og/content#page=212),
+[AMD RDNA4 ISA, DS_LOAD_U16_D16_HI](https://docs.amd.com/api/khub/documents/uQpkEvk3pv~kfAb2x~j4uw/content#page=616).
 
 The six dword bitwise atomics apply AND, OR or XOR to a wave's LDS word.
 The returning forms preserve the previous word as a single register result.
@@ -64,11 +78,91 @@ Masked OR clears the old bits named by DATA0 and ORs in all of DATA1.
 Compare and store compares the old word against DATA0 and writes DATA1 on
 an exact match. Exchange writes DATA0 and returns the previous word.
 The two-source instructions also have forms that return the previous word.
+
+The two floating-point compare-and-store forms `ds_cmpst_f32` and
+`ds_cmpst_rtn_f32` compare the current LDS word against DATA0 under the
+synthetic shader's allow-input-subnormals mode. Both signs of zero compare
+equal. A NaN in either comparison operand leaves memory unchanged. On a
+match, the update writes the original bits of DATA1. The returning form
+publishes the unmodified old word at the LGKM wait. The compiler uses a
+bitwise implementation of ordered binary32 equality so Metal's treatment
+of subnormals cannot affect the comparison. The input-subnormal rule and
+exceptional values follow the corresponding AMD floating-point atomic
+rules, applied to this bounded gfx1030 model.
+[AMD RDNA2 ISA, section 12.13](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf#page=198),
+[AMD RDNA3.5 ISA, chapter 13](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna35_instruction_set_architecture.pdf#page=143).
+
 `ds_wrxchg2_rtn_b32` scales both offsets by four bytes, and
 `ds_wrxchg2st64_rtn_b32` scales them by 256 bytes. Both require distinct
 addresses and return their old words in consecutive registers after the same
 wait. Reads of both replacement registers precede updates to either return
 register, including when a replacement and a destination share a register.
+
+## Floating-point addition
+
+`ds_add_f32` and `ds_add_rtn_f32` atomically add DATA0 to the binary32 word
+at the effective LDS address. The returning form publishes the exact old bits
+at `s_waitcnt lgkmcnt(0)`. It reads DATA0 before that register is retired when
+the destination and source alias. Both forms use the bounded dword address
+proof and require full Wave32 EXEC.
+
+The synthetic mode preserves input and output subnormals and rounds to
+nearest, with ties to even. The documented later-architecture NaN rules
+supply the model for cases left implicit in the RDNA2 guide. A signaling NaN
+is quieted with its sign and payload preserved. When both operands are NaNs,
+the model takes the old LDS operand first. Opposite infinities produce
+`0xffc00000`. These rules are derived from public documentation.
+[AMD RDNA2 ISA, section 12.13](https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture),
+[AMD RDNA4 ISA, chapter 13](https://docs.amd.com/api/khub/documents/uQpkEvk3pv~kfAb2x~j4uw/content#page=166).
+
+The lowering operates on integer bit patterns inside a relaxed atomic
+compare-and-exchange loop in Metal. It recomputes the sum when another lane
+updates the observed word before the exchange. A native probe on Apple M1
+Max found that Metal floating-point addition can flush subnormals even with
+safe and precise math settings. The integer implementation preserves them.
+
+## Lane-relative dword addressing
+
+`ds_read_addtid_b32` and `ds_write_addtid_b32` form a byte address from
+`M0[15:0] + immediate + 4 * lane`. The lane is the index within the Wave32
+wave. The immediate is unsigned and the instruction has no explicit address
+register. The synthetic ABI starts with M0 uninitialized. A supported
+`s_mov_b32` must set it to a statically known dword-aligned value. All 32 dwords
+must fit within the wave's 1024-byte allocation, including when a dispatch
+ends with a partial wave. The highest valid common byte base is 896.
+
+Ordinary-address DS operations exchange words with both ADDTID instructions
+in the synthetic fixtures. Native validation on Apple M1 Max compared 459,200
+words across 1,064 dispatches at group widths of 32, 64 and 96. Cases include
+high M0 bits, a subsequent M0 overwrite, a known SGPR as its source and
+the last dword at offset 1020. Independent acceptance remains pending.
+
+## Lane permutations
+
+`ds_permute_b32` scatters dwords to lanes selected by each source.
+`ds_bpermute_b32` gathers dwords from lanes selected by each destination.
+The selector uses bits 6:2 after byte-offset addition, so it wraps within
+32 lanes. Both operations honor the static Wave32 EXEC mask. An inactive
+destination retains its old word. An active destination reads zero when
+its source is absent or disabled, or when no active sender selects it.
+Xenora uses the highest active sender in a scatter collision. The public AMD
+guide describes the result as a value from a writer in the collision.
+
+Both operations publish their destinations after `s_waitcnt lgkmcnt(0)`.
+The compiler stages values in separate Metal threadgroup scratch and uses
+one atomic winner slot per destination for scatter. An intervening barrier
+lets all readers complete before another permutation reuses that scratch.
+The lane-local output buffer contract remains in effect for the fixtures.
+
+`ds_swizzle_b32` uses the same gather path with a 16-bit immediate control
+word. Bitmask mode combines the lane index with three five-bit masks. Quad
+mode chooses a source in each group of four. FFT mode reverses five lane
+bits before applying the control mask. Rotation uses either direction when
+the preservation mask is zero. The decoder rejects a nonzero rotation
+preservation mask because the source-lane mapping in the AMD guide differs
+between its worked example and pseudocode. The static EXEC mask applies
+independently to all four modes. The display preserves the raw control bits
+for reassembly. See [AMD RDNA 2 ISA guide, section 12.13.1](https://docs.amd.com/api/khub/documents/Et~wpu9g~Ffl7d9q0QZ~Og/content#page=215).
 
 ## Waits and returns
 
@@ -200,3 +294,25 @@ aliases its replacement source. The two CPU references and Apple M1 Max
 Metal each matched 241 launches and 115,985 result words with Metal API and
 shader validation enabled (class A local readback). Independent acceptance is
 pending.
+
+Nine D16 fixtures cover the eight encodings and a load whose address register
+also receives the result. Both CPU references matched known answers that
+exercise preserved register halves, signed byte boundaries and disjoint
+high-half stores that share each containing LDS word. Native Metal on Apple M1 Max matched 199,836 result words in 423
+launches at widths 32, 64, 96 and 512, with Metal API and shader validation
+enabled (class A local readback). Independent acceptance is pending.
+
+Two floating-point compare-and-store fixtures cover old-word return,
+replacement aliasing, signed zeros, equal and differing subnormals,
+infinities and both NaN classes. Both CPU references matched known answers.
+Native Metal compared 522,000 result words in 810 launches on Apple M1 Max,
+with Metal API and shader validation enabled (class A local readback).
+Independent acceptance is pending.
+
+Three floating-point addition fixtures cover ties to even, cancellation,
+signed zeros, finite overflow, infinities, NaN propagation, source aliasing
+and contended updates of one wave-local word. In the contention tests, all
+lanes contribute equal values with an order-independent result. Known
+answers matched both CPU references and 626,400 result words across 972
+Metal launches on Apple M1 Max. Metal API and shader validation were enabled
+(class A local readback). Independent acceptance is pending.

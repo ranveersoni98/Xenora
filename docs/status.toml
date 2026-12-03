@@ -312,8 +312,8 @@ encoding = "DS, LDS mode, two VGPR data words with two offsets scaled by 256 byt
 representation = "8 B"
 lowering = "MSL relaxed atomic stores in the wave partition"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M1 Max readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -324,8 +324,8 @@ encoding = "DS, LDS mode, consecutive destination VGPRs, two offsets scaled by 2
 representation = "8 B"
 lowering = "MSL relaxed atomic loads in the wave partition and one LGKM wait for both results"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M1 Max readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -422,6 +422,210 @@ lowering = "MSL relaxed atomic word stores to a contiguous span in the wave part
 reference = "implemented"
 cpu = "fixture verified"
 gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_add_f32"
+encoding = "DS in LDS mode with bounded dword address, DATA0 binary32 addend, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange with integer binary32 addition"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_add_rtn_f32"
+encoding = "DS in LDS mode with bounded dword address, DATA0 binary32 addend, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange with integer binary32 addition and one original-word VGPR committed at the LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_cmpst_f32"
+encoding = "DS in LDS mode with bounded dword address, DATA0 comparison operand, DATA1 replacement, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange with ordered binary32 equality"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_cmpst_rtn_f32"
+encoding = "DS in LDS mode with bounded dword address, DATA0 comparison operand, DATA1 replacement, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic compare-and-exchange with ordered binary32 equality, and one old-word VGPR committed at the LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_u8_d16"
+encoding = "DS in LDS mode with bounded unsigned byte access, a 16-bit byte offset, initialized VDST, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic load, unsigned byte extraction and merge into the low half of VDST before the LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_u8_d16_hi"
+encoding = "DS in LDS mode with bounded unsigned byte access, a 16-bit byte offset, initialized VDST, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic load, unsigned byte extraction and merge into the high half of VDST before the LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_i8_d16"
+encoding = "DS in LDS mode with bounded signed byte access, a 16-bit byte offset, initialized VDST, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic load, signed byte extraction and merge into the low half of VDST before the LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_i8_d16_hi"
+encoding = "DS in LDS mode with bounded signed byte access, a 16-bit byte offset, initialized VDST, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic load, signed byte extraction and merge into the high half of VDST before the LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_u16_d16"
+encoding = "DS in LDS mode with bounded unsigned halfword access, a 16-bit byte offset, initialized VDST, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic load, unsigned halfword extraction and merge into the low half of VDST before the LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_u16_d16_hi"
+encoding = "DS in LDS mode with bounded unsigned halfword access, a 16-bit byte offset, initialized VDST, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic load, unsigned halfword extraction and merge into the high half of VDST before the LGKM wait"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write_b8_d16_hi"
+encoding = "DS in LDS mode with bounded byte access, a 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic masked byte update using DATA0 bits 23–16"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write_b16_d16_hi"
+encoding = "DS in LDS mode with bounded halfword access, a 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic masked halfword update using DATA0 bits 31–16"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_swizzle_b32"
+encoding = "DS with VDST, ADDR payload, a raw 16-bit control, and static Wave32 EXEC. Rotate controls require a zero preservation mask."
+representation = "8 B"
+lowering = "MSL gather from bounded threadgroup scratch using immediate bitmask, quad, FFT or rotation"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_permute_b32"
+encoding = "DS with VDST, ADDR, DATA0, an immediate byte offset, unused fields clear and static Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL atomic highest-sender selection in bounded threadgroup scratch"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_bpermute_b32"
+encoding = "DS with VDST, ADDR, DATA0, an immediate byte offset, unused fields clear and static Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL gather from bounded threadgroup scratch with absent and disabled lanes reading as zero"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_read_addtid_b32"
+encoding = "DS in LDS mode with an implicit M0 input, lane ID, 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic dword load with an LGKM wait for the destination"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "ds_write_addtid_b32"
+encoding = "DS in LDS mode with an implicit M0 input, lane ID, 16-bit byte offset, unused fields clear and full Wave32 EXEC"
+representation = "8 B"
+lowering = "MSL relaxed atomic dword store to the lane-relative address"
+reference = "implemented"
+cpu = "local known-answer test passed"
+gpu = "local Apple M1 Max readback passed; acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -4954,8 +5158,8 @@ encoding = "VOP3A, Wave32; VGPR destination and numeric sources; SRC2 exactly vc
 representation = "8 B"
 lowering = "per-thread integer expression with EXEC masking"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -4966,8 +5170,8 @@ encoding = "VOP3_SDST, Wave32; VGPR destination and numeric sources; SDST and SR
 representation = "8 B"
 lowering = "per-thread integer expression with EXEC masking"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -4978,8 +5182,8 @@ encoding = "VOP3_SDST, Wave32; VGPR destination and numeric sources; SDST and SR
 representation = "8 B"
 lowering = "per-thread integer expression with EXEC masking"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -4990,8 +5194,8 @@ encoding = "VOP3_SDST, Wave32; VGPR destination and numeric sources; SDST and SR
 representation = "8 B"
 lowering = "per-thread integer expression with EXEC masking"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -5146,8 +5350,8 @@ encoding = "VOP3A, Wave32; VGPR destination, one VGPR source and inline-zero unu
 representation = "8 B"
 lowering = "per-thread integer-to-binary32 conversion in Metal"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -5158,8 +5362,8 @@ encoding = "VOP3A, Wave32; VGPR destination, one VGPR source and inline-zero unu
 representation = "8 B"
 lowering = "per-thread integer-to-binary32 conversion in Metal"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -5170,8 +5374,8 @@ encoding = "VOP3A, Wave32; VGPR destination, one VGPR source and inline-zero unu
 representation = "8 B"
 lowering = "per-thread integer-to-binary32 conversion in Metal"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -5182,8 +5386,8 @@ encoding = "VOP3A, Wave32; VGPR destination, one VGPR source and inline-zero unu
 representation = "8 B"
 lowering = "per-thread integer-to-binary32 conversion in Metal"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -5194,8 +5398,8 @@ encoding = "VOP3A, Wave32; VGPR destination, one VGPR source and inline-zero unu
 representation = "8 B"
 lowering = "per-thread integer-to-binary32 conversion in Metal"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -5206,8 +5410,8 @@ encoding = "VOP3A, Wave32; VGPR destination, one VGPR source and inline-zero unu
 representation = "8 B"
 lowering = "per-thread integer-to-binary32 conversion in Metal"
 reference = "implemented"
-cpu = "local known-answer test passed"
-gpu = "local Apple M5 readback passed; acceptance pending"
+cpu = "fixture verified"
+gpu = "fixture verified"
 recognized = true
 decoded = true
 llvm = "three-way passed"
@@ -6068,6 +6272,78 @@ lowering = "MSL bounded four-word store"
 reference = "implemented"
 cpu = "fixture verified"
 gpu = "fixture verified"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_load_format_x"
+encoding = "MTBUF, non-D16, one data VGPR, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_UINT`, `BUF_FMT_32_SINT` or `BUF_FMT_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer dword load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_load_format_xy"
+encoding = "MTBUF, non-D16, aligned pair data, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_32_UINT`, `BUF_FMT_32_32_SINT` or `BUF_FMT_32_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer two-word load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_load_format_xyzw"
+encoding = "MTBUF, non-D16, aligned quartet data, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_32_32_32_UINT`, `BUF_FMT_32_32_32_32_SINT` or `BUF_FMT_32_32_32_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer four-word load"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_store_format_x"
+encoding = "MTBUF, non-D16, one data VGPR, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_UINT`, `BUF_FMT_32_SINT` or `BUF_FMT_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer dword store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_store_format_xy"
+encoding = "MTBUF, non-D16, aligned pair data, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_32_UINT`, `BUF_FMT_32_32_SINT` or `BUF_FMT_32_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer two-word store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
+recognized = true
+decoded = true
+llvm = "three-way passed"
+
+[[instruction]]
+form = "tbuffer_store_format_xyzw"
+encoding = "MTBUF, non-D16, aligned quartet data, VGPR record index, four normal SGPRs, `idxen`, zero offsets and control bits clear; format limited to `BUF_FMT_32_32_32_32_UINT`, `BUF_FMT_32_32_32_32_SINT` or `BUF_FMT_32_32_32_32_FLOAT`; tightly packed structured-buffer synthetic ABI"
+representation = "8 B"
+lowering = "MSL all-or-nothing tightly packed structured-buffer four-word store"
+reference = "implemented"
+cpu = "fixture verified"
+gpu = "acceptance pending"
 recognized = true
 decoded = true
 llvm = "three-way passed"

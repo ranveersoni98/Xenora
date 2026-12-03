@@ -59,6 +59,7 @@ mod gameinput_v0;
 pub mod gaming_runtime;
 mod gdk_queue;
 mod graphics;
+mod graphics_frame;
 mod heap;
 mod http_request;
 mod iocp;
@@ -1538,6 +1539,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
 
     synch::register(registry, &state);
     graphics::register(registry, &state);
+    graphics_frame::register(registry, &state);
     ffx_loader_public::register(registry);
     dstorage_identity::register(registry);
     xg_linear::register(registry);

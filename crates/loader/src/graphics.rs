@@ -1000,6 +1000,8 @@ pub struct GraphicsContext {
     /// Optional backend renderer for textured draws.
     textured_backend: Option<SharedTexturedBackendRenderer>,
     backend_id: GraphicsBackendId,
+    /// The objects of the frame pipeline, which share devices and queues.
+    frame: frame::FrameState,
 }
 
 impl Default for GraphicsContext {
@@ -1025,6 +1027,7 @@ impl GraphicsContext {
             backend: None,
             textured_backend: None,
             backend_id: GraphicsBackendId::SoftwareReference,
+            frame: frame::FrameState::default(),
         }
     }
 
@@ -2295,6 +2298,9 @@ impl GraphicsContext {
     pub fn destroy_device(&mut self, device: GraphicsHandle) -> Result<(), GraphicsError> {
         if !self.devices.contains_key(&device) {
             return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        if self.frame.owns_objects_of(device) {
+            return Err(GraphicsError::ResourceLifetimeViolation);
         }
         let has_children = self.queues.values().any(|queue| queue.device == device)
             || self.fences.values().any(|fence| fence.device == device)
@@ -3745,6 +3751,8 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
 }
 
 /// Top-left fill rule of the draw-composition mask (#1777).
+pub mod frame;
+
 #[cfg(test)]
 mod coverage_tests;
 

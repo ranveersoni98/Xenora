@@ -15,15 +15,15 @@ unsupported = [
   "src_vcc", "src_exec", "src_m0", "src_ttmp", "src_float_inline", "src_special",
 ]
 
-# Guide sections 5.3 and 12.3. VCC and EXEC halves can be explicit
-# destinations; the move has no implicit mask or SCC effects.
+# Guide sections 5.3 and 12.3. M0 and the VCC and EXEC halves can be
+# explicit destinations. The move has no implicit mask or SCC effects.
 [operand_rules.sop1_move]
 family = "SOP1"
-dst = { field = "SDST", class = "sgpr_or_vcc_exec" }
+dst = { field = "SDST", class = "sgpr_or_vcc_exec_m0" }
 src = [{ field = "SSRC0", class = "scalar_source" }]
 max_literals = 1
 unsupported = [
-  "dst_ttmp", "dst_m0", "dst_null",
+  "dst_ttmp", "dst_null",
   "src_vcc", "src_exec", "src_m0", "src_ttmp", "src_float_inline", "src_special",
 ]
 

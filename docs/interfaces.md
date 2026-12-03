@@ -17,6 +17,11 @@ Empty EXEC suppresses vector arithmetic and moves. Reachable vector memory
 operations require full EXEC. Forward branches on EXEC or the vector condition
 code (VCC) test only their low halves. VCC must be initialized before use.
 
+Wave32 lane permutations (`ds_permute_b32` and `ds_bpermute_b32`) use
+private threadgroup scratch and require a static EXEC mask. Their
+selectors wrap within 32 lanes and their register results require an LGKM
+wait. A multi-wave dispatch uses a threadgroup width divisible by 32.
+
 The native backend exposes `NativeCompute::new()` and `run_words(source, entry, input)` for trusted MSL. It binds input at index 0 and output at index 1, dispatches one invocation per word and returns owned readback after completion. The output is poison-filled in that legacy path as a write-coverage diagnostic. Compute translation exposes `CompiledShader::compute_output`: `LaneLocal` uses `run_words`, `SharedIndexed` requires `run_words_zeroed` to initialize the shared MUBUF output, and `FlatAperture` requires `run_words_flat` for a four-word-per-invocation output. Graphics translation has no compute output contract. `run_words_profiled` returns the same output plus measured library, pipeline, GPU and host durations for the benchmark harness; those timings are single submissions, not distributions. The caller runs generated MSL in a bounded child process. Raw MSL is a trusted developer input. Errors report the operation and backend detail. Across other stages, diagnostics carry a stage, error kind, optional byte offset and human-readable context.
 
 ## Flat memory contract
@@ -3625,3 +3630,18 @@ are invoked only outside the input-state lock by explicit dispatch. At most 16
 devices, 64 callbacks and 1,024 retained readings exist. COM, vtables, guest
 registration, physical HID capture, XInput shaping/rumble, aggregate devices,
 keyboard-layout translation and commercial-title behavior remain unsupported.
+
+## Synthetic frame pipeline (`xenora_frame`)
+
+`xenora-frame` is the boundary between the guest runtime and its renderers. It
+has no dependencies. `Op` describes a texture upload, a clear, a render pass of
+`Draw`s or a texture readback; a `FrameBackend` owns texture contents and
+executes ops in order, and `validate_op` is the shared admission rule every
+backend applies to the whole submission before executing any of it. Buffers are
+not backend objects: the loader resolves each vertex, index and constant range
+into an immutable `BufferSlice`, and gives default-heap contents a cache key
+that never names two contents. `SoftwareBackend` is the reference;
+`xenora_metal::frame::MetalFrameBackend` is the native implementation and
+shares no rendering code with it. The guest ABI is described in
+[Guest frame pipeline](runtime/guest-frame.md). The programs are authored for
+Xenora; this interface makes no console compatibility claim.

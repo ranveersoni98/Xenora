@@ -120,6 +120,16 @@ fn rejected_at(rejection: &Rejection) -> Result<(), String> {
 /// compilation dominates the run time. Returns the failures and the number of
 /// programs.
 pub fn check_metal(cases: &[Case]) -> (Failures, usize) {
+    check_metal_with_output(cases, false)
+}
+
+/// Like [`check_metal`], but uses the zero-initialized shared-output memory contract.
+#[allow(dead_code)]
+pub fn check_metal_zeroed(cases: &[Case]) -> (Failures, usize) {
+    check_metal_with_output(cases, true)
+}
+
+fn check_metal_with_output(cases: &[Case], zeroed: bool) -> (Failures, usize) {
     const THREADS: usize = 4;
     let mut programs = BTreeSet::new();
     let mut failures = Failures::default();
@@ -147,9 +157,12 @@ pub fn check_metal(cases: &[Case]) -> (Failures, usize) {
                     let metal = xenora_metal::NativeCompute::new().unwrap();
                     part.iter()
                         .map(|&key| {
-                            let output = metal
-                                .run_words(&key.0, ENTRY_POINT, &key.1)
-                                .map_err(|error| error.to_string());
+                            let output = if zeroed {
+                                metal.run_words_zeroed(&key.0, ENTRY_POINT, &key.1)
+                            } else {
+                                metal.run_words(&key.0, ENTRY_POINT, &key.1)
+                            }
+                            .map_err(|error| error.to_string());
                             (key.clone(), output)
                         })
                         .collect::<Vec<_>>()

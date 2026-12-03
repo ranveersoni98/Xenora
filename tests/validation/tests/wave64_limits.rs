@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use xenora_shader::{Architecture, CompileError, compile};
+use xenora_shader::{Architecture, compile};
 
 const WAVE32_CONTROL: &[u8] = include_bytes!("../../../fixtures/rdna2/add.bin");
 
@@ -15,15 +15,14 @@ fn upper_exec_write_does_not_change_wave32_lowering() {
 }
 
 #[test]
-fn cross_lane_permute_is_rejected() {
-    assert!(compile(Architecture::Gfx1030, WAVE32_CONTROL).is_ok());
-
-    // ds_bpermute_b32 v2, v0, v1 assembled for gfx1030 with
-    // +wavefrontsize64. This operation requires access to other lanes.
-    let mut stream = vec![0, 0, 0xcc, 0xda, 0, 1, 0, 2];
-    stream.extend_from_slice(WAVE32_CONTROL);
-    assert!(matches!(
-        compile(Architecture::Gfx1030, &stream),
-        Err(CompileError::Decode(_))
-    ));
+fn raw_permutation_keeps_its_wave32_scope_with_upper_exec_set() {
+    // gfx1030 encodes this operation identically for both wave sizes. The
+    // raw fixture ABI selects Wave32, so upper EXEC cannot open another bank.
+    let fixture = include_bytes!("../../../fixtures/rdna2/ds-bpermute-masked.bin");
+    let mut stream = 0xbeff_0381u32.to_le_bytes().to_vec();
+    stream.extend_from_slice(fixture);
+    let compiled = compile(Architecture::Gfx1030, &stream).unwrap();
+    let control = compile(Architecture::Gfx1030, fixture).unwrap();
+    assert_eq!(compiled.msl, control.msl);
+    assert!(compiled.msl.contains("thread_index & 31u"));
 }

@@ -12,6 +12,8 @@ use std::fmt;
 pub enum FilterMode {
     /// Nearest-neighbor point sampling.
     Nearest,
+    /// Linear interpolation: bilinear within a level, or between two mips.
+    Linear,
 }
 
 /// Address/wrap mode for texture sampling along a coordinate axis.

@@ -207,6 +207,14 @@ pub enum Operation {
     ImageGather4,
     /// DS single-address write.
     DataShareWrite,
+    /// Store a dword at the LDS address derived from M0 and the lane ID.
+    DataShareWriteAddTid,
+    /// Gather or scatter dwords among lanes of the same Wave32 wave.
+    DataSharePermute,
+    /// Gather a dword from a lane selected by a swizzle control word.
+    DataShareSwizzle,
+    /// Load a dword from the LDS address derived from M0 and the lane ID.
+    DataShareReadAddTid,
     /// DS indexed pair of separately addressed writes.
     DataShareWrite2,
     /// DS single-address read.
@@ -931,6 +939,14 @@ pub enum OperandRule {
     /// DS single-address write or no-return atomic: ADDR and DATA0 are byte-wise
     /// VGPR fields of the second word; VDST is not an operand.
     DsWrite,
+    /// DS DATA0 source and implicit M0 address input.
+    DsWriteAddTid,
+    /// DS VDST, ADDR and DATA0, with no external memory access.
+    DsPermute,
+    /// DS VDST and ADDR payload, with an immediate selecting the source lane.
+    DsSwizzle,
+    /// DS VDST output and implicit M0 address input.
+    DsReadAddTid,
     /// DS two-address write: ADDR, DATA0 and DATA1 are byte-wise VGPR fields.
     DsWrite2,
     /// DS pair of qword writes using two consecutive-register sources.

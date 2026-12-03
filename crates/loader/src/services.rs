@@ -39,6 +39,7 @@ mod win32_compat_batch200;
 mod win32_compat_batch201;
 mod win32_compat_batch202;
 mod win32_compat_batch204;
+mod win32_compat_batch208;
 mod phoenix_final_queries;
 mod phoenix_desktop_queries;
 mod crt_files;
@@ -645,6 +646,7 @@ pub struct ServicesState {
     crt_startup: Mutex<crt_startup::CrtStartup>,
     winhttp: Mutex<winhttp::WinHttpHandles>,
     messages202: Mutex<win32_compat_batch202::Messages202>,
+    tokens208: Mutex<win32_compat_batch208::Tokens208>,
     xinput: Mutex<xinput::Slots>,
     xinput_enabled: AtomicBool,
     winsock: Mutex<winsock::Winsock>,
@@ -845,6 +847,7 @@ impl ServicesState {
             crt_startup: Mutex::default(),
             winhttp: Mutex::default(),
             messages202: Mutex::default(),
+            tokens208: Mutex::default(),
             xinput: Mutex::default(),
             xinput_enabled: AtomicBool::new(true),
             winsock: Mutex::default(),
@@ -2214,6 +2217,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     eventing::register_batch199(registry, &state);
     crt_streams::register_batch199(registry);
     phoenix_cert_wnf::register_batch198(registry, &state);
+    advapi::register_asym209(registry, &state);
+    win32_compat_batch208::register(registry, &state);
+    phoenix_cert_wnf::register_find208(registry, &state);
 }
 
 // msvcp_win.dll is the Windows-shipped import name for the same documented
@@ -6503,6 +6509,7 @@ pub(crate) mod handlers {
     }
 
     pub fn close_handle(context: &mut ServiceContext<'_>, handle: u64) -> Outcome<bool> {
+        if context.state.tokens208.lock().expect("guest tokens").close(handle) {return Ok(true);}
         let mut objects = context.state.objects.lock().expect("guest object state");
         if let Some((owner,_))=objects.power_requests200.get(&handle){if *owner!=context.state.process_id{return context.state.fail(context.teb,ERROR_INVALID_HANDLE,false);}objects.power_requests200.remove(&handle);return Ok(true);}
         if matches!(objects.handles.get(&handle), Some(GuestObject::Search(_))) {

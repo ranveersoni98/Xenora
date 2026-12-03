@@ -102,6 +102,7 @@ pub(super) fn register(r:&mut ImportRegistry,state:&Arc<ServicesState>){
     let st=Arc::clone(state);bind!("api-ms-win-core-handle-l1-1-0.dll","CompareObjectHandles",move |a,c,_|Ok(u64::from(compare_handles(&st,c.gs_base,a.rcx,a.rdx))));
     let st=Arc::clone(state);bind!("api-ms-win-core-synch-l1-1-0.dll","OpenMutexW",move |a,c,m|super::events::open_mutex_batch198(&st,m,c.gs_base,a.rcx,a.rdx,a.r8));
     let st=Arc::clone(state);bind!("api-ms-win-core-processthreads-l1-1-0.dll","OpenThreadToken",move |a,c,m|{
+        if a.rcx==CURRENT_THREAD{return super::win32_compat_batch208::open_current(&st,a,c.gs_base,m);}
         if a.r9==0||!m.can_write(a.r9,8){return st.fail(c.gs_base,998,0);}
         let valid=a.rcx==CURRENT_THREAD||matches!(st.objects.lock().expect("guest object state").handles.get(&a.rcx),Some(GuestObject::Thread(_)));
         if !valid{return st.fail(c.gs_base,6,0);} // This model has no impersonation tokens; never mint one here.

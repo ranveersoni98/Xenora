@@ -24,6 +24,8 @@ sha1 = "0.10.6"
 md-5 = "0.10.6"
 digest = "0.10.7"
 hmac = "0.12.1"
+p256 = { version = "0.13.2", features = ["ecdsa"] }
+zeroize = "1.8"
 
 [dev-dependencies]
 xenora-metal = { path = "../metal" }

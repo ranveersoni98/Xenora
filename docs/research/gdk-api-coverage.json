@@ -7,7 +7,7 @@
     {"name":"XGameRuntimeInitialize","priority":0,"status":"opt_in_synthetic_partial","implementation":"crates/loader/src/services/gaming_runtime.rs"},
     {"name":"XGameRuntimeInitializeWithOptions","priority":0,"status":"opt_in_default_only_partial","implementation":"crates/loader/src/services/gaming_runtime.rs"},
     {"name":"XGameRuntimeUninitialize","priority":0,"status":"opt_in_synthetic_partial","implementation":"crates/loader/src/services/gaming_runtime.rs"},
-    {"name":"XSystemGetRuntimeInfo","priority":0,"status":"research","implementation":null},
+    {"name":"XSystemGetRuntimeInfo","priority":0,"status":"opt_in_synthetic_zero_versions","implementation":"crates/loader/src/services/xsystem_runtime.rs"},
     {"name":"XAsyncBlock","priority":1,"status":"partial","implementation":"crates/loader/src/services/xasync.rs"},
     {"name":"XTaskQueueCreate","priority":1,"status":"partial","implementation":"crates/loader/src/services/gdk_queue.rs"},
     {"name":"D3D12_guest_ABI","priority":2,"status":"research","implementation":null},

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Implement `CoAddRefServerProcess` and `CoReleaseServerProcess` as process-local counters. Automatic class-object suspension at zero is explicitly not yet connected.
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

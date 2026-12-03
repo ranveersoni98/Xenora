@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1150] = [
+pub static SERVICES: [ServiceMetadata; 1152] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3213,6 +3213,28 @@ pub static SERVICES: [ServiceMetadata; 1150] = [
         failure: "never; a thread with no outstanding initialization is left unchanged",
         reference: "combaseapi.h CoUninitialize",
         tests: &["co_uninitialize_balances_each_initialization"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoAddRefServerProcess",
+        parameters: &[],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["ole32.dll"],
+        failure: "never for paired use; Xenora implements the process-local counter but does not yet suspend class objects when it reaches zero",
+        reference: "combaseapi.h CoAddRefServerProcess",
+        tests: &["runtime_com_extensions::co_server_process_counters_balance"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoReleaseServerProcess",
+        parameters: &[],
+        result: "u32",
+        status: ServiceStatus::Partial,
+        aliases: &["ole32.dll"],
+        failure: "never for paired use; Xenora implements the process-local counter but does not yet suspend class objects when it reaches zero",
+        reference: "combaseapi.h CoReleaseServerProcess",
+        tests: &["runtime_com_extensions::co_server_process_counters_balance"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -15237,6 +15259,20 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_uninitialize(&mut context)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoAddRefServerProcess", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::co_add_ref_server_process(&mut context)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoReleaseServerProcess", ServiceStatus::Partial, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::co_release_server_process(&mut context)?;
+        Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("combase.dll", "CoCreateGuid", ServiceStatus::Partial, move |args, cpu, memory| {

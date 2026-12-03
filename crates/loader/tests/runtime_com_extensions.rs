@@ -10,6 +10,8 @@ const COM: &str = "combase.dll";
 const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
+    (COM, "CoAddRefServerProcess"),
+    (COM, "CoReleaseServerProcess"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
@@ -128,6 +130,15 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn co_server_process_counters_balance() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("CoAddRefServerProcess", &[]), 1);
+    assert_eq!(guest.call("CoAddRefServerProcess", &[]), 2);
+    assert_eq!(guest.call("CoReleaseServerProcess", &[]), 1);
+    assert_eq!(guest.call("CoReleaseServerProcess", &[]), 0);
 }
 
 #[test]

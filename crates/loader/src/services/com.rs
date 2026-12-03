@@ -122,6 +122,8 @@ pub(crate) struct Com {
     held_mta216: Option<ApartmentIdentity>,
     mta_cookies216: BTreeSet<u64>,
     mta_serial216: u64,
+    /// Process-local server reference counter. Xenora does not yet suspend class objects at zero.
+    server_process_references: u32,
     /// The private heap the task allocator hands blocks out of. It is separate
     /// from the process heap so that a block freed with the wrong free cannot
     /// appear to succeed.
@@ -131,6 +133,16 @@ pub(crate) struct Com {
 impl Com {
     pub(super) fn retire_thread(&mut self, teb: u64) {
         self.apartments.remove(&teb);
+    }
+
+    fn add_ref_server_process(&mut self) -> u32 {
+        self.server_process_references = self.server_process_references.wrapping_add(1);
+        self.server_process_references
+    }
+
+    fn release_server_process(&mut self) -> u32 {
+        self.server_process_references = self.server_process_references.wrapping_sub(1);
+        self.server_process_references
     }
 
     /// Public COM apartment type number: 0 for STA, 1 for MTA.
@@ -288,6 +300,19 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
         super::com_fixture::retire_inactive(context.state, context.memory)?;
     }
     Ok(())
+}
+
+/// `CoAddRefServerProcess`: increment the process-local server reference count.
+pub(crate) fn co_add_ref_server_process(context: &mut ServiceContext<'_>) -> Outcome<u32> {
+    Ok(context.state.com().add_ref_server_process())
+}
+
+/// `CoReleaseServerProcess`: decrement the process-local server reference count.
+///
+/// Xenora does not yet suspend registered class objects when the count reaches
+/// zero; the counter itself follows the documented paired-use contract.
+pub(crate) fn co_release_server_process(context: &mut ServiceContext<'_>) -> Outcome<u32> {
+    Ok(context.state.com().release_server_process())
 }
 
 /// `CoCreateGuid`: a version 4 (random) GUID.

@@ -6,7 +6,7 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
-- Add explicit original XMem import witnesses for working-set argument order and null frees. The witnesses remain pending while the shared service implementation is coordinated; they do not claim the defects are fixed.
+- Add pending original XMem import witnesses for the argument-order and null-free defects reported by the Oracle audit. The statistics source is NDA gated, so these witnesses do not certify a public contract or an implementation fix.
 
 - Add an offline startup trace summary that groups observed COM activation results and compares guest instruction counts while leaving runtime initialization and presentation unknown when not established.
 

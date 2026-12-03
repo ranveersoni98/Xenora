@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1150] = [
+pub static SERVICES: [ServiceMetadata; 1152] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3213,6 +3213,28 @@ pub static SERVICES: [ServiceMetadata; 1150] = [
         failure: "never; a thread with no outstanding initialization is left unchanged",
         reference: "combaseapi.h CoUninitialize",
         tests: &["co_uninitialize_balances_each_initialization"],
+    },
+    ServiceMetadata {
+        library: "ole32.dll",
+        symbol: "CoDosDateTimeToFileTime",
+        parameters: &[Parameter { name: "dos_date", kind: "u32" }, Parameter { name: "dos_time", kind: "u32" }, Parameter { name: "time", kind: "out<8>" }],
+        result: "bool32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "false for calendar fields outside the representable MS-DOS range; a guest fault for an invalid output pointer",
+        reference: "objbase.h CoDosDateTimeToFileTime",
+        tests: &["runtime_com_extensions::com_dos_filetime_conversions_round_and_validate"],
+    },
+    ServiceMetadata {
+        library: "ole32.dll",
+        symbol: "CoFileTimeToDosDateTime",
+        parameters: &[Parameter { name: "time", kind: "ptr" }, Parameter { name: "dos_date", kind: "out<2>" }, Parameter { name: "dos_time", kind: "out<2>" }],
+        result: "bool32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "false when the rounded date is outside 1980 through 2107; a guest fault for invalid input or output pointers",
+        reference: "objbase.h CoFileTimeToDosDateTime",
+        tests: &["runtime_com_extensions::com_dos_filetime_conversions_round_and_validate"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -15237,6 +15259,26 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_uninitialize(&mut context)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("ole32.dll", "CoDosDateTimeToFileTime", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.out::<8>(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::co_dos_date_time_to_filetime(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ole32.dll", "CoFileTimeToDosDateTime", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.out::<2>(1)?;
+        let a2 = call.out::<2>(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::co_file_time_to_dos_date_time(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("combase.dll", "CoCreateGuid", ServiceStatus::Partial, move |args, cpu, memory| {

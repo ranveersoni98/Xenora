@@ -2586,6 +2586,20 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+service ole32.dll CoDosDateTimeToFileTime(dos_date: u32, dos_time: u32, time: out<8>) -> bool32
+    handler co_dos_date_time_to_filetime
+    status implemented
+    fails false for calendar fields outside the representable MS-DOS range; a guest fault for an invalid output pointer
+    ref objbase.h CoDosDateTimeToFileTime
+    test runtime_com_extensions::com_dos_filetime_conversions_round_and_validate
+
+service ole32.dll CoFileTimeToDosDateTime(time: ptr, dos_date: out<2>, dos_time: out<2>) -> bool32
+    handler co_file_time_to_dos_date_time
+    status implemented
+    fails false when the rounded date is outside 1980 through 2107; a guest fault for invalid input or output pointers
+    ref objbase.h CoFileTimeToDosDateTime
+    test runtime_com_extensions::com_dos_filetime_conversions_round_and_validate
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial

@@ -47,6 +47,11 @@ fails is a Xenora policy: Windows behavior for that case is not established.
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is
 not supported. The task allocator uses a separate bounded guest heap.
+`CoDosDateTimeToFileTime` and `CoFileTimeToDosDateTime` convert packed
+MS-DOS date/time fields using Xenora's UTC guest calendar. Reverse conversion
+rounds nonzero subsecond inputs upward to the representable two-second MS-DOS
+boundary and rejects dates outside 1980 through 2107. No local timezone
+conversion is invented.
 `PropVariantClear` handles value types and task-allocated narrow and wide
 strings, GUIDs (`VT_CLSID`), and binary blobs (`VT_BLOB`). It releases the
 owned task allocation and zeros the Win64 descriptor. Xenora rejects a

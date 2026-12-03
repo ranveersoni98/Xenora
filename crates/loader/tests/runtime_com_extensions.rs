@@ -8,8 +8,11 @@ use support::{Guest, SCRATCH, routine};
 
 const COM: &str = "combase.dll";
 const KERNEL32: &str = "kernel32.dll";
+const OLE32: &str = "ole32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
+    (OLE32, "CoDosDateTimeToFileTime"),
+    (OLE32, "CoFileTimeToDosDateTime"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
@@ -345,6 +348,48 @@ fn agile_reference_resolves_host_objects_with_reference_lifetime() {
     assert_eq!(
         guest.call("RoGetAgileReference", &[9, IID + 0x20, 0xdead, OUT]),
         E_INVALIDARG
+    );
+}
+
+#[test]
+fn com_dos_filetime_conversions_round_and_validate() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    let dos_date = 0x5865;
+    let dos_time = 0x645c;
+    assert_eq!(
+        guest.call("CoDosDateTimeToFileTime", &[dos_date, dos_time, OUT]),
+        1
+    );
+    assert_eq!(guest.u64_at(OUT), 0x1da6_ef98_77ed_800);
+    guest.memory.write_u64(BUFFER, 0).unwrap();
+    assert_eq!(
+        guest.call("CoFileTimeToDosDateTime", &[OUT, BUFFER, BUFFER + 8]),
+        1
+    );
+    assert_eq!(guest.memory.read_u16(BUFFER).unwrap(), dos_date as u16);
+    assert_eq!(guest.memory.read_u16(BUFFER + 8).unwrap(), dos_time as u16);
+
+    // One millisecond past 12:34:56 first rounds to the next second, then the
+    // odd second rounds up to the representable two-second boundary.
+    guest
+        .memory
+        .write_u64(OUT, 0x1da6_ef98_77ed_800 + 10_000)
+        .unwrap();
+    assert_eq!(
+        guest.call("CoFileTimeToDosDateTime", &[OUT, BUFFER, BUFFER + 8]),
+        1
+    );
+    assert_eq!(
+        guest.memory.read_u16(BUFFER + 8).unwrap(),
+        (dos_time + 1) as u16
+    );
+
+    // Day zero and years outside 1980..=2107 fail without inventing a value.
+    assert_eq!(guest.call("CoDosDateTimeToFileTime", &[3 << 5, 0, OUT]), 0);
+    guest.memory.write_u64(OUT, 0).unwrap();
+    assert_eq!(
+        guest.call("CoFileTimeToDosDateTime", &[OUT, BUFFER, BUFFER + 8]),
+        0
     );
 }
 

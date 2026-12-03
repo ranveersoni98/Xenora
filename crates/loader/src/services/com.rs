@@ -290,6 +290,43 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// `CoDosDateTimeToFileTime`: convert packed MS-DOS fields to a UTC FILETIME.
+pub(crate) fn co_dos_date_time_to_filetime(
+    context: &mut ServiceContext<'_>,
+    dos_date: u32,
+    dos_time: u32,
+    time: OutPtr<8>,
+) -> Outcome<bool> {
+    let Some(filetime) =
+        super::sysinfo::dos_date_time_to_filetime(dos_date as u16, dos_time as u16)
+    else {
+        return Ok(false);
+    };
+    time.store(context.memory, filetime.to_le_bytes())
+        .map_err(fault)?;
+    Ok(true)
+}
+
+/// `CoFileTimeToDosDateTime`: round a UTC FILETIME to two-second MS-DOS fields.
+pub(crate) fn co_file_time_to_dos_date_time(
+    context: &mut ServiceContext<'_>,
+    time: u64,
+    dos_date: OutPtr<2>,
+    dos_time: OutPtr<2>,
+) -> Outcome<bool> {
+    let filetime = context.memory.read_u64(time).map_err(fault)?;
+    let Some((date, clock)) = super::sysinfo::filetime_to_dos_date_time(filetime) else {
+        return Ok(false);
+    };
+    dos_date
+        .store(context.memory, date.to_le_bytes())
+        .map_err(fault)?;
+    dos_time
+        .store(context.memory, clock.to_le_bytes())
+        .map_err(fault)?;
+    Ok(true)
+}
+
 /// `CoCreateGuid`: a version 4 (random) GUID.
 ///
 /// Xenora chooses the version-4 layout and obtains randomness from the host.

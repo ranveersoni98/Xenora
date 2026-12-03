@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Implement the two COM MS-DOS date/time conversion exports as bounded UTC conversions. `CoDosDateTimeToFileTime` validates packed calendar fields and `CoFileTimeToDosDateTime` rounds nonzero subsecond inputs to the representable two-second MS-DOS boundary within the documented 1980-2107 range. No local timezone conversion is invented beyond Xenora's UTC guest clock.
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

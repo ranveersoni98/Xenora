@@ -222,6 +222,41 @@ fn system_time_to_filetime(time: SystemTime) -> Option<u64> {
     Some(millis * TICKS_PER_MILLI)
 }
 
+/// Convert packed MS-DOS date/time fields to a UTC FILETIME.
+pub(crate) fn dos_date_time_to_filetime(dos_date: u16, dos_time: u16) -> Option<u64> {
+    system_time_to_filetime(SystemTime {
+        year: 1980 + (dos_date >> 9),
+        month: (dos_date >> 5) & 15,
+        day_of_week: 0,
+        day: dos_date & 31,
+        hour: dos_time >> 11,
+        minute: (dos_time >> 5) & 63,
+        second: (dos_time & 31) * 2,
+        milliseconds: 0,
+    })
+}
+
+/// Convert a UTC FILETIME to packed MS-DOS date/time fields.
+///
+/// MS-DOS time has two-second granularity. Nonzero milliseconds round to the
+/// next second and an odd second then rounds to the next even second.
+pub(crate) fn filetime_to_dos_date_time(filetime: u64) -> Option<(u16, u16)> {
+    let mut rounded = filetime;
+    if (rounded % 10_000_000) / 10_000 != 0 {
+        rounded = rounded.checked_add(10_000_000)?;
+    }
+    if (rounded / 10_000_000) % 2 != 0 {
+        rounded = rounded.checked_add(10_000_000)?;
+    }
+    let time = filetime_to_system_time(rounded)?;
+    if !(1980..=2107).contains(&time.year) {
+        return None;
+    }
+    let date = ((time.year - 1980) << 9) | (time.month << 5) | time.day;
+    let clock = (time.hour << 11) | (time.minute << 5) | (time.second / 2);
+    Some((date, clock))
+}
+
 fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
 }

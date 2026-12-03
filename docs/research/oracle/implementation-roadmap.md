@@ -1,0 +1,53 @@
+# Prioritized Implementation Roadmap (P0–P3)
+
+**Base Branch:** `fix/wave101-109-recovery` (`0b3db00`, incorporating PRs `#2700`, `#2702`, `#2704`, `#2707`, `#2709`)  
+**Constraints:** Non-overlapping with `fix/wave101-109-recovery` GDK recovery commits and open `catminou4` PRs `#2690–#2699` on `main` (`Hyperion ARM64 DBT`, `timeline fences`, `advanced Win32 memory`, `multi-level textures`, `Metal pipeline caching`); native ARM64 + Metal only.
+
+---
+
+## P0 — Immediate Runtime Blockers & Safety/ABI Bug Fixes
+
+| Campaign ID | Scope & Target Files | Concrete Objective | Dependencies & Coordination | Required Verification |
+| --- | --- | --- | --- | --- |
+| **P0-1** | `modules.rs`, `gaming_runtime.rs`, `services.rs` + `22` `runtime26100` imports | **Unblock `186,281,459` `LoadLibraryExW("xgameruntime.dll", 0x800)` cliff** on BOTH paths: (a) add built-in `ModuleCatalog` handles for clean-room `xgameruntime.dll` (+ `xmem`, `d3d12_xs`, `xcrdapi`, `gameinput`, `xaudio2_9`, `xinput*`), wire `gaming_runtime` + `xsystem_runtime` into standard services, extend `XGameRuntimeInitializeWithOptions` for `Inline`/`File` configs & multi-module refcounting, permit cold GDK delay-loads + `FailureDllHook`; OR (b) satisfy the `22` missing `runtime26100` imports (`bcrypt`, `wintrust`, `crypt32`, `ntdll!NtQueryLicenseValue`, `rpcrt4`, `security-base`, `core-com`, `threadpool`, `rtlsupport!RtlUnwind`) for authorized provisioned images. | Builds directly on merged PR `#2702` and `runtime26100_inventory`. | Multi-DLL `LoadLibraryExW("xgameruntime.dll")` + `GetProcAddress`, `0x89240105` leak callback, `0x89240109` options mismatch, `490/490` `runtime26100` bindings. |
+| **P0-2** | `gdk_queue.rs`, `xasync.rs` | Extending PR `#2707` & `#2709`: allow `schedule_provider` & `schedule_completion` on `[ThreadPool, ThreadPool]` and `SerializedThreadPool` ports passing full 4-arg provider invocation (`[op, data, 0, 0]`) (fixing `block.queue == NULL` failures); implement `Immediate` mode, delayed `ThreadPool` callbacks, and `XTaskQueueRegisterMonitor`. | Extends `#2707` + `#2709` (`gdk_queue.rs`, `xasync.rs`). | `XAsyncRun` & custom provider test with `asyncBlock.queue == NULL` (process queue) and `Immediate` mode. |
+| **P0-3** | `services.rs`, `memory.rs` (`xmem.dll` + `VirtualFree`) | **Fix critical ABI bugs:** fix `XMemGetWorkingSetStatistics` (`RCX=flags, RDX=stats_ptr`, return `FALSE` + `ERROR_NOT_SUPPORTED` safely without faulting at `0x1`); make `XMemFree(NULL)` / `XMemFreeDefault(NULL)` no-ops; allow `VirtualFree(..., MEM_RELEASE)` to reclaim `XMemVirtualAlloc` ranges and support `MEM_DECOMMIT`; widen `XMemVirtualAlloc` beyond 5 hardcoded tuples (non-null `MEM_COMMIT`). | Coordinate with PR `#2693` (`advanced Win32 memory`) on `main`. | Regression tests for `WorkingSetFlags=1`, `XMemFree(0)`, reserve-then-commit non-null, and `VirtualFree` after `XMemVirtualAlloc`. |
+| **P0-4** | `xgameruntime.dll` (`XSystem`, `XUser`, `XGameSave`) | Expose `XSystemGetDeviceType`, `XSystemGetAnalyticsInfo` (`144B` `sret` in `RCX` following PR `#2704`'s `XSystemGetRuntimeInfo` pattern); bridge `crates/profile` (`XUserAddAsync`, `Result`, `CloseHandle`, `GetId`, `GetLocalId`) and `crates/save` (`XGameSaveInitializeProviderAsync`, `CreateContainer`) via `XAsync`. | Builds on PR `#2704`, P0-1, and P0-2. | `sret` check for 144B struct, `XUserAddAsync(AddDefaultUserSilently)` -> `XGameSaveInitializeProviderAsync` end-to-end guest binary. |
+| **P0-5** | `exceptions/msvc_eh4.rs`, active CRT/API-set lanes | Close `VCRUNTIME140_1.dll!__CxxFrameHandler4` active catch/cleanup frames and `api-ms-win-core-rtlsupport-l1-1-0.dll` unwind aliases. | Coordinate with existing exception & CRT owners (see [frozen-gap-classification.md](../../diagnostics/import-audit/frozen-gap-classification.md)). | C++20 `/EHsc` EH4 throw/catch/RAII unwind witness. |
+
+---
+
+## P1 — Core Title Infrastructure (DirectStorage, Graphics COM, DXIL, Input, Audio, Platform)
+
+| Campaign ID | Scope & Target Files | Concrete Objective | Dependencies | Required Verification |
+| --- | --- | --- | --- | --- |
+| **P1-1** | `AcpHal.dll` (`apu_memory.rs`, `xaudio2.rs`) | **Fix `AcpHal` ABI mismatch:** isolate multi-arg fixture helpers on `xenora_shape_fixture.dll`, restore documented 1-arg `AcpHalCreate(IAcpHal**)` / `AcpHalAllocateShapeContexts(SHAPE_CONTEXTS*)` and 0-arg `AcpHalReleaseShapeContexts()`, implement `IAcpHal` COM interface, support non-null `physicalAddress` out-param in `ApuAlloc`. | None. | Guest binary calling 1-arg `AcpHalCreate` -> `IAcpHal::Connect` -> `AcpHalAllocateShapeContexts` -> `ReleaseShapeContexts()`. |
+| **P1-2** | `xmem.dll` physical pages (`services.rs`, `memory.rs`) | Implement 64 KiB `XMemAllocatePhysicalPages`, `XMemFreePhysicalPages`, `XMemMapPhysicalPages` (incl. `NULL` unmap + multi-map RO/RW aliasing), and `XMemMapPhysicalPagesScatter`. | P0-3. | Official `xmemmapphysicalpages.mdx` alias test (write via RW VA, verify read via RO VA, unmap, `VirtualFree`). |
+| **P1-3** | `xcrdapi.dll` + `crates/streaming` (`dstorage_identity.rs`, `dstorage.rs`, `metal_io.rs`) | Expose COM vtables for `IDStorageFactoryX2`, `IDStorageFileX`, `IDStorageQueueX2`, `IDStorageStatusArrayX` backed by `crates/streaming`; enforce `Realtime` memory-only rule; add `IDStorageQueueX::EnqueueSignal` (`MTLSharedEvent`) and 64 KiB physical-page array transfers. | P0-2, P1-2. | `DStorageGetFactory(IID_IDStorageFactoryX2)` -> `OpenFile` -> `CreateQueue` -> `EnqueueRequest(Zlib)` -> `EnqueueStatus` -> `Submit`. |
+| **P1-4** | `d3d12.dll`, `dxgi.dll`, `crates/loader/src/graphics.rs`, `crates/metal` | Expose `D3D12CreateDevice`, `D3D12CreateVersionedRootSignatureDeserializer`, `CreateDXGIFactory2` -> `IDXGIFactory4/6` / `IDXGISwapChain3`, and real `ID3D12Device` / `CommandQueue` / `CommandAllocator` / `GraphicsCommandList` / `DescriptorHeap` / `Resource` / `Heap` / `Fence` COM vtables backed by `crates/metal` (`CAMetalLayer`, `HeapArena` + `MTLResidencySet`, `MTLSharedEvent`). | P0-1, P0-3. | Clean-room D3D12 triangle + texture + fence wait + swapchain `Present` test rendered natively on Metal. |
+| **P1-5** | `crates/shader` | Build clean-room **DXIL (LLVM 3.7 DXBC bitcode) -> IR -> MSL** vertex/pixel/compute shader translator supporting `SM 6.0+` root bindings and wave intrinsics (`simd_*`). | Parallel with P1-4. | DXC-compiled HLSL vertex/pixel/compute DXIL roundtrip producing pixel-exact Metal frame output. |
+| **P1-6** | `gameinput.dll` + `xinput*.dll` (`gameinput_v0.rs`, `crates/gameinput`) | Bridge `crates/gameinput` host router (backed by macOS `GameController`/HID) into `GameInputCreate`; support both v0 and GDK v1/v2 `IGameInput` vtables via `QueryInterface` tear-off; implement `IGameInputDevice` & `IGameInputReading`, `RegisterReadingCallback` / `DeviceCallback`. | P0-2. | Live gamepad state polling + hotplug callback test. |
+| **P1-7** | Platform Essentials (`XPackage`, `XDisplay`, `XGameGetXboxTitleId`, `XPersistentLocalStorage`, `XGameUI`, `XThread`, `XError`) | Expose `MicrosoftGame.config` chunk/package VFS mounts (`package-vfs`, raise `64 MiB` cap), `XDisplayTryEnableHdrMode` (macOS EDR), `XGameUIShowMessageDialogAsync`, `XPersistentLocalStorage*`, `XThread*` QoS, and `XError*`. | P0-1, P0-2, P0-4. | Package mount + PLS write/read + `XDisplayTryEnableHdrMode` + `XGameRuntimeFeature` probe tests. |
+| **P1-8** | Native Performance Core Overhaul (`dbt.rs`, `imports.rs`, `memory.rs`, `scheduler.rs`) | Implement `GuestMemory` scalar fast path + stack `resolve`, 2-way inline DBT block lookup cache, selective `advance_epoch()` exemption for read-only Win32/GDK calls, split immutable-CPU service dispatch (skipping 232B `Nonvolatile` copy), and adaptive single-thread quantum > `1024`. | **Coordinate with open PR `#2690` (`catminou4` Hyperion ARM64 CPU optimizations on `main`).** | `overdrive.py` & `xenora-acceptance v8` showing MIPS gain toward ~1.25k MIPS linked target & `< 40 ns` fast service dispatch. |
+
+---
+
+## P2 — Advanced Features, Hardware Formats & Fidelity
+
+| Campaign ID | Scope | Objective | Dependencies |
+| --- | --- | --- | --- |
+| **P2-1** | `crates/metal` + `d3d12.dll` | Implement Metal Argument Buffers (`MTLArgumentEncoder` / Metal 3 bindless) for large `ID3D12DescriptorHeap`s, Enhanced Barriers (`ID3D12GraphicsCommandList7`), native hardware BC1–BC7/depth/array textures, and Graphics+Mesh `MTLBinaryArchive` (`ID3D12PipelineLibrary`). | P1-4, P1-5 |
+| **P2-2** | `crates/streaming` (`metal_io.rs`, `gpu_decode.rs`) | Wire `MTLIOCommandQueue` + GPU compute GDeflate/LZ4/Zlib + 10x byte-weighted round-robin priority scheduler into DirectStorage queues. | P1-3 |
+| **P2-3** | `crates/shader` + `crates/decoder` + `crates/xaudio2` | Add XMA2 (`0x0166`) software decode + Opus decode (`xapu.dll`) + `XAudio2CreateWithSharedContexts` + XAPO DSP chains + `XInputOnGameInput` (`SetStateEx` trigger rumble, `GetStateWithToken`). | P1-1, P1-6 |
+| **P2-4** | `crates/metal` DXR & Upscaling | Back DXR `BuildRaytracingAccelerationStructure`/`DispatchRays` with `MTLAccelerationStructure`, Mesh Shaders with `MTLMeshRenderPipelineDescriptor`, and `amd_fidelityfx_loader_xbox.dll` (`ffxCreateContext`/`ffxDispatch`) with Apple `MetalFX` or MSL compute shaders. | P1-4, P1-5 |
+| **P2-5** | `libHttpClient.GDK.dll`, `XNetworking`, `XAccessibility` | Add `HCWebSocket*` objects, `XNetworkingRegisterConnectivityHintChanged` / `PreferredLocalUdpMultiplayerPortAsync`, and macOS `NSWorkspace` high-contrast / `XClosedCaption*` queries; coalesce `dbt_cache.rs` `stat` misses + relocatable blocks. | P0-2, P1-7 |
+
+---
+
+## P3 — Optional / Ecosystem Completeness & Research-Only Surfaces
+
+| Campaign ID | Scope | Objective | Notes |
+| --- | --- | --- | --- |
+| **P3-1** | `XStore`, `XSpeechSynthesizer`, `XAppCapture`, `XGameStreaming`, `XCurl`, `GameChat2` | Map `XSpeechSynthesizer` -> macOS `AVSpeechSynthesizer`; `XGameStreamingIsStreaming` -> `false`; closed-world offline `XStore` & `XCurl` wrappers. | Non-blocking for single-player / local title boot. |
+| **P3-2** | `d3d12_xs.dll`, `xg_xs.dll`, `XboxBvhBuilder.dll`, `AppLifecycle/PLM` | Monitor Microsoft Learn for un-gated transitions of NDA topics (e.g., `D3D12XBOX_CREATE_DEVICE_PARAMETERS`, `PresentX`, Series X|S 2D/3D swizzle layouts, ACO PSO formats). | Keep cleanly separated under strict NDA/clean-room guardrails. |
+| **P3-3** | `Bink2Scarlett.dll`, `MFPlat.DLL`, `XGameRuntime` PLM suspend/resume | Evaluate open codec / VideoToolbox integration for MF H.264/AAC; keep Bink explicitly unsupported without open spec or licensed SDK. | Low priority unless guest titles invoke MF/Bink past menu boot. |

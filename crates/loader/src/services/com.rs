@@ -39,6 +39,8 @@ pub(crate) const CO_E_CLASSSTRING: i32 = 0x8004_01F3u32 as i32;
 pub(crate) const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
 /// COM has not been initialized on the calling thread.
 pub(crate) const CO_E_NOTINITIALIZED: i32 = 0x8004_01f0u32 as i32;
+/// `E_OUTOFMEMORY`.
+pub(crate) const E_OUTOFMEMORY: i32 = 0x8007_000eu32 as i32;
 
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
@@ -122,6 +124,8 @@ pub(crate) struct Com {
     held_mta216: Option<ApartmentIdentity>,
     mta_cookies216: BTreeSet<u64>,
     mta_serial216: u64,
+    /// Lazily created logical-thread causality identifiers, keyed by TEB.
+    logical_threads: BTreeMap<u64, [u8; 16]>,
     /// The private heap the task allocator hands blocks out of. It is separate
     /// from the process heap so that a block freed with the wrong free cannot
     /// appear to succeed.
@@ -131,6 +135,21 @@ pub(crate) struct Com {
 impl Com {
     pub(super) fn retire_thread(&mut self, teb: u64) {
         self.apartments.remove(&teb);
+        self.logical_threads.remove(&teb);
+    }
+
+    fn logical_thread_id(&mut self, teb: u64) -> Option<[u8; 16]> {
+        if let Some(id) = self.logical_threads.get(&teb) {
+            return Some(*id);
+        }
+        let mut id = [0; 16];
+        if !host_entropy(&mut id) {
+            return None;
+        }
+        id[7] = (id[7] & 0x0f) | 0x40;
+        id[8] = (id[8] & 0x3f) | 0x80;
+        self.logical_threads.insert(teb, id);
+        Some(id)
     }
 
     /// Public COM apartment type number: 0 for STA, 1 for MTA.
@@ -288,6 +307,27 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
         super::com_fixture::retire_inactive(context.state, context.memory)?;
     }
     Ok(())
+}
+
+/// `CoGetCurrentLogicalThreadId`: return the calling thread's stable causality GUID.
+///
+/// Xenora has no incoming or outgoing COM call transport, so no causality is
+/// propagated between threads. The identifier is still stable for the physical
+/// guest thread and retired with it.
+pub(crate) fn co_get_current_logical_thread_id(
+    context: &mut ServiceContext<'_>,
+    id: OutPtr<16>,
+) -> Outcome<i32> {
+    if id.0 == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let mut state = context.state.com();
+    let Some(bytes) = state.logical_thread_id(context.teb) else {
+        return Ok(E_OUTOFMEMORY);
+    };
+    drop(state);
+    id.store(context.memory, bytes).map_err(fault)?;
+    Ok(S_OK)
 }
 
 /// `CoCreateGuid`: a version 4 (random) GUID.

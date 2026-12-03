@@ -10,6 +10,7 @@ const COM: &str = "combase.dll";
 const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
+    (COM, "CoGetCurrentLogicalThreadId"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
@@ -128,6 +129,21 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn co_get_current_logical_thread_id_is_stable_per_thread() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("CoGetCurrentLogicalThreadId", &[0]), E_INVALIDARG);
+    assert_eq!(guest.call("CoGetCurrentLogicalThreadId", &[OUT]), S_OK);
+    let mut first = [0; 16];
+    guest.memory.read_bytes(OUT, &mut first).unwrap();
+    assert_ne!(first, [0; 16]);
+    guest.memory.write_bytes(OUT + 0x20, &[0; 16]).unwrap();
+    assert_eq!(guest.call("CoGetCurrentLogicalThreadId", &[OUT + 0x20]), S_OK);
+    let mut second = [0; 16];
+    guest.memory.read_bytes(OUT + 0x20, &mut second).unwrap();
+    assert_eq!(second, first);
 }
 
 #[test]

@@ -8,6 +8,18 @@ exact revision and known limitations.
 
 ### Added
 
+- Resolve the process/token API-set names for OpenProcess, OpenProcessToken and GetTokenInformation through existing checked handlers. An import inventory records all 225 observed missing entries without claiming execution support; original PE calls verify error propagation (#2541).
+
+- Add bounded DisableThreadLibraryCalls for runtime-loaded DLLs: suppress thread notifications while retaining process detach, and reject static TLS, invalid handles and unsupported transitions (#2541).
+
+- Expose existing bounded RegCreateKeyExW and RegSetValueExW handlers through the registry API-set contract, preserving their Win32 failure results. Original PE calls cover invalid arguments (#2541).
+
+- Runtime module preparation reports all unresolved import categories before mapping instead of silently skipping missing bindings and later reporting only an IAT write-count mismatch. Failed loads retain transactional rollback (#2541).
+
+- Correct the bounded non-debugged `UnhandledExceptionFilter` path to validate guest exception storage and select the enclosing handler. The API-set alias shares the partial implementation; registered application filters at this direct API remain explicitly unsupported (#2541).
+
+- Explicitly provisioned, identity-checked PE runtime images may share a module name with synthetic service providers. Dynamic loading uses the image's own exports, rejects missing image exports without service fallback, and retains the existing initialization, dependency and unload lifecycle; already-bound static service imports continue to work. Original PE fixtures cover image handles, export addresses, dependency binding, missing exports, failed attach rollback and release. An opt-in `XENORA_MODULE_TRACE` diagnostic reports requests and lookup failures. The supplied 186,281,459-step trace identifies `xgameruntime.dll` with system-search flags and no provisioned snapshot; execution past that checkpoint is unverified (#2541).
+
 - Add a CPU-only C-ABI boundary suite for the native session interface (`crates/ffi/tests/abi_boundary.rs`): null output and input pointers, ABI-version mismatch, unknown, double-destroyed and replaced-generation handles, zero and oversized frame-loop counts, status capacity below the fixture frame, recorded-frame and journal buffer validation, malformed XInput wire shapes and battery evidence, vibration slot bounds, and 256 create/destroy generations. The suite deliberately never starts a frame loop, so it needs no GPU. Also unit-test the diagnostics JSON escaping contract (`FirstFailure`/`json_string`) for quotes, backslashes, control characters and non-ASCII text. Local CPU evidence; no GPU, Windows or Xbox execution claim (#2482).
 
 - Recover the local named-pipe subset: `CreateNamedPipeA` now creates one inbound or outbound server instance instead of reporting every call unsupported, and `WaitNamedPipeW` and `SetNamedPipeHandleState` move from stub to bounded implementations. Names are indexed only in the local `\\.\pipe\<name>` namespace; one server instance per name is modeled, while duplex access, additional instances and client collection parameters return documented errors rather than a false handle. The three services and the existing `CreatePipe`/`PeekNamedPipe` entries now also resolve through `api-ms-win-core-namedpipe-l1-1-0.dll`. Tests: runtime_pipes::named_pipe_server_instance_and_modes.

@@ -370,12 +370,6 @@ pub(super) fn output_debug_string_typed(
     Ok(0)
 }
 
-/// UnhandledExceptionFilter answers zero exactly: there is no host
-/// unhandled-filter integration, so the fail-safe answer is the honest one.
-pub(super) fn unhandled_exception_filter_typed() -> Result<u64, ExitReason> {
-    Ok(0)
-}
-
 pub(super) fn register(registry: &mut ImportRegistry, _state: &Arc<ServicesState>) {
     registry.register_context_service(
         KERNEL32,

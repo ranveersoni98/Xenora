@@ -270,6 +270,7 @@ pub(crate) enum ModulePhase {
 }
 
 struct DynamicModule {
+    thread_notifications_disabled: bool,
     phase: ModulePhase,
     ready_epoch: u64,
     /// Logical closed-world file name, with its original ASCII casing.
@@ -553,6 +554,7 @@ impl Modules {
         dynamic.ready_epoch += 1;
         let ready_epoch = dynamic.ready_epoch;
         dynamic.modules.push(DynamicModule {
+            thread_notifications_disabled: false,
             phase: ModulePhase::Ready,
             ready_epoch,
             name: registration.name,
@@ -647,6 +649,9 @@ impl Modules {
         let reason = if attach_cutoff.is_some() { 2 } else { 3 };
         let mut calls = VecDeque::new();
         for module in modules {
+            if module.thread_notifications_disabled {
+                continue;
+            }
             if let Some(init) = &module.detach {
                 calls.extend(crate::module_runtime::notification_calls(
                     module.base,
@@ -1252,6 +1257,30 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     state.set_thread_module_catalog(modules.clone());
     let catalog = |modules: &ModuleCatalog| modules.clone();
 
+    let notification_catalog = modules.clone();
+    let notification_state = Arc::clone(state);
+    registry.register_with_status(
+        KERNEL32,
+        "DisableThreadLibraryCalls",
+        ServiceStatus::Partial,
+        move |args, cpu, memory| {
+            let modules = notification_catalog.get().expect("module catalog");
+            let mut dynamic = modules.dynamic.lock().expect("dynamic module catalog");
+            let Some(&index) = dynamic.by_base.get(&args.rcx) else {
+                return notification_state.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+            };
+            if memory.module_has_runtime_tls(args.rcx) {
+                return notification_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
+            }
+            if dynamic.notifying || dynamic.modules[index].phase == ModulePhase::Unloading {
+                return notification_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+            }
+            dynamic.modules[index].thread_notifications_disabled = true;
+            Ok(1)
+        },
+    );
+    registry.alias(LOADER_API, KERNEL32, "DisableThreadLibraryCalls");
+
     for (symbol, wide, extended) in [
         ("LoadLibraryA", false, false),
         ("LoadLibraryW", true, false),
@@ -1272,14 +1301,31 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
                 }
                 let flags = if extended { args.r8 as u32 } else { 0 };
+                let diagnostic = std::env::var_os("XENORA_MODULE_TRACE").is_some();
+                if diagnostic {
+                    eprintln!(
+                        "[module-load] entry flags={flags:#x} file-handle={:#x} name-pointer={:#x}",
+                        args.rdx, args.rcx
+                    );
+                }
                 if extended
                     && (args.rdx != 0
                         || flags & (AS_DATAFILE | AS_DATAFILE_EXCLUSIVE)
                             == AS_DATAFILE | AS_DATAFILE_EXCLUSIVE)
                 {
+                    if diagnostic {
+                        eprintln!(
+                            "[module-load] result=invalid-parameter last-error={ERROR_INVALID_PARAMETER}"
+                        );
+                    }
                     return state.fail(teb, ERROR_INVALID_PARAMETER, CallbackStart::Return(0));
                 }
                 if flags & !(DATA_FLAGS | SEARCH_FLAGS) != 0 {
+                    if diagnostic {
+                        eprintln!(
+                            "[module-load] result=unsupported-flags last-error={ERROR_NOT_SUPPORTED}"
+                        );
+                    }
                     return state.fail(teb, ERROR_NOT_SUPPORTED, CallbackStart::Return(0));
                 }
                 let data_load = flags & DATA_FLAGS != 0;
@@ -1320,13 +1366,39 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                 };
                 let canonical = crate::module_graph::normalize_module_reference(&name);
+                if diagnostic {
+                    eprintln!(
+                        "[module-load] requested={name:?} normalized={canonical:?} flags={flags:#x} data_load={data_load}"
+                    );
+                }
                 let Some(store) = load_state.provisioned_modules() else {
+                    if diagnostic {
+                        eprintln!(
+                            "[module-load] result=missing-store last-error={MODULE_NOT_FOUND}"
+                        );
+                    }
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                 };
+                if diagnostic {
+                    eprintln!(
+                        "[module-load] provisioned={:?}",
+                        store.modules()
+                            .map(|module| (module.canonical_name(), module.location()))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 let Some(snapshot) = store
                     .get(&canonical)
                     .filter(|module| matches_search(module.location(), flags))
                 else {
+                    if diagnostic {
+                        let reason = if store.get(&canonical).is_some() {
+                            "search-location-rejected"
+                        } else {
+                            "module-not-provisioned"
+                        };
+                        eprintln!("[module-load] result={reason} last-error={MODULE_NOT_FOUND}");
+                    }
                     return state.fail(teb, MODULE_NOT_FOUND, CallbackStart::Return(0));
                 };
                 if data_load {
@@ -1388,8 +1460,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         Ok(preparation) => preparation,
                         Err(error) => {
                             let code = match error {
+                        crate::module_runtime::RuntimeLoadError::BindingFailures { code, .. } => code,
                         crate::module_runtime::RuntimeLoadError::UnknownModule { .. } => {
                             MODULE_NOT_FOUND
+                        }
+                        crate::module_runtime::RuntimeLoadError::MissingImageExport { .. } => {
+                            PROCEDURE_NOT_FOUND
                         }
                         crate::module_runtime::RuntimeLoadError::UnsupportedDataImport { .. }
                         | crate::module_runtime::RuntimeLoadError::StubService { .. }
@@ -1399,6 +1475,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         }
                         _ => ERROR_DLL_INIT_FAILED,
                     };
+                            if diagnostic {
+                                eprintln!("[module-load] result=preparation-failed last-error={code} detail={error}");
+                            }
                             return state.fail(teb, code, CallbackStart::Return(0));
                         }
                     };
@@ -3030,4 +3109,28 @@ mod tests {
         // A foreign module does not exist here.
         assert_eq!(foreign, 0);
     }
+    #[test]
+    fn disable_thread_notifications_preserves_process_detach_and_rejects_tls() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state);
+        let modules = registry.module_catalog.get().unwrap();
+        let base = 0x180000000;
+        modules.register_dynamic(DynamicModuleRegistration {
+            name: "notifications.dll".into(), base, size: 0x1000, exports: None,
+            detach: Some(DetachInit { tls_callbacks: Vec::new(), dll_main: base + 0x100 }),
+            batch_members: Vec::new(),
+        }).unwrap();
+        let mut memory = GuestMemory::new();
+        assert_eq!(modules.begin_thread_notification(Some(u64::MAX)).unwrap().len(), 1);
+        modules.end_thread_notification();
+        assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", base, 0, 0), 1);
+        assert!(modules.begin_thread_notification(Some(u64::MAX)).unwrap().is_empty());
+        assert!(modules.begin_thread_notification(None).unwrap().is_empty());
+        assert_eq!(modules.detach_init(base).unwrap().dll_main, base + 0x100);
+        memory.record_runtime_tls_slot(base, 0x30000, 0, None);
+        assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", base, 0, 0), 0);
+        assert_eq!(call_service(&registry, &mut memory, "DisableThreadLibraryCalls", 0, 0, 0), 0);
+    }
+
 }

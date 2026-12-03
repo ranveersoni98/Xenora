@@ -7842,8 +7842,8 @@ service kernel32.dll SetNamedPipeHandleState(handle: ptr, mode: ptr, max_collect
 
 service kernel32.dll UnhandledExceptionFilter(exception_pointers: ptr) -> u64
     handler unhandled_exception_filter
-    status stub
-    fails never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act
+    status partial
+    fails invalid exception storage faults; registered application filters are explicitly unsupported here; the non-debugged headless path selects EXCEPTION_EXECUTE_HANDLER
     ref errhandlingapi.h UnhandledExceptionFilter
     alias api-ms-win-core-errorhandling-l1-1-0.dll
     test runtime_errors::the_error_reporting_tail_answers_its_constant_zero

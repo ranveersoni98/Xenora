@@ -162,6 +162,11 @@ pub(crate) enum RuntimeLoadError {
         module: String,
         symbol: String,
     },
+    MissingImageExport {
+        module: String,
+        symbol: String,
+    },
+    BindingFailures { failures: Vec<String>, code: u32 },
     UnwrittenSlots {
         written: usize,
         total: usize,
@@ -213,6 +218,12 @@ impl fmt::Display for RuntimeLoadError {
                 f,
                 "import {module}!{symbol} is a service data cell, unsupported at runtime"
             ),
+            Self::MissingImageExport { module, symbol } => {
+                write!(f, "provisioned image {module:?} does not export {symbol}")
+            }
+            Self::BindingFailures { failures, .. } => {
+                write!(f, "{} import binding failures:\n{}", failures.len(), failures.join("\n"))
+            }
             Self::UnwrittenSlots { written, total } => {
                 write!(f, "{written} of {total} import slots were written")
             }
@@ -360,7 +371,9 @@ pub(crate) fn prepare_runtime_module_load(
     for &index in &selected {
         let module = all_modules[index];
 
-        if services.owns_module(module.canonical_name()) {
+        if services.owns_module(module.canonical_name())
+            && !store.is_runtime_image(module.canonical_name())
+        {
             return Err(RuntimeLoadError::Registration {
                 detail: format!(
                     "module identity {:?} belongs to the active service registry",
@@ -378,6 +391,11 @@ pub(crate) fn prepare_runtime_module_load(
         })
         .collect();
     let graph = ModuleGraph::build(&selected_package).map_err(RuntimeLoadError::Graph)?;
+    let image_names: BTreeSet<_> = graph
+        .modules()
+        .iter()
+        .map(|module| module.canonical_file_name.as_str())
+        .collect();
     let cyclic_batch = graph
         .dependency_order()
         .iter()
@@ -507,6 +525,8 @@ pub(crate) fn prepare_runtime_module_load(
     // Candidates mirror the startup path: the terminal forwarder target
     // first, then the graph-normalized module spelling.
     let mut service_slots = Vec::new();
+    let mut failures = Vec::new();
+    let mut failure_code = 1114;
     for resolution in binding_plan.slots() {
         if !fresh.contains(&resolution.consumer.index) {
             continue;
@@ -516,46 +536,64 @@ pub(crate) fn prepare_runtime_module_load(
             BindingOutcome::Resolved(_) => continue,
             BindingOutcome::Unresolved(UnresolvedBindingReason::Import(_)) => {}
             BindingOutcome::Unresolved(reason) => {
-                return Err(RuntimeLoadError::StructuralSlot {
+                failures.push(RuntimeLoadError::StructuralSlot {
                     module: resolution.requested_module.clone(),
                     symbol: resolution.requested_symbol.to_string(),
                     detail: format!("{reason:?}"),
-                });
+                }.to_string());
+                continue;
             }
         }
         let slot_address = bases[resolution.consumer.index]
             .checked_add(u64::from(resolution.slot_rva))
             .ok_or(RuntimeLoadError::ArithmeticOverflow)?;
-        let mut candidates: Vec<(String, ImportName)> = Vec::new();
-        if let Some(step) = resolution.forwarder_chain.last() {
-            candidates.push((
+        let (module, name) = if let Some(step) = resolution.forwarder_chain.last() {
+            (
                 step.target_module.clone(),
                 crate::package::export_key_to_import_name(&step.target_export),
-            ));
+            )
+        } else {
+            (
+                resolution.normalized_module.clone(),
+                resolution.requested_symbol.clone(),
+            )
+        };
+        // A selected image is the authoritative owner of its own exports.
+        // Service fallback for a missing symbol would manufacture a hybrid
+        // provider with an image handle and service-owned code.
+        if image_names.contains(module.to_ascii_lowercase().as_str()) {
+            failure_code = 127;
+            failures.push(RuntimeLoadError::MissingImageExport {
+                module,
+                symbol: name.to_string(),
+            }.to_string());
+            continue;
         }
-        candidates.push((
-            resolution.normalized_module.clone(),
-            resolution.requested_symbol.clone(),
-        ));
-        for (module, name) in candidates {
-            let Some((index, status, data)) = services.lookup(&module, &name) else {
-                continue;
-            };
-            if status == ServiceStatus::Stub {
-                return Err(RuntimeLoadError::StubService {
-                    module: module.clone(),
-                    symbol: name.to_string(),
-                });
-            }
-            if data {
-                return Err(RuntimeLoadError::UnsupportedDataImport {
-                    module: module.clone(),
-                    symbol: name.to_string(),
-                });
-            }
-            service_slots.push((index, slot_address));
-            break;
+        let Some((index, status, data)) = services.lookup(&module, &name) else {
+            failures.push(format!("consumer={} slot={:#x} requested={}!{} unresolved={:?}", resolution.consumer.file_name, resolution.slot_rva, module, name, resolution.outcome));
+            continue;
+        };
+        if status == ServiceStatus::Stub {
+            failure_code = 50;
+            failures.push(RuntimeLoadError::StubService {
+                module: module.clone(),
+                symbol: name.to_string(),
+            }.to_string());
+            continue;
         }
+        if data {
+            failure_code = 50;
+            failures.push(RuntimeLoadError::UnsupportedDataImport {
+                module: module.clone(),
+                symbol: name.to_string(),
+            }.to_string());
+            continue;
+        }
+        service_slots.push((index, slot_address));
+    }
+
+    if !failures.is_empty() {
+        return Err(RuntimeLoadError::BindingFailures { failures, code: failure_code });
     }
 
     // Validate every catalog registration before the memory transaction, so

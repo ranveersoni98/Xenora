@@ -3569,13 +3569,23 @@ pub(crate) mod handlers {
         Ok(true)
     }
 
-    /// UnhandledExceptionFilter answers the fail-safe zero.
+    /// Bounded non-debugged unhandled filter; registered callbacks are refused.
     pub fn unhandled_exception_filter(
         context: &mut ServiceContext<'_>,
         exception_pointers: u64,
     ) -> Outcome<u64> {
-        let _ = (context, exception_pointers);
-        super::errors::unhandled_exception_filter_typed()
+        let record = context.memory.read_u64(exception_pointers).map_err(ExitReason::MemoryFault)?;
+        let registers = context.memory.read_u64(exception_pointers.checked_add(8).ok_or(ExitReason::MemoryFault(crate::memory::MemoryError::Overflow))?).map_err(ExitReason::MemoryFault)?;
+        let mut record_bytes = [0u8; 152];
+        context.memory.read_bytes(record, &mut record_bytes).map_err(ExitReason::MemoryFault)?;
+        let mut context_bytes = [0u8; 1232];
+        context.memory.read_bytes(registers, &mut context_bytes).map_err(ExitReason::MemoryFault)?;
+        if context.memory.unhandled_filter != 0 {
+            return Err(ExitReason::IllegalInstruction(0xfe));
+        }
+        // No guest debugger or host error dialog is attached. Select the
+        // enclosing exception handler; this does not resume faulting code.
+        Ok(1)
     }
 
     /// CreateFileMappingW creates a paging-file-backed mapping object.
@@ -11389,6 +11399,11 @@ pub(crate) mod handlers {
 }
 
 const WAVE87_API_SETS: &[(&str, &str, &str)] = &[
+    ("api-ms-win-core-processthreads-l1-1-0.dll", "advapi32.dll", "OpenProcessToken"),
+    ("api-ms-win-core-processthreads-l1-1-1.dll", "kernel32.dll", "OpenProcess"),
+    ("api-ms-win-security-base-l1-1-0.dll", "advapi32.dll", "GetTokenInformation"),
+    ("api-ms-win-core-registry-l1-1-0.dll", "advapi32.dll", "RegCreateKeyExW"),
+    ("api-ms-win-core-registry-l1-1-0.dll", "advapi32.dll", "RegSetValueExW"),
     (
         "api-ms-win-core-synch-ansi-l1-1-0.dll",
         "kernel32.dll",

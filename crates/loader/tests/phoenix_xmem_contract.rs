@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Public XMem call-shape witnesses. The statistics structure layout is not
-//! established by the public contract used here, so this tests safe refusal.
-//! Source: https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xmem/functions/xmemgetworkingsetstatistics
+//! Proposed XMem call-shape witnesses from the Oracle audit. The Microsoft
+//! Learn statistics page is NDA gated, so its signature and structure layout
+//! require accessible primary evidence before these tests certify a contract.
+//! https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xmem/functions/xmemgetworkingsetstatistics
 
 mod support;
 
@@ -19,8 +20,8 @@ const IMPORTS: &[(&str, &str)] = &[
 fn working_set_flags_are_not_treated_as_an_output_pointer() {
     let mut guest = Guest::new(IMPORTS, &[]);
     guest.memory.write_u64(SCRATCH, 0xfeed_face_cafe_beef).unwrap();
-    // RCX is the flags value; RDX is the output pointer. No public structure
-    // layout is available here, so the service must refuse without writing.
+    // Oracle reports RCX as flags and RDX as output. The primary page is
+    // inaccessible, so this remains a proposed, ignored regression witness.
     assert_eq!(guest.call("XMemGetWorkingSetStatistics", &[1, SCRATCH]), 0);
     assert_eq!(guest.u64_at(SCRATCH), 0xfeed_face_cafe_beef);
 }

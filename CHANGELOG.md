@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Preserve explicitly supplied authored-session companion DLLs when starting or restarting the same guest in the live display; clear them when a different executable is selected.
+
 - Allow the opt-in native authored-first-frame window launcher to pass explicitly named companion DLLs into the existing authored PE session worker. The window path remains separate from DXGI swapchain presentation.
 
 - Recover bounded multi-list D3D12 guest submission, cross-device resource checks and opt-in authored DXIL fixture execution in the CLI. Native guest graphics fixtures pass on Apple M5; this does not establish DXGI swapchain presentation or application frame output.

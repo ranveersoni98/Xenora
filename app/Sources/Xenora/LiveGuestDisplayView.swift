@@ -18,6 +18,7 @@ struct LiveGuestDisplayView: View {
 
     @State private var model = LiveGuestSessionModel()
     @State private var executable: URL?
+    @State private var sessionCompanions: [AuthoredPESessionImage] = []
     @State private var backend: AuthoredPESessionBackend = .metal
     @State private var importing = false
     @State private var phoenixFirstFrameStarted = false
@@ -63,6 +64,7 @@ struct LiveGuestDisplayView: View {
                 return AuthoredPESessionImage(url: URL(fileURLWithPath: arguments[position + 1]))
             }
             executable = url
+            sessionCompanions = companions
             backend = .metal
             model.start(AuthoredPESessionConfiguration(
                 executable: AuthoredPESessionImage(url: url),
@@ -72,7 +74,10 @@ struct LiveGuestDisplayView: View {
         }
         .onDisappear { model.cancel() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
-            if case .success(let url) = result { executable = url }
+            if case .success(let url) = result {
+                if executable != url { sessionCompanions = [] }
+                executable = url
+            }
         }
     }
 
@@ -416,7 +421,7 @@ struct LiveGuestDisplayView: View {
         guard let executable, executable.isFileURL else { return nil }
         return AuthoredPESessionConfiguration(
             executable: AuthoredPESessionImage(url: executable),
-            companions: [],
+            companions: sessionCompanions,
             backend: backend
         )
     }

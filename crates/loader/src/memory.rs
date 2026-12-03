@@ -1314,6 +1314,10 @@ impl GuestMemory {
                 .any(|slot| slot.index == index)
     }
 
+    pub(crate) fn module_has_runtime_tls(&self, owner: u64) -> bool {
+        self.runtime_tls_slots.iter().any(|slot| slot.owner == owner)
+    }
+
     pub(crate) fn release_virtual_allocation(&mut self, base: u64) -> bool {
         self.release_dynamic_allocation(base, AllocationKind::Virtual)
     }

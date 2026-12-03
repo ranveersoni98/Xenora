@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import Combine
 import Foundation
+import os.log
 
 /// Drives one live authored-PE session for the display window.
 ///
@@ -11,7 +11,8 @@ import Foundation
 /// the guest is waiting at that boundary: in-flight frames are therefore bounded
 /// to one by construction, not by dropping pixels.
 @MainActor
-final class LiveGuestSessionModel: ObservableObject {
+@Observable
+final class LiveGuestSessionModel {
     enum Phase: Equatable {
         case idle
         case starting
@@ -26,29 +27,34 @@ final class LiveGuestSessionModel: ObservableObject {
     /// The authored-session contract allows this many inputs per session.
     static let maxFrames = 64
 
-    @Published private(set) var phase = Phase.idle
-    @Published private(set) var frame: LiveGuestFrame?
-    @Published private(set) var stats = LiveGuestSessionStats()
-    @Published private(set) var statusText = ""
-    @Published private(set) var diagnostics = ""
-    @Published private(set) var input = LiveGuestInputState()
-    @Published private(set) var controller: DetectedController?
-    @Published private(set) var resourcePolicy = LiveGuestResourcePolicy.current()
+    private(set) var phase = Phase.idle
+    /// Monotonic identity of the latest start attempt. A restart receives a
+    /// new identity even when it runs the same executable.
+    private(set) var sessionGeneration = 0
+    private(set) var frame: LiveGuestFrame?
+    private(set) var stats = LiveGuestSessionStats()
+    private(set) var statusText = ""
+    private(set) var diagnostics = ""
+    private(set) var input = LiveGuestInputState()
+    private(set) var controller: DetectedController?
+    private(set) var resourcePolicy = LiveGuestResourcePolicy.current()
 
     private let launcher: URL?
     private let shutdownGrace: TimeInterval
-    private var process: LiveGuestProcess?
-    private var controllerWord: UInt32 = 0
-    private var inputsSent: UInt64 = 0
-    private var awaitingFrame = false
-    private var inputDirty = false
-    private var receivedFirstFrame = false
-    private var receivedDone = false
-    private var failure: String?
-    private var controllerTask: Task<Void, Never>?
-    private var cancelled = false
+    @ObservationIgnored private var process: LiveGuestProcess?
+    @ObservationIgnored private var controllerWord: UInt32 = 0
+    private(set) var inputsSent: UInt64 = 0
+    @ObservationIgnored private var awaitingFrame = false
+    @ObservationIgnored private var inputDirty = false
+    @ObservationIgnored private var receivedFirstFrame = false
+    @ObservationIgnored private var receivedDone = false
+    @ObservationIgnored private var failure: String?
+    @ObservationIgnored private var pendingRestart: AuthoredPESessionConfiguration?
+    @ObservationIgnored private var startupSignpost: OSSignpostID?
+    @ObservationIgnored private var controllerTask: Task<Void, Never>?
+    @ObservationIgnored private var cancelled = false
     /// Distinguishes this launch's events from a finished launch's late events.
-    private var generation: UInt64 = 0
+    @ObservationIgnored private var generation: UInt64 = 0
 
     init(launcher: URL? = LiveGuestSessionModel.launcherURL(), shutdownGrace: TimeInterval = 17) {
         self.launcher = launcher
@@ -86,12 +92,15 @@ final class LiveGuestSessionModel: ObservableObject {
     func start(_ configuration: AuthoredPESessionConfiguration) {
         guard process == nil else { return }
         reset()
+        sessionGeneration += 1
         resourcePolicy = .current()
         guard resourcePolicy.canRetainLargestFrame else {
+            PerformanceSignposts.event("Session startup failed")
             setPhase(.failed, "The Metal working-set budget cannot hold a 256 by 256 frame.")
             return
         }
         guard let launcher else {
+            PerformanceSignposts.event("Session startup failed")
             setPhase(.failed, "The bundled PE session launcher was not found.")
             return
         }
@@ -111,8 +120,12 @@ final class LiveGuestSessionModel: ObservableObject {
                 emit: emit
             )
             self.process = process
+            let signpost = PerformanceSignposts.identifier()
+            startupSignpost = signpost
+            PerformanceSignposts.begin("Session startup", id: signpost)
             setPhase(.starting, "Starting the guest session…")
         } catch {
+            PerformanceSignposts.event("Session startup failed")
             setPhase(.failed, error.localizedDescription)
         }
     }
@@ -158,9 +171,28 @@ final class LiveGuestSessionModel: ObservableObject {
         }
     }
 
+    /// Starts the same configuration again. An active session is cancelled
+    /// first; the replacement starts only after that process has been reaped,
+    /// so two guests can never share this window or run at once.
+    func restart(_ configuration: AuthoredPESessionConfiguration) {
+        pendingRestart = configuration
+        guard process != nil else {
+            pendingRestart = nil
+            start(configuration)
+            return
+        }
+        cancelProcess()
+    }
+
     /// Abandons the session without waiting for guest cleanup.
     func cancel() {
+        pendingRestart = nil
+        cancelProcess()
+    }
+
+    private func cancelProcess() {
         guard process != nil else { return }
+        PerformanceSignposts.event("Session cancellation requested")
         cancelled = true
         setPhase(.stopping, "Cancelling the session…")
         process?.cancel()
@@ -188,6 +220,10 @@ final class LiveGuestSessionModel: ObservableObject {
                 fail("The guest reported ready outside its startup phase.")
                 return
             }
+            if let signpost = startupSignpost {
+                PerformanceSignposts.end("Session startup", id: signpost)
+                startupSignpost = nil
+            }
             setPhase(.ready, "Waiting for the first guest frame…")
             startControllerPolling()
             // Ask for one genuine frame with the resting input word. The guest
@@ -195,6 +231,7 @@ final class LiveGuestSessionModel: ObservableObject {
             inputDirty = true
             flushInput()
         case .frame(let presented):
+            PerformanceSignposts.event("Frame receipt")
             awaitingFrame = false
             receivedFirstFrame = true
             stats.record(presented)
@@ -212,9 +249,18 @@ final class LiveGuestSessionModel: ObservableObject {
     }
 
     private func receive(_ exit: LiveGuestExit) {
+        if let signpost = startupSignpost {
+            PerformanceSignposts.end("Session startup", id: signpost)
+            startupSignpost = nil
+        }
         process = nil
         stopControllerPolling()
         diagnostics = exit.diagnostics
+        if let restart = pendingRestart {
+            pendingRestart = nil
+            start(restart)
+            return
+        }
         if let failure {
             setPhase(.failed, failure)
             return
@@ -302,6 +348,7 @@ final class LiveGuestSessionModel: ObservableObject {
         receivedDone = false
         failure = nil
         cancelled = false
+        pendingRestart = nil
         frame = nil
         stats.reset()
         diagnostics = ""

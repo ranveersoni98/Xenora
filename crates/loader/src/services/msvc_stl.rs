@@ -112,7 +112,6 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         },
     );
 
-
     let standard_ostreams = Arc::clone(&state.msvc_standard_ostreams);
 
     // Writable, distinct process-lifetime locale ID cells.

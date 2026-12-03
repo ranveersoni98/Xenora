@@ -535,7 +535,7 @@ fn register_handler(
 ) {
     let state = Arc::clone(state);
     registry.register_with_status(
-        "oleaut32.dll",
+        "xenora_automation_fixture.dll",
         name,
         ServiceStatus::Partial,
         move |args, _, memory| {

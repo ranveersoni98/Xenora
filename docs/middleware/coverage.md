@@ -41,7 +41,36 @@ Xbox hardware agreement or game compatibility.
 | Native video playback foundation | Implemented, partial | `docs/video-playback.md` documents AVFoundation-backed single-track decode, lifecycle state, serialized seek/reader replacement, timestamps and terminal cleanup, with local generated H.264 evidence. |
 | Metal texture video upload | Partial foundation | A bounded copy-based upload path exists for decoded 32-bit BGRA buffers into shader-read Metal textures. Zero-copy import, presentation, color conversion and real-time scheduling remain unsupported. |
 | Bink or console video ABI | Unsupported | No Bink decoder, RAD Game Tools integration, console-specific video ABI, DRM handling or game video compatibility exists. |
-| Audio/video synchronization | Unsupported | No synchronized presentation pipeline exists. XAudio2 work is tracked separately and is not evidence of media playback. |
+| Audio/video synchronization | Implemented, very narrow host primitive | `xenora-media` provides an original bounded timestamp synchronization core: exact integer conversion from an audio sample clock, bounded decoded-frame queues, hold/present/drop decisions, pause/resume, seek reset, EOF and looping. It has no guest Media Foundation ABI, container parser, decoder, AVFoundation integration, real-time guarantee or compatibility claim. See `docs/runtime/media-sync.md`. |
+
+## Input
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Host GameInput-style input model | Implemented, host-only partial | `docs/runtime/gameinput-host.md` documents deterministic synthetic keyboard/mouse/gamepad devices, immutable timestamped snapshots, bounded history, lifecycle callback dispatch and churn/concurrency tests. It is not a COM or guest ABI surface and does not capture physical HID. |
+| Loader GameInput v0 surface | Implemented, very narrow empty-device boundary | The runtime service inventory describes the separate loader-side ordinal/factory and empty device set. Real devices, host interception and input readings remain unsupported there. |
+| XInput shaping, rumble and physical controller bridge | Unsupported in this slice | Existing input work is tracked separately. No deadzone, motor, impulse-trigger, macOS HID or commercial-title compatibility is claimed here. |
+
+## Save persistence
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Host save provider/container/blob model | Implemented, partial | `xenora-save` provides original safe-Rust local persistence, strict documented container-name validation, deferred container publication, atomic multi-blob update replacement, blob enumeration and reads, payload quota accounting, corruption fail-closed behavior, lifecycle expiry and serialized concurrent commits. Fourteen integration tests pass locally on Apple Silicon. |
+| Guest XGameSave or Connected Storage ABI | Unsupported | No runtime registration, guest COM/ABI adapters, Xbox Live identity, cloud synchronization or authentic console save format exists. The host implementation uses an original snapshot format and additional Xenora bounds. |
+
+## User profiles
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Deterministic local profile fixtures | Implemented, partial | `xenora-profile` provides original safe-Rust host fixtures, deterministic session-local IDs, bounded gamertag/locale/region metadata, exact UTF-8 buffer-size behavior, duplicate-handle comparison, lifecycle expiry, bounded handles and race-free concurrent queries. Nine integration tests pass locally on Apple Silicon. |
+| Guest XUser ABI and Xbox Live identity | Unsupported | No runtime registration, real account, network authentication, UI, token, privilege elevation or XUID exists. Fixture keys are synthetic and must not be represented as Xbox services identity. |
+
+## Package virtualization
+
+| Area | Current status | Evidence and limits |
+| --- | --- | --- |
+| Read-only multi-package VFS mounts | Implemented, partial | `xenora-package-vfs` provides original safe-Rust immutable host mounts, Windows-style drive parsing, case-insensitive in-root lookup, traversal/symlink refusal, bounded regular-file handles, lifecycle expiry, a pending-read memory budget and race-free concurrent reads. Nine integration tests pass locally on Apple Silicon. |
+| Guest package file ABI or writable package VFS | Unsupported | No Win32 loader/file-service registration, write operations, authentic Xbox package format, compression, encryption, signature validation or cross-process mutation protection exists. |
 
 ## Licensing and clean-room boundaries
 

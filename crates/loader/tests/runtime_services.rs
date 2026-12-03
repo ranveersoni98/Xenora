@@ -485,8 +485,11 @@ fn guest_udp_loopback_delivers_datagrams_through_bound_imports() {
         memory.read_u32(address + 4).unwrap().to_le_bytes(),
         [127, 0, 0, 1]
     );
+    // AF_INET6 (23) is a supported strict presentation family since the
+    // Winsock wave; family 6 (AF_IPX) stays outside the bounded subset and
+    // must keep failing with WSAEAFNOSUPPORT.
     assert_eq!(
-        call(&mut memory, "inet_pton", &[23, text, address + 4]),
+        call(&mut memory, "inet_pton", &[6, text, address + 4]),
         u64::from(u32::MAX)
     );
     assert_eq!(call(&mut memory, "WSAGetLastError", &[]), 10047);

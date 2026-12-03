@@ -2,10 +2,11 @@
 //
 // Native Metal presentation of the latest genuine guest frame.
 //
-// The surface samples one shared `rgba8Unorm` texture that is reused across
-// frames and only reallocated when the guest changes resolution. It performs no
-// color conversion beyond the pixel format's own normalization and keeps no
-// second frame, so memory use is fixed for a given guest resolution.
+// Frames are uploaded into a bounded ring of shared `rgba8Unorm` textures
+// (`GuestFrameUploadRing`), never into a texture that submitted GPU work still
+// samples. The newest frame replaces one still waiting to be uploaded. The
+// surface performs no color conversion beyond the pixel format's own
+// normalization, and memory use is bounded for a given guest resolution.
 //
 // Optional MetalFX spatial upscaling enlarges that texture to the on-screen
 // size before the final draw. It is presentation-only: the guest still renders
@@ -49,15 +50,31 @@ fragment float4 guest_fragment(
 }
 """
 
+/// How the guest frame is fitted to the session window.
+enum GuestAspectMode: String, CaseIterable, Identifiable, Sendable {
+    case preserve
+    case stretch
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .preserve: "Preserve aspect"
+        case .stretch: "Stretch to window"
+        }
+    }
+}
+
 /// What one presentation did, reported to the window.
 struct GuestPresentationReport: Equatable, Sendable {
-    var plan: PresentationScalingPlan
+    /// The scaling plan of the latest presentation; `nil` before the first.
+    var plan: PresentationScalingPlan?
     /// GPU time of the whole presentation command buffer (MetalFX, when used,
     /// plus the final draw), from Metal's `gpuStartTime` and `gpuEndTime`.
     /// `nil` when the command buffer did not complete successfully.
     var gpuMilliseconds: Double?
     /// Bytes allocated for the MetalFX output texture; zero when unused.
     var metalFXOutputBytes: Int
+    var transport = GuestFrameTransportStatistics()
 }
 
 @MainActor
@@ -67,20 +84,38 @@ final class GuestSurfaceRenderer {
     private let pipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
     private let capabilities: GraphicsCapabilities
-    private var texture: MTLTexture?
-    private var textureSize = (width: 0, height: 0)
+    private let ring: GuestFrameUploadRing
+    /// The newest frame not yet uploaded, and when the renderer received it.
+    private var pending: (frame: LiveGuestFrame, receivedAt: CFTimeInterval)?
+    private var lastAccepted: LiveGuestFrame.Identity?
+    private var statistics = GuestFrameTransportStatistics()
+    private var latency = FrameTimingHistory(capacity: GuestSurfaceRenderer.latencySamples)
+    /// When the frame uploaded by the latest encode was received; `nil` when
+    /// that encode drew an earlier frame again.
+    private var encodedFrameReceivedAt: CFTimeInterval?
     private var spatialStage: MetalFXSpatialStage?
     /// The last configuration MetalFX refused and why, so a refusal is not
     /// retried on every draw. Cleared when the sizes change.
     private var refusedSpatial: (configuration: MetalFXSpatialConfiguration, reason: String)?
-    private var lastReport: GuestPresentationReport?
-    private var lastReportTime = ContinuousClock.now
+    private var latestReport: GuestPresentationReport?
+    private var lastDelivered: GuestPresentationReport?
+    private var lastDeliveryTime = ContinuousClock.now
+    private var trailingDelivery: Task<Void, Never>?
+
+    /// Display-latency samples kept for the summary.
+    static let latencySamples = 120
+    static let reportInterval = Duration.milliseconds(250)
 
     /// The user's upscaling choice for subsequent draws.
     var scaling = UpscalingMode.off
+    /// How the guest frame is fitted to the drawable.
+    var aspectMode = GuestAspectMode.preserve
     /// Receives presentation reports on the main actor: at once when the plan
-    /// changes, otherwise at most four times a second.
+    /// changes, otherwise at most every `reportInterval`, with a trailing
+    /// report so the latest numbers always arrive.
     var onReport: ((GuestPresentationReport) -> Void)?
+    /// Asks the view to draw again, for a frame that waited for a free texture.
+    var onNeedsDisplay: (() -> Void)?
 
     init(device: MTLDevice, capabilities: GraphicsCapabilities? = nil) throws {
         guard let queue = device.makeCommandQueue() else {
@@ -109,43 +144,50 @@ final class GuestSurfaceRenderer {
         self.queue = queue
         self.device = device
         self.capabilities = capabilities ?? GraphicsCapabilities.probe(device: device)
+        self.ring = GuestFrameUploadRing(device: device)
     }
 
-    var frameSize: (width: Int, height: Int) { textureSize }
-
-    /// Uploads one frame into the reused texture. Reallocates only on a
-    /// resolution change.
-    func update(frame: LiveGuestFrame) {
-        if texture == nil || textureSize != (frame.width, frame.height) {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm,
-                width: frame.width,
-                height: frame.height,
-                mipmapped: false
-            )
-            descriptor.usage = [.shaderRead]
-            // Apple Silicon has unified memory, so the CPU writes directly into
-            // the texture's backing store with no staging copy. Keep a managed
-            // path for the theoretical non-unified device so the surface still
-            // works rather than silently reading stale texels.
-            descriptor.storageMode = device.hasUnifiedMemory ? .shared : .managed
-            texture = device.makeTexture(descriptor: descriptor)
-            textureSize = (frame.width, frame.height)
+    /// Accepts a frame from the session and returns whether the view should
+    /// draw. The frame is uploaded at the next draw, so a newer frame that
+    /// arrives first replaces it. A frame already accepted is ignored.
+    @discardableResult
+    func update(frame: LiveGuestFrame) -> Bool {
+        let identity = frame.identity
+        guard identity != lastAccepted else { return false }
+        lastAccepted = identity
+        statistics.received += 1
+        do throws(GuestFrameError) {
+            try frame.validateForUpload()
+        } catch {
+            statistics.rejected += 1
+            statistics.lastRejection = error.errorDescription
+            publishSoon()
+            return false
         }
-        guard let texture else { return }
-        frame.rgba.withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress else { return }
-            texture.replace(
-                region: MTLRegion(
-                    origin: MTLOrigin(x: 0, y: 0, z: 0),
-                    size: MTLSize(width: frame.width, height: frame.height, depth: 1)
-                ),
-                mipmapLevel: 0,
-                withBytes: base,
-                bytesPerRow: frame.width * 4
-            )
-        }
+        if pending != nil { statistics.superseded += 1 }
+        pending = (frame, CACurrentMediaTime())
+        return true
     }
+
+    /// Clears frame counts and display timing, for a new session.
+    func resetStatistics() {
+        statistics = GuestFrameTransportStatistics()
+        latency = FrameTimingHistory(capacity: Self.latencySamples)
+        publishSoon()
+    }
+
+    /// Frame counts, display timing and upload memory so far.
+    var transport: GuestFrameTransportStatistics {
+        var snapshot = statistics
+        snapshot.displayLatency = latency.summary
+        snapshot.uploadTextureBytes = ring.allocatedBytes
+        return snapshot
+    }
+
+    /// Whether a received frame is still waiting for a free upload texture.
+    var hasPendingFrame: Bool { pending != nil }
+    /// Upload textures allocated so far.
+    var uploadTextureAllocations: Int { ring.textureAllocations }
 
     func draw(in view: MTKView) {
         guard let drawable = view.currentDrawable,
@@ -160,8 +202,31 @@ final class GuestSurfaceRenderer {
             commandBuffer: command,
             liveResize: view.inLiveResize
         )
+        if let receivedAt = encodedFrameReceivedAt {
+            // `presentedTime` is host time in seconds, the same timebase as
+            // `CACurrentMediaTime`, or zero when the drawable was never shown.
+            drawable.addPresentedHandler { [weak self] presented in
+                PerformanceSignposts.event("Drawable presentation")
+                let presentedAt = presented.presentedTime
+                Task { @MainActor [weak self] in
+                    self?.recordPresentation(receivedAt: receivedAt, presentedAt: presentedAt)
+                }
+            }
+        }
+        let completionSignpost = PerformanceSignposts.identifier()
+        PerformanceSignposts.begin("GPU completion", id: completionSignpost)
+        command.addCompletedHandler { _ in
+            PerformanceSignposts.end("GPU completion", id: completionSignpost)
+        }
         command.present(drawable)
         if let plan { report(plan, when: command) }
+        if pending != nil {
+            // Every other upload texture was still in use. Draw again once
+            // this command buffer, the newest user of the ring, completes.
+            command.addCompletedHandler { [weak self] _ in
+                Task { @MainActor [weak self] in self?.onNeedsDisplay?() }
+            }
+        }
         command.commit()
     }
 
@@ -176,12 +241,34 @@ final class GuestSurfaceRenderer {
         commandBuffer: MTLCommandBuffer,
         liveResize: Bool
     ) -> PresentationScalingPlan? {
+        let encodingSignpost = PerformanceSignposts.identifier()
+        PerformanceSignposts.begin("Command encoding", id: encodingSignpost)
+        defer { PerformanceSignposts.end("Command encoding", id: encodingSignpost) }
+        encodedFrameReceivedAt = nil
+        if let waiting = pending {
+            do throws(GuestFrameError) {
+                if try ring.upload(waiting.frame) {
+                    pending = nil
+                    statistics.shown += 1
+                    encodedFrameReceivedAt = waiting.receivedAt
+                } else {
+                    statistics.waitsForFreeTexture += 1
+                }
+            } catch {
+                // `update(frame:)` validated the frame; keep a failure visible anyway.
+                pending = nil
+                statistics.rejected += 1
+                statistics.lastRejection = error.errorDescription
+            }
+        }
         var plan: PresentationScalingPlan?
         var source: MTLTexture?
         var viewport: MTLViewport?
-        if let texture {
-            let input = PixelSize(width: textureSize.width, height: textureSize.height)
-            let fit = Self.aspectFitPixels(content: input, into: target)
+        if let texture = ring.currentTexture, let input = ring.currentSize {
+            // Conservatively mark the texture as read by this command buffer
+            // before anything is encoded; the caller must commit it.
+            ring.markCurrentUsed(by: commandBuffer)
+            let fit = Self.presentationFrame(content: input, into: target, mode: aspectMode)
             var resolved = PresentationScalingPlan.resolve(
                 requested: scaling,
                 input: input,
@@ -202,6 +289,9 @@ final class GuestSurfaceRenderer {
                         stage = try MetalFXSpatialStage(device: device)
                         spatialStage = stage
                     }
+                    let metalFXSignpost = PerformanceSignposts.identifier()
+                    PerformanceSignposts.begin("MetalFX execution", id: metalFXSignpost)
+                    defer { PerformanceSignposts.end("MetalFX execution", id: metalFXSignpost) }
                     source = try stage.encode(
                         input: texture,
                         configuration: spatialConfiguration,
@@ -225,7 +315,7 @@ final class GuestSurfaceRenderer {
                 // command buffers keep their own references.
                 spatialStage?.releaseResources()
                 source = texture
-                viewport = Self.aspectFit(content: textureSize, into: (target.width, target.height))
+                viewport = Self.aspectFit(content: (input.width, input.height), into: (target.width, target.height))
             }
             plan = resolved
         }
@@ -255,17 +345,49 @@ final class GuestSurfaceRenderer {
                 ? (buffer.gpuEndTime - buffer.gpuStartTime) * 1000
                 : nil
             Task { @MainActor [weak self] in
-                self?.deliver(GuestPresentationReport(plan: plan, gpuMilliseconds: gpu, metalFXOutputBytes: bytes))
+                self?.latestReport = GuestPresentationReport(
+                    plan: plan, gpuMilliseconds: gpu, metalFXOutputBytes: bytes)
+                self?.publish()
             }
         }
     }
 
-    private func deliver(_ report: GuestPresentationReport) {
+    private func recordPresentation(receivedAt: CFTimeInterval, presentedAt: CFTimeInterval) {
+        if presentedAt > 0 {
+            latency.append((presentedAt - receivedAt) * 1000)
+        } else {
+            statistics.presentationsNotDisplayed += 1
+        }
+        publish()
+    }
+
+    /// Publishes on the next main-actor turn. SwiftUI calls `update(frame:)`
+    /// and `resetStatistics()` while it updates views, when the window's
+    /// state must not change.
+    private func publishSoon() {
+        Task { @MainActor [weak self] in self?.publish() }
+    }
+
+    /// Sends the latest report with current frame statistics.
+    private func publish() {
+        var report = latestReport ?? GuestPresentationReport(plan: nil, gpuMilliseconds: nil, metalFXOutputBytes: 0)
+        report.transport = transport
         let now = ContinuousClock.now
-        guard report.plan != lastReport?.plan || now - lastReportTime >= .milliseconds(250) else { return }
-        lastReport = report
-        lastReportTime = now
-        onReport?(report)
+        if report.plan != lastDelivered?.plan || now - lastDeliveryTime >= Self.reportInterval {
+            trailingDelivery?.cancel()
+            trailingDelivery = nil
+            lastDelivered = report
+            lastDeliveryTime = now
+            onReport?(report)
+        } else if trailingDelivery == nil {
+            let delay = Self.reportInterval - (now - lastDeliveryTime)
+            trailingDelivery = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self else { return }
+                self.trailingDelivery = nil
+                self.publish()
+            }
+        }
     }
 
     /// A centered viewport that preserves the guest's pixel aspect ratio.
@@ -292,6 +414,20 @@ final class GuestSurfaceRenderer {
             znear: 0,
             zfar: 1
         )
+    }
+
+    /// The destination rectangle for the requested aspect behavior. Preserve
+    /// uses the centered aspect fit; stretch deliberately uses the whole
+    /// drawable and therefore may distort the guest image, as its label says.
+    nonisolated static func presentationFrame(
+        content: PixelSize, into target: PixelSize, mode: GuestAspectMode
+    ) -> (x: Int, y: Int, size: PixelSize) {
+        switch mode {
+        case .preserve:
+            aspectFitPixels(content: content, into: target)
+        case .stretch:
+            (0, 0, target)
+        }
     }
 
     /// The same centered fit in whole pixels, for an output texture that must
@@ -428,6 +564,9 @@ final class GuestMetalView: MTKView {
 struct MetalGuestSurface: NSViewRepresentable {
     let frame: LiveGuestFrame?
     var scaling = UpscalingMode.off
+    var aspectMode = GuestAspectMode.preserve
+    /// Changes when a new session starts, which clears frame statistics.
+    var sessionGeneration = 0
     let onButton: (UInt32, Bool) -> Void
     let onPointer: (Double, Double) -> Void
     let onRendererError: (String) -> Void
@@ -449,7 +588,13 @@ struct MetalGuestSurface: NSViewRepresentable {
         view.onRendererError = onRendererError
         context.coordinator.attach(view)
         context.coordinator.renderer?.scaling = scaling
+        context.coordinator.renderer?.aspectMode = aspectMode
         context.coordinator.renderer?.onReport = onReport
+        context.coordinator.renderer?.onNeedsDisplay = { [weak view] in
+            guard let view else { return }
+            view.setNeedsDisplay(view.bounds)
+        }
+        context.coordinator.sessionGeneration = sessionGeneration
         return view
     }
 
@@ -463,19 +608,27 @@ struct MetalGuestSurface: NSViewRepresentable {
                 renderer.scaling = scaling
                 view.setNeedsDisplay(view.bounds)
             }
+            if renderer.aspectMode != aspectMode {
+                renderer.aspectMode = aspectMode
+                view.setNeedsDisplay(view.bounds)
+            }
+        }
+        if context.coordinator.sessionGeneration != sessionGeneration {
+            context.coordinator.sessionGeneration = sessionGeneration
+            context.coordinator.renderer?.resetStatistics()
         }
         // SwiftUI calls this for every observable change, including the
-        // statistics that update after each frame. Upload only real changes.
-        guard let frame, frame.sequence != context.coordinator.uploadedSequence else { return }
-        context.coordinator.uploadedSequence = frame.sequence
-        context.coordinator.renderer?.update(frame: frame)
-        view.setNeedsDisplay(view.bounds)
+        // statistics that update after each frame. The renderer ignores a
+        // frame it has already accepted.
+        if let frame, context.coordinator.renderer?.update(frame: frame) == true {
+            view.setNeedsDisplay(view.bounds)
+        }
     }
 
     @MainActor
     final class Coordinator: NSObject, MTKViewDelegate {
         var renderer: GuestSurfaceRenderer?
-        var uploadedSequence: UInt64?
+        var sessionGeneration = 0
 
         func attach(_ view: GuestMetalView) {
             guard let device = view.device else {

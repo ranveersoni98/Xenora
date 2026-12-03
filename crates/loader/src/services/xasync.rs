@@ -308,8 +308,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
                 op.queue
             };
-            if callback != 0 && memory.fetch_instruction_byte(callback).is_ok() {
-                if super::gdk_queue::schedule_async_callback(
+            if callback != 0
+                && memory.fetch_instruction_byte(callback).is_ok()
+                && super::gdk_queue::schedule_async_callback(
                     &complete,
                     cpu.gs_base,
                     memory,
@@ -320,9 +321,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     0,
                 )?
                 .is_ok()
-                {
-                    complete.gdk_queue_changed.notify_all();
-                }
+            {
+                complete.gdk_queue_changed.notify_all();
             }
             complete.hooks.signal();
             Ok(0)

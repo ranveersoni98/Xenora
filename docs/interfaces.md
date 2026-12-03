@@ -3394,6 +3394,28 @@ store still cannot produce a module handle. This policy is verified with
 original byte-built PE fixtures, not with the supplied runtime DLL or Xbox
 hardware. The supplied DLL's wider dependency coverage remains unverified.
 
+## Serialized task-queue dispatch
+
+`XTaskQueueDispatchMode::SerializedThreadPool` (2) queues callbacks for a
+guest worker, with at most one active callback per port and queue owner.
+Nested submissions wait for the active callback to return. A sleeping worker
+does not let the nested callback's ready time pin the scheduler clock: the
+scheduler uses the actual sleeping thread deadline until the port is free.
+The prior failed fixture stopped at guest RIP `0x7f0003a10`, which resolves to
+`kernel32.dll!Sleep` in the standard registry (service index `0x3a1`). The
+authored PE fixture now exits zero at quanta 64, 1024 and 1,000,000 with the
+same 2,000,000-step budget. It verifies non-main-thread execution and that
+the second callback starts only after the first has released the port. It also
+checks XAsync provider and completion arguments on serialized and ordinary
+ThreadPool workers, followed by synchronous termination of both queues. This
+follows the public [dispatch-mode contract](https://docs.xbox.com/reference/system/xtaskqueue/enums/xtaskqueuedispatchmode).
+The ordinary `ThreadPool` mode remains parallel; Immediate mode and delayed
+ordinary ThreadPool callbacks remain unsupported.
+
+The local fixture run measured 1,031 guest instructions at quantum 64 and
+1,033 at quanta 1,024 and 1,000,000. These are synthetic guest counts, not
+performance or game-startup measurements.
+
 ## XAsync terminal cleanup
 
 The bounded XAsync provider now calls `Cleanup` after cancellation, failed or

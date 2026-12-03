@@ -62,7 +62,7 @@ mod files;
 mod gameinput_v0;
 pub mod gaming_runtime;
 mod xsystem_runtime;
-mod gdk_queue;
+pub(crate) mod gdk_queue;
 mod graphics;
 mod graphics_frame;
 mod heap;

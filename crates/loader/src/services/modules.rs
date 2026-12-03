@@ -1707,6 +1707,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             move |_, cpu, _| shell_state.fail(cpu.gs_base, 5, 5u64));
     }
     register_phoenix_delay(registry, state, &modules);
+}
+
+/// Finalize the built-in catalog only after every standard service and alias
+/// has been registered. The runtime binder must see the same completed table
+/// as the static binder, including late-registered data providers and status.
+pub(super) fn finalize_catalog214(registry: &ImportRegistry) {
+    let modules = registry.module_catalog.clone();
     let mut built_in = Modules::default();
     // Preserve the startup UCRT binding.
     let references = built_in.references.get_mut().expect("module references");
@@ -2001,6 +2008,65 @@ mod tests {
             .resolve(RTL_SUPPORT_APIS[0], &ImportName::Name(symbol.to_owned()))
             .unwrap();
         (service.handler)(&Win64Args::new(&cpu), &mut cpu, memory).unwrap()
+    }
+
+
+    #[test]
+    fn phoenix214_dynamic_load_binds_late_service() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let module = "api-ms-win-core-com-l1-1-0.dll";
+        let symbol = "CoGetCallContext";
+        let index = registry.service_index(module, symbol).expect("late standard service");
+        let mut bytes = build_exports_image(&ExportSpec {
+            module_name: "phoenix214_fixture.dll",
+            slots: &[slot(Target::Export, &["Example"])],
+        });
+        let preferred = crate::module_runtime::RUNTIME_MODULE_ARENA.base;
+        put(&mut bytes, OPTIONAL + 24, &preferred.to_le_bytes());
+        // Original PE32+ import descriptor and one named 64-bit thunk.
+        // Keep them outside the export directory; no initializer is needed.
+        const DESC: u32 = 0x3200;
+        const DLL: u32 = 0x3240;
+        const LOOKUP: u32 = 0x3280;
+        const IAT: u32 = 0x32a0;
+        const NAME: u32 = 0x32c0;
+        put32(&mut bytes, OPTIONAL + 120, DESC);
+        put32(&mut bytes, OPTIONAL + 124, 40);
+        put32_rva(&mut bytes, DESC, LOOKUP);
+        put32_rva(&mut bytes, DESC + 12, DLL);
+        put32_rva(&mut bytes, DESC + 16, IAT);
+        put(&mut bytes, data_offset(DLL), module.as_bytes());
+        put(&mut bytes, data_offset(NAME) + 2, symbol.as_bytes());
+        put(&mut bytes, data_offset(LOOKUP), &u64::from(NAME).to_le_bytes());
+        put(&mut bytes, data_offset(IAT), &u64::from(NAME).to_le_bytes());
+        let mut store = crate::module_store::ProvisionedModuleStore::new();
+        store.insert("phoenix214_fixture.dll", bytes, &registry).unwrap();
+        state.set_provisioned_modules(store);
+        let mut memory = GuestMemory::new();
+        memory.map_region(0, 0x1000, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map_region(0x10000, 0x3000, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_u64(crate::startup::TEB_TLS_POINTER, 0x12000).unwrap();
+        memory.write_bytes(0x10000, b"phoenix214_fixture.dll\0").unwrap();
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, 0x10000);
+        let result = registry.start_callback_task(
+            LOADER_API,
+            &ImportName::Name("LoadLibraryExA".to_owned()),
+            &Win64Args::new(&cpu),
+            cpu.gs_base,
+            &mut memory,
+            0x10f00,
+        ).unwrap();
+        let CallbackStart::Return(base) = result else {
+            panic!("fixture has no initializer");
+        };
+        assert_ne!(base, 0, "dynamic load failed: {}", state.last_error(0));
+        let bound = memory.read_u64(base + u64::from(IAT)).unwrap();
+        assert_eq!(bound, registry.dynamic_trampolines().expose(index));
+        assert_eq!(registry.module_catalog.get().unwrap()
+            .handle_for_normalized("phoenix214_fixture.dll"), Some(base));
     }
 
     #[test]

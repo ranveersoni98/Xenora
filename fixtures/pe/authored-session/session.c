@@ -20,6 +20,10 @@ IMPORT u64 GetTickCount64(void);
 IMPORT void GetSystemTimeAsFileTime(u64 *filetime);
 IMPORT __declspec(noreturn) void ExitProcess(u32 status);
 #ifdef GDK_LIFECYCLE
+IMPORT u64 LoadLibraryExW(const u16 *name, u64 file, u32 flags);
+IMPORT void *GetProcAddress(u64 module, const char *name);
+IMPORT u32 GetLastError(void);
+IMPORT int FreeLibrary(u64 module);
 struct gdk_runtime_info { u64 runtime_version; u64 available_version; };
 struct gdk_runtime_options { u32 game_config_source; u32 padding; const char *game_config; };
 IMPORT u32 XGameRuntimeInitialize(void);
@@ -215,6 +219,21 @@ void gdk_entry(void) {
     const struct gdk_runtime_options options = {0, 0, 0};
     CHECK(XGameRuntimeInitializeWithOptions(&options) == 0, 81);
     CHECK(XGameRuntimeInitialize() == 0, 82);
+    static const u16 module[] = {'x','g','a','m','e','r','u','n','t','i','m','e','.','d','l','l',0};
+    CHECK(LoadLibraryExW(module, 0, 0x80000000u) == 0 && GetLastError() == 50, 84);
+    u64 handle = LoadLibraryExW(module, 0, 0x800);
+    CHECK(handle != 0, 85);
+    typedef u32 (*initialize_fn)(void);
+    typedef struct gdk_runtime_info (*runtime_info_fn)(void);
+    initialize_fn initialize = (initialize_fn)GetProcAddress(handle, "XGameRuntimeInitialize");
+    runtime_info_fn runtime_info = (runtime_info_fn)GetProcAddress(handle, "XSystemGetRuntimeInfo");
+    CHECK(initialize != 0 && runtime_info != 0, 86);
+    CHECK(GetProcAddress(handle, "XenoraMissingExport") == 0 && GetLastError() == 127, 87);
+    CHECK(GetProcAddress(handle, "InitializeApiImplEx2") == 0 && GetLastError() == 127, 91);
+    CHECK(initialize() == 0, 88);
+    runtime = runtime_info();
+    CHECK(runtime.runtime_version == 0 && runtime.available_version == 0, 89);
+    CHECK(FreeLibrary(handle), 90);
     run_session(NORMAL);
 }
 #endif

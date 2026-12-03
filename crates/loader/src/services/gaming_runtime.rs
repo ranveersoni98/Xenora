@@ -55,7 +55,9 @@ pub fn select_runtime_backend(
         RuntimeBackend::None if !occupied => Ok(()),
         RuntimeBackend::None => Err("a Gaming Runtime image requires --gdk-runtime image"),
         RuntimeBackend::Synthetic if !occupied => {
-            register_synthetic_lifecycle(registry, state);
+            if !registry.has_binding("xgameruntime.dll", "XGameRuntimeInitialize") {
+                register_synthetic_lifecycle(registry, state);
+            }
             Ok(())
         }
         RuntimeBackend::Synthetic => {
@@ -76,19 +78,54 @@ pub struct SyntheticInterfaceVersion<'a> {
     pub version: u32,
 }
 
+/// Host-side evidence for a requested runtime interface. An implementation
+/// must be supplied explicitly by the caller; discovering an undocumented
+/// guest export never creates one. This is not a guest ABI or an entitlement
+/// grant, and the provisioned-image backend never uses this provider.
+pub trait RuntimeInterfaceProvider: Send + Sync {
+    fn supports(&self, name: &str, version: u32) -> bool;
+}
+
+struct DeclaredFixtureInterfaces<'a> {
+    supported: &'a [SyntheticInterfaceVersion<'a>],
+}
+
+impl RuntimeInterfaceProvider for DeclaredFixtureInterfaces<'_> {
+    fn supports(&self, name: &str, version: u32) -> bool {
+        self.supported
+            .iter()
+            .any(|entry| entry.name == name && entry.version == version)
+    }
+}
+
+/// Refuse empty, duplicate, zero-version and unprovided interfaces. A caller
+/// cannot infer backward compatibility from a higher declared version.
+pub fn negotiate_interfaces(
+    requested: &[SyntheticInterfaceVersion<'_>],
+    provider: &dyn RuntimeInterfaceProvider,
+) -> Result<(), u64> {
+    if requested.is_empty() {
+        return Err(VERSION_MISMATCH);
+    }
+    for (index, entry) in requested.iter().enumerate() {
+        if entry.name.is_empty()
+            || entry.version == 0
+            || requested[..index].iter().any(|other| other.name == entry.name)
+            || !provider.supports(entry.name, entry.version)
+        {
+            return Err(VERSION_MISMATCH);
+        }
+    }
+    Ok(())
+}
+
 /// Require explicit evidence for every requested version. No assumed
 /// backward compatibility or fallback to a different interface version.
 fn compatible(
     requested: &[SyntheticInterfaceVersion<'_>],
     supported: &[SyntheticInterfaceVersion<'_>],
 ) -> bool {
-    !requested.is_empty()
-        && requested.iter().enumerate().all(|(i, entry)| {
-            !entry.name.is_empty()
-                && entry.version != 0
-                && !requested[..i].iter().any(|other| other.name == entry.name)
-                && supported.contains(entry)
-        })
+    negotiate_interfaces(requested, &DeclaredFixtureInterfaces { supported }).is_ok()
 }
 
 #[derive(Default)]
@@ -268,6 +305,16 @@ mod tests {
 
     fn version(name: &str, version: u32) -> SyntheticInterfaceVersion<'_> {
         SyntheticInterfaceVersion { name, version }
+    }
+
+    #[test]
+    fn absent_provider_refuses_every_requested_interface() {
+        struct Absent;
+        impl RuntimeInterfaceProvider for Absent {
+            fn supports(&self, _name: &str, _version: u32) -> bool { false }
+        }
+        assert_eq!(negotiate_interfaces(&[version("fixture.queue", 1)], &Absent), Err(VERSION_MISMATCH));
+        assert_eq!(negotiate_interfaces(&[], &Absent), Err(VERSION_MISMATCH));
     }
 
     #[test]

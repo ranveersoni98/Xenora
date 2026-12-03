@@ -14,3 +14,14 @@ This matrix records public contracts, local implementation, and evidence limits 
 | 8 | D3D12 queues and fences | [Microsoft D3D12](https://learn.microsoft.com/en-us/windows/win32/direct3d12/executing-and-synchronizing-command-lists) | COM interfaces and resource contracts require separate ABI mapping | Queue submission and fence signal/wait order matter | `crates/graphics`; graphics tests | Synthetic graphics ABI, no public D3D12 guest ABI claim |
 
 Evidence classes: **public specification** for Microsoft contracts; **local synthetic test** for Xenora results; **local trace observation** for the checkpoint. There is no Xbox hardware verification or demonstrated game execution.
+
+The public lifecycle and runtime-info declarations above have guest ABI
+implementations in the synthetic backend. That backend also exposes a module
+handle and those documented exports to dynamic lookup. An authorized runtime
+image is instead loaded through the existing PE loader, retaining its own
+exports, initialization and module lifetime. Host-side interface providers
+require explicit exact name and version support; they do not create private
+guest ABI exports. No reliable public contract was found for the private
+`InitializeApiImplEx2` negotiation ABI, so lookup fails with Win32 127 instead
+of returning a fabricated interface. The authored image fixture checks this
+failure and public lifecycle calls in both import modes.

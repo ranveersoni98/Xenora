@@ -153,14 +153,14 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         protocol = protocol.with_replay_clock(clock);
     }
     let mut imports = ImportRegistry::new();
-    register_standard_services(&mut imports, Arc::clone(&services));
-    protocol.register(&mut imports);
     select_runtime_backend(
         &mut imports,
         Arc::clone(&services),
         &ProvisionedModuleStore::new(),
         options.gdk_runtime,
     )?;
+    register_standard_services(&mut imports, Arc::clone(&services));
+    protocol.register(&mut imports);
 
     let result = if companions.is_empty() {
         run_synthetic_startup_scheduled(

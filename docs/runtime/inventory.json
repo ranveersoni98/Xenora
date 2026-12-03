@@ -74,6 +74,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoDisconnectObject",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoDisconnectObject"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoGetApartmentType",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -269,6 +279,16 @@
       "library": "api-ms-win-core-com-l1-1-1.dll",
       "status": "partial",
       "symbol": "CoDecrementMTAUsage"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoDisconnectObject",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoDisconnectObject"
     },
     {
       "api_set": true,
@@ -17074,6 +17094,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoDecrementMTAUsage"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoDisconnectObject"
     },
     {
       "data_import": false,
@@ -39037,9 +39067,9 @@
     }
   ],
   "summary": {
-    "aliases": 1329,
-    "api_set_aliases": 1043,
-    "canonical_services": 2453,
+    "aliases": 1331,
+    "api_set_aliases": 1045,
+    "canonical_services": 2454,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 435,
@@ -39047,11 +39077,11 @@
     "libraries": 119,
     "manual_services": 1303,
     "ordinal_aliases": 47,
-    "partial": 1940,
+    "partial": 1941,
     "structural_consistency_findings": 152,
     "stub": 78,
-    "typed_registry_entries": 1150,
-    "typed_services": 1150,
+    "typed_registry_entries": 1151,
+    "typed_services": 1151,
     "wanted_imports": null,
     "wanted_missing": null
   },

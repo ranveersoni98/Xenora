@@ -3,6 +3,8 @@
 //! Runtime rules of the frame pipeline on the software reference. Expected
 //! pixels follow from the geometry and constants each test writes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
 const WIDTH: u32 = 256;
@@ -70,7 +72,13 @@ fn half(offset: f32) -> Vec<u8> {
 
 impl Rig {
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    /// A rig whose context `configure` prepares before anything is created.
+    fn with(configure: impl FnOnce(&mut GraphicsContext)) -> Self {
         let mut graphics = GraphicsContext::new();
+        configure(&mut graphics);
         let mut memory = GuestMemory::new();
         let device = graphics.create_device().expect("device");
         let queue = graphics
@@ -1338,4 +1346,280 @@ fn draws_need_the_pipeline_targets_in_their_states() {
         composite.scene.execute(list),
         Err(FrameError::Invalid("resource is not in the read state"))
     );
+}
+
+/// The software reference behind a gate: submissions complete only once the
+/// gate opens, as a busy device would.
+struct Gated {
+    inner: SoftwareBackend,
+    open: Arc<AtomicBool>,
+}
+
+struct GatedSubmission {
+    inner: Box<dyn xenora_frame::Submission>,
+    open: Arc<AtomicBool>,
+}
+
+impl xenora_frame::Submission for GatedSubmission {
+    fn wait(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Vec<xenora_frame::Readback>>, xenora_frame::FrameError> {
+        if self.open.load(Ordering::Relaxed) {
+            self.inner.wait(timeout)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl FrameBackend for Gated {
+    fn kind(&self) -> BackendKind {
+        BackendKind::SoftwareReference
+    }
+
+    fn create_texture(
+        &mut self,
+        id: u64,
+        desc: TextureDesc,
+    ) -> Result<(), xenora_frame::FrameError> {
+        self.inner.create_texture(id, desc)
+    }
+
+    fn destroy_texture(&mut self, id: u64) {
+        self.inner.destroy_texture(id);
+    }
+
+    fn submit(
+        &mut self,
+        ops: &[xenora_frame::Op],
+    ) -> Result<Box<dyn xenora_frame::Submission>, xenora_frame::FrameError> {
+        Ok(Box::new(GatedSubmission {
+            inner: self.inner.submit(ops)?,
+            open: Arc::clone(&self.open),
+        }))
+    }
+
+    fn pipeline_cache(&self) -> PipelineCacheStats {
+        self.inner.pipeline_cache()
+    }
+}
+
+impl Rig {
+    fn gated() -> (Self, Arc<AtomicBool>) {
+        let open = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&open);
+        let rig = Self::with(move |graphics| {
+            graphics
+                .set_frame_backend(Gated {
+                    inner: SoftwareBackend::new(),
+                    open: gate,
+                })
+                .expect("backend");
+        });
+        (rig, open)
+    }
+
+    fn fence(&mut self) -> GraphicsHandle {
+        self.graphics.create_fence(self.device, 0).expect("fence")
+    }
+
+    /// Copy 256 upload bytes into the readback buffer at `offset`.
+    fn copy_list(&mut self, offset: u64) -> GraphicsHandle {
+        let commands = [Command::CopyBufferRegion {
+            dst: self.readback,
+            dst_offset: offset,
+            src: self.upload,
+            src_offset: FIRST_TINT,
+            len: 16,
+        }];
+        self.list(&commands)
+    }
+
+    fn execute_async(
+        &mut self,
+        list: GraphicsHandle,
+        fence: GraphicsHandle,
+        value: u64,
+    ) -> Result<(), FrameError> {
+        self.graphics
+            .frame_execute_async(self.queue, list, fence, value, &mut self.memory)
+    }
+
+    fn wait_fence(
+        &mut self,
+        fence: GraphicsHandle,
+        value: u64,
+        timeout: Duration,
+    ) -> Result<(), FrameError> {
+        self.graphics
+            .frame_wait_fence(fence, value, timeout, &mut self.memory)
+    }
+
+    fn completed(&self, fence: GraphicsHandle) -> u64 {
+        self.graphics.fence_completed_value(fence).expect("fence")
+    }
+}
+
+#[test]
+fn asynchronous_results_appear_when_the_fence_is_waited_on() {
+    let mut rig = Rig::new();
+    let fence = rig.fence();
+    let mut commands = rig.setup();
+    commands.extend(rig.frame(COMMON));
+    let list = rig.list(&commands);
+    rig.execute_async(list, fence, 5).expect("submit");
+    assert_eq!(rig.pixel(0, 0), [0; 4], "not collected yet");
+    assert_eq!(
+        (
+            rig.completed(fence),
+            rig.graphics.frame_pending_submissions()
+        ),
+        (0, 1)
+    );
+    rig.wait_fence(fence, 5, Duration::from_secs(1))
+        .expect("wait");
+    rig.assert_halves([255, 0, 0, 255], [0, 255, 0, 255]);
+    assert_eq!(
+        (
+            rig.completed(fence),
+            rig.graphics.frame_pending_submissions()
+        ),
+        (5, 0)
+    );
+    assert_eq!(
+        rig.graphics.frame_execution_stats().bytes_read_back,
+        RT_BYTES
+    );
+    // A value that no submission will signal times out.
+    assert!(matches!(
+        rig.wait_fence(fence, 6, Duration::from_millis(5)),
+        Err(FrameError::Graphics(GraphicsError::FenceTimeout {
+            requested: 6,
+            completed: 5
+        }))
+    ));
+}
+
+#[test]
+fn pending_submissions_hold_their_resources_fence_and_queue() {
+    let (mut rig, open) = Rig::gated();
+    let fence = rig.fence();
+    let list = rig.copy_list(0);
+    rig.execute_async(list, fence, 1).expect("first");
+    assert!(matches!(
+        rig.wait_fence(fence, 1, Duration::from_millis(5)),
+        Err(FrameError::Graphics(GraphicsError::FenceTimeout { .. }))
+    ));
+    assert_eq!(
+        rig.graphics.queue_signal(rig.queue, fence, 9),
+        Err(GraphicsError::ResourceLifetimeViolation)
+    );
+    assert_eq!(
+        rig.graphics.destroy_fence(fence),
+        Err(GraphicsError::ResourceLifetimeViolation)
+    );
+    assert_eq!(
+        rig.graphics.destroy_command_queue(rig.queue),
+        Err(GraphicsError::ResourceLifetimeViolation)
+    );
+    for used in [rig.upload, rig.readback] {
+        assert!(matches!(
+            rig.graphics.frame_destroy_resource(used, &mut rig.memory),
+            Err(FrameError::Lifetime(_))
+        ));
+    }
+    rig.graphics
+        .frame_destroy_resource(rig.vertices, &mut rig.memory)
+        .expect("unused resource");
+    assert_eq!(
+        rig.execute_async(list, fence, 0),
+        Err(FrameError::Invalid("reserved or decreasing fence value"))
+    );
+    for value in 2..=MAX_PENDING_SUBMISSIONS as u64 {
+        rig.execute_async(list, fence, value).expect("pending");
+    }
+    assert_eq!(
+        rig.execute_async(list, fence, 100),
+        Err(FrameError::OutOfMemory("pending submissions"))
+    );
+    assert_eq!(rig.completed(fence), 0);
+    open.store(true, Ordering::Relaxed);
+    rig.graphics.frame_poll(&mut rig.memory).expect("poll");
+    assert_eq!(rig.completed(fence), MAX_PENDING_SUBMISSIONS as u64);
+    assert_eq!(rig.graphics.frame_pending_submissions(), 0);
+    rig.graphics.destroy_fence(fence).expect("collected");
+}
+
+#[test]
+fn synchronous_work_follows_earlier_asynchronous_work() {
+    let (mut rig, open) = Rig::gated();
+    let fence = rig.fence();
+    let first = rig.copy_list(0);
+    rig.execute_async(first, fence, 1).expect("async");
+    // The upload bytes were read at submission.
+    rig.memory
+        .write_bytes(rig.upload_address + FIRST_TINT, &floats(&[0.5; 4]))
+        .expect("update");
+    open.store(true, Ordering::Relaxed);
+    let second = rig.copy_list(256);
+    rig.execute(second).expect("sync");
+    let word = |rig: &Rig, offset: u64| {
+        let mut bytes = [0; 4];
+        rig.memory
+            .read_bytes(rig.readback_address + offset, &mut bytes)
+            .expect("readback");
+        f32::from_le_bytes(bytes)
+    };
+    assert_eq!((word(&rig, 0), word(&rig, 256)), (1.0, 0.5));
+    assert_eq!(rig.completed(fence), 1);
+}
+
+#[test]
+fn pipeline_and_root_arguments_switch_between_draws_of_one_pass() {
+    let mut rig = Rig::new();
+    let texturing = rig.texturing();
+    let texture = texturing.texture;
+    let mut commands = rig.setup();
+    commands.push(barrier(texture, COMMON, COPY_DEST));
+    commands.push(Command::CopyBufferToTexture(level_footprint(&texturing, 0)));
+    commands.push(barrier(texture, COPY_DEST, PSR));
+    let mut frame = rig.textured_frame(&texturing, COMMON);
+    let at = frame
+        .iter()
+        .position(|command| matches!(command, Command::Draw { .. }))
+        .expect("draw");
+    let color = [
+        Command::SetPipeline(rig.pipeline),
+        Command::SetScissor(Scissor {
+            left: WIDTH as i32 / 2,
+            top: 0,
+            right: WIDTH as i32,
+            bottom: HEIGHT as i32,
+        }),
+        Command::SetConstantBuffer {
+            parameter: 1,
+            slot: 3,
+        },
+        Command::SetVertexBuffer {
+            input: 0,
+            resource: rig.vertices,
+            offset: 0,
+            len: VERTEX_BYTES,
+            stride: 32,
+        },
+        Command::Draw {
+            vertex_count: 6,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+    ];
+    frame.splice(at + 1..at + 1, color);
+    commands.extend(frame);
+    let list = rig.list(&commands);
+    rig.execute(list).expect("mixed pass");
+    rig.assert_halves([255, 0, 0, 255], [0, 255, 0, 255]);
+    let stats = rig.graphics.frame_execution_stats();
+    assert_eq!((stats.passes, stats.draws), (1, 2));
 }

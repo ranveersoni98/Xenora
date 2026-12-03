@@ -21,6 +21,7 @@ mod chad_dsp;
 mod codepages;
 mod com;
 pub mod com_fixture;
+mod hstring;
 mod compare;
 mod console;
 pub(crate) mod crt;
@@ -1908,6 +1909,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     http_request::register(registry, &state);
     media_foundation::register(registry, &state);
     mf_attributes::register(registry, &state);
+    hstring::register(registry, &state);
     gdk_queue::register(registry, &state);
     xasync::register(registry, &state);
     process::register(registry, &state);

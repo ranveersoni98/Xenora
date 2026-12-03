@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Add bounded standard HSTRING services for immutable UTF-16 creation, duplication, release, length, raw buffer, emptiness, ordinal comparison, concatenation and character-set trimming. API-set aliases share the same owned storage; original PE tests cover embedded NULs, lifetime and invalid outputs. Caller-owned references, mutable string buffers and COM activation remain separate (#2541).
+
 - Resolve the process/token API-set names for OpenProcess, OpenProcessToken and GetTokenInformation through existing checked handlers. An import inventory records all 225 observed missing entries without claiming execution support; original PE calls verify error propagation (#2541).
 
 - Add bounded DisableThreadLibraryCalls for runtime-loaded DLLs: suppress thread notifications while retaining process detach, and reject static TLS, invalid handles and unsupported transitions (#2541).

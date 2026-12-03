@@ -3090,6 +3090,28 @@ A null, unmapped or partially unwritable output pointer returns `HRESULT_FROM_WI
 
 Sources: [XNetworkingGetConnectivityHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkinggetconnectivityhint), [XNetworkingConnectivityHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/structs/xnetworkingconnectivityhint), [XNetworkingConnectivityLevelHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingconnectivitylevelhint), [XNetworkingQueryStatistics](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingquerystatistics), [XNetworkingStatisticsType](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingstatisticstype), [XNetworkingTcpQueuedReceivedBufferUsageStatistics](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/structs/xnetworkingtcpqueuedreceivedbufferusagestatistics), [XNetworkingQueryConfigurationSetting](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingqueryconfigurationsetting), [XNetworkingConfigurationSetting](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingconfigurationsetting), [XNetworkingQueryPreferredLocalUdpMultiplayerPort](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingquerypreferredlocaludpmultiplayerport), and [network initialization and connectivity](https://docs.xbox.com/build/console-features/networking/initialization-connectivity-networking).
 
+## Runtime UTF-16 string handles
+
+The standard registry exposes ten bounded `combase.dll` HSTRING services and
+`api-ms-win-core-winrt-string-l1-1-0.dll` aliases: creation, duplication,
+deletion, length, raw buffer, emptiness, ordinal comparison, concatenation,
+and trimming at either end. Null represents the empty string. Owned strings
+preserve embedded NULs and UTF-16 code units, keep a terminating zero, and
+release guest backing storage after the final reference. Unknown handles
+stop the guest rather than aliasing reused storage. Limits are 4096 live
+strings and 1,048,576 UTF-16 units per string; exhaustion returns
+`E_OUTOFMEMORY`. A raw buffer is borrowed and must not be modified or retained
+past the string lifetime. Caller-owned string references and mutable
+preallocation buffers are not implemented. The opt-in COM fixture retains
+its separate runtime class and activation contract. Original PE tests provide
+local synthetic evidence only.
+
+Sources: [HSTRING](https://learn.microsoft.com/en-us/windows/win32/winrt/hstring),
+[WindowsCreateString](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowscreatestring),
+[WindowsDuplicateString](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowsduplicatestring),
+[WindowsCompareStringOrdinal](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowscomparestringordinal),
+and [WindowsTrimStringStart](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowstrimstringstart).
+
 ## Dynamic module lookup diagnostics
 
 For dynamic module investigations, set `XENORA_MODULE_TRACE=1` on an

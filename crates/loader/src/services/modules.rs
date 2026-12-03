@@ -844,6 +844,29 @@ impl Modules {
         Some(removed.name)
     }
 
+
+    /// Resolve a direct export from an initialized, explicitly selected guest
+    /// DLL and keep the module resident until process teardown. No forwarders,
+    /// service trampolines, implicit loading, or registry discovery.
+    pub(super) fn pin_com_server_export(&self, memory: &GuestMemory, name: &str) -> Option<u64> {
+        let dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        if dynamic.notifying { return None; }
+        let index = *dynamic.by_name.get(name)?;
+        let module = &dynamic.modules[index];
+        if module.phase != ModulePhase::Ready || dynamic.cycle_batch_members.contains(&module.base) {
+            return None;
+        }
+        let target = export_target(module.exports.as_ref()?, &ExportKey::Name("DllGetClassObject".into()))?;
+        let ExportTarget::ExportRva(rva) = target else { return None; };
+        if rva >= module.size { return None; }
+        let entry = module.base.checked_add(u64::from(rva))?;
+        memory.fetch_instruction_byte(entry).ok()?;
+        let mut references = self.references.lock().expect("module references");
+        if !references.is_loaded(memory, module.base) { return None; }
+        references.pinned.insert(module.base);
+        Some(entry)
+    }
+
     /// Resolve a procedure export. Guest-module direct exports are guest image
     /// addresses. A forwarder may cross to another guest module or terminate in
     /// a captured built-in service export, in which case the existing dynamic
@@ -2258,6 +2281,90 @@ mod tests {
         assert!(second.is_service_trampoline(second_proc));
         assert!(!first.is_service_trampoline(second_proc));
         assert!(!second.is_service_trampoline(first_proc));
+    }
+
+
+    #[test]
+    fn phoenix_xxi_loaded_com_server_executes_guest_callbacks() {
+        use crate::cpu::Interpreter;
+        use crate::services::com_provider::{GuestInprocModule, register_guest_inproc_modules};
+        const BASE: u64 = 0x1_8000_0000;
+        const CODE: u64 = BASE + CODE_RVA as u64;
+        const CLSID: [u8;16] = [0x71;16];
+        const FACTORY: u64 = 0x10200;
+        const OBJECT: u64 = 0x10210;
+        const OUT: u64 = 0x10100;
+        const RELEASED: u64 = 0x10400;
+        const SP: u64 = 0x10f08;
+        const END: u64 = 0xdead;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, state.clone());
+        let spec = [GuestInprocModule { clsid: CLSID, module: "AuthoredServer.dll".into() }];
+        assert!(register_guest_inproc_modules(&mut registry, &state, &spec));
+        assert!(!register_guest_inproc_modules(&mut registry, &state, &spec));
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000,4096,MemoryPermissions::READ_WRITE).unwrap();
+        // Original Win64 callbacks: DllGetClassObject and CreateInstance write
+        // their output pointer, while Release records its actual this pointer.
+        let mut code = vec![0xcc; 256];
+        let put_result = |buf: &mut [u8], value: u64, destination: u8| {
+            let mut bytes = vec![0x48,0xb8]; // mov rax, imm64
+            bytes.extend(value.to_le_bytes());
+            bytes.extend([0x49,0x89,destination,0x31,0xc0,0xc3]);
+            buf[..bytes.len()].copy_from_slice(&bytes);
+        };
+        put_result(&mut code[0..], FACTORY, 0x00); // [r8]
+        put_result(&mut code[0x40..], OBJECT, 0x01); // [r9]
+        let mut release = vec![0x48,0xb8];
+        release.extend(RELEASED.to_le_bytes());
+        release.extend([0x48,0x89,0x08,0x31,0xc0,0xc3]); // [rax] = rcx; return 0
+        code[0x80..0x80+release.len()].copy_from_slice(&release);
+        m.map_region_with_data(CODE,code.len(),MemoryPermissions::READ_EXECUTE,&code).unwrap();
+        m.write_bytes(0x10000,&CLSID).unwrap();
+        m.write_bytes(0x10020,&[0x72;16]).unwrap();
+        m.write_u64(FACTORY,0x10300).unwrap();
+        m.write_u64(OBJECT,0x10340).unwrap();
+        for i in 0..5u64 { m.write_u64(0x10300+i*8, if i==3 { CODE+0x40 } else { CODE+0x80 }).unwrap(); }
+        for i in 0..3u64 { m.write_u64(0x10340+i*8,CODE+0x80).unwrap(); }
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut m };
+        assert_eq!(super::super::com::co_initialize_ex(&mut ctx,0,2),Ok(0));
+        let slots = [slot(Target::Export,&["DllGetClassObject"])];
+        let spec = ExportSpec { module_name: "AuthoredServer.dll", slots: &slots };
+        let image = build_exports_image(&spec);
+        let exports = parsed_exports("AuthoredServer.dll",&image);
+        registry.module_catalog.register_dynamic_module(DynamicModuleRegistration {
+            name: "AuthoredServer.dll".into(),base: BASE,size: 0x6000,
+            exports: Some(exports),detach: None,batch_members: Vec::new(),
+        }).unwrap();
+        let trampoline = registry.bind_slot("combase.dll",&ImportName::Name("CoCreateInstance".into()),0x10500,&mut m).unwrap().address();
+        let run = |m: &mut GuestMemory| {
+            m.write_u64(SP,END).unwrap();
+            m.write_u64(SP+40,OUT).unwrap();
+            let mut cpu = CpuState::new(trampoline,SP);
+            cpu.gs_base=1;
+            cpu.set(Register::Rcx,0x10000); cpu.set(Register::Rdx,0);
+            cpu.set(Register::R8,1); cpu.set(Register::R9,0x10020);
+            let mut vm = Interpreter::new(cpu,m,128);
+            for _ in 0..128 {
+                let rip=vm.cpu.rip;
+                if rip==END { return vm.cpu.get(Register::Rax); }
+                if registry.is_service_trampoline(rip) {
+                    registry.dispatch(rip,&mut vm.cpu,vm.memory).unwrap();
+                } else { assert_eq!(vm.step().unwrap(),None); }
+            }
+            panic!("COM callback execution exceeded instruction budget");
+        };
+        let modules=registry.module_catalog.get().unwrap();
+        modules.set_dynamic_phase(BASE,ModulePhase::Initializing);
+        assert_eq!(run(&mut m),super::super::com::REGDB_E_CLASSNOTREG as u32 as u64);
+        assert_eq!(m.read_u64(OUT),Ok(0));
+        assert!(!modules.references.lock().unwrap().pinned.contains(&BASE));
+        modules.set_dynamic_phase(BASE,ModulePhase::Ready);
+        assert_eq!(run(&mut m),0);
+        assert_eq!(m.read_u64(OUT),Ok(OBJECT));
+        assert_eq!(m.read_u64(RELEASED),Ok(FACTORY));
+        assert!(modules.references.lock().unwrap().pinned.contains(&BASE));
     }
 
     #[test]

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add a bounded process-local COM proxy/stub CLSID registry through `CoRegisterPSClsid` and `CoGetPSClsid`. Registrations are session-isolated, validate GUID and output pointers, and are capped at 1,024 distinct IIDs; missing mappings report `REGDB_E_IIDNOTREG`. Host registry/type-library lookup and actual proxy marshaling remain unsupported, and repeated registration replaces the prior mapping as a documented Xenora policy (#2731).
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

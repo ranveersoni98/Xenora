@@ -43,6 +43,17 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoRegisterPSClsid` records an explicit IID-to-proxy/stub-CLSID mapping in the
+current guest process state. The table is bounded to 1,024 distinct IIDs and is
+independent of apartment initialization. Microsoft documentation does not
+describe repeated registration; Xenora deterministically replaces the prior
+mapping for the same IID. There is no proxy/stub revocation API in the public
+contract, and the table is dropped with the session. `CoGetPSClsid` answers
+only from this explicit process-local table. It returns `REGDB_E_IIDNOTREG`
+and a zero CLSID when no mapping exists. Host-registry and type-library lookup
+remain unsupported, and registering a mapping does not by itself implement
+cross-apartment, cross-process or wire marshaling.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

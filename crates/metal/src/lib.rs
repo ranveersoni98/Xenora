@@ -12,6 +12,9 @@ pub mod presentation;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod sampler;
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod frame;
+
 pub mod texture_detile;
 
 pub mod texture_pipeline;
@@ -32,6 +35,9 @@ pub use presentation::{
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub use sampler::MetalSampler;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub use frame::MetalFrameBackend;
 
 pub use texture_detile::{
     MAX_DETILE_BLOCKS, MAX_DETILE_BYTES, MAX_DETILE_DIMENSION, MAX_DETILE_SUBRESOURCES,

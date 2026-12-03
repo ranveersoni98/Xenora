@@ -1295,9 +1295,16 @@ mod tests {
                 .map_region(0x30000, 0x1000, MemoryPermissions::READ_WRITE)
                 .unwrap();
 
-            let prepared =
-                prepare_runtime_module_load(&store, name, &keys, modules, 0x30000, &[], &mut memory)
-                    .expect("selected image preparation");
+            let prepared = prepare_runtime_module_load(
+                &store,
+                name,
+                &keys,
+                modules,
+                0x30000,
+                &[],
+                &mut memory,
+            )
+            .expect("selected image preparation");
 
             assert_ne!(prepared.root_handle, 0);
         }

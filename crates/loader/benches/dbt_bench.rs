@@ -10,11 +10,14 @@
 //! for them.
 //!
 //! Set `XENORA_DBT_BENCH_WORKLOAD` to `add-chain` (the default),
-//! `branch-loop`, `call-return-loop` or `checked-memory` to select an original
-//! synthetic guest workload. Set `XENORA_DBT_BENCH_LINKING=off` to disable block
+//! `branch-loop`, `call-return-loop`, `checked-memory`, `fp-loop`,
+//! `crypto-loop`, `indirect-call-loop` or `frame-loop` to select an original synthetic guest workload. Set `XENORA_DBT_BENCH_LINKING=off` to disable block
 //! links (the default is `on`). Use `paired` to run both link modes each round,
 //! alternating their order. Paired JSON exports append `.off.json` and
-//! `.on.json` to the supplied path. The JSON comparison reports both link modes.
+//! `.on.json` to the supplied path. Use `native` for experimental native branch
+//! publication or `native-paired` to alternate indirect (`on`) and native modes.
+//! The latter exports `.on.json` and `.native.json`. The JSON comparison reports
+//! the linking and publication modes.
 //! Set `XENORA_DBT_BENCH_PROFILE=1` to collect separate, checked cold and warm
 //! timing snapshots with runtime instrumentation outside the measured samples.
 //! Set `XENORA_DBT_BENCH_COMPARE=<baseline.json>,<candidate.json>` to compare
@@ -108,6 +111,9 @@ const ADDS: usize = 10_000;
 const BRANCH_ITERATIONS: usize = 5_000;
 const MEMORY_ITERATIONS: usize = 2_000;
 const CALL_ITERATIONS: usize = 3_000;
+const COMPUTE_ITERATIONS: usize = 1_000;
+const FRAME_ITERATIONS: usize = 60;
+const UPDATES_PER_FRAME: usize = 32;
 const BUDGET: usize = 20_000;
 const STACK_TOP: u64 = 0x2000_8000;
 const DATA_BASE: u64 = 0x2000_4000;
@@ -119,6 +125,7 @@ struct Workload {
     code: Vec<u8>,
     instructions: usize,
     final_rax: u64,
+    final_xmm: Vec<(usize, u128)>,
 }
 
 fn add_chain() -> Workload {
@@ -132,6 +139,7 @@ fn add_chain() -> Workload {
         code,
         instructions: ADDS + 2,
         final_rax: ADDS as u64,
+        final_xmm: Vec::new(),
     }
 }
 
@@ -149,6 +157,7 @@ fn branch_loop() -> Workload {
         code,
         instructions: 1 + BRANCH_ITERATIONS * 2 + 1,
         final_rax: 0,
+        final_xmm: Vec::new(),
     }
 }
 
@@ -166,6 +175,7 @@ fn call_return_loop() -> Workload {
         code,
         instructions: 2 + CALL_ITERATIONS * 5 + 1,
         final_rax: CALL_ITERATIONS as u64,
+        final_xmm: Vec::new(),
     }
 }
 
@@ -185,6 +195,126 @@ fn checked_memory() -> Workload {
         code,
         instructions: 2 + MEMORY_ITERATIONS * 4 + 1,
         final_rax: MEMORY_ITERATIONS as u64,
+        final_xmm: Vec::new(),
+    }
+}
+
+/// A short conditional backedge to the known beginning of a synthetic loop.
+fn loop_backedge(code: &mut Vec<u8>, loop_at: usize) {
+    let displacement = i8::try_from(loop_at as isize - (code.len() + 2) as isize).unwrap();
+    code.extend_from_slice(&[0x75, displacement as u8]); // jnz loop
+}
+
+fn fp_loop() -> Workload {
+    // Broadcast +1.0 to four lanes, then accumulate exactly one per iteration.
+    // The multiply by 1.0 keeps all four IEEE binary32 lanes exact.
+    let mut code = vec![0xB9]; // mov ecx, iterations
+    code.extend_from_slice(&(COMPUTE_ITERATIONS as u32).to_le_bytes());
+    code.extend_from_slice(&[0xB8, 0, 0, 0x80, 0x3F]); // mov eax, 1.0 bits
+    code.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xC0]); // movd xmm0, eax
+    code.extend_from_slice(&[0x0F, 0xC6, 0xC0, 0]); // shufps xmm0, xmm0, 0
+    code.extend_from_slice(&[0x0F, 0x28, 0xC8]); // movaps xmm1, xmm0
+    let loop_at = code.len();
+    code.extend_from_slice(&[0x0F, 0x58, 0xC1]); // addps xmm0, xmm1
+    code.extend_from_slice(&[0x0F, 0x59, 0xC1]); // mulps xmm0, xmm1
+    code.extend_from_slice(&[0x83, 0xE9, 1]); // sub ecx, 1
+    loop_backedge(&mut code, loop_at);
+    code.extend_from_slice(&[0x66, 0x0F, 0x7E, 0xC0, 0xF4]); // movd eax, xmm0; hlt
+    let answer = (COMPUTE_ITERATIONS as f32 + 1.0).to_bits();
+    let lanes = u128::from(answer) * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+    Workload {
+        name: "fp-loop",
+        code,
+        instructions: 5 + COMPUTE_ITERATIONS * 4 + 2,
+        final_rax: u64::from(answer),
+        final_xmm: vec![(0, lanes)],
+    }
+}
+
+fn crypto_loop() -> Workload {
+    // AES S-box[0] = 0x63. Uniform columns are invariant under MixColumns;
+    // inverse substitution with zero round key returns zero. Retain the
+    // intermediate round so a pair of erroneous no-ops cannot pass the gate.
+    let mut code = vec![0xB9];
+    code.extend_from_slice(&(COMPUTE_ITERATIONS as u32).to_le_bytes());
+    code.extend_from_slice(&[0x66, 0x0F, 0xEF, 0xC0]); // pxor xmm0, xmm0
+    code.extend_from_slice(&[0x66, 0x0F, 0xEF, 0xC9]); // pxor xmm1, xmm1
+    code.extend_from_slice(&[0xB8, 3, 0, 0, 0]); // mov eax, 3
+    code.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xD8]); // movd xmm3, eax
+    code.extend_from_slice(&[0xB8, 5, 0, 0, 0]); // mov eax, 5
+    code.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xE0]); // movd xmm4, eax
+    let loop_at = code.len();
+    code.extend_from_slice(&[0x66, 0x0F, 0x38, 0xDC, 0xC1]); // aesenc xmm0, xmm1
+    code.extend_from_slice(&[0x0F, 0x28, 0xD0]); // movaps xmm2, xmm0
+    code.extend_from_slice(&[0x66, 0x0F, 0x38, 0xDE, 0xC1]); // aesdec xmm0, xmm1
+    code.extend_from_slice(&[0x0F, 0x28, 0xEB]); // movaps xmm5, xmm3
+    code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x44, 0xEC, 0]); // pclmulqdq xmm5, xmm4, 0
+    code.extend_from_slice(&[0x83, 0xE9, 1]); // sub ecx, 1
+    loop_backedge(&mut code, loop_at);
+    code.extend_from_slice(&[0x66, 0x0F, 0x7E, 0xE8, 0xF4]); // movd eax, xmm5; hlt
+    Workload {
+        name: "crypto-loop",
+        code,
+        instructions: 7 + COMPUTE_ITERATIONS * 7 + 2,
+        // Polynomial product (x+1)(x²+1) = x³+x²+x+1.
+        final_rax: 15,
+        final_xmm: vec![(0, 0), (2, u128::from_le_bytes([0x63; 16])), (5, 15)],
+    }
+}
+
+fn indirect_call_loop() -> Workload {
+    let mut code = vec![0xB9]; // mov ecx, iterations
+    code.extend_from_slice(&(CALL_ITERATIONS as u32).to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0x4C, 0x8D, 0x15, 9, 0, 0, 0]); // lea r10, [rip+9]
+    let loop_at = code.len();
+    code.extend_from_slice(&[0x41, 0xFF, 0xD2]); // call r10
+    code.extend_from_slice(&[0x83, 0xE9, 1]); // sub ecx, 1
+    loop_backedge(&mut code, loop_at);
+    code.push(0xF4); // hlt
+    code.extend_from_slice(&[0x48, 0x83, 0xC0, 1, 0xC3]); // helper: add rax, 1; ret
+    Workload {
+        name: "indirect-call-loop",
+        code,
+        instructions: 3 + CALL_ITERATIONS * 5 + 1,
+        final_rax: CALL_ITERATIONS as u64,
+        final_xmm: Vec::new(),
+    }
+}
+
+/// A synthetic CPU frame loop combining exact vector updates, two integer
+/// accumulators and indirect calls. All frames have the same guest work.
+fn frame_loop() -> Workload {
+    let mut code = vec![0xB9]; // mov ecx, frames
+    code.extend_from_slice(&(FRAME_ITERATIONS as u32).to_le_bytes());
+    code.extend_from_slice(&[0xB8, 0, 0, 0x80, 0x3F]); // mov eax, 1.0 bits
+    code.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xC8]); // movd xmm1, eax
+    code.extend_from_slice(&[0x0F, 0xC6, 0xC9, 0]); // shufps xmm1, xmm1, 0
+    code.extend_from_slice(&[0x66, 0x0F, 0xEF, 0xC0]); // pxor xmm0, xmm0
+    code.extend_from_slice(&[0x31, 0xC0, 0x31, 0xDB]); // xor eax, eax; xor ebx, ebx
+    code.extend_from_slice(&[0x4C, 0x8D, 0x15, 19, 0, 0, 0]); // lea r10, update
+    let frame_at = code.len();
+    code.push(0xBA); // mov edx, updates per frame
+    code.extend_from_slice(&(UPDATES_PER_FRAME as u32).to_le_bytes());
+    let update_at = code.len();
+    code.extend_from_slice(&[0x41, 0xFF, 0xD2, 0x83, 0xEA, 1]); // call r10; sub edx,1
+    loop_backedge(&mut code, update_at);
+    code.extend_from_slice(&[0x83, 0xE9, 1]); // sub ecx, 1
+    loop_backedge(&mut code, frame_at);
+    code.push(0xF4); // hlt
+    // update: add rax,1; add rbx,2; add rax,3; add rbx,4; addps xmm0,xmm1; ret
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xC0, 1, 0x48, 0x83, 0xC3, 2, 0x48, 0x83, 0xC0, 3, 0x48, 0x83, 0xC3, 4, 0x0F,
+        0x58, 0xC1, 0xC3,
+    ]);
+    let updates = FRAME_ITERATIONS * UPDATES_PER_FRAME;
+    let lanes = u128::from((updates as f32).to_bits()) * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+    Workload {
+        name: "frame-loop",
+        code,
+        instructions: 8 + FRAME_ITERATIONS * (1 + UPDATES_PER_FRAME * 9 + 2) + 1,
+        final_rax: (updates * 4) as u64,
+        final_xmm: vec![(0, lanes), (1, 0x3F80_0000_3F80_0000_3F80_0000_3F80_0000)],
     }
 }
 
@@ -194,8 +324,12 @@ fn workload(name: Option<&str>) -> Result<Workload, String> {
         "branch-loop" => Ok(branch_loop()),
         "call-return-loop" => Ok(call_return_loop()),
         "checked-memory" => Ok(checked_memory()),
+        "fp-loop" => Ok(fp_loop()),
+        "crypto-loop" => Ok(crypto_loop()),
+        "indirect-call-loop" => Ok(indirect_call_loop()),
+        "frame-loop" => Ok(frame_loop()),
         other => Err(format!(
-            "unknown workload `{other}`; expected add-chain, branch-loop, call-return-loop or checked-memory"
+            "unknown workload `{other}`; expected add-chain, branch-loop, call-return-loop, checked-memory, fp-loop, crypto-loop, indirect-call-loop or frame-loop"
         )),
     }
 }
@@ -214,8 +348,25 @@ fn check(result: ExecutionResult, workload: &Workload, memory: &GuestMemory) {
     assert_eq!(result.instructions_executed, workload.instructions);
     assert_eq!(result.final_state.get(Register::Rax), workload.final_rax);
     assert_eq!(result.final_state.get(Register::Rsp), STACK_TOP);
-    if workload.name == "call-return-loop" {
+    for &(index, expected) in &workload.final_xmm {
+        assert_eq!(result.final_state.xmm[index], expected, "XMM{index}");
+    }
+    if matches!(workload.name, "fp-loop" | "frame-loop") {
+        assert_eq!(result.final_state.mxcsr.0, 0x1f80);
+    }
+    if matches!(
+        workload.name,
+        "call-return-loop" | "indirect-call-loop" | "fp-loop" | "crypto-loop"
+    ) {
         assert_eq!(result.final_state.get(Register::Rcx), 0);
+    }
+    if workload.name == "frame-loop" {
+        assert_eq!(
+            result.final_state.get(Register::Rbx),
+            (FRAME_ITERATIONS * UPDATES_PER_FRAME * 6) as u64
+        );
+        assert_eq!(result.final_state.get(Register::Rcx), 0);
+        assert_eq!(result.final_state.get(Register::Rdx), 0);
     }
     if workload.name == "checked-memory" {
         for index in 0..MEMORY_ITERATIONS {
@@ -234,19 +385,24 @@ struct DispatchSample {
     blocks_invalidated: usize,
     dbt_dispatches: usize,
     links_followed: usize,
+    native_branch_publications: usize,
     link_fallbacks: usize,
     service_calls: usize,
     interpreter_fallbacks: usize,
 }
 
 impl DispatchSample {
-    fn between(old: (DbtMetrics, LinkMetrics), new: (DbtMetrics, LinkMetrics)) -> Self {
+    fn between(
+        old: (DbtMetrics, LinkMetrics, usize),
+        new: (DbtMetrics, LinkMetrics, usize),
+    ) -> Self {
         Self {
             cache_hits: new.0.cache_hits - old.0.cache_hits,
             cache_misses: new.0.cache_misses - old.0.cache_misses,
             blocks_invalidated: new.0.blocks_invalidated - old.0.blocks_invalidated,
             dbt_dispatches: new.0.dbt_dispatches - old.0.dbt_dispatches,
             links_followed: new.1.links_followed - old.1.links_followed,
+            native_branch_publications: new.2 - old.2,
             link_fallbacks: new.1.link_fallbacks - old.1.link_fallbacks,
             service_calls: new.0.service_calls - old.0.service_calls,
             interpreter_fallbacks: new.0.interpreter_fallbacks - old.0.interpreter_fallbacks,
@@ -263,11 +419,12 @@ impl DispatchSample {
             .cache_hit_rate()
             .map_or_else(|| "n/a".to_owned(), |v| format!("{:.2}%", 100.0 * v));
         println!(
-            "{label}: dispatcher cache hit rate {rate} ({}/{}), {} native dispatches, {} native links followed, {} link fallbacks, {} invalidations, {} services, {} shared-semantics instructions",
+            "{label}: dispatcher cache hit rate {rate} ({}/{}), {} native dispatches, {} native links followed, {} native branch publications, {} link fallbacks, {} invalidations, {} services, {} shared-semantics instructions",
             self.cache_hits,
             self.cache_hits + self.cache_misses,
             self.dbt_dispatches,
             self.links_followed,
+            self.native_branch_publications,
             self.link_fallbacks,
             self.blocks_invalidated,
             self.service_calls,
@@ -286,6 +443,10 @@ impl DispatchSample {
             ("blocks_invalidated", self.blocks_invalidated.to_string()),
             ("dbt_dispatches", self.dbt_dispatches.to_string()),
             ("links_followed", self.links_followed.to_string()),
+            (
+                "native_branch_publications",
+                self.native_branch_publications.to_string(),
+            ),
             ("link_fallbacks", self.link_fallbacks.to_string()),
             ("service_calls", self.service_calls.to_string()),
             (
@@ -343,8 +504,53 @@ fn profile_json(before: DbtProfileSnapshot, after: DbtProfileSnapshot) -> String
     ])
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkMode {
+    Off,
+    Indirect,
+    Native,
+}
+
+impl LinkMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Indirect => "on",
+            Self::Native => "native",
+        }
+    }
+
+    fn linking(self) -> bool {
+        self != Self::Off
+    }
+
+    fn engine(self) -> DbtEngine {
+        const CAPACITY: usize = 4 * 1024 * 1024;
+        let mut engine = if self == Self::Native {
+            DbtEngine::new_with_native_branch_publication(CAPACITY).unwrap()
+        } else {
+            DbtEngine::new(CAPACITY).unwrap()
+        };
+        engine.set_block_linking(self.linking());
+        engine
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkSelection {
+    Single(LinkMode),
+    OffOn,
+    IndirectNative,
+}
+
+impl LinkSelection {
+    fn paired(self) -> bool {
+        !matches!(self, Self::Single(_))
+    }
+}
+
 struct RunDetails {
-    linking: bool,
+    mode: LinkMode,
     paired: bool,
     cold: DispatchSample,
     warm: DispatchSample,
@@ -354,7 +560,11 @@ struct RunDetails {
 impl RunDetails {
     fn json(&self) -> String {
         json_object(&[
-            ("block_linking", self.linking.to_string()),
+            ("block_linking", self.mode.linking().to_string()),
+            (
+                "native_branch_publication",
+                (self.mode == LinkMode::Native).to_string(),
+            ),
             ("paired_sampling", self.paired.to_string()),
             ("cold", self.cold.json()),
             ("warm", self.warm.json()),
@@ -370,10 +580,9 @@ fn profile_workload(
     workload: &Workload,
     memory: &mut GuestMemory,
     initial_cpu: &CpuState,
-    linking: bool,
+    mode: LinkMode,
 ) -> String {
-    let mut dbt = DbtEngine::new(4 * 1024 * 1024).unwrap();
-    dbt.set_block_linking(linking);
+    let mut dbt = mode.engine();
     dbt.set_profiling(true);
     let initial = dbt.profile();
     prepare(workload, memory);
@@ -381,6 +590,9 @@ fn profile_workload(
     check(result, workload, memory);
     let cold = dbt.profile();
     assert!(cold.translations > 0);
+    if mode == LinkMode::Native && matches!(workload.name, "call-return-loop" | "branch-loop") {
+        assert!(dbt.native_branch_publications() > 0);
+    }
     assert_eq!(dbt.metrics.blocks_invalidated, 0);
     prepare(workload, memory);
     let result = dbt.run(&mut initial_cpu.clone(), memory, BUDGET);
@@ -389,8 +601,11 @@ fn profile_workload(
     assert_eq!(warm.translations, cold.translations);
     assert_eq!(dbt.metrics.blocks_invalidated, 0);
     assert_eq!(dbt.metrics.service_calls, 0);
-    if !linking {
+    if !mode.linking() {
         assert_eq!(dbt.link_metrics.links_followed, 0);
+    }
+    if mode != LinkMode::Native {
+        assert_eq!(dbt.native_branch_publications(), 0);
     }
     json_object(&[
         ("cold", profile_json(initial, cold)),
@@ -559,6 +774,11 @@ fn json_summary(s: &Summary) -> String {
     ])
 }
 
+/// Divide the complete measured run (including setup) by its frame count.
+fn median_ns_per_frame(summary: &Summary) -> f64 {
+    summary.median.as_nanos() as f64 / FRAME_ITERATIONS as f64
+}
+
 fn json_document(
     info: &RunInfo,
     workload: &Workload,
@@ -639,6 +859,30 @@ fn json_document(
     ];
     if let Some(details) = details {
         fields.push(("dispatch_details", details.json()));
+    }
+    if workload.name == "frame-loop" {
+        let frames = FRAME_ITERATIONS as f64;
+        fields.push((
+            "frame_loop",
+            json_object(&[
+                ("frames", FRAME_ITERATIONS.to_string()),
+                ("updates_per_frame", UPDATES_PER_FRAME.to_string()),
+                (
+                    "interpreter_ns_per_frame",
+                    json_f64(median_ns_per_frame(interpreter)),
+                ),
+                ("cold_dbt_ns_per_frame", json_f64(median_ns_per_frame(cold))),
+                ("warm_dbt_ns_per_frame", json_f64(median_ns_per_frame(warm))),
+                (
+                    "cold_dispatches_per_frame",
+                    json_f64(metrics.dbt_dispatches as f64 / frames),
+                ),
+                (
+                    "warm_dispatches_per_frame",
+                    json_option(details, |d| json_f64(d.warm.dbt_dispatches as f64 / frames)),
+                ),
+            ]),
+        ));
     }
     json_object(&fields)
 }
@@ -1030,6 +1274,20 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
         }
     }
 
+    let frame_count = if text(baseline, "workload.name") == "frame-loop" {
+        for path in ["frame_loop.frames", "frame_loop.updates_per_frame"] {
+            let before = integer(baseline, path)?;
+            let after = integer(candidate, path)?;
+            if before == 0 || before != after {
+                return Err(format!(
+                    "`{path}` must be positive and match: baseline {before}, candidate {after}"
+                ));
+            }
+        }
+        Some(integer(baseline, "frame_loop.frames")? as f64)
+    } else {
+        None
+    };
     let mut lines = vec![
         format!("Baseline:  {}", source(baseline)),
         format!("Candidate: {}", source(candidate)),
@@ -1052,6 +1310,24 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
             "Block linking: {} -> {}",
             link_mode(baseline),
             link_mode(candidate)
+        ));
+    }
+    let publication = |doc: &Json| match doc.get("dispatch_details.native_branch_publication") {
+        Some(Json::Bool(true)) => "on",
+        Some(Json::Bool(false)) => "off",
+        _ => "unknown",
+    };
+    if baseline
+        .get("dispatch_details.native_branch_publication")
+        .is_some()
+        || candidate
+            .get("dispatch_details.native_branch_publication")
+            .is_some()
+    {
+        lines.push(format!(
+            "Native branch publication: {} -> {}",
+            publication(baseline),
+            publication(candidate)
         ));
     }
     let sampling = |doc: &Json| match doc.get("dispatch_details.paired_sampling") {
@@ -1092,6 +1368,9 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
             change(before, after),
             duration(spread)
         ));
+        if let Some(frames) = frame_count {
+            lines.push(format!("{label}: average per synthetic frame {:.1} -> {:.1} ns (median sample including setup)", before as f64 / frames, after as f64 / frames));
+        }
     }
     let mut counters_changed = false;
     for counter in COUNTERS {
@@ -1106,7 +1385,7 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
         }
     }
     if !counters_changed {
-        lines.push("Cold DBT counters are identical".to_owned());
+        lines.push("Cold DBT core counters are identical".to_owned());
     }
     if baseline.get("dispatch_details").is_some() && candidate.get("dispatch_details").is_some() {
         let warm =
@@ -1131,6 +1410,23 @@ fn compare_documents(baseline: &Json, candidate: &Json) -> Result<Vec<String>, S
             let before = warm(baseline, counter)?;
             let after = warm(candidate, counter)?;
             lines.push(format!("Warm DBT {counter}: {before} -> {after}"));
+        }
+    }
+    for (phase, label) in [("cold", "Cold"), ("warm", "Warm")] {
+        let path = format!("dispatch_details.{phase}.native_branch_publications");
+        if baseline.get(&path).is_some() || candidate.get(&path).is_some() {
+            let count = |doc: &Json| -> Result<String, String> {
+                if doc.get(&path).is_some() {
+                    Ok(integer(doc, &path)?.to_string())
+                } else {
+                    Ok("unknown".to_owned())
+                }
+            };
+            lines.push(format!(
+                "{label} DBT native branch publications: {} -> {}",
+                count(baseline)?,
+                count(candidate)?
+            ));
         }
     }
     Ok(lines)
@@ -1171,7 +1467,7 @@ fn bench_dbt_hot_loop(
     workload: &Workload,
     memory: &mut GuestMemory,
     initial_cpu: &CpuState,
-    linking: bool,
+    mode: LinkMode,
     record: bool,
     samples: &mut BenchSamples,
 ) {
@@ -1182,8 +1478,7 @@ fn bench_dbt_hot_loop(
     let interpreter_time = start.elapsed();
     check(result, workload, memory);
 
-    let mut dbt = DbtEngine::new(4 * 1024 * 1024).unwrap();
-    dbt.set_block_linking(linking);
+    let mut dbt = mode.engine();
     prepare(workload, memory);
     let mut cpu = initial_cpu.clone();
     let start = Instant::now();
@@ -1195,7 +1490,7 @@ fn bench_dbt_hot_loop(
     assert_eq!(dbt.metrics.instructions_executed, workload.instructions);
     assert_eq!(dbt.metrics.cache_misses, dbt.metrics.blocks_compiled);
     let metrics = dbt.metrics;
-    let cold_counts = (metrics, dbt.link_metrics);
+    let cold_counts = (metrics, dbt.link_metrics, dbt.native_branch_publications());
 
     prepare(workload, memory);
     let mut cpu = initial_cpu.clone();
@@ -1210,13 +1505,19 @@ fn bench_dbt_hot_loop(
     );
     assert_eq!(dbt.metrics.blocks_invalidated, 0);
     assert_eq!(dbt.metrics.service_calls, 0);
-    if !linking {
+    if !mode.linking() {
         assert_eq!(dbt.link_metrics.links_followed, 0);
+    }
+    if mode != LinkMode::Native {
+        assert_eq!(dbt.native_branch_publications(), 0);
     }
     if matches!(workload.name, "call-return-loop" | "branch-loop") {
         assert_eq!(dbt.metrics.interpreter_fallbacks, 0);
-        if linking {
+        if mode.linking() {
             assert!(dbt.link_metrics.links_followed > cold_counts.1.links_followed);
+        }
+        if mode == LinkMode::Native {
+            assert!(cold_counts.2 > 0);
         }
     }
     assert!(dbt.metrics.cache_hits > metrics.cache_hits);
@@ -1229,18 +1530,29 @@ fn bench_dbt_hot_loop(
         samples.last_metrics = Some((
             metrics,
             DispatchSample::between(Default::default(), cold_counts),
-            DispatchSample::between(cold_counts, (dbt.metrics, dbt.link_metrics)),
+            DispatchSample::between(
+                cold_counts,
+                (
+                    dbt.metrics,
+                    dbt.link_metrics,
+                    dbt.native_branch_publications(),
+                ),
+            ),
         ));
     }
 }
 
 /// Both modes run the complete round before advancing to the next round.
-fn linking_order(linking: Option<bool>, round: usize) -> &'static [bool] {
-    match linking {
-        Some(false) => &[false],
-        Some(true) => &[true],
-        None if round.is_multiple_of(2) => &[false, true],
-        None => &[true, false],
+fn linking_order(selection: LinkSelection, round: usize) -> &'static [LinkMode] {
+    use LinkMode::{Indirect, Native, Off};
+    match selection {
+        LinkSelection::Single(Off) => &[Off],
+        LinkSelection::Single(Indirect) => &[Indirect],
+        LinkSelection::Single(Native) => &[Native],
+        LinkSelection::OffOn if round.is_multiple_of(2) => &[Off, Indirect],
+        LinkSelection::OffOn => &[Indirect, Off],
+        LinkSelection::IndirectNative if round.is_multiple_of(2) => &[Indirect, Native],
+        LinkSelection::IndirectNative => &[Native, Indirect],
     }
 }
 
@@ -1248,33 +1560,33 @@ fn bench_dispatch_chaining(
     workload: &Workload,
     memory: &mut GuestMemory,
     initial_cpu: &CpuState,
-    linking: Option<bool>,
+    selection: LinkSelection,
     warmup_count: usize,
     sample_count: usize,
-) -> [BenchSamples; 2] {
-    let mut samples = std::array::from_fn(|_| BenchSamples::new(sample_count, linking.is_none()));
+) -> [BenchSamples; 3] {
+    let mut samples = std::array::from_fn(|_| BenchSamples::new(sample_count, selection.paired()));
     for (round, record) in std::iter::repeat_n(false, warmup_count)
         .chain(std::iter::repeat_n(true, sample_count))
         .enumerate()
     {
-        for &mode in linking_order(linking, round) {
+        for &mode in linking_order(selection, round) {
             bench_dbt_hot_loop(
                 workload,
                 memory,
                 initial_cpu,
                 mode,
                 record,
-                &mut samples[usize::from(mode)],
+                &mut samples[mode as usize],
             );
         }
     }
     samples
 }
 
-fn export_path(path: &std::ffi::OsStr, paired: bool, linking: bool) -> std::ffi::OsString {
+fn export_path(path: &std::ffi::OsStr, paired: bool, mode: LinkMode) -> std::ffi::OsString {
     let mut path = path.to_os_string();
     if paired {
-        path.push(if linking { ".on.json" } else { ".off.json" });
+        path.push(format!(".{}.json", mode.label()));
     }
     path
 }
@@ -1284,11 +1596,22 @@ fn report_samples(
     workload: &Workload,
     memory: &mut GuestMemory,
     initial_cpu: &CpuState,
-    linking: bool,
+    mode: LinkMode,
     profiling: bool,
     export: Option<(&RunInfo, &std::ffi::OsStr)>,
 ) {
-    println!("Block linking: {}", if linking { "on" } else { "off" });
+    println!(
+        "Block linking: {}",
+        if mode.linking() { "on" } else { "off" }
+    );
+    println!(
+        "Native branch publication: {}",
+        if mode == LinkMode::Native {
+            "on"
+        } else {
+            "off"
+        }
+    );
     let interpreter = summarize(&mut samples.interpreter, workload.instructions);
     let cold = summarize(&mut samples.cold, workload.instructions);
     let warm = summarize(&mut samples.warm, workload.instructions);
@@ -1296,16 +1619,29 @@ fn report_samples(
     println!("{}", report_line("Cold DBT", &cold));
     println!("{}", report_line("Warm DBT", &warm));
     let (metrics, cold_counts, warm_counts) = samples.last_metrics.unwrap();
+    if workload.name == "frame-loop" {
+        println!(
+            "Synthetic CPU frame-loop average per frame (median sample, including setup): interpreter {:.1} ns, cold DBT {:.1} ns, warm DBT {:.1} ns",
+            median_ns_per_frame(&interpreter),
+            median_ns_per_frame(&cold),
+            median_ns_per_frame(&warm)
+        );
+        println!(
+            "Last checked sample dispatches per frame: cold {:.2}, warm {:.2}",
+            cold_counts.dbt_dispatches as f64 / FRAME_ITERATIONS as f64,
+            warm_counts.dbt_dispatches as f64 / FRAME_ITERATIONS as f64,
+        );
+    }
     cold_counts.report("Last cold sample");
     warm_counts.report("Last warm sample");
-    let profile = profiling.then(|| profile_workload(workload, memory, initial_cpu, linking));
+    let profile = profiling.then(|| profile_workload(workload, memory, initial_cpu, mode));
     if let Some(profile) = &profile {
         println!(
             "Separate instrumented pass (translation is within selection; native dispatch includes helpers): {profile}"
         );
     }
     let details = RunDetails {
-        linking,
+        mode,
         paired: samples.paired,
         cold: cold_counts,
         warm: warm_counts,
@@ -1361,11 +1697,13 @@ fn main() {
         }
     };
 
-    let linking = match std::env::var("XENORA_DBT_BENCH_LINKING").as_deref() {
-        Ok("off") => Some(false),
-        Ok("on") | Err(std::env::VarError::NotPresent) => Some(true),
-        Ok("paired") => None,
-        _ => panic!("XENORA_DBT_BENCH_LINKING must be on, off or paired"),
+    let selection = match std::env::var("XENORA_DBT_BENCH_LINKING").as_deref() {
+        Ok("off") => LinkSelection::Single(LinkMode::Off),
+        Ok("on") | Err(std::env::VarError::NotPresent) => LinkSelection::Single(LinkMode::Indirect),
+        Ok("native") => LinkSelection::Single(LinkMode::Native),
+        Ok("paired") => LinkSelection::OffOn,
+        Ok("native-paired") => LinkSelection::IndirectNative,
+        _ => panic!("XENORA_DBT_BENCH_LINKING must be on, off, paired, native or native-paired"),
     };
     let profiling = match std::env::var("XENORA_DBT_BENCH_PROFILE").as_deref() {
         Ok("1") => true,
@@ -1385,7 +1723,7 @@ fn main() {
         &workload,
         &mut loaded.memory,
         &initial_cpu,
-        linking,
+        selection,
         warmup_count,
         sample_count,
     );
@@ -1402,19 +1740,25 @@ fn main() {
         "Percentiles describe this synthetic workload on this host; tail estimates vary with sample count."
     );
     println!("Even sample counts use the midpoint of the two middle values for the median.");
-    if linking.is_none() {
-        println!("Paired block linking comparison (alternating off/on order each round)");
+    match selection {
+        LinkSelection::OffOn => {
+            println!("Paired block linking comparison (alternating off/on order each round)")
+        }
+        LinkSelection::IndirectNative => println!(
+            "Paired branch publication comparison (alternating indirect/native order each round)"
+        ),
+        LinkSelection::Single(_) => {}
     }
     let path = std::env::var_os("XENORA_DBT_BENCH_JSON");
     let info = path
         .as_ref()
         .map(|_| run_info(workload.code.len(), warmup_count));
-    for &mode in linking_order(linking, 0) {
+    for &mode in linking_order(selection, 0) {
         let output = path
             .as_ref()
-            .map(|path| export_path(path, linking.is_none(), mode));
+            .map(|path| export_path(path, selection.paired(), mode));
         report_samples(
-            &mut samples[usize::from(mode)],
+            &mut samples[mode as usize],
             &workload,
             &mut loaded.memory,
             &initial_cpu,
@@ -1429,24 +1773,43 @@ fn main() {
 mod tests {
     #[test]
     fn paired_order_alternates_without_changing_single_modes() {
-        use super::linking_order;
+        use super::{
+            LinkMode::{Indirect, Native, Off},
+            LinkSelection::{IndirectNative, OffOn, Single},
+            linking_order,
+        };
 
-        assert_eq!(linking_order(None, 0), &[false, true]);
-        assert_eq!(linking_order(None, 1), &[true, false]);
-        assert_eq!(linking_order(None, 2), &[false, true]);
-        assert_eq!(linking_order(Some(false), 1), &[false]);
-        assert_eq!(linking_order(Some(true), 1), &[true]);
+        assert_eq!(linking_order(OffOn, 0), &[Off, Indirect]);
+        assert_eq!(linking_order(OffOn, 1), &[Indirect, Off]);
+        assert_eq!(linking_order(OffOn, 2), &[Off, Indirect]);
+        assert_eq!(linking_order(IndirectNative, 0), &[Indirect, Native]);
+        assert_eq!(linking_order(IndirectNative, 1), &[Native, Indirect]);
+        assert_eq!(linking_order(IndirectNative, 2), &[Indirect, Native]);
+        assert_eq!(linking_order(Single(Off), 1), &[Off]);
+        assert_eq!(linking_order(Single(Indirect), 1), &[Indirect]);
+        assert_eq!(linking_order(Single(Native), 1), &[Native]);
     }
 
     #[test]
     fn paired_exports_append_mode_to_supplied_path() {
-        use super::export_path;
+        use super::{
+            LinkMode::{Indirect, Native, Off},
+            export_path,
+        };
         use std::ffi::OsStr;
 
         let path = OsStr::new("results/run.json");
-        assert_eq!(export_path(path, false, true), path);
-        assert_eq!(export_path(path, true, false), "results/run.json.off.json");
-        assert_eq!(export_path(path, true, true), "results/run.json.on.json");
+        assert_eq!(export_path(path, false, Indirect), path);
+        assert_eq!(export_path(path, false, Native), path);
+        assert_eq!(export_path(path, true, Off), "results/run.json.off.json");
+        assert_eq!(
+            export_path(path, true, Indirect),
+            "results/run.json.on.json"
+        );
+        assert_eq!(
+            export_path(path, true, Native),
+            "results/run.json.native.json"
+        );
     }
 
     #[test]
@@ -1846,7 +2209,7 @@ mod tests {
         );
 
         let same = compare_documents(&baseline, &baseline).unwrap();
-        assert_eq!(same.last().unwrap(), "Cold DBT counters are identical");
+        assert_eq!(same.last().unwrap(), "Cold DBT core counters are identical");
     }
 
     #[test]
@@ -1980,6 +2343,124 @@ mod tests {
     }
 
     #[test]
+    fn frame_loop_comparison_requires_matching_positive_frame_counts() {
+        use super::{Json, compare_documents, parse_json};
+        let mut before = comparable_document();
+        set(
+            &mut before,
+            "workload.name",
+            Json::String("frame-loop".to_owned()),
+        );
+        set(
+            &mut before,
+            "frame_loop",
+            parse_json(r#"{"frames":60,"updates_per_frame":32}"#).unwrap(),
+        );
+        let mut after = before.clone();
+        let report = compare_documents(&before, &after).unwrap();
+        assert!(report.iter().any(|line| line == "Interpreter: average per synthetic frame 15000.0 -> 15000.0 ns (median sample including setup)"));
+        set(
+            &mut after,
+            "frame_loop.frames",
+            Json::Number("0".to_owned()),
+        );
+        assert!(
+            compare_documents(&before, &after)
+                .unwrap_err()
+                .contains("frame_loop.frames")
+        );
+        set(
+            &mut after,
+            "frame_loop.frames",
+            Json::Number("60".to_owned()),
+        );
+        set(
+            &mut after,
+            "frame_loop.updates_per_frame",
+            Json::Number("31".to_owned()),
+        );
+        assert!(
+            compare_documents(&before, &after)
+                .unwrap_err()
+                .contains("frame_loop.updates_per_frame")
+        );
+    }
+
+    #[test]
+    fn frame_loop_has_exact_guest_outputs_and_balanced_updates() {
+        let workload = super::frame_loop();
+        assert_eq!(workload.instructions, 17_469);
+        assert_eq!(workload.final_rax, 7_680);
+        assert_eq!(
+            workload.final_xmm,
+            [
+                (0, 0x44F0_0000_44F0_0000_44F0_0000_44F0_0000),
+                (1, 0x3F80_0000_3F80_0000_3F80_0000_3F80_0000),
+            ]
+        );
+        assert_eq!(&workload.code[26..33], &[0x4c, 0x8d, 0x15, 19, 0, 0, 0]);
+        assert_eq!(
+            &workload.code[33..52],
+            &[
+                0xba, 32, 0, 0, 0, 0x41, 0xff, 0xd2, 0x83, 0xea, 1, 0x75, 0xf8, 0x83, 0xe9, 1,
+                0x75, 0xee, 0xf4,
+            ]
+        );
+        assert_eq!(
+            &workload.code[52..],
+            &[
+                0x48, 0x83, 0xc0, 1, 0x48, 0x83, 0xc3, 2, 0x48, 0x83, 0xc0, 3, 0x48, 0x83, 0xc3, 4,
+                0x0f, 0x58, 0xc1, 0xc3,
+            ]
+        );
+        let mut samples = [std::time::Duration::from_micros(60)];
+        let summary = super::summarize(&mut samples, workload.instructions);
+        assert_eq!(super::median_ns_per_frame(&summary), 1_000.0);
+    }
+
+    #[test]
+    fn compute_and_indirect_workloads_check_exact_guest_results() {
+        use super::{
+            CALL_ITERATIONS, COMPUTE_ITERATIONS, crypto_loop, fp_loop, indirect_call_loop,
+        };
+        let fp = fp_loop();
+        assert_eq!(fp.instructions, 4_007);
+        assert_eq!(fp.final_rax, 0x447a_4000);
+        assert_eq!(
+            fp.final_xmm,
+            [(0, 0x447a_4000_447a_4000_447a_4000_447a_4000)]
+        );
+        assert_eq!(
+            &fp.code[21..32],
+            &[
+                0x0f, 0x58, 0xc1, 0x0f, 0x59, 0xc1, 0x83, 0xe9, 1, 0x75, 0xf5
+            ]
+        );
+        assert_eq!(fp.instructions, 7 + COMPUTE_ITERATIONS * 4);
+
+        let crypto = crypto_loop();
+        assert_eq!(crypto.instructions, 7_009);
+        assert_eq!(crypto.final_rax, 15);
+        assert_eq!(
+            crypto.final_xmm,
+            [(0, 0), (2, u128::from_le_bytes([0x63; 16])), (5, 15)]
+        );
+        assert_eq!(crypto.instructions, 9 + COMPUTE_ITERATIONS * 7);
+
+        let indirect = indirect_call_loop();
+        assert_eq!(indirect.instructions, 15_004);
+        assert_eq!(indirect.final_rax, CALL_ITERATIONS as u64);
+        // LEA ends at byte 14, with the helper at byte 23. JNZ ends
+        // at byte 22 and returns to the CALL at byte 14.
+        assert_eq!(&indirect.code[7..14], &[0x4c, 0x8d, 0x15, 9, 0, 0, 0]);
+        assert_eq!(
+            &indirect.code[14..23],
+            &[0x41, 0xff, 0xd2, 0x83, 0xe9, 1, 0x75, 0xf8, 0xf4]
+        );
+        assert_eq!(&indirect.code[23..], &[0x48, 0x83, 0xc0, 1, 0xc3]);
+    }
+
+    #[test]
     fn dispatch_samples_measure_per_run_lookups_and_native_links() {
         use super::{DbtMetrics, DispatchSample, LinkMetrics};
         let before = (
@@ -1992,6 +2473,7 @@ mod tests {
                 links_followed: 14,
                 ..Default::default()
             },
+            2,
         );
         let after = (
             DbtMetrics {
@@ -2003,24 +2485,29 @@ mod tests {
                 links_followed: 20,
                 ..Default::default()
             },
+            5,
         );
         let sample = DispatchSample::between(before, after);
         assert_eq!(sample.cache_hits, 6);
         assert_eq!(sample.cache_misses, 2);
         assert_eq!(sample.cache_hit_rate(), Some(0.75));
         assert_eq!(sample.links_followed, 6);
+        assert_eq!(sample.native_branch_publications, 3);
         assert_eq!(DispatchSample::default().cache_hit_rate(), None);
     }
 
     #[test]
     fn linking_comparison_labels_explicit_and_legacy_modes() {
-        use super::{DispatchSample, Json, RunDetails, compare_documents, parse_json};
+        use super::{DispatchSample, Json, LinkMode, RunDetails, compare_documents, parse_json};
         let legacy = comparable_document();
-        let with_mode = |linking| {
+        let with_mode = |mode| {
             let details = RunDetails {
-                linking,
+                mode,
                 paired: true,
-                cold: DispatchSample::default(),
+                cold: DispatchSample {
+                    native_branch_publications: if mode == LinkMode::Native { 3 } else { 0 },
+                    ..Default::default()
+                },
                 warm: DispatchSample {
                     cache_hits: 8,
                     ..Default::default()
@@ -2037,8 +2524,9 @@ mod tests {
             ));
             doc
         };
-        let on = with_mode(true);
-        let off = with_mode(false);
+        let on = with_mode(LinkMode::Indirect);
+        let off = with_mode(LinkMode::Off);
+        let native = with_mode(LinkMode::Native);
         assert_eq!(
             on.get("dispatch_details.warm.cache_hits"),
             Some(&Json::Number("8".to_owned()))
@@ -2052,6 +2540,78 @@ mod tests {
             Some(&Json::Bool(true))
         );
         assert_eq!(on.get("dispatch_details.profile"), Some(&Json::Null));
+        assert_eq!(
+            native.get("dispatch_details.block_linking"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            native.get("dispatch_details.native_branch_publication"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            native.get("dispatch_details.cold.native_branch_publications"),
+            Some(&Json::Number("3".to_owned()))
+        );
+        let comparison = compare_documents(&on, &native).unwrap();
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Native branch publication: off -> on")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Cold DBT native branch publications: 0 -> 3")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Warm DBT native branch publications: 0 -> 0")
+        );
+        assert!(
+            compare_documents(&legacy, &native)
+                .unwrap()
+                .iter()
+                .any(|line| line == "Native branch publication: unknown -> on")
+        );
+        // The previous version-1 schema already had dispatch details but
+        // neither the native-publication flag nor its phase counters.
+        let mut previous = on.clone();
+        let Json::Object(fields) = &mut previous else {
+            unreachable!()
+        };
+        let (_, Json::Object(details)) = fields
+            .iter_mut()
+            .find(|(key, _)| key == "dispatch_details")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        details.retain(|(key, _)| key != "native_branch_publication");
+        for phase in ["cold", "warm"] {
+            let (_, Json::Object(counters)) =
+                details.iter_mut().find(|(key, _)| key == phase).unwrap()
+            else {
+                unreachable!()
+            };
+            counters.retain(|(key, _)| key != "native_branch_publications");
+        }
+        let comparison = compare_documents(&previous, &native).unwrap();
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Native branch publication: unknown -> on")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Cold DBT native branch publications: unknown -> 3")
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|line| line == "Warm DBT native branch publications: unknown -> 0")
+        );
         let comparison = compare_documents(&off, &on).unwrap();
         assert!(
             comparison
@@ -2095,6 +2655,10 @@ mod tests {
             workload(Some("checked-memory")).unwrap().name,
             "checked-memory"
         );
+        for name in ["fp-loop", "crypto-loop", "indirect-call-loop"] {
+            assert_eq!(workload(Some(name)).unwrap().name, name);
+        }
+        assert_eq!(workload(Some("frame-loop")).unwrap().name, "frame-loop");
         let error = workload(Some("branches")).unwrap_err();
         assert!(error.contains("unknown workload"), "{error}");
         assert!(error.contains("branch-loop"), "{error}");

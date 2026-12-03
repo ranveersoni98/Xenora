@@ -247,7 +247,9 @@ impl ProvisionedModuleStore {
                 .insert(module.canonical_name.clone(), selected.modules.len());
             selected.total_bytes += module.bytes.len() as u64;
             if self.runtime_images.contains(&module.canonical_name) {
-                selected.runtime_images.insert(module.canonical_name.clone());
+                selected
+                    .runtime_images
+                    .insert(module.canonical_name.clone());
             }
             selected.modules.push(module.clone());
         }
@@ -318,8 +320,7 @@ impl ProvisionedModuleStore {
 
     pub fn is_system_fixture(&self, name: &str) -> bool {
         self.get(name).is_some_and(|module| {
-            module.location == ProvisionedModuleLocation::System
-                && !self.is_runtime_image(name)
+            module.location == ProvisionedModuleLocation::System && !self.is_runtime_image(name)
         })
     }
 

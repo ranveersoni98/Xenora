@@ -2,7 +2,6 @@
 //! Bounded D3D12 root signature model and RTS0 payload encoder/decoder.
 //! References: Microsoft DirectX-Specs ResourceBinding, LLVM DXContainer RTS0.
 //! This is an original payload codec, not a signed DXBC container or an Xbox ABI.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use crate::memory::GuestMemory;
 
@@ -359,6 +358,17 @@ impl RootSignature {
                 visibility,
                 binding,
             });
+        }
+        spans.sort_unstable();
+        let mut cursor = 0usize;
+        for (start, end) in spans {
+            if start != cursor {
+                return Err(RootError::Bounds);
+            }
+            cursor = end;
+        }
+        if cursor != b.len() {
+            return Err(RootError::Bounds);
         }
         let root = Self {
             version,

@@ -100,6 +100,82 @@ control medians differed by 0.13%. Warm DBT medians were 380.625 µs (IQR
 and link counts matched the table above. The native execution is local class
 A evidence for these synthetic runs. Host load limits elapsed-time conclusions.
 
+The merged native-branch publication path is experimental. The same benchmark
+can compare it with the default indirect-link path by alternating their order
+each round:
+
+```sh
+MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 \
+  XENORA_DBT_BENCH_WORKLOAD=call-return-loop \
+  XENORA_DBT_BENCH_LINKING=native-paired \
+  XENORA_DBT_BENCH_SAMPLES=100 XENORA_DBT_BENCH_WARMUP=10 \
+  XENORA_DBT_BENCH_BUILD_LABEL=bench \
+  XENORA_DBT_BENCH_JSON=artifacts/call-native \
+  cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
+XENORA_DBT_BENCH_COMPARE=artifacts/call-native.on.json,artifacts/call-native.native.json \
+  cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
+```
+
+Use `native` to run the experimental mode alone. The export includes the
+publication-mode flag and counts successful branch-site publications separately
+for the last cold and warm samples. The publication count includes successful
+retargets, and native links followed count all links taken without a dispatcher
+return. The warm sample reuses the cache and may follow published branches
+without publishing any new sites. Older version-1 JSON exports remain
+readable, with missing publication metadata reported as unknown.
+
+An exploratory alternating run on translator base `098efeb4d` used the M1 Max,
+macOS 27.2.1, Rust 1.100.0, the bench profile, AC power and validation off.
+It ran 100 checked samples per mode after 10 warm-up rounds for each workload.
+The one-minute host load approached 100 during the run. The table reports
+warm DBT wall time and the counters from the last checked sample.
+
+| Workload and metric | Indirect links | Native publication |
+| --- | ---: | ---: |
+| CALL/RET median µs (IQR) | 193.229 (2.125) | 194.480 (3.666) |
+| CALL/RET median million instructions/s | 77.64 | 77.14 |
+| CALL/RET dispatches / links followed | 3,004 / 5,997 | 3,004 / 5,997 |
+| CALL/RET cold / warm publications | 0 / 0 | 4 / 0 |
+| Branch loop median µs (IQR) | 13.500 (0.166) | 14.333 (0.166) |
+| Branch loop median million instructions/s | 740.89 | 697.83 |
+| Branch loop dispatches / links followed | 3 / 4,998 | 3 / 4,998 |
+| Branch loop cold / warm publications | 0 / 0 | 3 / 0 |
+
+The interpreter control medians differed by 0.14% and 0.01%, respectively.
+The native path's CALL/RET cold and warm medians were 1.23% and 0.65% longer,
+both within the larger IQR of their respective series. The branch-loop cold
+and warm medians were 7.98% and 6.17% longer, both outside the larger IQR.
+Both modes retained the same dispatch and link counts. These are local
+class A synthetic execution observations under substantial concurrent load.
+An idle-host run is needed for a stable elapsed-time conclusion.
+
+Three compute and control-flow workloads use the same correctness gate and JSON
+format. `fp-loop` runs 1,000 packed binary32 additions and multiplications by
+one, checking all four lanes, final RAX and MXCSR. `crypto-loop` performs 1,000
+AES round pairs and carry-less polynomial products and checks the intermediate
+AES state and each final result. `indirect-call-loop` performs 3,000 register-
+indirect calls and returns, checking exact retirement, the stack pointer and
+final accumulator. Select one with `XENORA_DBT_BENCH_WORKLOAD`, for example:
+
+```sh
+XENORA_DBT_BENCH_WORKLOAD=fp-loop XENORA_DBT_BENCH_SAMPLES=101 \
+  XENORA_DBT_BENCH_BUILD_LABEL=bench XENORA_DBT_BENCH_JSON=artifacts/fp-loop.json \
+  cargo bench --locked -j 4 -p xenora-loader --bench dbt_bench
+```
+
+The `frame-loop` workload runs 60 synthetic CPU frames with 32 indirect
+update calls per frame. Each update performs paired integer arithmetic and
+an exact packed binary32 addition. The gate checks 17,469 retired guest
+instructions, the two accumulators (7,680 and 11,520), both loop counters,
+all vector lanes, MXCSR and the restored stack. The report and JSON include
+average CPU time per synthetic frame (the corresponding median complete
+sample divided by 60, including setup) and dispatcher returns per frame.
+This measures the authored CPU loop without rendering or presentation.
+
+Run the same workload and build configuration on an idle host for a baseline
+and candidate comparison. The fallback count is per fully checked guest run.
+Each workload is an original synthetic PE32+ program; none represents game code.
+
 For import dispatch, run `cargo bench --locked -j 4 -p xenora-loader --bench
 service_dispatch`. On the same host, the synthetic registered import verified
 100,000 measured host calls and zero warm cache misses. The exploratory

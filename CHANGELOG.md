@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add explicit host COM provider group registration, atomic visibility changes and revocation, with synthetic lifecycle tests. No guest class-registration exports, private Gaming Services interfaces or SCM transport are provided by this change.
+
 - Extend current-process GetModuleInformation to registered executable guest DLLs with bounded, validated PE32+ metadata reads. Built-in identities, data-file mappings and invalid image headers remain unsupported; add focused authored metadata witnesses.
 
 - Implement ISequentialStream identity and a bounded IStream::CopyTo path between distinct Xenora-owned stream backings; preserve both transfer counts and positions on successful copies. Foreign streams, shared backing, and copies above 16 MiB remain unsupported.

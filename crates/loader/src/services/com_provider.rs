@@ -52,6 +52,15 @@ pub trait ComProvider: Send + Sync {
 pub(super) struct Entry {
     contexts: u32,
     provider: Arc<dyn ComProvider>,
+    enabled: bool,
+}
+
+/// One explicit host-owned class provider registration. No discovery or
+/// implicit provider is permitted; local-server providers own their IPC.
+pub struct ProviderRegistration {
+    pub clsid: [u8; 16],
+    pub contexts: u32,
+    pub provider: Arc<dyn ComProvider>,
 }
 
 impl ServicesState {
@@ -64,15 +73,58 @@ impl ServicesState {
         contexts: u32,
         provider: Arc<dyn ComProvider>,
     ) -> bool {
-        if clsid == [0; 16] || contexts == 0 || contexts & !INPROC_OR_LOCAL != 0 {
+        self.install_com_providers(
+            vec![ProviderRegistration { clsid, contexts, provider }], false,
+        )
+    }
+
+    /// Atomically install an explicitly supplied provider group. Suspended
+    /// entries are invisible to both single and multi-interface activation.
+    /// This is a host configuration API, not guest CoRegisterClassObject.
+    pub fn install_com_providers(
+        &self, registrations: Vec<ProviderRegistration>, suspended: bool,
+    ) -> bool {
+        if registrations.is_empty() || registrations.len() > MAX_CLASSES {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if registrations.iter().any(|r| r.clsid == [0; 16]
+            || r.contexts == 0 || r.contexts & !INPROC_OR_LOCAL != 0
+            || !seen.insert(r.clsid)) {
             return false;
         }
         let mut entries = self.com_providers.lock().expect("COM providers");
-        if entries.len() >= MAX_CLASSES || entries.contains_key(&clsid) {
+        if registrations.len() > MAX_CLASSES.saturating_sub(entries.len())
+            || registrations.iter().any(|r| entries.contains_key(&r.clsid)) {
             return false;
         }
-        entries.insert(clsid, Entry { contexts, provider });
+        for r in registrations {
+            entries.insert(r.clsid, Entry { contexts: r.contexts,
+                provider: r.provider, enabled: !suspended });
+        }
         true
+    }
+
+    /// Change visibility of an explicit group atomically. Existing acquired
+    /// interfaces retain their provider-defined ownership and lifetime.
+    pub fn set_com_providers_enabled(&self, classes: &[[u8; 16]], enabled: bool) -> bool {
+        if classes.is_empty() || classes.len() > MAX_CLASSES { return false; }
+        let mut entries = self.com_providers.lock().expect("COM providers");
+        if classes.iter().any(|id| !entries.contains_key(id)) { return false; }
+        for id in classes {
+            entries.get_mut(id).expect("validated provider").enabled = enabled;
+        }
+        true
+    }
+
+    /// Remove a registration from future dispatch. Drop the registry's Arc
+    /// outside the registry lock; providers may have custom destructors.
+    pub fn revoke_com_provider(&self, clsid: [u8; 16]) -> bool {
+        let removed = {
+            let mut entries = self.com_providers.lock().expect("COM providers");
+            entries.remove(&clsid)
+        };
+        removed.is_some()
     }
 }
 
@@ -89,7 +141,7 @@ pub(super) fn activate(
         let Some(entry) = entries.get(&request.clsid) else {
             return Ok(None);
         };
-        if entry.contexts & request.class_context == 0 {
+        if !entry.enabled || entry.contexts & request.class_context == 0 {
             return Ok(None);
         }
         Arc::clone(&entry.provider)
@@ -163,7 +215,7 @@ pub(super) fn activate_multiple(
     let provider = {
         let entries = context.state.com_providers.lock().expect("COM providers");
         let Some(entry) = entries.get(&request.clsid) else { return Ok(None) };
-        if entry.contexts & request.class_context == 0 { return Ok(None) }
+        if !entry.enabled || entry.contexts & request.class_context == 0 { return Ok(None) }
         Arc::clone(&entry.provider)
     };
     let Some(views) = provider.activate_multiple(request, iids, context.memory)? else {
@@ -373,5 +425,94 @@ mod phoenix_xvii_batch02_com_tests {
         assert_eq!(ctx.memory.read_u64(0x10008), Ok(0));
         assert_eq!(ctx.memory.read_u32(0x10010), Ok(E_UNEXPECTED as u32));
         assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_xviii_lifecycle_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Original test-only class identifiers. No system class impersonation.
+    const A: [u8; 16] = [0x71; 16];
+    const B: [u8; 16] = [0x72; 16];
+    const UNKNOWN: [u8; 16] = [0x73; 16];
+    const IID: [u8; 16] = [0x74; 16];
+    const REFUSED: i32 = 0x8000_4002u32 as i32;
+
+    struct Probe(AtomicUsize);
+    impl ComProvider for Probe {
+        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory)
+            -> Result<ActivationResult, ExitReason> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ActivationResult::Failed(REFUSED))
+        }
+        fn activate_multiple(&self, _: ActivationRequest, iids: &[[u8; 16]],
+            _: &mut GuestMemory) -> Result<Option<Vec<ActivationResult>>, ExitReason> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(iids.iter().map(|_| ActivationResult::Failed(REFUSED)).collect()))
+        }
+    }
+    fn setup() -> (Arc<ServicesState>, GuestMemory, Arc<Probe>) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        (state, memory, Arc::new(Probe(AtomicUsize::new(0))))
+    }
+    fn registration(id: [u8;16], provider: &Arc<Probe>) -> ProviderRegistration {
+        ProviderRegistration { clsid: id, contexts: 1, provider: provider.clone() }
+    }
+    fn request(id: [u8;16]) -> ActivationRequest {
+        ActivationRequest { clsid: id, iid: IID, class_context: 1, outer: 0,
+            teb: 1, factory: false }
+    }
+    #[test]
+    fn group_registration_is_atomic() {
+        let (state, mut memory, provider) = setup();
+        assert!(state.install_com_provider(A, 1, provider.clone()));
+        assert!(!state.install_com_providers(vec![registration(B, &provider),
+            registration(A, &provider)], false));
+        assert!(!state.install_com_providers(vec![registration(B, &provider),
+            registration(B, &provider)], false));
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(activate(&mut ctx, request(B), 0x10000), Ok(None));
+        assert_eq!(activate(&mut ctx, request(A), 0x10000), Ok(Some(REFUSED)));
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn suspended_group_controls_both_activation_paths() {
+        let (state, mut memory, provider) = setup();
+        assert!(state.install_com_providers(vec![registration(A, &provider),
+            registration(B, &provider)], true));
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(activate(&mut ctx, request(A), 0x10000), Ok(None));
+        assert_eq!(activate_multiple(&mut ctx, request(B), &[IID], 0x10020), Ok(None));
+        assert!(!state.set_com_providers_enabled(&[A, UNKNOWN], true));
+        assert_eq!(activate(&mut ctx, request(A), 0x10000), Ok(None));
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+        assert!(state.set_com_providers_enabled(&[A, B], true));
+        assert_eq!(activate(&mut ctx, request(A), 0x10000), Ok(Some(REFUSED)));
+        assert_eq!(activate_multiple(&mut ctx, request(B), &[IID], 0x10020), Ok(Some(REFUSED)));
+        assert!(state.set_com_providers_enabled(&[A], false));
+        assert_eq!(activate(&mut ctx, request(A), 0x10000), Ok(None));
+        assert_eq!(activate(&mut ctx, request(B), 0x10000), Ok(Some(REFUSED)));
+        assert_eq!(provider.0.load(Ordering::SeqCst), 3);
+    }
+    #[test]
+    fn revocation_preserves_external_owner_and_allows_reregistration() {
+        let (state, mut memory, provider) = setup();
+        assert!(state.install_com_provider(A, 1, provider.clone()));
+        assert_eq!(Arc::strong_count(&provider), 2);
+        assert!(state.revoke_com_provider(A));
+        assert_eq!(Arc::strong_count(&provider), 1);
+        assert!(!state.revoke_com_provider(A));
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(activate(&mut ctx, request(A), 0x10000), Ok(None));
+        assert!(state.install_com_provider(A, 1, provider.clone()));
+        assert_eq!(activate(&mut ctx, request(A), 0x10000), Ok(Some(REFUSED)));
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
     }
 }

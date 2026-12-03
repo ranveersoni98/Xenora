@@ -60,6 +60,10 @@ const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
 }
 const IID_UNKNOWN: [u8; 16] = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_STREAM: [u8; 16] = guid(0x0c, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+// Public ISequentialStream IID (objidl.h); IStream inherits its vtable prefix.
+const IID_SEQUENTIAL_STREAM: [u8; 16] = guid(
+    0x0c733a30, 0x2a1c, 0x11ce, [0xad, 0xe5, 0, 0xaa, 0, 0x44, 0x77, 0x3d],
+);
 const IID_AGILE_OBJECT: [u8; 16] = guid(
     0x94ea2b94,
     0xe9cc,
@@ -173,7 +177,7 @@ fn ext(state: &ServicesState) -> std::sync::MutexGuard<'_, ComExt> {
 fn supported(kind: Kind, iid: &[u8; 16]) -> bool {
     *iid == IID_UNKNOWN
         || match kind {
-            Kind::Stream => *iid == IID_STREAM,
+            Kind::Stream => *iid == IID_STREAM || *iid == IID_SEQUENTIAL_STREAM,
             Kind::FreeThreadedMarshaler => *iid == IID_MARSHAL,
             Kind::AgileReference => *iid == IID_AGILE_REFERENCE || *iid == IID_AGILE_OBJECT,
             Kind::RestrictedError => *iid == IID_RESTRICTED_ERROR_INFO,
@@ -245,7 +249,7 @@ pub(super) fn allocate_object(
             method("StreamWrite"),
             method("StreamSeek"),
             method("StreamSetSize"),
-            method("Unsupported"),
+            method("StreamCopyTo"),
             method("StreamCommit"),
             method("StreamRevert"),
             method("Unsupported"),
@@ -404,7 +408,7 @@ fn requested_interface(kind: Kind, iid: &[u8; 16]) -> Option<Option<Kind>> {
         return Some(None);
     }
     match kind {
-        Kind::Stream => (*iid == IID_STREAM).then_some(Some(Kind::Stream)),
+        Kind::Stream => (*iid == IID_STREAM || *iid == IID_SEQUENTIAL_STREAM).then_some(Some(Kind::Stream)),
         Kind::FreeThreadedMarshaler => {
             (*iid == IID_MARSHAL).then_some(Some(Kind::FreeThreadedMarshaler))
         }
@@ -606,6 +610,56 @@ fn stream_read_bytes(
     let mut bytes = vec![0; len];
     memory.read_bytes(base + offset, &mut bytes).ok()?;
     Some(bytes)
+}
+
+/// CopyTo for distinct process-local streams. No foreign COM invocation or
+/// shared-backing/self-copy semantics are implied by this bounded subset.
+#[allow(clippy::too_many_arguments)]
+fn copy_stream_to(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    source: u64,
+    destination: u64,
+    requested: u64,
+    read_out: u64,
+    written_out: u64,
+) -> Outcome<i32> {
+    for output in [read_out, written_out] {
+        if output != 0 {
+            memory.check_write(output, 8).map_err(fault)?;
+        }
+    }
+    if source == 0 || destination == 0 {
+        return Ok(STG_E_INVALIDPOINTER);
+    }
+    let (Some((Kind::Stream, Data::Stream { base: source_base, size, position, .. })),
+         Some((Kind::Stream, Data::Stream { base: destination_base, .. }))) =
+        (object_data(state, source), object_data(state, destination)) else {
+        return Ok(STG_E_INVALIDFUNCTION);
+    };
+    if source == destination || source_base == destination_base {
+        return Ok(STG_E_INVALIDFUNCTION);
+    }
+    let count = size.saturating_sub(position).min(requested);
+    if count > 16 * 1024 * 1024 {
+        return Ok(STG_E_INVALIDFUNCTION);
+    }
+    if count != 0 {
+        let Some(bytes) = stream_read_bytes(state, memory, source, position, count as usize) else {
+            return Ok(STG_E_INVALIDPOINTER);
+        };
+        let hr = stream_write_bytes(state, memory, destination, &bytes);
+        if hr != S_OK {
+            return Ok(hr);
+        }
+        stream_set_position(state, source, position + count);
+    }
+    for output in [read_out, written_out] {
+        if output != 0 {
+            memory.write_u64(output, count).map_err(fault)?;
+        }
+    }
+    Ok(S_OK)
 }
 
 fn stream_position(state: &ServicesState, stream: u64) -> Option<u64> {
@@ -1274,6 +1328,7 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
         "StreamWrite",
         "StreamSeek",
         "StreamSetSize",
+        "StreamCopyTo",
         "StreamCommit",
         "StreamRevert",
         "StreamStat",
@@ -1364,6 +1419,11 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     // IStream::SetSize does not change the seek pointer.
                     *size = new_size;
                     Ok(0)
+                }
+                "StreamCopyTo" => {
+                    let written = args.get(4, memory).map_err(fault)?;
+                    copy_stream_to(&state, memory, args.rcx, args.rdx, args.r8, args.r9, written)
+                        .map(|hr| hr as u32 as u64)
                 }
                 "StreamCommit" | "StreamRevert" => Ok(0),
                 "StreamStat" => {
@@ -1639,6 +1699,7 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
         "StreamWrite",
         "StreamSeek",
         "StreamSetSize",
+        "StreamCopyTo",
         "StreamCommit",
         "StreamRevert",
         "StreamStat",
@@ -1816,5 +1877,62 @@ mod phoenix_xvii_batch03_tests {
         assert_eq!(memory.read_u32(0x10030), Ok(0));
         assert_eq!(stream_position(&state, stream), Some(4096));
         assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch05_sequential_stream_identity() {
+        let (state, registry, mut memory, stream) = setup();
+        memory.write_bytes(0x10020, &IID_SEQUENTIAL_STREAM).unwrap();
+        assert_eq!(call(&registry, &mut memory, "QueryInterface", stream, 0x10020, 0x10040, 0), Ok(0));
+        assert_eq!(memory.read_u64(0x10040), Ok(stream));
+        assert_eq!(release_object(&state, &mut memory, stream), Ok(1));
+        assert_eq!(release_object(&state, &mut memory, stream), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch05_copy_to_exact_bytes() {
+        let (state, registry, mut memory, source) = setup();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(create_stream_on_hglobal(&mut ctx, 0, true, 0x10008), Ok(S_OK));
+        let destination = memory.read_u64(0x10008).unwrap();
+        assert_eq!(stream_write_bytes(&state, &mut memory, source, b"abcdef"), S_OK);
+        assert_eq!(stream_write_bytes(&state, &mut memory, destination, b"xy"), S_OK);
+        stream_set_position(&state, source, 2);
+        // Exercise the real hidden Win64 vtable method, including fifth argument.
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, source);
+        cpu.set(Register::Rdx, destination);
+        cpu.set(Register::R8, 99);
+        cpu.set(Register::R9, 0x10040);
+        cpu.set(Register::Rsp, 0x10800);
+        memory.write_u64(0x10828, 0x10048).unwrap();
+        let service = registry.resolve(MODULE, &ImportName::Name("StreamCopyTo".to_owned())).unwrap();
+        assert_eq!((service.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory), Ok(0));
+        assert_eq!(memory.read_u64(0x10040), Ok(4));
+        assert_eq!(memory.read_u64(0x10048), Ok(4));
+        assert_eq!(stream_position(&state, source), Some(6));
+        assert_eq!(stream_position(&state, destination), Some(6));
+        assert_eq!(stream_read_bytes(&state, &mut memory, destination, 0, 6).unwrap(), b"xycdef".to_vec());
+        assert_eq!(release_object(&state, &mut memory, source), Ok(0));
+        assert_eq!(release_object(&state, &mut memory, destination), Ok(0));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch05_copy_refuses_bad_output_and_shared_backing() {
+        let (state, _, mut memory, source) = setup();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(create_stream_on_hglobal(&mut ctx, 0, true, 0x10008), Ok(S_OK));
+        let destination = memory.read_u64(0x10008).unwrap();
+        assert_eq!(stream_write_bytes(&state, &mut memory, source, b"abc"), S_OK);
+        stream_set_position(&state, source, 0);
+        assert!(copy_stream_to(&state, &mut memory, source, destination, 3, 0x20000, 0).is_err());
+        assert_eq!(copy_stream_to(&state, &mut memory, source, source, 3, 0, 0), Ok(STG_E_INVALIDFUNCTION));
+        assert_eq!(stream_position(&state, source), Some(0));
+        assert_eq!(stream_position(&state, destination), Some(0));
+        assert_eq!(copy_stream_to(&state, &mut memory, source, destination, 0, 0x10040, 0x10048), Ok(S_OK));
+        assert_eq!(memory.read_u64(0x10040), Ok(0));
+        assert_eq!(memory.read_u64(0x10048), Ok(0));
+        assert_eq!(release_object(&state, &mut memory, source), Ok(0));
+        assert_eq!(release_object(&state, &mut memory, destination), Ok(0));
     }
 }

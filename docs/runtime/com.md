@@ -79,6 +79,39 @@ to execute them. Run `cargo test --locked -p xenora-loader --test guest_com_exte
 for the extended original C++ programs. The factory build accepts `LLD_LINK` to select another
 ARM64 `lld-link`, such as the wrapper bundled with Rust.
 
+## Unresolved Gaming Services activation evidence
+
+Two activations remain research questions rather than implemented contracts. The
+first requests CLSID `42A916AC-911D-47DB-8676-8862EC17CC54` with IID
+`EF8615E3-B070-48DE-B115-302FF9A8A1B8` in context `CLSCTX_LOCAL_SERVER` (`0x4`).
+The second requests CLSID `834366DA-2D43-4FE3-8DCD-42FF2274BD0D` with IID
+`D8ADEEB3-9E06-4568-A634-D5E8DD1843EE` in context `0x5`. Public traces from
+Minecraft and Forza running under Proton show the same class-registration
+failures. Public DCOM reports associate the second class with the
+`GamingServices` service, and a public behavioral capture shows Gaming Services
+registering COM metadata. Those observations corroborate the provider identity
+but are not interface contracts.
+
+The public `Microsoft.GDK.Windows 2610.0.9661` NuGet package contains all four
+GUIDs in both x64 and ARM64 `xgameruntime.dll` binaries. The second CLSID/IID
+pair also appears contiguously in the public `Microsoft.GDK.Core`
+`xgamesaveutil.exe`. Nearby embedded source paths in `xgameruntime.dll` include
+`gamecore/grts/runtime/shared/grtstelemetry/lib/grtstelemetry.cpp` and
+`telemetryservice.cpp`; telemetry-related strings include
+`GetTokenForExternalTelemetry` and
+`Microsoft.Gaming.GRTS.InitTelemetryUploaderDetector`. This is binary-metadata
+evidence consistent with a private GRTS telemetry activation. It is not a public
+API contract. The first IID appears near a `gamewnf.cpp` path, which is only a
+weak proximity hint.
+
+No public GDK headers or public `microsoft/GDK` repository source inspected for
+this record contain these four GUIDs, interface names, inheritance, method
+signatures, parameter ownership, marshaling rules or runtime-version requirements.
+Xenora must therefore keep both activations unimplemented rather than register a
+dummy provider, fabricate entitlement or telemetry behavior, or invent method
+contracts. Further research requires licensed development materials or other
+legitimately accessible primary metadata.
+
 Public contracts: [COM apartments](https://learn.microsoft.com/en-us/windows/win32/com/processes--threads--and-apartments),
 [COM initialization](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex),
 [class activation](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance),

@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Hold a committed resource for every live command list that names it, every descriptor heap slot that views it, and every live GPU address mapping. `destroy_resource` now refuses a resource a closed or submitted list still references and releases it after the list is reset or destroyed; `resource_reference_count`, `queue_completed_submissions` and `queue_submitted_resources` expose the ledger. Tests: `graphics_resource_lifetime`.
+
 - Add an explicit guest GPU virtual address model with bounded reserve, map, unmap, release and translate operations. Ranges must be nonzero, 4-byte aligned and non-overlapping; a mapped resource or a live reservation blocks resource and device destruction. The model is caller-chosen and makes no claim about the Xbox GPU page-table layout. Tests: `graphics_gpu_virtual`.
 
 - Track a monotonic revision for every shader-visible descriptor heap and reopen bound descriptor tables against the live slots at draw execution. Add bounded `CopyDescriptors`/`CopyDescriptorsSimple` ranges with heap-type, device and slot-capacity validation. A descriptor copied or rewritten after a table is recorded is the descriptor the draw observes, so a host binding from an earlier revision is never reused. Tests: `graphics_descriptors`.

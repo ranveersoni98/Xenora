@@ -946,6 +946,10 @@ pub struct GraphicsCommandQueue {
     pub list_type: CommandListType,
     pub submitted_lists: Vec<GraphicsHandle>,
     fence_waits: Vec<(GraphicsHandle, u64)>,
+    /// Successful submissions this queue has completed. The synchronous
+    /// executor finishes a submission before `execute_command_list` returns,
+    /// so this counts retired work rather than a queue depth.
+    completed_submissions: u64,
 }
 
 /// A native fence operation. The adapter returns the completed value it
@@ -1298,6 +1302,7 @@ impl GraphicsContext {
                 list_type,
                 submitted_lists: Vec::new(),
                 fence_waits: Vec::new(),
+                completed_submissions: 0,
             },
         );
         Ok(handle)
@@ -2699,6 +2704,41 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Successful submissions retired by a queue. The synchronous executor
+    /// completes work before `execute_command_list` returns, but the count is
+    /// a stable ordering witness for tests and diagnostics.
+    pub fn queue_completed_submissions(&self, queue: GraphicsHandle) -> Result<u64, GraphicsError> {
+        self.queues
+            .get(&queue)
+            .map(|queue| queue.completed_submissions)
+            .ok_or(GraphicsError::InvalidQueueHandle)
+    }
+
+    /// Resources named by command lists this queue has submitted and that are
+    /// still alive. Deduplicated and sorted by handle ID.
+    pub fn queue_submitted_resources(
+        &self,
+        queue: GraphicsHandle,
+    ) -> Result<Vec<GraphicsHandle>, GraphicsError> {
+        let queue = self
+            .queues
+            .get(&queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?;
+        let mut resources = Vec::new();
+        for list in queue
+            .submitted_lists
+            .iter()
+            .filter_map(|handle| self.command_lists.get(handle))
+        {
+            for command in &list.commands {
+                Self::collect_command_resources(command, &mut resources);
+            }
+        }
+        resources.sort_by_key(|handle| handle.id);
+        resources.dedup();
+        Ok(resources)
+    }
+
     /// Destroy a command allocator (`ID3D12CommandAllocator` release). Every
     /// command list created from it must already be destroyed.
     pub fn destroy_command_allocator(
@@ -2739,27 +2779,47 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// Destroy a committed resource (`ID3D12Resource` release). No command
-    /// list that is still recording may reference it.
+    /// Destroy a committed resource (`ID3D12Resource` release).
+    ///
+    /// A resource stays owned until every live command list that names it is
+    /// destroyed or reset, every descriptor heap slot that views it is
+    /// overwritten or released, and no submission still references it. A
+    /// closed list that has not run yet therefore still holds its resources,
+    /// exactly as it does on a real device.
     pub fn destroy_resource(&mut self, resource: GraphicsHandle) -> Result<(), GraphicsError> {
         if !self.resources.contains_key(&resource) {
             return Err(GraphicsError::InvalidResourceHandle);
         }
-        let referenced = self.command_lists.values().any(|list| {
-            list.is_recording
-                && list
-                    .commands
-                    .iter()
-                    .any(|command| Self::command_references_resource(command, resource))
-        });
-        if referenced {
-            return Err(GraphicsError::ResourceLifetimeViolation);
-        }
-        if self.gpu_addresses.contains_resource(resource) {
+        if self.resource_reference_count(resource) != 0 {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.resources.remove(&resource);
         Ok(())
+    }
+
+    /// How many live command lists and descriptor heap slots reference a
+    /// resource. A closed list counts until it is reset or destroyed.
+    pub fn resource_reference_count(&self, resource: GraphicsHandle) -> usize {
+        let lists = self
+            .command_lists
+            .values()
+            .filter(|list| {
+                list.commands
+                    .iter()
+                    .any(|command| Self::command_references_resource(command, resource))
+            })
+            .count();
+        let heaps = self
+            .descriptor_heaps
+            .values()
+            .filter(|heap| {
+                heap.slots.iter().any(|slot| {
+                    matches!(slot, Some(Descriptor::Srv { resource: named, .. }) if *named == resource)
+                })
+            })
+            .count();
+        let gpu = usize::from(self.gpu_addresses.contains_resource(resource));
+        lists + heaps + gpu
     }
 
     /// The bytes a resource stores, for a guest that reads back its contents.
@@ -2792,6 +2852,31 @@ impl GraphicsContext {
             }
             GraphicsCommand::CopyResource { dst, src } => *dst == resource || *src == resource,
             _ => false,
+        }
+    }
+
+    /// Append every resource a recorded command names.
+    fn collect_command_resources(command: &GraphicsCommand, out: &mut Vec<GraphicsHandle>) {
+        let mut push = |handle: GraphicsHandle| out.push(handle);
+        match command {
+            GraphicsCommand::ResourceBarrier { resource, .. } => push(*resource),
+            GraphicsCommand::SetRenderTargets { color_target, .. } => {
+                if let Some(target) = color_target {
+                    push(*target);
+                }
+            }
+            GraphicsCommand::ClearRenderTarget { target, .. } => push(*target),
+            GraphicsCommand::SetVertexBuffer { resource, .. } => push(*resource),
+            GraphicsCommand::SetIndexBuffer { resource, .. } => push(*resource),
+            GraphicsCommand::CopyBufferRegion { dst, src, .. } => {
+                push(*dst);
+                push(*src);
+            }
+            GraphicsCommand::CopyResource { dst, src } => {
+                push(*dst);
+                push(*src);
+            }
+            _ => {}
         }
     }
 
@@ -3525,6 +3610,13 @@ impl GraphicsContext {
             pres.frame_index += 1;
             pres.draw_count = draw_count;
             pres.backend = Some(backend_id);
+        }
+
+        // The synchronous executor has finished this submission's GPU work,
+        // so retire it. The command list keeps its own resource references
+        // until it is reset or destroyed.
+        if let Some(queue) = self.queues.get_mut(&queue) {
+            queue.completed_submissions = queue.completed_submissions.saturating_add(1);
         }
 
         Ok(ExecutionOutcome {

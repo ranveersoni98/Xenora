@@ -52,13 +52,13 @@ fn vector_address(cpu: &CpuState, insn: &Insn) -> Result<Option<u64>, ExitReason
 }
 
 /// `size` bytes of memory, zero-extended.
-fn read_bytes(memory: &GuestMemory, address: u64, size: u8) -> Result<Vector, ExitReason> {
+fn read_bytes(memory: &mut GuestMemory, address: u64, size: u8) -> Result<Vector, ExitReason> {
     if !canonical_access(address, size) {
         return Err(ExitReason::GeneralProtection);
     }
     let mut bytes = [0; 32];
     memory
-        .read_bytes(address, &mut bytes[..usize::from(size)])
+        .guest_read_bytes(address, &mut bytes[..usize::from(size)])
         .map_err(ExitReason::MemoryFault)?;
     let (halves, _) = bytes.as_chunks::<16>();
     Ok([halves[0], halves[1]].map(u128::from_le_bytes))
@@ -77,12 +77,16 @@ fn write_bytes(
     bytes[..16].copy_from_slice(&value[0].to_le_bytes());
     bytes[16..].copy_from_slice(&value[1].to_le_bytes());
     memory
-        .write_bytes(address, &bytes[..usize::from(size)])
+        .guest_write_bytes(address, &bytes[..usize::from(size)])
         .map_err(ExitReason::MemoryFault)
 }
 
 /// The register or memory named by ModRM `rm`.
-fn read_source(cpu: &CpuState, memory: &GuestMemory, insn: &Insn) -> Result<Vector, ExitReason> {
+fn read_source(
+    cpu: &CpuState,
+    memory: &mut GuestMemory,
+    insn: &Insn,
+) -> Result<Vector, ExitReason> {
     match (vector_address(cpu, insn)?, rm_operand(insn)?) {
         (Some(address), _) => read_bytes(memory, address, insn.rm_size),
         (None, RmOperand::Reg(reg)) => Ok(read_ymm(cpu, reg.index)),

@@ -47,11 +47,9 @@ static int mapped(uintptr_t address, size_t bytes) {
 }
 
 static int released(uintptr_t address) {
-    // Xenora's bounded VirtualQuery reports an uncommitted address as
-    // ERROR_INVALID_ADDRESS. This is an observation of the guest mapping.
     Region region;
-    return VirtualQuery((const void *)address, &region, sizeof region) == 0 &&
-           GetLastError() == 487;
+    return VirtualQuery((const void *)address, &region, sizeof region) == sizeof region &&
+           region.state == 0x10000;
 }
 
 static unsigned check(void) {

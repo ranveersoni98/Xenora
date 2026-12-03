@@ -174,17 +174,13 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
         FIX,
         "ReserveSparseFixture",
         ServiceStatus::Partial,
-        |a, _, m| {
-            Ok(m.wave48_reserve_gpu_va(a.rcx, a.rdx).unwrap_or(0))
-        },
+        |a, _, m| Ok(m.wave48_reserve_gpu_va(a.rcx, a.rdx).unwrap_or(0)),
     );
     registry.register_with_status(
         FIX,
         "CommitSparseFixture",
         ServiceStatus::Partial,
-        |a, _, m| {
-            Ok(m.wave49_commit_gpu_va(a.rcx).unwrap_or(0))
-        },
+        |a, _, m| Ok(m.wave49_commit_gpu_va(a.rcx).unwrap_or(0)),
     );
     // Xenora-owned fixture ABI: promote an exact software reservation.
     registry.register_with_status(
@@ -221,8 +217,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
         ServiceStatus::Partial,
         |a, _, m| {
             Ok(u64::from(
-                m.wave48_release_gpu_va(a.rcx)
-                    || m.wave49_release_gpu_va(a.rcx)
+                m.wave48_release_gpu_va(a.rcx) || m.wave49_release_gpu_va(a.rcx),
             ))
         },
     );
@@ -234,8 +229,7 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
             let Ok(byte) = u8::try_from(a.r8) else {
                 return Ok(INVALID);
             };
-            m.wave51_fill_bytes(a.rcx, a.rdx, byte)
-                .map_err(fault)?;
+            m.wave51_fill_bytes(a.rcx, a.rdx, byte).map_err(fault)?;
             Ok(0)
         },
     );

@@ -197,6 +197,110 @@ dimensions, NSA encodings, packed forms and cache/modifier variants remain
 unsupported and are refused. Mixing typed images with `IMAGE_SAMPLE*` in one
 compute fixture remains refused.
 
+## Bounded LOD-bias sampling
+
+`IMAGE_SAMPLE_B` is implemented only inside a deliberately narrower compute
+contract than the full hardware operation. The encoding is the same non-NSA
+linear RGBA8 unorm 2D T#/S# scope as `IMAGE_SAMPLE_L`, with DMASK 1-15. Its
+three-word non-NSA address tuple is `(bias, u, v)`: the leading word is the
+instruction LOD bias and the following two words are the normalized coordinates.
+
+The full instruction adds that bias to the texture unit's implicit derivative
+LOD. Xenora's bounded compute contract accepts the operation only when the
+compiler can prove the coordinate values wave-uniform. In that domain the
+screen-space derivative LOD is zero, so the instruction bias is the effective
+level. The CPU interpreters independently enforce the same uniform-coordinate
+contract at run time. Non-uniform coordinate data, fractional or out-of-range
+bias, non-finite data and nonzero sampler LOD bias remain outside the verified
+domain; invalid numeric levels are refused through the same sample-fault word
+as `IMAGE_SAMPLE_L`. Because public RDNA 2 material does not define fractional
+mip rounding for this path, the bias must be an exact integer level in the
+bounded contract.
+
+The generated MSL uses `tex0.sample(..., level(bias))` after the same numeric
+domain checks as an explicit-LOD sample. This is not a claim that arbitrary
+implicit-LOD compute execution or non-uniform derivative behavior is supported.
+The assembled fixture uses wave-uniform u=0.25/v=0.75 and bias 1.0, observes
+all four channels of mip 1 texel (0, 1), and passes compiler,
+production-reference, second-interpreter, LLVM encoding and native Apple M1 Max
+Metal comparison.
+
+## Bounded explicit-derivative sampling
+
+`IMAGE_SAMPLE_D` is implemented for the same non-NSA linear RGBA8 unorm 2D
+T#/S# scope, with DMASK 1-15. AMD's public RDNA 2 address-composition rule
+gives six contiguous address VGPRs in the order `(dudx, dvdx, dudy, dvdy, u,
+v)`: the horizontal-screen derivatives of u and v, then the vertical-screen
+derivatives, then the normalized coordinate body. Unlike `IMAGE_SAMPLE_B`,
+the coordinates do not need to be wave-uniform because the derivatives are
+guest-supplied per lane.
+
+The public text says `_D` supplies derivatives for LOD computation but does
+not specify the exact hardware arithmetic or rounding. Xenora therefore does
+not claim general AMD hardware LOD behavior. Its bounded translation contract
+scales `dudx`/`dudy` by the base-level width and `dvdx`/`dvdy` by the
+base-level height with binary32 arithmetic, takes the largest absolute
+component, and requires that maximum footprint to be a positive exact power
+of two. A negative power selects mip zero as magnification clamping; a
+nonnegative power must be below the descriptor mip count. Zero, negative,
+non-finite, fractional-power and out-of-range footprints are outside the
+verified domain. Negative input derivatives are accepted through their
+absolute magnitude.
+
+The generated MSL independently checks finite coordinates and derivatives,
+computes the same maximum scaled footprint, extracts the power-of-two exponent
+from raw bits, and samples with `level(mip)`. A domain failure sets the same
+sample-fault word used by the other bounded samples; inactive EXEC lanes do
+not fault or write. The CPU production reference and second interpreter use
+separately written arithmetic for the same documented contract.
+
+The assembled fixture uses derivative constants whose scaled footprints are
+0.5, 1, 2 and 0.5 texels, so mip 1 is selected while each lane's packed
+coordinate body selects the texel. All four DMASK channels match across the
+compiler, both CPU interpreters, the LLVM encoding oracle and native Apple
+M1 Max Metal readback with API and shader validation. This validates Xenora's
+explicit bounded contract on Metal, not unbounded AMD/Xbox derivative behavior.
+NSA, other dimensions or formats, comparison variants, cache/modifier bits and
+packed forms remain unsupported and are refused.
+
+## Bounded single-component gather
+
+`IMAGE_GATHER4` is implemented for the same non-NSA linear RGBA8 unorm 2D
+T#/S# scope as `IMAGE_SAMPLE_LZ`. Its two-word non-NSA address tuple is
+`(u, v)`. Unlike an ordinary sample, DMASK must contain exactly one bit: it
+selects the single R, G, B or A channel gathered from each texel. The four
+results always occupy four consecutive destination VGPRs, independent of the
+single DMASK bit. Multi-bit and empty DMASK encodings, packed forms, NSA,
+other dimensions and formats, cache/modifier bits and explicit-LOD gather
+variants remain unsupported and are refused.
+
+The operation reads the 2x2 footprint used for bilinear filtering at mip zero.
+AMD's public RDNA 2 text specifies the single-component 2x2 gather and DMASK
+rule but does not state the order of the four returned texels. Xenora therefore
+makes the translation contract explicit rather than claiming hidden AMD
+evidence: destination slots 0-3 are the samples at unnormalized half-texel
+offsets `(-,+)`, `(+,+)`, `(+,-)` and `(-,-)`, the counter-clockwise order
+documented by Apple for Metal `texture2d::gather`. This is a bounded Xenora
+ordering contract informed by the lowering target, not independently verified
+Xbox or AMD hardware evidence.
+
+The generated MSL evaluates `tex0.gather` once for each destination position in
+the current scalar-value IR, selects the DMASK channel with Metal's
+`component::x/y/z/w` operand and extracts `.x/.y/.z/.w` in the order above.
+Because the kernel is compute code, Metal's documented default gather LOD is
+zero. Active non-finite coordinates set the existing sample-domain fault word;
+inactive EXEC lanes preserve their prior destination values. Clamp addressing
+follows the same validated point-filtered sampler descriptor as the other
+bounded sampling forms.
+
+The assembled fixture copies the 20-case sampling coordinate grid, observes
+all four destination positions of a red gather and then mutates only the valid
+DMASK nibble to verify green, blue and alpha selection. CPU production-reference,
+second-interpreter, compiler, LLVM encoding and native Apple M1 Max Metal
+readback results match, including edge and clamp cases. This validates the
+documented Xenora contract on Metal; it does not raise the evidence class of
+the unspecified AMD result ordering.
+
 ## Resource-information queries
 
 `IMAGE_GET_RESINFO` is implemented for the same linear RGBA8 unorm 2D T#
@@ -237,5 +341,5 @@ partially active sample keeps the prior destination value in the lanes the EXEC
 mask excludes. The fixtures are assembled with `llvm-mc` and compared with its
 disassembly, which also checks the single-component destination text. Local
 native sampling verification is on Apple M4 with Metal API and shader validation.
-Typed-store and resource-information native verification is on Apple M1 Max with the same validation
+Typed-store, resource-information and gather native verification is on Apple M1 Max with the same validation
 layers. Independent acceptance is pending.

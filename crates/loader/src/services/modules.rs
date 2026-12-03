@@ -1098,7 +1098,9 @@ fn module_handle_ex(
         return state.fail(teb, MODULE_NOT_FOUND, false);
     };
     if flags & UNCHANGED_REFCOUNT == 0
-        && (modules.notifying() || state.process_shutdown_started() || !modules.can_acquire_dynamic_reference(handle))
+        && (modules.notifying()
+            || state.process_shutdown_started()
+            || !modules.can_acquire_dynamic_reference(handle))
     {
         return state.fail(teb, ERROR_NOT_SUPPORTED, false);
     }

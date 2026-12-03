@@ -397,13 +397,7 @@ pub(crate) fn iid_from_string(
 
 /// `CoTaskMemAlloc`: a block from the task allocator.
 pub(crate) fn co_task_mem_alloc(context: &mut ServiceContext<'_>, size: u64) -> Outcome<u64> {
-    let Some(heap) = task_heap(context.state, context.memory) else {
-        return Ok(0);
-    };
-    Ok(context
-        .memory
-        .map_heap_allocation(heap, size.max(1) as usize)
-        .unwrap_or(0))
+    Ok(task_mem_alloc(context.state, context.memory, size))
 }
 
 /// `CoTaskMemFree`: release a block the task allocator handed out.
@@ -412,16 +406,7 @@ pub(crate) fn co_task_mem_alloc(context: &mut ServiceContext<'_>, size: u64) -> 
 /// allocator does not own ends the guest as a Xenora policy; behavior for a
 /// mismatched free is not claimed to match Windows.
 pub(crate) fn co_task_mem_free(context: &mut ServiceContext<'_>, address: u64) -> Outcome<()> {
-    if address == 0 {
-        return Ok(());
-    }
-    let Some(heap) = context.state.com().task_heap(context.memory) else {
-        return Err(fault(MemoryError::UnmappedAddress(address)));
-    };
-    if !context.memory.release_heap_allocation(heap, address) {
-        return Err(fault(MemoryError::UnmappedAddress(address)));
-    }
-    Ok(())
+    task_mem_free(context.state, context.memory, address).map_err(fault)
 }
 
 /// `CoTaskMemRealloc`: resize a task block, keeping its contents.
@@ -430,29 +415,7 @@ pub(crate) fn co_task_mem_realloc(
     address: u64,
     size: u64,
 ) -> Outcome<u64> {
-    if address == 0 {
-        return co_task_mem_alloc(context, size);
-    }
-    let Some(heap) = context.state.com().task_heap(context.memory) else {
-        return Err(fault(MemoryError::UnmappedAddress(address)));
-    };
-    // The documented answer for a zero size: the block is freed and NULL is
-    // returned.
-    if size == 0 {
-        if !context.memory.release_heap_allocation(heap, address) {
-            return Err(fault(MemoryError::UnmappedAddress(address)));
-        }
-        return Ok(0);
-    }
-    match context
-        .memory
-        .resize_heap_allocation(heap, address, size as usize, false)
-    {
-        Ok(base) => Ok(base),
-        Err(MemoryError::UnmappedAddress(_)) => Err(fault(MemoryError::UnmappedAddress(address))),
-        // A failed grow leaves the original block in place and answers NULL.
-        Err(_) => Ok(0),
-    }
+    task_mem_realloc(context.state, context.memory, address, size).map_err(fault)
 }
 
 /// `CoCreateInstance`: activate one of the supported local classes.
@@ -745,6 +708,73 @@ pub(super) fn task_heap(state: &ServicesState, memory: &mut GuestMemory) -> Opti
     let heap = memory.create_private_heap(0)?;
     state.com().task_heap = Some(heap);
     Some(heap)
+}
+
+/// Allocate from the task heap without depending on a service-call context.
+pub(super) fn task_mem_alloc(state: &ServicesState, memory: &mut GuestMemory, size: u64) -> u64 {
+    let Some(heap) = task_heap(state, memory) else {
+        return 0;
+    };
+    memory
+        .map_heap_allocation(heap, size.max(1) as usize)
+        .unwrap_or(0)
+}
+
+/// Free a task-heap block using the same ownership policy as `CoTaskMemFree`.
+pub(super) fn task_mem_free(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Result<(), MemoryError> {
+    if address == 0 {
+        return Ok(());
+    }
+    let Some(heap) = state.com().task_heap(memory) else {
+        return Err(MemoryError::UnmappedAddress(address));
+    };
+    if !memory.release_heap_allocation(heap, address) {
+        return Err(MemoryError::UnmappedAddress(address));
+    }
+    Ok(())
+}
+
+/// Resize a task-heap block using the same ownership and failure policy as
+/// `CoTaskMemRealloc`.
+pub(super) fn task_mem_realloc(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    size: u64,
+) -> Result<u64, MemoryError> {
+    if address == 0 {
+        return Ok(task_mem_alloc(state, memory, size));
+    }
+    let Some(heap) = state.com().task_heap(memory) else {
+        return Err(MemoryError::UnmappedAddress(address));
+    };
+    // The documented answer for a zero size: the block is freed and NULL is
+    // returned.
+    if size == 0 {
+        task_mem_free(state, memory, address)?;
+        return Ok(0);
+    }
+    match memory.resize_heap_allocation(heap, address, size as usize, false) {
+        Ok(base) => Ok(base),
+        Err(MemoryError::UnmappedAddress(_)) => Err(MemoryError::UnmappedAddress(address)),
+        // A failed grow leaves the original block in place and answers NULL.
+        Err(_) => Ok(0),
+    }
+}
+
+/// Return the exact size of a task-heap block without creating the heap merely
+/// to answer an ownership query.
+pub(super) fn task_mem_size(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+) -> Option<usize> {
+    let heap = state.com().task_heap(memory)?;
+    memory.heap_allocation_size(heap, address)
 }
 
 /// `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`, uppercase as Windows renders it.

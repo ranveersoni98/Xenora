@@ -43,6 +43,17 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoGetMalloc` accepts only the documented task-memory context (`1`) and returns
+one process-local `IMalloc` singleton backed by the same bounded task heap as
+`CoTaskMemAlloc`, `CoTaskMemRealloc` and `CoTaskMemFree`. Microsoft documents
+memory-allocation calls as usable before COM initialization, so this allocator
+does not require an apartment. Its vtable implements allocation, reallocation,
+free, exact size and ownership queries. `HeapMinimize` is a no-op because
+Xenora's heap does not expose compaction. Passing null to the size or ownership
+query returns the documented negative answer, while a mismatched free faults
+under the same Xenora policy as `CoTaskMemFree`; malloc spies, remote allocator
+use and heap compaction are not implemented.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

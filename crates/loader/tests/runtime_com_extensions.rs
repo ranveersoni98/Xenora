@@ -13,6 +13,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
+    (COM, "CoGetMalloc"),
     (COM, "CoIncrementMTAUsage"),
     (COM, "CoDecrementMTAUsage"),
     (COM, "CoWaitForMultipleHandles"),
@@ -32,6 +33,7 @@ const IMPORTS: &[(&str, &str)] = &[
 
 const S_OK: u64 = 0;
 const E_INVALIDARG: u64 = 0x8007_0057;
+const E_NOINTERFACE: u64 = 0x8000_4002;
 const CO_E_NOTINITIALIZED: u64 = 0x8004_01f0;
 const CO_E_NOT_SUPPORTED: u64 = 0x8000_4021;
 const RPC_S_CALLPENDING: u64 = 0x8001_0115;
@@ -53,6 +55,9 @@ fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
 }
 fn iid_stream() -> [u8; 16] {
     guid(0x0c, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46])
+}
+fn iid_malloc() -> [u8; 16] {
+    guid(0x02, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46])
 }
 fn iid_agile() -> [u8; 16] {
     guid(
@@ -95,6 +100,9 @@ fn routines() -> Vec<Vec<u8>> {
         vtable_routine(32),
         vtable_routine(40),
         vtable_routine(96),
+        vtable_routine(48),
+        vtable_routine(56),
+        vtable_routine(64),
     ]
 }
 const QI: usize = 0;
@@ -104,6 +112,9 @@ const READ: usize = 3;
 const WRITE: usize = 4;
 const SEEK: usize = 5;
 const STAT: usize = 6;
+const MALLOC_GETSIZE: usize = 7;
+const MALLOC_DIDALLOC: usize = 8;
+const MALLOC_HEAPMINIMIZE: usize = 9;
 
 fn invoke(guest: &mut Guest, index: usize, object: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     for (address, value) in [(OBJECT, object), (ARG1, a1), (ARG2, a2), (ARG3, a3)] {
@@ -128,6 +139,63 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn get_malloc_exposes_task_allocator_vtable() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    assert_eq!(guest.call("CoGetMalloc", &[0, OUT]), E_INVALIDARG);
+    assert_eq!(guest.u64_at(OUT), 0);
+    assert_eq!(guest.call("CoGetMalloc", &[1, 0]), E_INVALIDARG);
+    assert_eq!(guest.call("CoGetMalloc", &[1, OUT]), S_OK);
+    let malloc = guest.u64_at(OUT);
+    assert_ne!(malloc, 0);
+    assert_eq!(guest.call("CoGetMalloc", &[1, OUT]), S_OK);
+    assert_eq!(
+        guest.u64_at(OUT),
+        malloc,
+        "task allocator is a process singleton"
+    );
+    assert_eq!(invoke(&mut guest, RELEASE, malloc, 0, 0, 0), 2);
+    guest.memory.write_bytes(IID, &iid_malloc()).unwrap();
+    assert_eq!(invoke(&mut guest, QI, malloc, IID, OUT + 8, 0), S_OK);
+    assert_eq!(guest.u64_at(OUT + 8), malloc);
+    assert_eq!(invoke(&mut guest, RELEASE, malloc, 0, 0, 0), 2);
+    guest.memory.write_bytes(IID, &iid_stream()).unwrap();
+    assert_eq!(
+        invoke(&mut guest, QI, malloc, IID, OUT + 16, 0),
+        E_NOINTERFACE
+    );
+    assert_eq!(guest.u64_at(OUT + 16), 0);
+
+    // Alloc/Realloc/Free occupy the same vtable offsets exercised by the
+    // generic stream routines at slots 3/4/5.
+    let block = invoke(&mut guest, READ, malloc, 32, 0, 0);
+    assert_ne!(block, 0);
+    assert_eq!(invoke(&mut guest, MALLOC_GETSIZE, malloc, block, 0, 0), 32);
+    assert_eq!(invoke(&mut guest, MALLOC_DIDALLOC, malloc, block, 0, 0), 1);
+    guest.memory.write_u8(block + 31, 0xa5).unwrap();
+    let grown = invoke(&mut guest, WRITE, malloc, block, 64, 0);
+    assert_ne!(grown, 0);
+    assert_eq!(invoke(&mut guest, MALLOC_GETSIZE, malloc, grown, 0, 0), 64);
+    assert_eq!(guest.memory.read_u8(grown + 31), Ok(0xa5));
+    guest.memory.write_u8(grown + 63, 0x5a).unwrap();
+    assert_eq!(invoke(&mut guest, MALLOC_HEAPMINIMIZE, malloc, 0, 0, 0), 0);
+    assert_eq!(
+        invoke(&mut guest, MALLOC_GETSIZE, malloc, 0, 0, 0),
+        u64::MAX
+    );
+    assert_eq!(
+        invoke(&mut guest, MALLOC_DIDALLOC, malloc, 0, 0, 0),
+        u64::from(u32::MAX)
+    );
+    assert_eq!(invoke(&mut guest, SEEK, malloc, grown, 0, 0), 0);
+    assert_eq!(
+        invoke(&mut guest, MALLOC_GETSIZE, malloc, grown, 0, 0),
+        u64::MAX
+    );
+    assert_eq!(invoke(&mut guest, MALLOC_DIDALLOC, malloc, grown, 0, 0), 0);
+    assert_eq!(invoke(&mut guest, RELEASE, malloc, 0, 0, 0), 1);
 }
 
 #[test]

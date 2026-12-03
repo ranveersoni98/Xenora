@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Move bounded `CoGetMalloc` support onto the canonical host-object model with a process-local, apartment-independent `IMalloc` singleton backed by the existing task heap, including allocation, reallocation, size and ownership queries. Malloc spies, remote use and heap compaction remain unsupported (#2764).
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

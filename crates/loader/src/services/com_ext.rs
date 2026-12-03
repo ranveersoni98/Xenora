@@ -20,6 +20,7 @@ const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const E_POINTER: i32 = 0x8000_4003u32 as i32;
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 const E_OUTOFMEMORY: i32 = 0x8007_000eu32 as i32;
+const E_UNEXPECTED: i32 = 0x8000_ffffu32 as i32;
 const CO_E_NOTINITIALIZED: i32 = 0x8004_01f0u32 as i32;
 const CO_E_NOT_SUPPORTED: i32 = 0x8000_4021u32 as i32;
 const STG_E_INVALIDFUNCTION: i32 = 0x8003_0001u32 as i32;
@@ -29,6 +30,7 @@ const RPC_E_NO_SYNC: i32 = 0x8001_0102u32 as i32;
 const WAIT_TIMEOUT: u32 = 0x102;
 const WAIT_FAILED: u32 = u32::MAX;
 const MSHCTX_INPROC: u32 = 3;
+const MEMCTX_TASK: u32 = 1;
 const MSHLFLAGS_NORMAL: u32 = 0;
 const MARSHAL_MAGIC: &[u8; 8] = b"XENOMAGI";
 const MARSHAL_LEN: usize = 8 + 8 + 16;
@@ -77,6 +79,7 @@ const IID_AGILE_REFERENCE: [u8; 16] = guid(
     [0x98, 0x7e, 0xe0, 0xb8, 0x10, 0xd2, 0xa6, 0xf2],
 );
 const IID_MARSHAL: [u8; 16] = guid(0x03, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_MALLOC: [u8; 16] = guid(0x02, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 pub(super) const IID_ACTIVATION_FACTORY: [u8; 16] =
     guid(0x35, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 pub(super) const IID_RESTRICTED_ERROR_INFO: [u8; 16] = guid(
@@ -135,6 +138,7 @@ pub(super) enum Data {
     },
     BufferMarshaler,
     InterfaceView,
+    Malloc,
 }
 #[derive(Clone)]
 pub(super) struct RestrictedErrorData {
@@ -153,6 +157,7 @@ pub(super) enum Kind {
     BufferFactory,
     BufferByteAccess,
     BufferMarshaler,
+    Malloc,
 }
 struct Object {
     kind: Kind,
@@ -168,6 +173,7 @@ pub(crate) struct ComExt {
     heap: Option<u64>,
     objects: BTreeMap<u64, Object>,
     aliases: BTreeMap<u64, BTreeSet<u64>>,
+    malloc: Option<u64>,
 }
 
 fn ext(state: &ServicesState) -> std::sync::MutexGuard<'_, ComExt> {
@@ -196,6 +202,7 @@ fn supported(kind: Kind, iid: &[u8; 16]) -> bool {
                 *iid == IID_BUFFER_FACTORY || *iid == IID_INSPECTABLE || *iid == IID_AGILE_OBJECT
             }
             Kind::BufferMarshaler => *iid == IID_MARSHAL,
+            Kind::Malloc => *iid == IID_MALLOC,
         }
 }
 
@@ -232,6 +239,7 @@ pub(super) fn allocate_object(
         Kind::BufferByteAccess => 4,
         Kind::Buffer | Kind::BufferMarshaler => 9,
         Kind::FreeThreadedMarshaler => 3,
+        Kind::Malloc => 9,
     };
     let bytes = 8 + slots * 8;
     let Ok(address) = memory.map_heap_allocation(heap, bytes) else {
@@ -319,6 +327,17 @@ pub(super) fn allocate_object(
             method("QueryInterface"),
             method("AddRef"),
             method("Release"),
+        ],
+        Kind::Malloc => vec![
+            method("QueryInterface"),
+            method("AddRef"),
+            method("Release"),
+            method("MallocAlloc"),
+            method("MallocRealloc"),
+            method("MallocFree"),
+            method("MallocGetSize"),
+            method("MallocDidAlloc"),
+            method("MallocHeapMinimize"),
         ],
     };
     for (index, entry) in entries.iter().enumerate() {
@@ -441,6 +460,9 @@ fn requested_interface(kind: Kind, iid: &[u8; 16]) -> Option<Option<Kind>> {
             }
         }
         Kind::BufferMarshaler => (*iid == IID_MARSHAL).then_some(Some(Kind::BufferMarshaler)),
+        Kind::Malloc => {
+            if *iid == IID_MALLOC { Some(None) } else { None }
+        }
         // These kinds are views, never canonical logical objects.
         Kind::BufferFactory | Kind::BufferByteAccess => None,
     }
@@ -934,6 +956,46 @@ pub(crate) fn co_create_free_threaded_marshaler(
     Ok(S_OK)
 }
 
+/// CoGetMalloc returns the process-local task allocator as a real IMalloc object.
+/// The canonical object keeps one internal reference for the process lifetime.
+pub(crate) fn co_get_malloc(
+    context: &mut ServiceContext<'_>,
+    mem_context: u32,
+    output: u64,
+) -> Outcome<i32> {
+    if output == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    context.memory.write_u64(output, 0).map_err(fault)?;
+    // MEMCTX_TASK is the only documented context.
+    if mem_context != MEMCTX_TASK {
+        return Ok(E_INVALIDARG);
+    }
+    let existing = ext(context.state).malloc;
+    let object = if let Some(object) = existing {
+        object
+    } else {
+        let created = allocate_object(context.state, context.memory, Kind::Malloc, Data::Malloc)?;
+        if created == 0 {
+            return Ok(E_OUTOFMEMORY);
+        }
+        let mut ext = ext(context.state);
+        if let Some(object) = ext.malloc {
+            drop(ext);
+            let _ = release_object(context.state, context.memory, created)?;
+            object
+        } else {
+            ext.malloc = Some(created);
+            created
+        }
+    };
+    if !addref_object(context.state, object)? {
+        return Ok(E_UNEXPECTED);
+    }
+    context.memory.write_u64(output, object).map_err(fault)?;
+    Ok(S_OK)
+}
+
 /// CoGetMarshalSizeMax reports the exact size of Xenora's in-process marshal record.
 pub(crate) fn co_get_marshal_size_max(
     context: &mut ServiceContext<'_>,
@@ -1318,6 +1380,14 @@ fn stream_args(
     Ok(0)
 }
 
+fn malloc_object(state: &Arc<ServicesState>, address: u64) -> bool {
+    let ext = ext(state);
+    let Ok(canonical) = canonical_address(&ext, address) else { return false; };
+    ext.objects
+        .get(&canonical)
+        .is_some_and(|object| object.kind == Kind::Malloc)
+}
+
 /// Register the hidden vtable methods used only by objects Xenora itself creates.
 pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let mut names = vec![
@@ -1345,6 +1415,12 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
         "BufferGetLength",
         "BufferPutLength",
         "BufferByteAccessBuffer",
+        "MallocAlloc",
+        "MallocRealloc",
+        "MallocFree",
+        "MallocGetSize",
+        "MallocDidAlloc",
+        "MallocHeapMinimize",
     ];
     names.dedup();
     for name in names {
@@ -1685,6 +1761,52 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     *length = requested;
                     Ok(0)
                 }
+                "MallocAlloc" => {
+                    if !malloc_object(&state, args.rcx) {
+                        return Ok(E_INVALIDARG as u32 as u64);
+                    }
+                    Ok(super::com::task_mem_alloc(&state, memory, args.rdx))
+                }
+                "MallocRealloc" => {
+                    if !malloc_object(&state, args.rcx) {
+                        return Ok(E_INVALIDARG as u32 as u64);
+                    }
+                    super::com::task_mem_realloc(&state, memory, args.rdx, args.r8).map_err(fault)
+                }
+                "MallocFree" => {
+                    if !malloc_object(&state, args.rcx) {
+                        return Ok(E_INVALIDARG as u32 as u64);
+                    }
+                    super::com::task_mem_free(&state, memory, args.rdx).map_err(fault)?;
+                    Ok(0)
+                }
+                "MallocGetSize" => {
+                    if !malloc_object(&state, args.rcx) {
+                        return Ok(E_INVALIDARG as u32 as u64);
+                    }
+                    if args.rdx == 0 {
+                        return Ok(u64::MAX);
+                    }
+                    Ok(super::com::task_mem_size(&state, memory, args.rdx)
+                        .map_or(u64::MAX, |size| size as u64))
+                }
+                "MallocDidAlloc" => {
+                    if !malloc_object(&state, args.rcx) {
+                        return Ok(E_INVALIDARG as u32 as u64);
+                    }
+                    if args.rdx == 0 {
+                        return Ok((-1i32) as u32 as u64);
+                    }
+                    Ok(u64::from(
+                        super::com::task_mem_size(&state, memory, args.rdx).is_some(),
+                    ))
+                }
+                "MallocHeapMinimize" => {
+                    if !malloc_object(&state, args.rcx) {
+                        return Ok(E_INVALIDARG as u32 as u64);
+                    }
+                    Ok(0)
+                }
                 _ => Ok(STG_E_INVALIDFUNCTION as u32 as u64),
             },
         );
@@ -1716,6 +1838,12 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
         "BufferGetLength",
         "BufferPutLength",
         "BufferByteAccessBuffer",
+        "MallocAlloc",
+        "MallocRealloc",
+        "MallocFree",
+        "MallocGetSize",
+        "MallocDidAlloc",
+        "MallocHeapMinimize",
     ] {
         if let Some(index) = registry.service_index(MODULE, name) {
             methods.insert(name, trampolines.expose(index));

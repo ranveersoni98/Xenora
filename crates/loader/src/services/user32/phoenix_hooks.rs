@@ -88,6 +88,42 @@ pub(super) fn register(registry:&mut ImportRegistry,state:&Arc<ServicesState>)->
         let handle=hooks.live.iter().rev().find_map(|(&k,v)|(v.owner==owner&&v.entry==a.rdx).then_some(k));
         match handle{Some(k)=>{hooks.live.remove(&k);Ok(1)},None=>st.fail(c.gs_base,1404,0)}
     });
+
+    // Phoenix 205: reuse the existing synthetic WH_GETMESSAGE chain.
+    // Only the calling guest thread is supported; no host or global hooks.
+    let h = Arc::clone(&hooks);
+    let st = Arc::clone(state);
+    registry.register_with_status(MODULE, "SetWindowsHookExW", ServiceStatus::Partial, move |a,c,m| {
+        let teb = c.gs_base;
+        let owner = st.thread_id_of(teb);
+        if a.rcx as u32 != WH_GETMESSAGE || a.r8 != 0 || a.r9 as u32 == 0 {
+            return st.fail(teb, 50, 0);
+        }
+        if a.r9 as u32 != owner {
+            return st.fail(teb, 1444, 0);
+        }
+        if a.rdx == 0 || m.fetch_instruction_byte(a.rdx).is_err() {
+            return st.fail(teb, 87, 0);
+        }
+        let mut table = h.lock().expect("guest hooks");
+        table.live.retain(|_,v| if v.owner == st.thread_id {
+            st.main_thread_alive()
+        } else { st.worker_object(v.owner).is_some() });
+        if table.live.len() >= MAX_HOOKS { return st.fail(teb,1816,0); }
+        let Some(next) = table.next.checked_add(1) else { return st.fail(teb,8,0); };
+        let Some(handle) = 0x5048_0000_0000u64.checked_add(next) else { return st.fail(teb,8,0); };
+        table.next = next;
+        table.live.insert(handle, Hook { owner, entry: a.rdx });
+        Ok(handle)
+    });
+    let h = Arc::clone(&hooks);
+    let st = Arc::clone(state);
+    registry.register_with_status(MODULE, "UnhookWindowsHookEx", ServiceStatus::Partial, move |a,c,_| {
+        let mut table = h.lock().expect("guest hooks");
+        if table.live.remove(&a.rcx).is_some() { Ok(1) }
+        else { st.fail(c.gs_base,1404,0) }
+    });
+
     let h=Arc::clone(&hooks);
     registry.register_callback_task(MODULE,"CallNextHookEx",ServiceStatus::Partial,move |a,teb,_,_|{
         let frame=h.lock().expect("guest hooks").active.get(&teb).and_then(|v|v.last()).cloned();

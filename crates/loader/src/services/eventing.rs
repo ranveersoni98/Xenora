@@ -335,3 +335,40 @@ pub(crate) fn uuid_create(context: &mut ServiceContext<'_>, output: u64) -> Outc
     context.memory.write_bytes(output, &uuid()).map_err(fault)?;
     Ok(ERROR_SUCCESS)
 }
+
+// PHOENIX 199: classic registration lifetime and validated write-ex path.
+pub(super) fn register_batch199(r:&mut crate::imports::ImportRegistry,state:&std::sync::Arc<ServicesState>){
+    use crate::imports::ServiceStatus;
+    use std::sync::{Arc,Mutex};
+    const C:&str="api-ms-win-eventing-classicprovider-l1-1-0.dll";
+    let regs=Arc::new(Mutex::new(BTreeMap::<u64,Vec<u64>>::new()));
+    macro_rules! bind{($m:expr,$n:expr,$f:expr)=>{if r.binding($m,$n).is_none(){r.register_with_status($m,$n,ServiceStatus::Partial,$f);}};}
+    let t=Arc::clone(&regs);bind!(C,"RegisterTraceGuidsW",move |a,_,m|{
+        let entries=a.get(4,m).map_err(fault)?;let mof=a.get(5,m).map_err(fault)?;let resource=a.get(6,m).map_err(fault)?;let out=a.get(7,m).map_err(fault)?;
+        let n=a.r9 as u32 as usize;if n>64||a.r8==0||out==0||mof!=0||resource!=0||!m.can_read(a.r8,16)||!m.can_write(out,8)||(n!=0&&(entries==0||!m.can_read(entries,n*16)||!m.can_write(entries,n*16))){return Ok(87);}
+        if a.rcx!=0&&m.fetch_instruction_byte(a.rcx).is_err(){return Ok(87);}
+        // Controller enable callbacks are outside this passive-registration subset.
+        let mut guid=[0;16];m.read_bytes(a.r8,&mut guid).map_err(fault)?;if guid==[0;16]{return Ok(87);}
+        for i in 0..n{let p=m.read_u64(entries+16*i as u64).map_err(fault)?;if p==0||!m.can_read(p,16){return Ok(87);}}
+        let mut t=t.lock().expect("classic ETW");if t.len()>=128{return Ok(8);}
+        let id=NEXT_TOKEN.fetch_add(1,Ordering::Relaxed);let mut handles=Vec::new();
+        for i in 0..n{let h=NEXT_TOKEN.fetch_add(1,Ordering::Relaxed);m.write_u64(entries+16*i as u64+8,h).map_err(fault)?;handles.push(h);}
+        m.write_u64(out,id).map_err(fault)?;t.insert(id,handles);Ok(0)
+    });
+    let t=Arc::clone(&regs);bind!(C,"UnregisterTraceGuids",move |a,_,_|Ok(if t.lock().expect("classic ETW").remove(&a.rcx).is_some(){0}else{6}));
+    let st=Arc::clone(state);bind!(C,"GetTraceLoggerHandle",move |a,c,m|{
+        if a.rcx==0||!m.can_read(a.rcx,48)||m.read_u32(a.rcx).map_err(fault)?<48{return st.fail(c.gs_base,87,u64::MAX);}
+        let h=m.read_u64(a.rcx+8).map_err(fault)?;if st.classic_trace_settings199(h).is_none(){return st.fail(c.gs_base,6,u64::MAX);}Ok(h)
+    });
+    let st=Arc::clone(state);bind!(C,"GetTraceEnableFlags",move |a,c,_|match st.classic_trace_settings199(a.rcx){Some((flags,_))=>{st.set_last_error(c.gs_base,0);Ok(flags as u64)},None=>st.fail(c.gs_base,6,0)});
+    let st=Arc::clone(state);bind!(C,"GetTraceEnableLevel",move |a,c,_|match st.classic_trace_settings199(a.rcx){Some((_,level))=>{st.set_last_error(c.gs_base,0);Ok(level as u64)},None=>st.fail(c.gs_base,6,0)});
+    let st=Arc::clone(state);bind!("api-ms-win-eventing-provider-l1-1-0.dll","EventWriteEx",move |a,_,m|{
+        if !eventing(&st).providers.contains_key(&a.rcx){return Ok(6);}
+        let flags=a.r9 as u32;let activity=a.get(4,m).map_err(fault)?;let related=a.get(5,m).map_err(fault)?;let n=a.get(6,m).map_err(fault)? as u32;let data=a.get(7,m).map_err(fault)?;
+        if flags!=0{return Ok(50);}if a.rdx==0||!m.can_read(a.rdx,16)||n>128||(n!=0&&(data==0||!m.can_read(data,n as usize*16))){return Ok(87);}
+        for p in [activity,related]{if p!=0&&!m.can_read(p,16){return Ok(87);}}
+        let mut total=0usize;for i in 0..n as u64{let p=data+16*i;let ptr=m.read_u64(p).map_err(fault)?;let len=m.read_u32(p+8).map_err(fault)? as usize;total=total.saturating_add(len);if total>65536{return Ok(234);}if len!=0&&!m.can_read(ptr,len){return Ok(87);}}
+        // Matches existing manifest ETW: no controller/listener delivery.
+        Ok(0)
+    });
+}

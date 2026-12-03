@@ -1249,6 +1249,11 @@ pub fn get_proc_address(
     // The program's own export table is not read. Dynamic guest exports
     // resolve to image addresses; only a chain ending in a built-in service
     // produces a service trampoline.
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        eprintln!(
+            "[proc-lookup] module={module:#x} export={export:?}"
+        );
+    }
     match modules.procedure_address(memory, module, &export, &registry.trampolines) {
         Some(address) => Ok(address),
         None => state.fail(teb, PROCEDURE_NOT_FOUND, 0),

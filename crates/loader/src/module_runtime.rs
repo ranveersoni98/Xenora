@@ -859,6 +859,13 @@ impl crate::imports::CallbackTask for RuntimeLoadTask {
         _teb: u64,
         memory: &mut GuestMemory,
     ) -> Result<CallbackStep, ExitReason> {
+        if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+            eprintln!(
+                "[module-init] handle={:#x} in_flight={:#x} result={:#x} dll_main={} unwinding={}",
+                self.handle, self.in_flight, result,
+                self.pending_dll_main, self.unwinding
+            );
+        }
         if let Some(task) = &mut self.failure_unload {
             match task.resume(result, _teb, memory)? {
                 CallbackStep::Call { entry, args } => {

@@ -27,10 +27,10 @@ fn p64(b:&mut [u8],o:usize,v:u64){b[o..o+8].copy_from_slice(&v.to_le_bytes());}
 // and issuer signatures, using the provided DER snapshots. Returning None
 // means validation is unavailable. This API is not accessible from guest code.
 type Validator=Arc<dyn Fn(u64,Option<u64>,&[(u64,Vec<u8>)])->Option<Vec<(u64,u32,u32)>>+Send+Sync>;
-struct Cert{der:Vec<u8>,info:u64,refs:u32,chain_refs:u32}
+struct Cert{der:Vec<u8>,info:u64,refs:u32,chain_refs:u32,store_refs200:u32}
 struct Chain{members:Vec<u64>}
 #[derive(Default)]
-pub(super) struct Certificates{certs:BTreeMap<u64,Cert>,chains:BTreeMap<u64,Chain>,validator:Option<Validator>}
+pub(super) struct Certificates{certs:BTreeMap<u64,Cert>,chains:BTreeMap<u64,Chain>,validator:Option<Validator>,stores200:BTreeMap<String,BTreeSet<u64>>,store_handles200:BTreeMap<u64,String>,store_next200:u64,meta201:BTreeMap<u64,Metadata201>}
 impl ServicesState{
     /// Admit an externally decoded certificate to the guest context table.
     /// `info` is the provider-owned decoded x64 CERT_INFO and must remain
@@ -46,7 +46,7 @@ impl ServicesState{
         let p=m.map_heap_allocation(PROCESS_HEAP,size).map_err(fault)?;
         let mut data=vec![0;size];p32(&mut data,0,1);p64(&mut data,8,p+40);p32(&mut data,16,der.len() as u32);p64(&mut data,24,info);data[40..].copy_from_slice(der);
         if let Err(e)=m.write_bytes(p,&data){m.release_heap_allocation(PROCESS_HEAP,p);return Err(fault(e));}
-        t.certs.insert(p,Cert{der:der.to_vec(),info,refs:1,chain_refs:0});Ok(p)
+        t.certs.insert(p,Cert{der:der.to_vec(),info,refs:1,chain_refs:0,store_refs200:0});Ok(p)
     }
     pub fn set_guest_certificate_validator(&self,validator:impl Fn(u64,Option<u64>,&[(u64,Vec<u8>)])->Option<Vec<(u64,u32,u32)>>+Send+Sync+'static){
         self.phoenix_certificates.lock().expect("guest certificates").validator=Some(Arc::new(validator));
@@ -57,9 +57,10 @@ fn intact(m:&GuestMemory,p:u64,c:&Cert)->bool{
     let mut bytes=vec![0;c.der.len()];m.read_bytes(p+40,&mut bytes).is_ok()&&bytes==c.der
 }
 fn release_if_unused(t:&mut Certificates,m:&mut GuestMemory,p:u64)->Result<(),ExitReason>{
-    if t.certs.get(&p).is_some_and(|c|c.refs==0&&c.chain_refs==0){
+    if t.certs.get(&p).is_some_and(|c|c.refs==0&&c.chain_refs==0&&c.store_refs200==0){
         if !m.release_heap_allocation(PROCESS_HEAP,p){return Err(LIMIT);}
         t.certs.remove(&p);
+        t.meta201.remove(&p);
     }
     Ok(())
 }
@@ -233,4 +234,71 @@ pub(super) fn register(r:&mut ImportRegistry,s:&Arc<ServicesState>){
         let Some(sub)=t.subs.get(&a.rcx) else{return Ok(BAD);};if sub.owner!=c.gs_base||sub.active{return Ok(UNSUPPORTED);}t.subs.remove(&a.rcx);Ok(0)
     });
     let st=Arc::clone(s);r.register_callback_task("xenora_wnf.dll","XenoraDispatchWnfNotification",ServiceStatus::Partial,move |a,teb,m,scratch|pump(&st,a,teb,m,scratch));
+}
+
+
+pub(super) fn register_batch198(r:&mut ImportRegistry,s:&Arc<ServicesState>){
+    let st=Arc::clone(s);if r.binding("crypt32.dll","CertDuplicateCertificateContext").is_none(){r.register_with_status("crypt32.dll","CertDuplicateCertificateContext",ServiceStatus::Partial,move |a,c,m|{
+        let mut t=st.phoenix_certificates.lock().expect("guest certificates");let Some(cert)=t.certs.get_mut(&a.rcx)else{return st.fail(c.gs_base,87,0);};if !intact(m,a.rcx,cert)||cert.refs==u32::MAX{return st.fail(c.gs_base,87,0);}cert.refs+=1;Ok(a.rcx)
+    });}
+    // CertCompareCertificate compares issuer and serial, not certificate trust.
+    // x64 CERT_INFO prefix: version at 0, serial blob at 8, issuer blob at 48.
+    if r.binding("crypt32.dll","CertCompareCertificate").is_none(){r.register_with_status("crypt32.dll","CertCompareCertificate",ServiceStatus::Partial,|a,_,m|{
+        if a.rcx as u32&0xffff!=1||a.rdx==0||a.r8==0{return Ok(0);}
+        fn blob(m:&GuestMemory,p:u64,off:u64)->Result<Option<Vec<u8>>,ExitReason>{let p=at(p,off)?;let n=m.read_u32(p).map_err(fault)? as usize;let data=m.read_u64(at(p,8)?).map_err(fault)?;if n==0||n>MAX_CERT||data==0{return Ok(None);}let mut v=vec![0;n];m.read_bytes(data,&mut v).map_err(fault)?;Ok(Some(v))}
+        let (Some(mut sa),Some(mut sb),Some(ia),Some(ib))=(blob(m,a.rdx,8)?,blob(m,a.r8,8)?,blob(m,a.rdx,48)?,blob(m,a.r8,48)?)else{return Ok(0);};while sa.len()>1&&sa.last()==Some(&0){sa.pop();}while sb.len()>1&&sb.last()==Some(&0){sb.pop();}Ok(u64::from(sa==sb&&ia==ib))
+    });}
+}
+
+// PHOENIX 200: isolated named stores. No system trust or host certificates
+// are imported. A provisioned certificate's store reference retains it.
+impl ServicesState{
+    pub fn provision_certificate_store200(&self,m:&GuestMemory,name:&str,p:u64)->bool{
+        if name.is_empty()||name.len()>128{return false;}let mut t=self.phoenix_certificates.lock().expect("guest certificates");let name=name.to_ascii_uppercase();if t.stores200.len()>=32&&!t.stores200.contains_key(&name){return false;}if t.stores200.get(&name).is_some_and(|v|v.contains(&p)){return true;}
+        let Some(c)=t.certs.get_mut(&p)else{return false;};if !intact(m,p,c)||c.refs==0||c.store_refs200==u32::MAX{return false;}c.store_refs200+=1;t.stores200.entry(name).or_default().insert(p);true
+    }
+}
+pub(super) fn register_stores200(r:&mut ImportRegistry,s:&Arc<ServicesState>){
+    macro_rules! bind{($n:expr,$f:expr)=>{if r.binding("crypt32.dll",$n).is_none(){r.register_with_status("crypt32.dll",$n,ServiceStatus::Partial,$f);}};}
+    let st=Arc::clone(s);bind!("CertOpenSystemStoreW",move |a,c,m|{
+        if a.rcx!=0||a.rdx==0{return st.fail(c.gs_base,87,0);}let mut units=Vec::new();let mut end=false;for i in 0..128u64{let x=m.read_u16(at(a.rdx,2*i)?).map_err(fault)?;if x==0{end=true;break;}units.push(x);}let Ok(name)=String::from_utf16(&units)else{return st.fail(c.gs_base,87,0);};if !end||name.is_empty(){return st.fail(c.gs_base,87,0);}let name=name.to_ascii_uppercase();let mut t=st.phoenix_certificates.lock().expect("guest certificates");if t.store_handles200.len()>=128||t.stores200.len()>=32&&!t.stores200.contains_key(&name){return st.fail(c.gs_base,8,0);}let Some(next)=t.store_next200.checked_add(1)else{return st.fail(c.gs_base,8,0);};let Some(h)=0x0000_7fe2_0000_0000u64.checked_add(next)else{return st.fail(c.gs_base,8,0);};t.store_next200=next;t.stores200.entry(name.clone()).or_default();t.store_handles200.insert(h,name);Ok(h)
+    });
+    let st=Arc::clone(s);bind!("CertCloseStore",move |a,c,_|{if a.rdx!=0{return st.fail(c.gs_base,50,0);}if st.phoenix_certificates.lock().expect("guest certificates").store_handles200.remove(&a.rcx).is_some(){Ok(1)}else{st.fail(c.gs_base,6,0)}});
+    let st=Arc::clone(s);bind!("CertFindCertificateInStore",move |a,c,m|{
+        let para=a.get(4,m).map_err(fault)?;let prev=a.get(5,m).map_err(fault)?;let mut t=st.phoenix_certificates.lock().expect("guest certificates");let Some(name)=t.store_handles200.get(&a.rcx).cloned()else{return st.fail(c.gs_base,6,0);};let members=t.stores200.get(&name).cloned().unwrap_or_default();
+        if prev!=0{if !members.contains(&prev)||!t.certs.get(&prev).is_some_and(|v|v.refs>0&&intact(m,prev,v)){return st.fail(c.gs_base,87,0);}t.certs.get_mut(&prev).unwrap().refs-=1;release_if_unused(&mut t,m,prev)?;}
+        if a.rdx as u32&1==0||a.r8!=0{return st.fail(c.gs_base,87,0);}let hash=match a.r9 as u32{0=>None,0x10000=>{if para==0||m.read_u32(para).map_err(fault)?!=20{return st.fail(c.gs_base,87,0);}let ptr=m.read_u64(at(para,8)?).map_err(fault)?;let mut b=[0;20];m.read_bytes(ptr,&mut b).map_err(fault)?;Some(b)},_=>return st.fail(c.gs_base,50,0)};
+        let found=members.into_iter().filter(|p|*p>prev).find(|p|t.certs.get(p).is_some_and(|v|intact(m,*p,v)&&v.refs<u32::MAX&&hash.is_none_or(|h|sha1::Sha1::digest(&v.der)[..]==h[..])));let Some(p)=found else{return st.fail(c.gs_base,0x80092004,0);};t.certs.get_mut(&p).unwrap().refs+=1;Ok(p)
+    });
+}
+
+// PHOENIX 201: explicitly decoded metadata from the same provider that admits CERT_INFO.
+#[derive(Default)]struct Metadata201{subject:Vec<u8>,issuer:Vec<u8>,eku:Option<Vec<String>>}
+impl ServicesState{
+    pub fn provision_certificate_metadata201(&self,m:&GuestMemory,cert:u64,subject:&str,issuer:&str,eku:Option<Vec<String>>)->bool{
+        if [subject,issuer].iter().any(|x|x.len()>4096||!x.is_ascii()||x.contains('\0')){return false;}
+        if eku.as_ref().is_some_and(|v|v.len()>64||v.iter().any(|x|x.len()>128||x.is_empty()||x.split('.').count()<2||x.split('.').any(|p|p.is_empty()||p.parse::<u32>().is_err()))){return false;}
+        let mut t=self.phoenix_certificates.lock().expect("guest certificates");if !t.certs.get(&cert).is_some_and(|c|intact(m,cert,c)){return false;}
+        t.meta201.insert(cert,Metadata201{subject:subject.as_bytes().to_vec(),issuer:issuer.as_bytes().to_vec(),eku});true
+    }
+}
+pub(super) fn register_metadata201(r:&mut ImportRegistry,s:&Arc<ServicesState>){
+    let st=s.clone();if r.binding("crypt32.dll","CertGetNameStringA").is_none(){r.register_with_status("crypt32.dll","CertGetNameStringA",ServiceStatus::Partial,move |a,c,m|{
+        let out=a.get(4,m).map_err(fault)?;let cap=a.get(5,m).map_err(fault)? as u32 as usize;
+        if a.rdx as u32!=4||a.r8 as u32&!1!=0||a.r9!=0{return st.fail(c.gs_base,50,0);}
+        let t=st.phoenix_certificates.lock().expect("guest certificates");if !t.certs.get(&a.rcx).is_some_and(|x|intact(m,a.rcx,x)){return st.fail(c.gs_base,87,0);}let Some(meta)=t.meta201.get(&a.rcx)else{return st.fail(c.gs_base,50,0);};let text=if a.r8&1!=0{&meta.issuer}else{&meta.subject};if out==0||cap==0{return Ok((text.len()+1) as u64);}let n=text.len().min(cap-1);let mut b=text[..n].to_vec();b.push(0);m.write_bytes(out,&b).map_err(fault)?;Ok(b.len() as u64)
+    });}
+    let st=s.clone();if r.binding("crypt32.dll","CertGetEnhancedKeyUsage").is_none(){r.register_with_status("crypt32.dll","CertGetEnhancedKeyUsage",ServiceStatus::Partial,move |a,c,m|{
+        if a.r9==0||!matches!(a.rdx as u32,0|2){return st.fail(c.gs_base,87,0);}
+        let t=st.phoenix_certificates.lock().expect("guest certificates");if !t.certs.get(&a.rcx).is_some_and(|x|intact(m,a.rcx,x)){return st.fail(c.gs_base,87,0);}let Some(meta)=t.meta201.get(&a.rcx)else{return st.fail(c.gs_base,50,0);};let Some(eku)=&meta.eku else{return st.fail(c.gs_base,0x80092004,0);};
+        let need=16+8*eku.len()+eku.iter().map(|x|x.len()+1).sum::<usize>();let cap=m.read_u32(a.r9).map_err(fault)? as usize;m.check_write(a.r9,4).map_err(fault)?;if a.r8==0{m.write_u32(a.r9,need as u32).map_err(fault)?;return Ok(1);}if cap<need{m.write_u32(a.r9,need as u32).map_err(fault)?;return st.fail(c.gs_base,234,0);}
+        m.check_write(a.r8,need).map_err(fault)?;let mut bytes=vec![0;need];p32(&mut bytes,0,eku.len() as u32);if !eku.is_empty(){p64(&mut bytes,8,at(a.r8,16)?);}let mut offset=16+8*eku.len();for (i,oid) in eku.iter().enumerate(){p64(&mut bytes,16+8*i,at(a.r8,offset as u64)?);bytes[offset..offset+oid.len()].copy_from_slice(oid.as_bytes());offset+=oid.len()+1;}m.write_bytes(a.r8,&bytes).map_err(fault)?;m.write_u32(a.r9,need as u32).map_err(fault)?;Ok(1)
+    });}
+    // Binary blob query for a certificate already admitted by the decoder.
+    // Unknown blobs are not declared certificates, and no trust is asserted.
+    let st=s.clone();if r.binding("crypt32.dll","CryptQueryObject").is_none(){r.register_with_status("crypt32.dll","CryptQueryObject",ServiceStatus::Partial,move |a,c,m|{
+        let flags=a.get(4,m).map_err(fault)?;let enc=a.get(5,m).map_err(fault)?;let kind=a.get(6,m).map_err(fault)?;let fmt=a.get(7,m).map_err(fault)?;let store=a.get(8,m).map_err(fault)?;let msg=a.get(9,m).map_err(fault)?;let out=a.get(10,m).map_err(fault)?;
+        if a.rcx as u32!=2||a.rdx==0||a.r8&2==0||a.r9&2==0||flags!=0||store!=0{return st.fail(c.gs_base,50,0);}let n=m.read_u32(a.rdx).map_err(fault)? as usize;if n==0||n>MAX_CERT{return st.fail(c.gs_base,87,0);}let p=m.read_u64(at(a.rdx,8)?).map_err(fault)?;let mut der=vec![0;n];m.read_bytes(p,&mut der).map_err(fault)?;
+        let mut t=st.phoenix_certificates.lock().expect("guest certificates");let Some(cert)=t.certs.iter().find(|(p,v)|v.der==der&&v.refs<u32::MAX&&intact(m,**p,v)).map(|(&p,_)|p)else{return st.fail(c.gs_base,0x80092009,0);};for (p,n) in [(enc,4),(kind,4),(fmt,4),(msg,8),(out,8)]{if p!=0{m.check_write(p,n).map_err(fault)?;}}if enc!=0{m.write_u32(enc,1).map_err(fault)?;}if kind!=0{m.write_u32(kind,1).map_err(fault)?;}if fmt!=0{m.write_u32(fmt,1).map_err(fault)?;}if msg!=0{m.write_u64(msg,0).map_err(fault)?;}if out!=0{m.write_u64(out,cert).map_err(fault)?;t.certs.get_mut(&cert).unwrap().refs+=1;}Ok(1)
+    });}
 }

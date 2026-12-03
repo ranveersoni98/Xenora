@@ -622,3 +622,47 @@ pub(super) fn register_phoenix_registry(registry:&mut crate::imports::ImportRegi
         status(&st,c.gs_base,result)
     });
 }
+
+
+// PHOENIX 197: additional operations on the existing isolated guest registry.
+pub(super) fn register_batch197(registry:&mut crate::imports::ImportRegistry,state:&std::sync::Arc<ServicesState>){
+    use crate::imports::ServiceStatus;
+    let st=std::sync::Arc::clone(state);
+    let module="api-ms-win-core-registry-l1-1-0.dll";
+    if registry.binding(module,"RegOpenCurrentUser").is_none(){registry.register_with_status(module,"RegOpenCurrentUser",ServiceStatus::Partial,move |a,c,m|{
+        let result=(||->RegistryResult<()> {if a.rdx==0{return Err(ERROR_INVALID_PARAMETER.into());}let access=requested_access(a.rcx as u32)?;
+            let mut r=st.guest_registry().lock().expect("guest registry");let h=r.available_handle()?;m.write_u64(a.rdx,h)?;r.insert_handle(h,String::new(),access);Ok(())})();status(&st,c.gs_base,result)
+    });}
+    let st=std::sync::Arc::clone(state);
+    if registry.binding(module,"RegEnumKeyExW").is_none(){registry.register_with_status(module,"RegEnumKeyExW",ServiceStatus::Partial,move |a,c,m|{
+        let reserved=a.get(4,m).map_err(ExitReason::MemoryFault)?;let class=a.get(5,m).map_err(ExitReason::MemoryFault)?;
+        let classlen=a.get(6,m).map_err(ExitReason::MemoryFault)?;let time=a.get(7,m).map_err(ExitReason::MemoryFault)?;
+        let result=(||->RegistryResult<()> {
+            if reserved!=0||a.r8==0||a.r9==0||(class!=0&&classlen==0){return Err(ERROR_INVALID_PARAMETER.into());}
+            let r=st.guest_registry().lock().expect("guest registry");let (root,parent,access)=r.key(a.rcx)?;
+            if root!=HKCU{return Err(259u32.into());}if access&KEY_QUERY_VALUE==0{return Err(ERROR_ACCESS_DENIED.into());}
+            let prefix=if parent.is_empty(){String::new()}else{format!("{parent}\\")};
+            let child=r.keys.keys().filter_map(|k|k.strip_prefix(&prefix)).filter(|s|!s.is_empty()&&!s.contains('\\')).nth(a.rdx as u32 as usize).ok_or(259u32)?;
+            let v:Vec<u16>=child.encode_utf16().chain([0]).collect();let cap=m.read_u32(a.r9)?;
+            if cap<v.len() as u32{return Err(ERROR_MORE_DATA.into());}
+            if class!=0&&m.read_u32(classlen)?==0{return Err(ERROR_MORE_DATA.into());}
+            m.check_write(a.r8,v.len()*2)?;m.check_write(a.r9,4)?;
+            if classlen!=0{m.check_write(classlen,4)?;}if class!=0{m.check_write(class,2)?;}if time!=0{m.check_write(time,8)?;}
+            let b:Vec<u8>=v.iter().copied().flat_map(u16::to_le_bytes).collect();m.write_bytes(a.r8,&b)?;m.write_u32(a.r9,v.len() as u32-1)?;
+            if class!=0{m.write_u16(class,0)?;}if classlen!=0{m.write_u32(classlen,0)?;}if time!=0{m.write_u64(time,0)?;}Ok(())
+        })();status(&st,c.gs_base,result)
+    });}
+    let st=std::sync::Arc::clone(state);let module="api-ms-win-core-registry-l1-1-1.dll";
+    if registry.binding(module,"RegSetKeyValueW").is_none(){registry.register_with_status(module,"RegSetKeyValueW",ServiceStatus::Partial,move |a,c,m|{
+        let data=a.get(4,m).map_err(ExitReason::MemoryFault)?;let size=a.get(5,m).map_err(ExitReason::MemoryFault)?;
+        let result=(||->RegistryResult<()> {
+            if a.r9 as u32!=REG_DWORD{return Err(ERROR_NOT_SUPPORTED.into());}if data==0||size as u32!=DWORD_BYTES{return Err(ERROR_INVALID_PARAMETER.into());}
+            let mut r=st.guest_registry().lock().expect("guest registry");let (root,parent,access)=r.key(a.rcx)?;
+            if root!=HKCU||access&KEY_SET_VALUE==0{return Err(ERROR_ACCESS_DENIED.into());}
+            let path=relative_path(parent,&read_name(m,a.rdx,true)?)?;let name=canonical_name(&read_name(m,a.r8,true)?);let value=m.read_u32(data)?;
+            let mut missing=Vec::new();let mut sofar=String::new();for part in path.split('\\').filter(|s|!s.is_empty()) {if !sofar.is_empty(){sofar.push('\\');}sofar.push_str(part);if !r.keys.contains_key(&sofar){missing.push(sofar.clone());}}
+            let new=!r.keys.get(&path).is_some_and(|v|v.contains_key(&name));if r.keys.len()+missing.len()>MAX_KEYS||(new&&r.value_count>=MAX_VALUES){return Err(ERROR_NOT_ENOUGH_MEMORY.into());}
+            for key in missing{r.keys.insert(key,BTreeMap::new());}r.keys.get_mut(&path).expect("registry path").insert(name,value);if new{r.value_count+=1;}Ok(())
+        })();status(&st,c.gs_base,result)
+    });}
+}

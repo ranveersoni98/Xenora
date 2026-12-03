@@ -147,7 +147,7 @@ fn read_semaphore_name(memory: &GuestMemory, address: u64, wide: bool) -> Result
     read_waitable_name(memory, address, wide, true)
 }
 
-fn read_waitable_name(
+pub(super) fn read_waitable_name(
     memory: &GuestMemory,
     address: u64,
     wide: bool,
@@ -267,7 +267,7 @@ fn insert_mutex(
     };
     let mut objects = state.objects.lock().expect("guest object state");
     if let Some(text) = &name {
-        if find_semaphore(&objects, state, text).is_some() {
+        if find_semaphore(&objects, state, text).is_some() || find_named_event200(&objects,state,text).is_some() || super::file_mapping::named_mapping203(&objects,state,text).is_some() {
             return state.fail(teb, ERROR_INVALID_HANDLE, 0);
         }
         if let Some(object) = find_named_mutex(&objects, state, text) {
@@ -744,7 +744,7 @@ fn create_semaphore_inner(
     };
     let mut objects = state.objects.lock().expect("guest object state");
     if let Some(text) = &name
-        && find_named_mutex(&objects, state, text).is_some()
+        && (find_named_mutex(&objects, state, text).is_some() || find_named_event200(&objects,state,text).is_some() || super::file_mapping::named_mapping203(&objects,state,text).is_some())
     {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     }
@@ -1036,4 +1036,38 @@ mod tests {
         // A retained pending wait can still see the old object.
         assert!(object.lock().unwrap().is_ready(0));
     }
+}
+
+
+pub(super) fn open_mutex_batch198(state:&Arc<ServicesState>,m:&GuestMemory,teb:u64,access:u64,inherit:u64,name:u64)->Result<u64,ExitReason>{
+    let access=access as u32;if inherit!=0||access&!MUTEX_ALL_ACCESS!=0{return state.fail(teb,ERROR_NOT_SUPPORTED,0);}
+    if name==0{return state.fail(teb,ERROR_INVALID_NAME,0);}let text=match read_waitable_name(m,name,true,true){Ok(v)=>v,Err(e)=>return state.fail(teb,e,0)};
+    let mut o=state.objects.lock().expect("guest object state");let Some(obj)=find_named_mutex(&o,state,&text)else{return state.fail(teb,ERROR_FILE_NOT_FOUND,0);};insert_waitable_handle(&mut o,state,teb,obj,access)
+}
+
+// PHOENIX 200: named events use the same waitable object and access checks.
+fn find_named_event200(o:&ObjectState,s:&ServicesState,name:&str)->Option<Arc<Mutex<Waitable>>>{
+    let object=o.named_events200.get(&(s.process_id,name.to_owned()))?.upgrade()?;
+    o.handles.values().any(|v|matches!(v,GuestObject::Waitable{state,..} if Arc::ptr_eq(state,&object))).then_some(object)
+}
+pub(super) fn create_named_event200(s:&ServicesState,m:&GuestMemory,teb:u64,attrs:u64,name:u64,flags:u32,access:u32)->Result<u64,ExitReason>{
+    if name==0{return create_event_ex_typed(s,teb,attrs,name,flags as u64,access as u64);}
+    if attrs!=0||access&!EVENT_ALL_ACCESS!=0{return s.fail(teb,ERROR_NOT_SUPPORTED,0);}if flags&!3!=0{return s.fail(teb,ERROR_INVALID_PARAMETER,0);}
+    if !m.can_read(name,2){return s.fail(teb,ERROR_NOT_SUPPORTED,0);}
+    let name=match read_waitable_name(m,name,true,true){Ok(v)=>v,Err(e)=>return s.fail(teb,e,0)};let mut o=s.objects.lock().expect("guest object state");
+    if find_named_mutex(&o,s,&name).is_some()||find_semaphore(&o,s,&name).is_some()||super::file_mapping::named_mapping203(&o,s,&name).is_some(){return s.fail(teb,ERROR_INVALID_HANDLE,0);}
+    if let Some(object)=find_named_event200(&o,s,&name){let h=insert_waitable_handle(&mut o,s,teb,object,access)?;if h!=0{s.set_last_error(teb,ERROR_ALREADY_EXISTS);}return Ok(h);}
+    o.named_events200.retain(|_,w|w.strong_count()!=0);if o.named_events200.len()>=128{return s.fail(teb,ERROR_NOT_ENOUGH_MEMORY,0);}
+    let object=Arc::new(Mutex::new(Waitable::Event{manual_reset:flags&1!=0,signaled:flags&2!=0}));let h=insert_waitable_handle(&mut o,s,teb,Arc::clone(&object),access)?;if h!=0{o.named_events200.insert((s.process_id,name),Arc::downgrade(&object));s.set_last_error(teb,0);}Ok(h)
+}
+pub(super) fn register_named_event200(r:&mut crate::imports::ImportRegistry,state:&Arc<ServicesState>){
+    let module="api-ms-win-core-synch-l1-1-0.dll";if r.binding(module,"OpenEventW").is_some(){return;}let s=Arc::clone(state);r.register_with_status(module,"OpenEventW",crate::imports::ServiceStatus::Partial,move |a,c,m|{
+        let access=a.rcx as u32;if a.rdx!=0||access&!EVENT_ALL_ACCESS!=0{return s.fail(c.gs_base,ERROR_NOT_SUPPORTED,0);}if a.r8==0{return s.fail(c.gs_base,ERROR_INVALID_NAME,0);}let name=match read_waitable_name(m,a.r8,true,true){Ok(v)=>v,Err(e)=>return s.fail(c.gs_base,e,0)};let mut o=s.objects.lock().expect("guest object state");let Some(object)=find_named_event200(&o,&s,&name)else{return s.fail(c.gs_base,ERROR_FILE_NOT_FOUND,0);};insert_waitable_handle(&mut o,&s,c.gs_base,object,access)
+    });
+}
+
+
+// Named kernel-object namespace collision check for paging-file mappings.
+pub(super) fn named_waitable_exists203(o:&ObjectState,s:&ServicesState,name:&str)->bool{
+    find_named_mutex(o,s,name).is_some()||find_semaphore(o,s,name).is_some()||find_named_event200(o,s,name).is_some()
 }

@@ -253,6 +253,26 @@ pub(super) fn register(r:&mut ImportRegistry, state:&Arc<ServicesState>) {
         if a.rcx==0||a.r8==0||(a.rdx as u32 as i32) < -1||(a.r9 as u32 as i32) < -1||ignore>1 {return st.fail(c.gs_base,87,0);}
         ordinal(m,a.rcx,a.rdx as u32 as i32,a.r8,a.r9 as u32 as i32,ignore!=0)
     });
+    // Batch 195A: public RPC UUID conversion, not RPC transport.
+    bind!("rpcrt4.dll","UuidFromStringW",|a,_,m|{
+        let bytes = if a.rcx == 0 {
+            [0u8; 16]
+        } else {
+            let mut s = [0u16; 36];
+            for (i, unit) in s.iter_mut().enumerate() {
+                *unit = wide(m, a.rcx, i as u64)?;
+                if *unit == 0 { return Ok(1705); }
+            }
+            if wide(m, a.rcx, 36)? != 0 { return Ok(1705); }
+            match batch195_uuid_bytes(&s) {
+                Some(bytes) => bytes,
+                None => return Ok(1705),
+            }
+        };
+        m.validate_access(a.rdx, 16, "write").map_err(ExitReason::MemoryFault)?;
+        m.write_bytes(a.rdx, &bytes).map_err(ExitReason::MemoryFault)?;
+        Ok(0)
+    });
     bind!("ntdll.dll","RtlInitUnicodeString",|a,_,m|{
         let len=if a.rdx==0{0}else{read_wide(m,a.rdx)?.len()*2};
         if len>65532 {return Err(UNSUPPORTED);}
@@ -263,4 +283,30 @@ pub(super) fn register(r:&mut ImportRegistry, state:&Arc<ServicesState>) {
         m.write_bytes(a.rcx,&out).map_err(ExitReason::MemoryFault)?;
         Ok(0)
     });
+}
+
+
+// UUID text uses hexadecimal fields; Windows stores the first three fields LE.
+fn batch195_uuid_bytes(s: &[u16; 36]) -> Option<[u8; 16]> {
+    let mut out = [0u8; 16];
+    let mut n = 0;
+    for (i, &c) in s.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != 45 { return None; }
+            continue;
+        }
+        let digit = match c {
+            48..=57 => (c - 48) as u8,
+            65..=70 => (c - 65 + 10) as u8,
+            97..=102 => (c - 97 + 10) as u8,
+            _ => return None,
+        };
+        if n % 2 == 0 { out[n / 2] = digit << 4; }
+        else { out[n / 2] |= digit; }
+        n += 1;
+    }
+    out[..4].reverse();
+    out[4..6].reverse();
+    out[6..8].reverse();
+    Some(out)
 }

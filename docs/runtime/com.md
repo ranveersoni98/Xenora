@@ -43,6 +43,18 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoSwitchCallContext` stores a borrowed per-membership call-context pointer
+without adding a reference, as documented for custom marshalers, and returns
+the previous pointer. Xenora deliberately validates a non-null replacement as
+either a typed host object or executable guest `IUnknown` implementation; that
+validation is a Xenora safety policy, not proof of authentication. The state
+is discarded with the apartment membership. `CoGetCallContext` writes null
+before querying the current context. Typed host objects use Xenora's interface
+lookup and reference rules, while guest-owned objects enter their real guest
+`QueryInterface` implementation through the callback task machinery. Xenora
+provides no default COM+ security call context, no DCOM authentication or
+impersonation token, and no outbound remote call context.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

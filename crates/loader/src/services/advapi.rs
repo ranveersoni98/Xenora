@@ -10,6 +10,7 @@
 //! is the observable behavior of the API.
 
 mod bcrypt;
+pub(crate) use bcrypt::register_asym209;
 
 pub(crate) use bcrypt::{
     CngState, bcrypt_close_algorithm_provider_typed, bcrypt_create_hash_typed,
@@ -860,7 +861,7 @@ pub(super) fn check_token_membership_typed(
     output: u64,
 ) -> Result<u64, ExitReason> {
     if token != 0 && token != MACHINE_TOKEN {
-        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        return super::win32_compat_batch208::membership(state,memory,teb,token,sid,output);
     }
     if sid == 0 || output == 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
@@ -1035,7 +1036,7 @@ pub(super) fn get_token_information_typed(
     return_length: u64,
 ) -> Result<u64, ExitReason> {
     if token != MACHINE_TOKEN {
-        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        return super::win32_compat_batch208::information(state,memory,teb,token,class,output,length,return_length);
     }
     if class != 1 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);

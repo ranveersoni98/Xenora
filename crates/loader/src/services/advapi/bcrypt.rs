@@ -7,6 +7,8 @@
 //! `sha1` and `md-5`; expectations in tests are independent known answers.
 
 use super::{ServicesState, fill_random};
+mod asym209;
+pub(crate) use asym209::register as register_asym209;
 use crate::cpu::ExitReason;
 use crate::memory::{DYNAMIC_BUDGET, GuestMemory};
 use std::collections::BTreeMap;
@@ -45,12 +47,14 @@ pub(crate) enum CngAlgorithm {
     Sha256,
     Sha384,
     Sha512,
+    EcdsaP256,
 }
 
 impl CngAlgorithm {
     fn name(self) -> &'static str {
         match self {
             Self::Rng => "RNG",
+            Self::EcdsaP256 => "ECDSA_P256",
             Self::Md5 => "MD5",
             Self::Sha1 => "SHA1",
             Self::Sha256 => "SHA256",
@@ -66,7 +70,7 @@ impl CngAlgorithm {
             Self::Sha256 => 32,
             Self::Sha384 => 48,
             Self::Sha512 => 64,
-            Self::Rng => 0,
+            Self::Rng | Self::EcdsaP256 => 0,
         }
     }
 
@@ -74,7 +78,7 @@ impl CngAlgorithm {
         match self {
             Self::Md5 | Self::Sha1 | Self::Sha256 => 64,
             Self::Sha384 | Self::Sha512 => 128,
-            Self::Rng => 0,
+            Self::Rng | Self::EcdsaP256 => 0,
         }
     }
 }
@@ -97,6 +101,7 @@ impl DigestState {
     fn new(algorithm: CngAlgorithm, hmac_enabled: bool, key: &[u8]) -> Option<Self> {
         use digest::Digest;
         use hmac::Mac;
+        if algorithm.digest_length()==0{return None;}
         if hmac_enabled {
             return Some(match algorithm {
                 CngAlgorithm::Md5 => {
@@ -114,7 +119,7 @@ impl DigestState {
                 CngAlgorithm::Sha512 => {
                     Self::HmacSha512(<hmac::Hmac<sha2::Sha512> as Mac>::new_from_slice(key).ok()?)
                 }
-                CngAlgorithm::Rng => unreachable!("RNG has no hash digest"),
+                CngAlgorithm::Rng | CngAlgorithm::EcdsaP256 => unreachable!("non-hash algorithm"),
             });
         }
         Some(match algorithm {
@@ -123,7 +128,7 @@ impl DigestState {
             CngAlgorithm::Sha256 => Self::Sha256(sha2::Sha256::new()),
             CngAlgorithm::Sha384 => Self::Sha384(sha2::Sha384::new()),
             CngAlgorithm::Sha512 => Self::Sha512(sha2::Sha512::new()),
-            CngAlgorithm::Rng => unreachable!("RNG has no hash digest"),
+            CngAlgorithm::Rng | CngAlgorithm::EcdsaP256 => unreachable!("non-hash algorithm"),
         })
     }
 
@@ -182,6 +187,7 @@ struct HashObject {
 pub(crate) struct CngState {
     providers: BTreeMap<u64, Provider>,
     hashes: BTreeMap<u64, HashObject>,
+    keys209: BTreeMap<u64, asym209::Key209>,
 }
 
 fn status(code: u32) -> Result<u64, ExitReason> {
@@ -211,6 +217,7 @@ fn provider_name(memory: &GuestMemory, address: u64) -> Result<String, u32> {
 fn algorithm_name(name: &str) -> Option<CngAlgorithm> {
     match name {
         "RNG" => Some(CngAlgorithm::Rng),
+        "ECDSA_P256" => Some(CngAlgorithm::EcdsaP256),
         "MD5" => Some(CngAlgorithm::Md5),
         "SHA1" => Some(CngAlgorithm::Sha1),
         "SHA256" => Some(CngAlgorithm::Sha256),
@@ -238,6 +245,8 @@ fn object_property(algorithm: CngAlgorithm, property: &str) -> Option<Vec<u8>> {
         "HashDigestLength" if algorithm.digest_length() != 0 => dword(algorithm.digest_length()),
         "HashBlockLength" if algorithm.block_length() != 0 => dword(algorithm.block_length()),
         "ObjectLength" if algorithm.digest_length() != 0 => dword(OBJECT_LENGTH),
+        "KeyLength" if algorithm==CngAlgorithm::EcdsaP256 => dword(256),
+        "KeyLengths" if algorithm==CngAlgorithm::EcdsaP256 => Some([256u32,256,0].into_iter().flat_map(u32::to_le_bytes).collect()),
         "AlgorithmName" => Some(
             algorithm
                 .name()
@@ -294,7 +303,7 @@ pub(crate) fn bcrypt_open_algorithm_provider_typed(
         ) {
             return Err(STATUS_NOT_FOUND);
         }
-        if algorithm == CngAlgorithm::Rng && flags != 0 {
+        if matches!(algorithm,CngAlgorithm::Rng|CngAlgorithm::EcdsaP256) && flags != 0 {
             return Err(STATUS_NOT_SUPPORTED);
         }
         if cng.providers.len() >= MAX_PROVIDERS {
@@ -723,6 +732,8 @@ pub(crate) fn bcrypt_get_property_typed(
         let property = provider_name(memory, property_address)?;
         let algorithm = if let Some(opened) = cng.providers.get(&object_handle) {
             opened.algorithm
+        } else if cng.keys209.contains_key(&object_handle) {
+            CngAlgorithm::EcdsaP256
         } else if let Some(object) = cng.hashes.get(&object_handle) {
             object.algorithm
         } else {

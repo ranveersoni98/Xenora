@@ -28,7 +28,7 @@ fn p64(b:&mut [u8],o:usize,v:u64){b[o..o+8].copy_from_slice(&v.to_le_bytes());}
 // means validation is unavailable. This API is not accessible from guest code.
 type Validator=Arc<dyn Fn(u64,Option<u64>,&[(u64,Vec<u8>)])->Option<Vec<(u64,u32,u32)>>+Send+Sync>;
 struct Cert{der:Vec<u8>,info:u64,refs:u32,chain_refs:u32,store_refs200:u32}
-struct Chain{members:Vec<u64>}
+struct Chain{members:Vec<u64>,search_store208:Option<u64>}
 #[derive(Default)]
 pub(super) struct Certificates{certs:BTreeMap<u64,Cert>,chains:BTreeMap<u64,Chain>,validator:Option<Validator>,stores200:BTreeMap<String,BTreeSet<u64>>,store_handles200:BTreeMap<u64,String>,store_next200:u64,meta201:BTreeMap<u64,Metadata201>}
 impl ServicesState{
@@ -94,13 +94,18 @@ fn build_chain(s:&ServicesState,a:&Win64Args,teb:u64,m:&mut GuestMemory)->Result
     let mut parameters=vec![0;size];m.read_bytes(para,&mut parameters).map_err(fault)?;
     if parameters[4..].iter().any(|b|*b!=0){return s.fail(teb,50,0);}
     let time=if a.r8==0{None}else{Some(m.read_u64(a.r8).map_err(fault)?)};
+    let p=build_chain_core208(s,teb,m,a.rdx,time)?;
+    if p==0{return Ok(0);}
+    if let Err(e)=m.write_u64(out,p){free_chain(s,m,p)?;return Err(fault(e));}Ok(1)
+}
+fn build_chain_core208(s:&ServicesState,teb:u64,m:&mut GuestMemory,leaf:u64,time:Option<u64>)->Result<u64,ExitReason>{
     let (validator,certs)={let t=s.phoenix_certificates.lock().expect("guest certificates");
-        if !t.certs.get(&a.rdx).is_some_and(|c|intact(m,a.rdx,c)){return s.fail(teb,87,0);}
+        if !t.certs.get(&leaf).is_some_and(|c|intact(m,leaf,c)){return s.fail(teb,87,0);}
         let Some(validator)=t.validator.clone() else{return s.fail(teb,50,0);};
         (validator,t.certs.iter().filter(|(p,c)|intact(m,**p,c)).map(|(&p,c)|(p,c.der.clone())).collect::<Vec<_>>())
     };
-    let Some(elements)=validator(a.rdx,time,&certs) else{return s.fail(teb,50,0);};
-    if elements.is_empty()||elements.len()>16||elements[0].0!=a.rdx{return s.fail(teb,87,0);}
+    let Some(elements)=validator(leaf,time,&certs) else{return s.fail(teb,50,0);};
+    if elements.is_empty()||elements.len()>16||elements[0].0!=leaf{return s.fail(teb,87,0);}
     let mut t=s.phoenix_certificates.lock().expect("guest certificates");
     let mut seen=BTreeSet::new();
     if t.chains.len()>=128{return s.fail(teb,8,0);}
@@ -117,10 +122,10 @@ fn build_chain(s:&ServicesState,a:&Win64Args,teb:u64,m:&mut GuestMemory)->Result
     for (i,&(cert,err,info)) in elements.iter().enumerate(){let o=elem_start+i*56;
         p64(&mut data,120+8*i,p+o as u64);p32(&mut data,o,56);p64(&mut data,o+8,cert);p32(&mut data,o+16,err);p32(&mut data,o+20,info);
     }
-    if let Err(e)=m.write_bytes(p,&data).and_then(|_|m.write_u64(out,p)){m.release_heap_allocation(PROCESS_HEAP,p);return Err(fault(e));}
+    if let Err(e)=m.write_bytes(p,&data){m.release_heap_allocation(PROCESS_HEAP,p);return Err(fault(e));}
     let members=elements.iter().map(|e|e.0).collect::<Vec<_>>();
     for id in &members{t.certs.get_mut(id).expect("validated context").chain_refs+=1;}
-    t.chains.insert(p,Chain{members});Ok(1)
+    t.chains.insert(p,Chain{members,search_store208:None});Ok(p)
 }
 fn free_context(s:&ServicesState,teb:u64,m:&mut GuestMemory,p:u64)->Result<u64,ExitReason>{
     if p==0{return Ok(1);}
@@ -301,4 +306,42 @@ pub(super) fn register_metadata201(r:&mut ImportRegistry,s:&Arc<ServicesState>){
         if a.rcx as u32!=2||a.rdx==0||a.r8&2==0||a.r9&2==0||flags!=0||store!=0{return st.fail(c.gs_base,50,0);}let n=m.read_u32(a.rdx).map_err(fault)? as usize;if n==0||n>MAX_CERT{return st.fail(c.gs_base,87,0);}let p=m.read_u64(at(a.rdx,8)?).map_err(fault)?;let mut der=vec![0;n];m.read_bytes(p,&mut der).map_err(fault)?;
         let mut t=st.phoenix_certificates.lock().expect("guest certificates");let Some(cert)=t.certs.iter().find(|(p,v)|v.der==der&&v.refs<u32::MAX&&intact(m,**p,v)).map(|(&p,_)|p)else{return st.fail(c.gs_base,0x80092009,0);};for (p,n) in [(enc,4),(kind,4),(fmt,4),(msg,8),(out,8)]{if p!=0{m.check_write(p,n).map_err(fault)?;}}if enc!=0{m.write_u32(enc,1).map_err(fault)?;}if kind!=0{m.write_u32(kind,1).map_err(fault)?;}if fmt!=0{m.write_u32(fmt,1).map_err(fault)?;}if msg!=0{m.write_u64(msg,0).map_err(fault)?;}if out!=0{m.write_u64(out,cert).map_err(fault)?;t.certs.get_mut(&cert).unwrap().refs+=1;}Ok(1)
     });}
+}
+
+// PHOENIX 208: search the explicitly provisioned store without requiring a
+// private key, using the existing independent chain validator and trust masks.
+// No-key mode is a documented search criterion, not a verification override.
+fn find_chain208(s:&ServicesState,a:&Win64Args,teb:u64,m:&mut GuestMemory)->Result<u64,ExitReason>{
+    let para=a.get(4,m).map_err(fault)?;let prev=a.get(5,m).map_err(fault)?;
+    let after=if prev!=0{
+        let origin={let t=s.phoenix_certificates.lock().expect("guest certificates");t.chains.get(&prev).map(|c|(c.search_store208,c.members.first().copied()))};
+        let Some((store,Some(leaf)))=origin else{return s.fail(teb,87,0);};
+        free_chain(s,m,prev)?;
+        if store!=Some(a.rcx){return s.fail(teb,87,0);}leaf
+    }else{0};
+    let members={let t=s.phoenix_certificates.lock().expect("guest certificates");let Some(name)=t.store_handles200.get(&a.rcx)else{return s.fail(teb,6,0);};t.stores200.get(name).cloned().unwrap_or_default()};
+    if a.rdx as u32&0xffff!=1||a.r9 as u32!=1||para==0{return s.fail(teb,87,0);}
+    let flags=a.r8 as u32;
+    // No available private-key association in this runtime. Do not claim one.
+    if flags&0x4000==0{return s.fail(teb,0x80092004,0);}
+    if flags&!0x4000!=0{return s.fail(teb,50,0);}
+    let size=m.read_u32(para).map_err(fault)? as usize;
+    if !matches!(size,56|72){return s.fail(teb,50,0);}
+    let mut buf=vec![0;size];m.read_bytes(para,&mut buf).map_err(fault)?;
+    // All-issuer/all-usage query only; do not silently drop requested filters.
+    // x64 fields: cbSize, padding, usage, keySpec, acquireFlags, cIssuer,
+    // padding, rgIssuer, callback, callbackArg (56 bytes with alignment).
+    if buf[4..].iter().any(|b|*b!=0){return s.fail(teb,50,0);}
+    for leaf in members.into_iter().filter(|p|*p>after){
+        let valid={let t=s.phoenix_certificates.lock().expect("guest certificates");t.certs.get(&leaf).is_some_and(|c|intact(m,leaf,c))};
+        if !valid{continue;}
+        let chain=build_chain_core208(s,teb,m,leaf,None)?;
+        if chain==0{return Ok(0);}
+        s.phoenix_certificates.lock().expect("guest certificates").chains.get_mut(&chain).expect("new chain").search_store208=Some(a.rcx);
+        return Ok(chain);
+    }
+    s.fail(teb,0x80092004,0)
+}
+pub(super) fn register_find208(r:&mut ImportRegistry,s:&Arc<ServicesState>){
+    let st=s.clone();r.register_with_status("crypt32.dll","CertFindChainInStore",ServiceStatus::Partial,move |a,c,m|find_chain208(&st,a,c.gs_base,m));
 }

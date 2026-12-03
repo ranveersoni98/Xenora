@@ -6,6 +6,10 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Fixed
+
+- Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.
+
 ### Added
 
 - Split resource ownership into recorded references (live command lists), descriptor references (shader resource views in heaps), guest GPU mappings, and in-flight submissions. `destroy_resource` refuses while any category is live, and a failed submission keeps its resources attributed until the list is reset. In-flight ownership is retired only when the synchronous executor returns successfully; `queue_retired_submissions` is explicitly not a GPU-fence signal. Tests: `graphics_resource_lifetime`.

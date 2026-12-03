@@ -22,6 +22,8 @@ mod llvm_xcheck;
 mod offscreen;
 #[path = "native/presentation.rs"]
 mod presentation;
+#[path = "native/render_fence.rs"]
+mod render_fence;
 #[path = "native/submission.rs"]
 mod submission;
 #[path = "native/texture.rs"]

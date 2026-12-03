@@ -43,6 +43,10 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoFreeUnusedLibraries` and `CoFreeUnusedLibrariesEx` are vacuously inert:
+Xenora dynamically loads no unloadable COM server DLLs, so there is no active
+or candidate unload list and no `DllCanUnloadNow` enumeration to perform.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

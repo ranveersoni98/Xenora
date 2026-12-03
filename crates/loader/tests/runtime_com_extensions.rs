@@ -10,6 +10,8 @@ const COM: &str = "combase.dll";
 const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
+    (COM, "CoFreeUnusedLibraries"),
+    (COM, "CoFreeUnusedLibrariesEx"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
@@ -128,6 +130,16 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn com_unused_library_cleanup_is_vacuously_inert() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    // No COM initialization is needed: there is no unloadable-server list in
+    // Xenora, so both documented void entry points are vacuously inert.
+    guest.call("CoFreeUnusedLibraries", &[]);
+    guest.call("CoFreeUnusedLibrariesEx", &[0, 0]);
+    guest.call("CoFreeUnusedLibrariesEx", &[u64::from(u32::MAX), 0]);
 }
 
 #[test]

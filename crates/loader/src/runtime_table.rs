@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1150] = [
+pub static SERVICES: [ServiceMetadata; 1152] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3213,6 +3213,28 @@ pub static SERVICES: [ServiceMetadata; 1150] = [
         failure: "never; a thread with no outstanding initialization is left unchanged",
         reference: "combaseapi.h CoUninitialize",
         tests: &["co_uninitialize_balances_each_initialization"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoFreeUnusedLibraries",
+        parameters: &[],
+        result: "void",
+        status: ServiceStatus::Implemented,
+        aliases: &["ole32.dll"],
+        failure: "never; Xenora loads no unloadable COM server DLLs, so there are no unload candidates",
+        reference: "combaseapi.h CoFreeUnusedLibraries",
+        tests: &["runtime_com_extensions::com_unused_library_cleanup_is_vacuously_inert"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoFreeUnusedLibrariesEx",
+        parameters: &[Parameter { name: "unload_delay", kind: "u32" }, Parameter { name: "reserved", kind: "u32" }],
+        result: "void",
+        status: ServiceStatus::Implemented,
+        aliases: &["ole32.dll"],
+        failure: "never; Xenora has no active-DLL or candidate-unload list whose timing could apply",
+        reference: "combaseapi.h CoFreeUnusedLibrariesEx",
+        tests: &["runtime_com_extensions::com_unused_library_cleanup_is_vacuously_inert"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -15236,6 +15258,22 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let _ = args;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_uninitialize(&mut context)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoFreeUnusedLibraries", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::co_free_unused_libraries(&mut context)?;
+        Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoFreeUnusedLibrariesEx", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let () = handlers::co_free_unused_libraries_ex(&mut context, a0, a1)?;
         Ok(0)
     });
     let s = state.clone();

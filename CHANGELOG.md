@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Declare `CoFreeUnusedLibraries` and `CoFreeUnusedLibrariesEx` as vacuously inert because Xenora has no dynamically loaded, unloadable COM server DLLs. No `DllCanUnloadNow` enumeration or DLL unloading is fabricated.
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

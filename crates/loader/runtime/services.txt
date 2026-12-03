@@ -2586,6 +2586,22 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+service combase.dll CoFreeUnusedLibraries() -> void
+    handler co_free_unused_libraries
+    status implemented
+    alias ole32.dll
+    fails never; Xenora loads no unloadable COM server DLLs, so there are no unload candidates
+    ref combaseapi.h CoFreeUnusedLibraries
+    test runtime_com_extensions::com_unused_library_cleanup_is_vacuously_inert
+
+service combase.dll CoFreeUnusedLibrariesEx(unload_delay: u32, reserved: u32) -> void
+    handler co_free_unused_libraries_ex
+    status implemented
+    alias ole32.dll
+    fails never; Xenora has no active-DLL or candidate-unload list whose timing could apply
+    ref combaseapi.h CoFreeUnusedLibrariesEx
+    test runtime_com_extensions::com_unused_library_cleanup_is_vacuously_inert
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial

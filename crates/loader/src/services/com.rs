@@ -290,6 +290,20 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// `CoFreeUnusedLibraries`: vacuously a no-op because Xenora has no unloadable COM server DLLs.
+pub(crate) fn co_free_unused_libraries(_: &mut ServiceContext<'_>) -> Outcome<()> {
+    Ok(())
+}
+
+/// `CoFreeUnusedLibrariesEx`: the same vacuum; Xenora has no active-DLL or candidate-unload list.
+pub(crate) fn co_free_unused_libraries_ex(
+    _: &mut ServiceContext<'_>,
+    _: u32,
+    _: u32,
+) -> Outcome<()> {
+    Ok(())
+}
+
 /// `CoCreateGuid`: a version 4 (random) GUID.
 ///
 /// Xenora chooses the version-4 layout and obtains randomness from the host.

@@ -33,7 +33,12 @@ fn scalar_array_string_and_direction_round_trip() {
     let parameters = vec![
         parameter(WireDirection::Input, WireValue::HResult(-2147024809)),
         parameter(WireDirection::InputOutput, WireValue::U32(0x7856_3412)),
+        parameter(WireDirection::Input, WireValue::I32(-2_147_483_647)),
         parameter(WireDirection::Output, WireValue::U64(0x0123_4567_89ab_cdef)),
+        parameter(
+            WireDirection::InputOutput,
+            WireValue::I64(-9_223_372_036_854_775_807),
+        ),
         parameter(WireDirection::Input, WireValue::Guid(guid)),
         parameter(
             WireDirection::InputOutput,
@@ -155,6 +160,8 @@ fn fixed_width_and_array_lengths_are_exact() {
         (2, &[0u8; 3][..]),
         (3, &[0u8; 7][..]),
         (4, &[0u8; 15][..]),
+        (9, &[0u8; 3][..]),
+        (10, &[0u8; 7][..]),
     ] {
         assert!(matches!(
             decode_parameters(&single_record(1, value_type, payload)),

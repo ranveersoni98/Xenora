@@ -1599,6 +1599,12 @@ pub(crate) fn register(registry: &mut ImportRegistry) {
         raise_exception,
     );
     registry.register_context_service(KERNEL32, "RtlUnwindEx", ServiceStatus::Partial, unwind_ex);
+    // PHOENIX 211: the four-argument API captures its own caller context,
+    // exactly as this bounded RtlUnwindEx engine already does. No extra
+    // arguments are read. Exit unwinds remain explicitly unsupported.
+    registry.register_context_service(KERNEL32, "RtlUnwind", ServiceStatus::Partial, unwind_ex);
+    registry.alias("api-ms-win-core-rtlsupport-l1-1-0.dll", KERNEL32, "RtlUnwind");
+    registry.alias("ntdll.dll", KERNEL32, "RtlUnwind");
     scope::register(registry);
     msvc_eh3::register(registry);
     msvc_class_throw::register(registry);
@@ -1760,6 +1766,56 @@ mod tests {
         memory.write_u64(rsp + 0x28, 0xB0B0).unwrap();
         memory.write_u64(rsp + 0x30, 0xBEBE).unwrap();
         memory.write_u64(rsp + 0x38, 0xCA11E7).unwrap();
+    }
+
+    // PHOENIX 211: a real metadata-based unwind from a nonleaf callee to
+    // its leaf caller, through the same four-argument context handler.
+    #[test]
+    fn phoenix211_targeted_rtl_unwind_restores_caller() {
+        let mut memory = image(1, None);
+        let body_rsp = STACK + 0xF00;
+        let service_rsp = body_rsp - 8;
+        let caller_pc = BASE + 0x1200;
+        let target_ip = caller_pc + 0x10;
+        let target_rsp = body_rsp + 0x40;
+        stack(&mut memory, body_rsp);
+        memory.write_u64(service_rsp, BASE + BEGIN + 0x40).unwrap();
+        memory.write_u64(body_rsp + 0x38, caller_pc).unwrap();
+        memory.write_u64(target_rsp, ENTRY_RETURN).unwrap();
+        memory.write_bytes(target_ip, &[0x90]).unwrap();
+        let mut cpu = CpuState::new(0, service_rsp);
+        cpu.set(Register::Rcx, target_rsp);
+        cpu.set(Register::Rdx, target_ip);
+        cpu.set(Register::R8, 0);
+        cpu.set(Register::R9, 0x1234);
+        cpu.set(Register::Rbx, 0x1111);
+        cpu.set(Register::Rbp, 0x2222);
+        let args = Win64Args::new(&cpu);
+        unwind_ex(&args, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.rip, target_ip);
+        assert_eq!(cpu.get(Register::Rsp), target_rsp);
+        assert_eq!(cpu.get(Register::Rax), 0x1234);
+        assert_eq!(cpu.get(Register::Rbx), 0xB0B0);
+        assert_eq!(cpu.get(Register::Rbp), 0xBEBE);
+    }
+
+    #[test]
+    fn phoenix211_rejects_unmodelled_exit_unwind() {
+        let mut memory = image(1, None);
+        let mut cpu = CpuState::new(0, STACK + 0xF00);
+        cpu.set(Register::Rcx, 0);
+        let args = Win64Args::new(&cpu);
+        assert_eq!(unwind_ex(&args, &mut cpu, &mut memory), Err(ExitReason::InvalidUnwind));
+    }
+
+    #[test]
+    fn phoenix211_aliases_share_context_service() {
+        let mut registry = ImportRegistry::new();
+        register(&mut registry);
+        let id = registry.service_index(KERNEL32, "RtlUnwind").unwrap();
+        for module in ["ntdll.dll", "api-ms-win-core-rtlsupport-l1-1-0.dll"] {
+            assert_eq!(registry.service_index(module, "RtlUnwind"), Some(id));
+        }
     }
 
     fn unwind_at(memory: &GuestMemory, pc: u64, rsp: u64) -> Result<(CpuState, Frame), ExitReason> {

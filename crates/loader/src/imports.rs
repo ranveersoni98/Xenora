@@ -397,10 +397,10 @@ type TaskStart = Box<
 
 /// Stack the dispatcher reserves below the caller's return address for a
 /// callback frame: the callback's return address, its 32-byte home area,
-/// 16 bytes of service scratch and alignment padding. 72 keeps the callback
-/// entry RSP at 8 modulo 16, as after a CALL.
-const TASK_FRAME: u64 = 72;
-const TASK_SCRATCH: u64 = 40;
+/// five Win64 stack arguments and 32 bytes of service scratch. 120 keeps the
+/// callback entry RSP at 8 modulo 16, as after a CALL.
+const TASK_FRAME: u64 = 120;
+const TASK_SCRATCH: u64 = 80;
 
 #[derive(Clone)]
 pub(crate) struct CallbackFrame {

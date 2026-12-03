@@ -50,9 +50,9 @@ pub(super) fn register(r:&mut ImportRegistry,state:&Arc<ServicesState>){
         if a.rdx==0||!m.can_write(a.rdx,8){return Ok(0x80070057);}
         let teb=c.gs_base;
         if st.com().call_context206(teb).is_none(){return Ok(0x800401f0);}
-        // Only existing Xenora COM extension objects are admitted. No foreign
-        // vtable, IServerSecurity impersonation, or authentication is inferred.
-        if a.rcx!=0&&super::com_ext::object_data(&st,a.rcx).is_none(){return Ok(0x80004002);}
+        // Admit existing typed objects or executable guest-owned IUnknown methods.
+        // A context pointer alone does not establish authentication or a token.
+        if a.rcx!=0&&super::com_ext::object_data(&st,a.rcx).is_none()&&!super::win32_compat_batch210::guest_unknown(m,a.rcx){return Ok(0x80004002);}
         let mut t=st.com();
         let Some(old)=t.call_context206(teb)else{return Ok(0x800401f0);};
         m.write_u64(a.rdx,old).map_err(fault)?;

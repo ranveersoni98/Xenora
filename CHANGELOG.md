@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Complete the bounded XAsync provider's terminal cleanup for canceled, failed and payload-free operations, and run cleanup after a failed payload retrieval. Completion now checks that an operation exists before reading its guest callback address and reserves callback scheduling before publishing a terminal result. Authored PE variants verify one cleanup after cancellation, no-payload completion and failed result retrieval. Payload-bearing operations that are never retrieved still retain provider context; wider queue dispatch modes remain separate work.
+
 - Added an opt-in `XSystemGetRuntimeInfo` guest return path for the synthetic Gaming Runtime fixture. An independently authored MSVC x64 PE verifies the hidden return pointer in RCX, and the handler writes two zero versions because no installed Gaming Runtime service version is available. The result makes no claim about a real runtime image or Xbox hardware.
 
 - Added a public GDK startup contract matrix, ranked blocker record and machine-readable coverage inventory. The opt-in synthetic Gaming Runtime lifecycle now accepts the documented default `XGameRuntimeInitializeWithOptions` guest layout and explicitly refuses inline or file configuration without package support. Local synthetic verification does not demonstrate progress beyond the recorded 186,281,459-step runtime-image lookup failure.

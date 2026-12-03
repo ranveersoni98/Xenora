@@ -3394,6 +3394,21 @@ store still cannot produce a module handle. This policy is verified with
 original byte-built PE fixtures, not with the supplied runtime DLL or Xbox
 hardware. The supplied DLL's wider dependency coverage remains unverified.
 
+## XAsync terminal cleanup
+
+The bounded XAsync provider now calls `Cleanup` after cancellation, failed or
+payload-free completion, and after either successful or failed payload
+retrieval. A duplicate `XAsyncCancel` or `XAsyncComplete` after terminal
+completion does not call the provider again. Completion checks the active
+operation before reading the block callback and reserves callback delivery
+before publishing the result. This follows the public [XAsync operation
+codes](https://docs.xbox.com/reference/system/xasyncprovider/enums/xasyncop)
+and [completion contract](https://docs.xbox.com/reference/system/xasyncprovider/functions/xasynccomplete).
+The authored PE fixtures exercise the cancellation and no-payload paths and
+a provider-side GetResult failure. A successful payload-bearing operation
+that the caller never retrieves still retains its context; full cleanup of
+abandoned payloads remains unresolved.
+
 ## Opt-in synthetic Gaming Runtime lifecycle
 
 The opt-in synthetic runtime also binds `XSystemGetRuntimeInfo`. The public
@@ -3415,8 +3430,10 @@ Open GDK queue handles make teardown terminal; future initialization returns
 
 Microsoft documents two layers: library initialization is idempotent, while
 the underlying DLL counts references from libraries. Xenora does not load
-that DLL, implement multi-library reference counts, or expose
-InitializeWithOptions. Existing queue operations retain their separate
+that DLL or implement multi-library reference counts. Its
+`XGameRuntimeInitializeWithOptions` path accepts only default configuration;
+inline and file configuration remain explicitly unsupported. Existing queue
+operations retain their separate
 bounded contract. Leaked queue handles remain usable under that contract.
 Concurrent initialization and teardown remain unverified. The queue lock is
 held through teardown so the active-object snapshot stays consistent during

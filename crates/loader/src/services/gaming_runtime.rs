@@ -6,17 +6,45 @@ use crate::imports::{ImportRegistry, ServiceStatus};
 use std::sync::{Arc, Mutex};
 
 const ACTIVE_OBJECTS: u64 = 0x8924_0105;
+const VERSION_MISMATCH: u64 = 0x8924_0102;
+
+/// Host-declared version of an independently authored synthetic interface.
+/// This is Xenora's fixture contract, NOT a private GDK wire structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyntheticInterfaceVersion<'a> {
+    pub name: &'a str,
+    pub version: u32,
+}
+
+/// Require explicit evidence for every requested version. No assumed
+/// backward compatibility or fallback to a different interface version.
+fn compatible(
+    requested: &[SyntheticInterfaceVersion<'_>],
+    supported: &[SyntheticInterfaceVersion<'_>],
+) -> bool {
+    !requested.is_empty()
+        && requested.iter().enumerate().all(|(i, entry)| {
+            !entry.name.is_empty()
+                && entry.version != 0
+                && !requested[..i].iter().any(|other| other.name == entry.name)
+                && supported.contains(entry)
+        })
+}
 
 #[derive(Default)]
 struct Lifecycle {
     initialized: bool,
     terminal_error: Option<u64>,
+    version_mismatch: bool,
 }
 
 impl Lifecycle {
     fn initialize(&mut self) -> u64 {
         if let Some(error) = self.terminal_error {
             return error;
+        }
+        if self.version_mismatch {
+            return VERSION_MISMATCH;
         }
         self.initialized = true;
         0
@@ -38,7 +66,33 @@ impl Lifecycle {
 /// calls are idempotent. No runtime DLL or platform capabilities are supplied.
 /// Call once per registry, with its matching service state.
 pub fn register_synthetic_lifecycle(registry: &mut ImportRegistry, state: Arc<ServicesState>) {
-    let lifecycle = Arc::new(Mutex::new(Lifecycle::default()));
+    register_lifecycle(registry, state, Lifecycle::default());
+}
+
+/// Explicit opt-in for versioned synthetic fixtures. Both profiles must be
+/// derived from the fixture's actual implemented interfaces by its author.
+/// This registers only the documented public lifecycle entry points; it
+/// neither supplies private runtime exports nor redirects loaded images.
+/// Call instead of (not in addition to) register_synthetic_lifecycle.
+pub fn register_versioned_synthetic_lifecycle(
+    registry: &mut ImportRegistry,
+    state: Arc<ServicesState>,
+    requested: &[SyntheticInterfaceVersion<'_>],
+    supported: &[SyntheticInterfaceVersion<'_>],
+) {
+    let lifecycle = Lifecycle {
+        version_mismatch: !compatible(requested, supported),
+        ..Lifecycle::default()
+    };
+    register_lifecycle(registry, state, lifecycle);
+}
+
+fn register_lifecycle(
+    registry: &mut ImportRegistry,
+    state: Arc<ServicesState>,
+    lifecycle: Lifecycle,
+) {
+    let lifecycle = Arc::new(Mutex::new(lifecycle));
     let init = lifecycle.clone();
     registry.register_with_status(
         "xgameruntime.dll",
@@ -67,6 +121,92 @@ pub fn register_synthetic_lifecycle(registry: &mut ImportRegistry, state: Arc<Se
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn version(name: &str, version: u32) -> SyntheticInterfaceVersion<'_> {
+        SyntheticInterfaceVersion { name, version }
+    }
+
+    #[test]
+    fn versioned_fixture_requires_each_exact_interface() {
+        let supported = [
+            version("fixture.queue", 1),
+            version("fixture.queue", 2),
+            version("fixture.storage", 1),
+        ];
+        assert!(compatible(
+            &[version("fixture.queue", 2), version("fixture.storage", 1)],
+            &supported
+        ));
+        assert!(!compatible(&[version("fixture.queue", 3)], &supported));
+        assert!(!compatible(&[version("fixture.missing", 1)], &supported));
+        assert!(!compatible(&[], &supported));
+        assert!(!compatible(
+            &[version("fixture.queue", 1), version("fixture.queue", 2)],
+            &supported
+        ));
+        assert!(!compatible(&[version("", 0)], &[version("", 0)]));
+    }
+
+    #[test]
+    fn version_mismatch_never_initializes_or_becomes_success_after_shutdown() {
+        let mut lifecycle = Lifecycle {
+            version_mismatch: true,
+            ..Lifecycle::default()
+        };
+        assert_eq!(lifecycle.initialize(), VERSION_MISMATCH);
+        assert!(!lifecycle.initialized);
+        lifecycle.uninitialize(1);
+        assert_eq!(lifecycle.initialize(), VERSION_MISMATCH);
+        assert!(!lifecycle.initialized);
+    }
+
+    #[test]
+    fn versioned_lifecycle_dispatches_public_contract_only() {
+        use crate::cpu::CpuState;
+        use crate::imports::Win64Args;
+        use crate::memory::GuestMemory;
+        for (requested_version, expected) in [(1, 0), (2, VERSION_MISMATCH)] {
+            let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+                0,
+            ))));
+            let mut registry = ImportRegistry::new();
+            register_versioned_synthetic_lifecycle(
+                &mut registry,
+                state,
+                &[version("fixture.queue", requested_version)],
+                &[version("fixture.queue", 1)],
+            );
+            assert!(
+                registry
+                    .binding("xgameruntime.dll", "InitializeApiImplEx2")
+                    .is_none()
+            );
+            let mut cpu = CpuState::new(0x1000, 0x8000);
+            let mut memory = GuestMemory::new();
+            let args = Win64Args {
+                rcx: 0,
+                rdx: 0,
+                r8: 0,
+                r9: 0,
+                rsp: 0x8000,
+            };
+            let init = registry
+                .binding("xgameruntime.dll", "XGameRuntimeInitialize")
+                .unwrap();
+            assert_eq!(
+                (init.handler)(&args, &mut cpu, &mut memory).unwrap(),
+                expected
+            );
+            let uninit = registry
+                .binding("xgameruntime.dll", "XGameRuntimeUninitialize")
+                .unwrap();
+            assert_eq!((uninit.handler)(&args, &mut cpu, &mut memory).unwrap(), 0);
+            assert_eq!(
+                (init.handler)(&args, &mut cpu, &mut memory).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn repeated_library_initialization_is_idempotent() {

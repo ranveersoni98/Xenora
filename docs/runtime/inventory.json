@@ -84,6 +84,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetCallContext",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoGetCallContext"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoGetInterfaceAndReleaseStream",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -139,6 +149,16 @@
       "library": "api-ms-win-core-com-l1-1-0.dll",
       "status": "partial",
       "symbol": "CoReleaseMarshalData"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoSwitchCallContext",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoSwitchCallContext"
     },
     {
       "api_set": true,
@@ -12614,6 +12634,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetCallContext",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoGetCallContext"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoGetClassObject",
       "kind": "name",
       "library": "ole32.dll",
@@ -12669,6 +12699,16 @@
       "library": "ole32.dll",
       "status": "partial",
       "symbol": "CoSetProxyBlanket"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoSwitchCallContext",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoSwitchCallContext"
     },
     {
       "api_set": false,
@@ -13362,13 +13402,6 @@
         "library": "api-ms-win-core-com-l1-1-0.dll",
         "source": "manual",
         "status": "partial",
-        "symbol": "CoGetCallContext"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-com-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
         "symbol": "CoGetMalloc"
       },
       {
@@ -13391,13 +13424,6 @@
         "source": "manual",
         "status": "partial",
         "symbol": "CoSetProxyBlanket"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-com-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "CoSwitchCallContext"
       },
       {
         "kind": "name",
@@ -15113,16 +15139,6 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
-      "symbol": "CoGetCallContext"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-com-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
       "symbol": "CoGetMalloc"
     },
     {
@@ -15154,16 +15170,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoSetProxyBlanket"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-com-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "CoSwitchCallContext"
     },
     {
       "data_import": false,
@@ -17093,6 +17099,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CoGetCallContext"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CoGetClassObject"
     },
     {
@@ -17174,6 +17190,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoReleaseMarshalData"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoSwitchCallContext"
     },
     {
       "data_import": false,
@@ -39037,21 +39063,21 @@
     }
   ],
   "summary": {
-    "aliases": 1329,
-    "api_set_aliases": 1043,
+    "aliases": 1333,
+    "api_set_aliases": 1045,
     "canonical_services": 2453,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 435,
     "implicit_status_services": 19,
     "libraries": 119,
-    "manual_services": 1303,
+    "manual_services": 1301,
     "ordinal_aliases": 47,
     "partial": 1940,
-    "structural_consistency_findings": 152,
+    "structural_consistency_findings": 150,
     "stub": 78,
-    "typed_registry_entries": 1150,
-    "typed_services": 1150,
+    "typed_registry_entries": 1152,
+    "typed_services": 1152,
     "wanted_imports": null,
     "wanted_missing": null
   },

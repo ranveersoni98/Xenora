@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Move `CoSwitchCallContext` and `CoGetCallContext` into the declarative runtime-service inventory while preserving real guest `QueryInterface` callbacks. Xenora validates replacement context objects as a safety policy but still provides no COM+ security context, DCOM authentication token or outbound remote call context (#2768).
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

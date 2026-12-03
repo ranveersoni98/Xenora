@@ -946,10 +946,47 @@ pub struct GraphicsCommandQueue {
     pub list_type: CommandListType,
     pub submitted_lists: Vec<GraphicsHandle>,
     fence_waits: Vec<(GraphicsHandle, u64)>,
-    /// Successful submissions this queue has completed. The synchronous
-    /// executor finishes a submission before `execute_command_list` returns,
-    /// so this counts retired work rather than a queue depth.
-    completed_submissions: u64,
+    /// Submissions that were started but not retired. The synchronous executor
+    /// retires one when `execute_command_list` returns successfully; a failed
+    /// submission stays here until its list is reset, because the executor
+    /// cannot prove that no partial work is outstanding.
+    in_flight: Vec<InFlightSubmission>,
+    /// Successful submissions retired by the synchronous executor. This is
+    /// not GPU-fence retirement and never advances asynchronously.
+    retired_submissions: u64,
+}
+
+/// One submission whose GPU ownership is still attributed to the queue.
+struct InFlightSubmission {
+    list: GraphicsHandle,
+    /// Resources recorded by the list at submission time.
+    resources: Vec<GraphicsHandle>,
+}
+
+/// How a live resource is referenced, split by the kind of reference rather
+/// than collapsed into one count.
+///
+/// A recorded reference is a command in a recording or closed command list.
+/// A descriptor reference is a shader resource view in a descriptor heap.
+/// A mapping reference is a guest GPU virtual address range. `in_flight` is a
+/// submission that has started but not retired; in the synchronous executor
+/// it is nonzero only after a failed submission, until that list is reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceReferences {
+    pub recorded: usize,
+    pub descriptors: usize,
+    pub mappings: usize,
+    pub in_flight: usize,
+}
+
+impl ResourceReferences {
+    pub fn total(&self) -> usize {
+        self.recorded + self.descriptors + self.mappings + self.in_flight
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
 }
 
 /// A native fence operation. The adapter returns the completed value it
@@ -1302,7 +1339,8 @@ impl GraphicsContext {
                 list_type,
                 submitted_lists: Vec::new(),
                 fence_waits: Vec::new(),
-                completed_submissions: 0,
+                in_flight: Vec::new(),
+                retired_submissions: 0,
             },
         );
         Ok(handle)
@@ -2542,6 +2580,57 @@ impl GraphicsContext {
         Ok(cmd_list)
     }
 
+    /// Destroy a shader-visible descriptor heap (`ID3D12DescriptorHeap`
+    /// release).
+    ///
+    /// A heap still named by a live command list's `SetDescriptorHeaps` is
+    /// held, so a list cannot later resolve a table through a destroyed heap.
+    /// Destroying the heap clears every slot, which releases the shader
+    /// resource views that were keeping textures alive.
+    pub fn destroy_descriptor_heap(&mut self, heap: GraphicsHandle) -> Result<(), GraphicsError> {
+        self.descriptor_heap(heap)?;
+        let bound = self.command_lists.values().any(|list| {
+            list.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    GraphicsCommand::SetDescriptorHeaps { heaps } if heaps.contains(&heap)
+                )
+            })
+        });
+        if bound {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.descriptor_heaps.remove(&heap.id);
+        Ok(())
+    }
+
+    /// Destroy a root signature (`ID3D12RootSignature` release).
+    ///
+    /// A signature still named by a live command list's
+    /// `SetGraphicsRootSignature` is held.
+    pub fn destroy_root_signature(
+        &mut self,
+        root_signature: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.root_signatures.contains_key(&root_signature) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let bound = self.command_lists.values().any(|list| {
+            list.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    GraphicsCommand::SetGraphicsRootSignature { root_signature: named }
+                        if *named == root_signature
+                )
+            })
+        });
+        if bound {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.root_signatures.remove(&root_signature);
+        Ok(())
+    }
+
     /// Record `SetDescriptorHeaps`: at most one heap of each type.
     pub fn cmd_set_descriptor_heaps(
         &mut self,
@@ -2647,6 +2736,13 @@ impl GraphicsContext {
             .ok_or(GraphicsError::InvalidCommandListHandle)?;
         cmd_list.commands.clear();
         cmd_list.is_recording = true;
+        // A reset abandons any submission that failed before retirement. The
+        // synchronous executor cannot have left Native Metal work unaccounted
+        // for: every backend call it made returned before the error. Its
+        // in-flight attribution is therefore safe to drop with the commands.
+        for queue in self.queues.values_mut() {
+            queue.in_flight.retain(|submission| submission.list != list);
+        }
         Ok(())
     }
 
@@ -2697,6 +2793,7 @@ impl GraphicsContext {
             .submitted_lists
             .iter()
             .any(|list| self.command_lists.contains_key(list))
+            || !cmd_queue.in_flight.is_empty()
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
@@ -2704,14 +2801,34 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// Successful submissions retired by a queue. The synchronous executor
-    /// completes work before `execute_command_list` returns, but the count is
-    /// a stable ordering witness for tests and diagnostics.
-    pub fn queue_completed_submissions(&self, queue: GraphicsHandle) -> Result<u64, GraphicsError> {
+    /// Successful submissions retired by the synchronous executor. This is a
+    /// deterministic execution counter, not a GPU-fence completion signal.
+    pub fn queue_retired_submissions(&self, queue: GraphicsHandle) -> Result<u64, GraphicsError> {
         self.queues
             .get(&queue)
-            .map(|queue| queue.completed_submissions)
+            .map(|queue| queue.retired_submissions)
             .ok_or(GraphicsError::InvalidQueueHandle)
+    }
+
+    /// Resources attributed to a submission that has not retired. Empty after
+    /// a successful submission; after a failed one it names what must not be
+    /// released until the list is reset.
+    pub fn queue_in_flight_resources(
+        &self,
+        queue: GraphicsHandle,
+    ) -> Result<Vec<GraphicsHandle>, GraphicsError> {
+        let queue = self
+            .queues
+            .get(&queue)
+            .ok_or(GraphicsError::InvalidQueueHandle)?;
+        let mut resources: Vec<GraphicsHandle> = queue
+            .in_flight
+            .iter()
+            .flat_map(|submission| submission.resources.iter().copied())
+            .collect();
+        resources.sort_by_key(|handle| handle.id);
+        resources.dedup();
+        Ok(resources)
     }
 
     /// Resources named by command lists this queue has submitted and that are
@@ -2769,6 +2886,15 @@ impl GraphicsContext {
         if cmd_list.is_recording {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
+        let in_flight = self.queues.values().any(|queue| {
+            queue
+                .in_flight
+                .iter()
+                .any(|submission| submission.list == list)
+        });
+        if in_flight {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
         self.command_lists.remove(&list);
         // The queue that submitted the list no longer holds it.
         for cmd_queue in self.queues.values_mut() {
@@ -2797,10 +2923,11 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// How many live command lists and descriptor heap slots reference a
-    /// resource. A closed list counts until it is reset or destroyed.
-    pub fn resource_reference_count(&self, resource: GraphicsHandle) -> usize {
-        let lists = self
+    /// How a resource is referenced, split by reference kind. A closed list
+    /// counts until it is reset or destroyed; a descriptor slot counts until
+    /// it is overwritten or its heap is destroyed.
+    pub fn resource_references(&self, resource: GraphicsHandle) -> ResourceReferences {
+        let recorded = self
             .command_lists
             .values()
             .filter(|list| {
@@ -2809,7 +2936,7 @@ impl GraphicsContext {
                     .any(|command| Self::command_references_resource(command, resource))
             })
             .count();
-        let heaps = self
+        let descriptors = self
             .descriptor_heaps
             .values()
             .filter(|heap| {
@@ -2818,8 +2945,24 @@ impl GraphicsContext {
                 })
             })
             .count();
-        let gpu = usize::from(self.gpu_addresses.contains_resource(resource));
-        lists + heaps + gpu
+        let mappings = usize::from(self.gpu_addresses.contains_resource(resource));
+        let in_flight = self
+            .queues
+            .values()
+            .flat_map(|queue| queue.in_flight.iter())
+            .filter(|submission| submission.resources.contains(&resource))
+            .count();
+        ResourceReferences {
+            recorded,
+            descriptors,
+            mappings,
+            in_flight,
+        }
+    }
+
+    /// Total live references to a resource across all reference kinds.
+    pub fn resource_reference_count(&self, resource: GraphicsHandle) -> usize {
+        self.resource_references(resource).total()
     }
 
     /// The bytes a resource stores, for a guest that reads back its contents.
@@ -2953,6 +3096,20 @@ impl GraphicsContext {
             .unwrap()
             .submitted_lists
             .push(list);
+        let mut in_flight_resources = Vec::new();
+        for command in &cmd_list.commands {
+            Self::collect_command_resources(command, &mut in_flight_resources);
+        }
+        in_flight_resources.sort_by_key(|handle| handle.id);
+        in_flight_resources.dedup();
+        self.queues
+            .get_mut(&queue)
+            .unwrap()
+            .in_flight
+            .push(InFlightSubmission {
+                list,
+                resources: in_flight_resources,
+            });
 
         // State machine parsing recorded commands
         let mut viewport = (4usize, 3usize);
@@ -3613,10 +3770,17 @@ impl GraphicsContext {
         }
 
         // The synchronous executor has finished this submission's GPU work,
-        // so retire it. The command list keeps its own resource references
-        // until it is reset or destroyed.
+        // so retire its in-flight ownership. The command list keeps its own
+        // recorded references until it is reset or destroyed.
         if let Some(queue) = self.queues.get_mut(&queue) {
-            queue.completed_submissions = queue.completed_submissions.saturating_add(1);
+            if let Some(position) = queue
+                .in_flight
+                .iter()
+                .position(|submission| submission.list == list)
+            {
+                queue.in_flight.remove(position);
+            }
+            queue.retired_submissions = queue.retired_submissions.saturating_add(1);
         }
 
         Ok(ExecutionOutcome {

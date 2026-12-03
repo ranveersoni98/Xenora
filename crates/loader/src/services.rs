@@ -40,6 +40,9 @@ mod win32_compat_batch201;
 mod win32_compat_batch202;
 mod win32_compat_batch204;
 mod win32_compat_batch208;
+mod win32_compat_batch212;
+mod win32_compat_batch213;
+mod win32_compat_batch210;
 mod phoenix_final_queries;
 mod phoenix_desktop_queries;
 mod crt_files;
@@ -647,6 +650,8 @@ pub struct ServicesState {
     winhttp: Mutex<winhttp::WinHttpHandles>,
     messages202: Mutex<win32_compat_batch202::Messages202>,
     tokens208: Mutex<win32_compat_batch208::Tokens208>,
+    providers212: Mutex<win32_compat_batch212::Providers212>,
+    rpc213: Mutex<win32_compat_batch213::Rpc213>,
     xinput: Mutex<xinput::Slots>,
     xinput_enabled: AtomicBool,
     winsock: Mutex<winsock::Winsock>,
@@ -848,6 +853,8 @@ impl ServicesState {
             winhttp: Mutex::default(),
             messages202: Mutex::default(),
             tokens208: Mutex::default(),
+            providers212: Mutex::default(),
+            rpc213: Mutex::default(),
             xinput: Mutex::default(),
             xinput_enabled: AtomicBool::new(true),
             winsock: Mutex::default(),
@@ -2220,6 +2227,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     advapi::register_asym209(registry, &state);
     win32_compat_batch208::register(registry, &state);
     phoenix_cert_wnf::register_find208(registry, &state);
+    win32_compat_batch212::register(registry, &state);
+    win32_compat_batch213::register(registry, &state);
+    win32_compat_batch210::register(registry, &state);
 }
 
 // msvcp_win.dll is the Windows-shipped import name for the same documented

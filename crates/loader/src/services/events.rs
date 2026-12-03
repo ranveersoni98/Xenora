@@ -53,6 +53,7 @@ pub(super) enum Waitable {
         recursion: u32,
         /// The owner ended without releasing it.
         abandoned: bool,
+        name: Option<SemaphoreName>,
     },
     /// Signaled for good once the guest thread has ended.
     Thread {
@@ -90,6 +91,7 @@ impl Waitable {
                 owner,
                 recursion,
                 abandoned,
+                ..
             } => {
                 *owner = Some(teb);
                 *recursion += 1;
@@ -142,6 +144,15 @@ fn insert_waitable_handle(
 }
 
 fn read_semaphore_name(memory: &GuestMemory, address: u64, wide: bool) -> Result<String, u32> {
+    read_waitable_name(memory, address, wide, true)
+}
+
+fn read_waitable_name(
+    memory: &GuestMemory,
+    address: u64,
+    wide: bool,
+    allow_local: bool,
+) -> Result<String, u32> {
     // A narrow guest string uses the console's UTF-8 code page. Three bytes
     // per UTF-16 unit cover every valid UTF-8 name within the wide limit.
     let (limit, unit_size) = if wide {
@@ -173,10 +184,20 @@ fn read_semaphore_name(memory: &GuestMemory, address: u64, wide: bool) -> Result
         if name.is_empty() || name.encode_utf16().count() > MAX_SEMAPHORE_NAME_UNITS {
             return Err(ERROR_INVALID_NAME);
         }
+        // The modeled namespace is private to the current guest. Its
+        // explicit Local prefix and unqualified spelling are equivalent.
+        let name = if allow_local {
+            name.strip_prefix("Local\\").unwrap_or(&name)
+        } else {
+            &name
+        };
+        if name.is_empty() {
+            return Err(ERROR_INVALID_NAME);
+        }
         if name.contains('\\') {
             return Err(ERROR_NOT_SUPPORTED);
         }
-        return Ok(name);
+        return Ok(name.to_owned());
     }
     Err(ERROR_INVALID_NAME)
 }
@@ -205,18 +226,70 @@ fn find_semaphore(
     })
 }
 
+fn find_named_mutex(
+    objects: &ObjectState,
+    owner: &ServicesState,
+    name: &str,
+) -> Option<Arc<Mutex<Waitable>>> {
+    objects.handles.values().find_map(|object| {
+        let GuestObject::Waitable { state, .. } = object else {
+            return None;
+        };
+        let waitable = state.lock().expect("guest waitable state");
+        match &*waitable {
+            Waitable::Mutex { name: Some(existing), .. }
+                if std::ptr::eq(existing.owner.as_ptr(), owner) && existing.text == name =>
+            {
+                Some(Arc::clone(state))
+            }
+            _ => None,
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn insert_mutex(
-    state: &ServicesState,
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
     teb: u64,
     initial_owner: bool,
     access: u32,
+    address: u64,
+    wide: bool,
 ) -> Result<u64, ExitReason> {
-    let object = Waitable::Mutex {
+    let name = if address == 0 {
+        None
+    } else {
+        match read_waitable_name(memory, address, wide, true) {
+            Ok(name) => Some(name),
+            Err(error) => return state.fail(teb, error, 0),
+        }
+    };
+    let mut objects = state.objects.lock().expect("guest object state");
+    if let Some(text) = &name {
+        if find_semaphore(&objects, state, text).is_some() {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        }
+        if let Some(object) = find_named_mutex(&objects, state, text) {
+            let handle = insert_waitable_handle(&mut objects, state, teb, object, access)?;
+            if handle != 0 {
+                state.set_last_error(teb, ERROR_ALREADY_EXISTS);
+            }
+            return Ok(handle);
+        }
+    }
+    let named = name.is_some();
+    let object = Arc::new(Mutex::new(Waitable::Mutex {
         owner: initial_owner.then_some(teb),
         recursion: u32::from(initial_owner),
         abandoned: false,
-    };
-    insert_waitable(state, teb, object, access)
+        name: name.map(|text| SemaphoreName { owner: Arc::downgrade(state), text }),
+    }));
+    let handle = insert_waitable_handle(&mut objects, state, teb, object, access)?;
+    if named && handle != 0 {
+        state.set_last_error(teb, 0);
+    }
+    Ok(handle)
 }
 
 /// `WaitForSingleObject`/`WaitForSingleObjectEx`: park the caller until the
@@ -560,6 +633,7 @@ impl ServicesState {
                 owner,
                 recursion,
                 abandoned,
+                ..
             } = &mut *object.lock().expect("guest waitable state")
                 && *owner == Some(teb)
             {
@@ -670,6 +744,11 @@ fn create_semaphore_inner(
     };
     let mut objects = state.objects.lock().expect("guest object state");
     if let Some(text) = &name
+        && find_named_mutex(&objects, state, text).is_some()
+    {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    }
+    if let Some(text) = &name
         && let Some(object) = find_semaphore(&objects, state, text)
     {
         let handle = insert_waitable_handle(&mut objects, state, teb, object, access)?;
@@ -707,7 +786,13 @@ pub(super) fn open_semaphore_typed(
     wide: bool,
 ) -> Result<u64, ExitReason> {
     let access = access as u32;
+    if std::env::var_os("XENORA_SEMAPHORE_TRACE").is_some() {
+        eprintln!("[semaphore-open] access={access:#x} inherit={inherit:#x} name={name:#x} wide={wide}");
+    }
     if inherit != 0 || access & !SEMAPHORE_ALL_ACCESS != 0 {
+        if std::env::var_os("XENORA_SEMAPHORE_TRACE").is_some() {
+            eprintln!("[semaphore-open] rejected=inheritance-or-access");
+        }
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     if name == 0 {
@@ -715,10 +800,21 @@ pub(super) fn open_semaphore_typed(
     }
     let text = match read_semaphore_name(memory, name, wide) {
         Ok(name) => name,
-        Err(error) => return state.fail(teb, error, 0),
+        Err(error) => {
+            if std::env::var_os("XENORA_SEMAPHORE_TRACE").is_some() {
+                eprintln!("[semaphore-open] rejected=name error={error}");
+            }
+            return state.fail(teb, error, 0);
+        }
     };
+    if std::env::var_os("XENORA_SEMAPHORE_TRACE").is_some() {
+        eprintln!("[semaphore-open] normalized={text:?}");
+    }
     let mut objects = state.objects.lock().expect("guest object state");
     let Some(object) = find_semaphore(&objects, state, &text) else {
+        if std::env::var_os("XENORA_SEMAPHORE_TRACE").is_some() {
+            eprintln!("[semaphore-open] rejected=not-found");
+        }
         return state.fail(teb, ERROR_FILE_NOT_FOUND, 0);
     };
     insert_waitable_handle(&mut objects, state, teb, object, access)
@@ -841,23 +937,29 @@ pub(super) fn set_or_reset_event_typed(
     Ok(1)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_mutex_ex_typed(
-    state: &ServicesState,
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
     teb: u64,
     attributes: u64,
     name: u64,
     flags: u64,
     access: u64,
+    wide: bool,
 ) -> Result<u64, ExitReason> {
     let flags = flags as u32;
     let access = access as u32;
-    if attributes != 0 || name != 0 || access & !MUTEX_ALL_ACCESS != 0 {
+    if std::env::var_os("XENORA_MUTEX_TRACE").is_some() {
+        eprintln!("[mutex-ex] attributes={attributes:#x} name={name:#x} flags={flags:#x} access={access:#x} wide={wide}");
+    }
+    if attributes != 0 || access & !MUTEX_ALL_ACCESS != 0 {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     if flags & !CREATE_MUTEX_INITIAL_OWNER != 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    insert_mutex(state, teb, flags & CREATE_MUTEX_INITIAL_OWNER != 0, access)
+    insert_mutex(state, memory, teb, flags & CREATE_MUTEX_INITIAL_OWNER != 0, access, name, wide)
 }
 
 pub(super) fn release_mutex_typed(
@@ -891,16 +993,18 @@ pub(super) fn release_mutex_typed(
 }
 
 pub(super) fn create_mutex_typed(
-    state: &ServicesState,
+    state: &Arc<ServicesState>,
+    memory: &GuestMemory,
     teb: u64,
     attributes: u64,
     initial_owner: u64,
     name: u64,
+    wide: bool,
 ) -> Result<u64, ExitReason> {
-    if attributes != 0 || name != 0 {
+    if attributes != 0 {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
-    insert_mutex(state, teb, initial_owner as u32 != 0, MUTEX_ALL_ACCESS)
+    insert_mutex(state, memory, teb, initial_owner as u32 != 0, MUTEX_ALL_ACCESS, name, wide)
 }
 
 #[cfg(test)]

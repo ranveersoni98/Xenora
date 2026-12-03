@@ -10639,7 +10639,7 @@ pub(crate) mod handlers {
         access: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        super::events::create_mutex_ex_typed(context.state, teb, attributes, name, flags, access)
+        super::events::create_mutex_ex_typed(context.state, context.memory, teb, attributes, name, flags, access, false)
     }
 
     pub fn create_mutex_a(
@@ -10649,7 +10649,7 @@ pub(crate) mod handlers {
         name: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        super::events::create_mutex_typed(context.state, teb, attributes, initial_owner, name)
+        super::events::create_mutex_typed(context.state, context.memory, teb, attributes, initial_owner, name, false)
     }
 
     pub fn create_mutex_w(
@@ -10659,7 +10659,7 @@ pub(crate) mod handlers {
         name: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        super::events::create_mutex_typed(context.state, teb, attributes, initial_owner, name)
+        super::events::create_mutex_typed(context.state, context.memory, teb, attributes, initial_owner, name, true)
     }
 
     pub fn create_mutex_ex_w(
@@ -10670,7 +10670,7 @@ pub(crate) mod handlers {
         access: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        super::events::create_mutex_ex_typed(context.state, teb, attributes, name, flags, access)
+        super::events::create_mutex_ex_typed(context.state, context.memory, teb, attributes, name, flags, access, true)
     }
 
     pub fn get_disk_free_space_ex(

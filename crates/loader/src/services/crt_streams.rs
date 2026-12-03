@@ -50,6 +50,8 @@ pub const MAX_CAPTURED_OUTPUT: usize = 16 << 20;
 /// engine formats. The other two say how floating point is written. Any
 /// other bit stops the guest.
 const LEGACY_WIDE_SPECIFIERS: u64 = 0x04;
+// PHOENIX 188: corecrt_stdio_config.h bit 3; bounded legacy wide-buffer support.
+const LEGACY_MSVCRT_COMPATIBILITY: u64 = 0x08;
 const LEGACY_THREE_DIGIT_EXPONENTS: u64 = 0x10;
 const STANDARD_ROUNDING: u64 = 0x20;
 /// `__stdio_common_vsprintf` only: which termination and result rules of the
@@ -485,6 +487,8 @@ pub(super) fn print_to_wide_buffer(
     arguments: u64,
 ) -> Outcome<i32> {
     // PHOENIX 187: wide-format diagnostics
+    let known = KNOWN_OPTIONS | LEGACY_MSVCRT_COMPATIBILITY;
+    let legacy_msvcrt = options & LEGACY_MSVCRT_COMPATIBILITY != 0;
     let diagnostic = std::env::var_os("XENORA_CRT_FORMAT_TRACE").is_some();
     let report = |reason: &str, memory: &GuestMemory| {
         if !diagnostic { return; }
@@ -496,7 +500,7 @@ pub(super) fn print_to_wide_buffer(
                 Ok(unit) => preview.push(unit),
             }
         }
-        eprintln!("[wide-format] reason={reason} options={options:#x} unknown={:#x} buffer={buffer:#x} count={count:#x} format={format:#x} locale={locale:#x} va={arguments:#x} template={:?}", options & !KNOWN_OPTIONS, String::from_utf16_lossy(&preview));
+        eprintln!("[wide-format] reason={reason} options={options:#x} unknown={:#x} buffer={buffer:#x} count={count:#x} format={format:#x} locale={locale:#x} va={arguments:#x} template={:?}", options & !known, String::from_utf16_lossy(&preview));
     };
     let standard = options & STANDARD_SNPRINTF_BEHAVIOR != 0;
     let legacy = options & LEGACY_VSPRINTF_NULL_TERMINATION != 0;
@@ -510,7 +514,10 @@ pub(super) fn print_to_wide_buffer(
     if invalid {
         return Ok(Err(Failed(-1, EINVAL)));
     }
-    if options & !KNOWN_OPTIONS != 0 || locale != 0 {
+    // The current wide parser models legacy wide character/string defaults.
+    // Do not claim the other default-width policy in this compatibility mode.
+    if options & !known != 0 || locale != 0
+        || (legacy_msvcrt && options & LEGACY_WIDE_SPECIFIERS == 0) {
         report("unsupported-options-or-locale", memory);
         return Err(RUNTIME_LIMIT);
     }
@@ -526,7 +533,7 @@ pub(super) fn print_to_wide_buffer(
         three_digit_exponents: options & LEGACY_THREE_DIGIT_EXPONENTS != 0,
         standard_rounding: options & STANDARD_ROUNDING != 0,
     };
-    let mut units = match super::crt_wformat::wformat(&template, &mut source, floats) {
+    let mut units = match super::crt_wformat::wformat_with_legacy(&template, &mut source, floats, legacy_msvcrt) {
         Ok(units) => units,
         Err(crt_format::FormatError::Invalid) => return Ok(Err(Failed(-1, EINVAL))),
         Err(crt_format::FormatError::Unsupported) => {

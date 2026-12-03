@@ -1810,12 +1810,47 @@ pub(super) fn finalize_catalog214(registry: &ImportRegistry) {
         built_in.references.get_mut().expect("module references")
             .counts.insert(SYNTHETIC_GDK_HANDLE, 1);
     }
+    // PHOENIX_PUBLIC_RTL_DISOWN: preserve the existing synthetic ntdll
+    // identity (which may share a handle with another built-in provider).
+    // Publish this specific real registry binding to dynamic lookup too.
+    if let (Some(&handle), Some(index)) = (
+        built_in.names.get("ntdll.dll"),
+        registry.service_index("ntdll.dll", "RtlDisownModuleHeapAllocation"),
+    ) {
+        built_in.exports.entry(handle).or_default().insert(
+            ImportName::Name("RtlDisownModuleHeapAllocation".to_owned()),
+            index,
+        );
+    }
     built_in.runtime_keys = Some(crate::module_runtime::RuntimeServiceKeys::capture(registry));
     assert!(modules.inner.set(built_in).is_ok());
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn phoenix_public_rtl_disown_is_nonmutating_and_discoverable() {
+        let mut registry = ImportRegistry::new();
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_bytes(0x10000, b"ntdll.dll\0").unwrap();
+        memory.write_bytes(0x10100, b"RtlDisownModuleHeapAllocation\0").unwrap();
+        memory.write_u64(0x10200, 0x1122334455667788).unwrap();
+        let handle = call_service(&registry, &mut memory, "GetModuleHandleA", 0x10000, 0, 0);
+        assert_ne!(handle, 0, "existing ntdll identity must be discoverable");
+        let address = call_service(&registry, &mut memory, "GetProcAddress", handle, 0x10100, 0);
+        assert_ne!(address, 0, "documented API must resolve dynamically");
+        let mut cpu = CpuState::default();
+        cpu.set(Register::Rcx, 0);
+        cpu.set(Register::Rdx, 0x10200);
+        let service = registry.resolve("ntdll.dll", &ImportName::Name("RtlDisownModuleHeapAllocation".to_owned())).unwrap();
+        assert_eq!((service.handler)(&Win64Args::new(&cpu), &mut cpu, &mut memory), Ok(0));
+        assert_eq!(memory.read_u64(0x10200), Ok(0x1122334455667788));
+    }
+
     #[test]
     fn runtime_tls_templates_enter_and_leave_the_replication_list() {
         let state = crate::services::ServicesState::new(Arc::new(MockClock::new(0)));

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Process-local ETW provider registration and activity identifiers.
-//! No listener/session infrastructure exists yet: after full ABI validation,
-//! writes are accepted into the process-local provider model and discarded.
-//! Unsupported session delivery is explicit rather than represented as trace collection.
+//! No ETW controller/session infrastructure exists. Writes normally discard
+//! validated data; explicit host opt-in can capture bounded local diagnostics.
+//! Local capture is not a Windows ETW session.
 
 use super::ServicesState;
 use crate::cpu::ExitReason;
@@ -31,6 +31,7 @@ type Outcome<T> = Result<T, ExitReason>;
 pub(crate) struct Eventing {
     providers: BTreeMap<u64, [u8; 16]>,
     activities: BTreeMap<u64, [u8; 16]>,
+    local_capture: BTreeMap<[u8; 16], std::collections::VecDeque<LocalEventRecord>>,
 }
 
 fn eventing(state: &ServicesState) -> std::sync::MutexGuard<'_, Eventing> {
@@ -81,8 +82,8 @@ pub(crate) fn event_register(
         return Ok(ERROR_INVALID_PARAMETER);
     }
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    eventing(context.state).providers.insert(token, guid);
     context.memory.write_u64(output, token).map_err(fault)?;
+    eventing(context.state).providers.insert(token, guid);
     Ok(ERROR_SUCCESS)
 }
 
@@ -100,9 +101,10 @@ fn validate_event_data(context: &mut ServiceContext<'_>, count: u32, data: u64) 
         return Ok(ERROR_INVALID_PARAMETER);
     }
     for index in 0..count {
-        let base = data + 16 * u64::from(index);
+        let base = data.checked_add(16 * u64::from(index)).ok_or_else(|| fault(MemoryError::Overflow))?;
         let pointer = context.memory.read_u64(base).map_err(fault)?;
-        let size = context.memory.read_u32(base + 8).map_err(fault)?;
+        let size_at = base.checked_add(8).ok_or_else(|| fault(MemoryError::Overflow))?;
+        let size = context.memory.read_u32(size_at).map_err(fault)?;
         if size != 0 {
             let mut byte = [0u8; 1];
             context
@@ -112,7 +114,7 @@ fn validate_event_data(context: &mut ServiceContext<'_>, count: u32, data: u64) 
             if size > 1 {
                 context
                     .memory
-                    .read_bytes(pointer + u64::from(size) - 1, &mut byte)
+                    .read_bytes(pointer.checked_add(u64::from(size) - 1).ok_or_else(|| fault(MemoryError::Overflow))?, &mut byte)
                     .map_err(fault)?;
             }
         }
@@ -179,7 +181,7 @@ pub(crate) fn event_write_string(
 }
 
 /// EventWrite validates the event descriptor and every user payload descriptor.
-/// Events are not delivered because no ETW session model exists.
+/// Optional local diagnostic capture is not ETW session delivery.
 pub(crate) fn event_write(
     context: &mut ServiceContext<'_>,
     handle: u64,
@@ -198,11 +200,13 @@ pub(crate) fn event_write(
         .memory
         .read_bytes(descriptor, &mut fixed)
         .map_err(fault)?;
-    validate_event_data(context, count, data)
+    let status = validate_event_data(context, count, data)?;
+    if status != ERROR_SUCCESS { return Ok(status); }
+    capture_local_event(context, handle, fixed, None, None, count, data)
 }
 
 /// EventWriteTransfer validates the event descriptor and every user payload descriptor.
-/// Events are not delivered because no ETW session model exists.
+/// Optional local diagnostic capture is not ETW session delivery.
 pub(crate) fn event_write_transfer(
     context: &mut ServiceContext<'_>,
     handle: u64,
@@ -223,21 +227,18 @@ pub(crate) fn event_write_transfer(
         .memory
         .read_bytes(descriptor, &mut fixed)
         .map_err(fault)?;
-    if activity != 0 {
-        let mut ignore = [0; 16];
-        context
-            .memory
-            .read_bytes(activity, &mut ignore)
-            .map_err(fault)?;
+    let mut activity_id = None;
+    let mut related_id = None;
+    for (ptr, out) in [(activity, &mut activity_id), (related, &mut related_id)] {
+        if ptr != 0 {
+            let mut value = [0; 16];
+            context.memory.read_bytes(ptr, &mut value).map_err(fault)?;
+            *out = Some(value);
+        }
     }
-    if related != 0 {
-        let mut ignore = [0; 16];
-        context
-            .memory
-            .read_bytes(related, &mut ignore)
-            .map_err(fault)?;
-    }
-    validate_event_data(context, count, data)
+    let status = validate_event_data(context, count, data)?;
+    if status != ERROR_SUCCESS { return Ok(status); }
+    capture_local_event(context, handle, fixed, activity_id, related_id, count, data)
 }
 
 /// EventActivityIdControl implements documented get/set/create control codes.
@@ -371,4 +372,123 @@ pub(super) fn register_batch199(r:&mut crate::imports::ImportRegistry,state:&std
         // Matches existing manifest ETW: no controller/listener delivery.
         Ok(0)
     });
+}
+
+
+// PHOENIX XI: local capture. This is opt-in diagnostic instrumentation,
+// not an ETW controller session or a Gaming Services wire interface.
+const LOCAL_CAPTURE_MAX_BYTES: usize = 65_536;
+const LOCAL_CAPTURE_MAX_RECORDS: usize = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LocalEventRecord {
+    pub provider: [u8; 16],
+    pub descriptor: [u8; 16],
+    pub activity: Option<[u8; 16]>,
+    pub related: Option<[u8; 16]>,
+    pub payloads: Vec<Vec<u8>>,
+}
+
+impl ServicesState {
+    /// Explicit per-session diagnostics for an authored provider GUID only.
+    /// No events are uploaded or forwarded to the host OS.
+    pub fn enable_local_event_capture(&self, provider: [u8; 16]) -> bool {
+        if provider == [0; 16] { return false; }
+        let mut state = eventing(self);
+        if state.local_capture.contains_key(&provider) || state.local_capture.len() >= 8 {
+            return false;
+        }
+        state.local_capture.insert(provider, Default::default());
+        true
+    }
+
+    pub fn drain_local_event_capture(&self, provider: [u8; 16]) -> Vec<LocalEventRecord> {
+        eventing(self).local_capture.get_mut(&provider)
+            .map(|q| q.drain(..).collect()).unwrap_or_default()
+    }
+
+    pub fn disable_local_event_capture(&self, provider: [u8; 16]) -> bool {
+        eventing(self).local_capture.remove(&provider).is_some()
+    }
+}
+
+fn capture_local_event(
+    context: &mut ServiceContext<'_>, handle: u64, descriptor: [u8; 16],
+    activity: Option<[u8; 16]>, related: Option<[u8; 16]>, count: u32, data: u64,
+) -> Outcome<u32> {
+    let provider = {
+        let state = eventing(context.state);
+        let Some(&guid) = state.providers.get(&handle) else { return Ok(ERROR_INVALID_HANDLE); };
+        if !state.local_capture.contains_key(&guid) { return Ok(ERROR_SUCCESS); }
+        guid
+    };
+    let mut payloads = Vec::with_capacity(count as usize);
+    let mut total = 0usize;
+    for index in 0..count {
+        let at = data.checked_add(16 * u64::from(index))
+            .ok_or_else(|| fault(MemoryError::Overflow))?;
+        let ptr = context.memory.read_u64(at).map_err(fault)?;
+        let size_at = at.checked_add(8).ok_or_else(|| fault(MemoryError::Overflow))?;
+        let len = context.memory.read_u32(size_at).map_err(fault)? as usize;
+        total = total.checked_add(len).ok_or_else(|| fault(MemoryError::Overflow))?;
+        if total > LOCAL_CAPTURE_MAX_BYTES { return Ok(234); }
+        let mut bytes = vec![0; len];
+        if len != 0 { context.memory.read_bytes(ptr, &mut bytes).map_err(fault)?; }
+        payloads.push(bytes);
+    }
+    let mut state = eventing(context.state);
+    if state.providers.get(&handle) != Some(&provider) { return Ok(ERROR_INVALID_HANDLE); }
+    if let Some(queue) = state.local_capture.get_mut(&provider) {
+        if queue.len() >= LOCAL_CAPTURE_MAX_RECORDS { queue.pop_front(); }
+        queue.push_back(LocalEventRecord { provider, descriptor, activity, related, payloads });
+    }
+    Ok(ERROR_SUCCESS)
+}
+
+#[cfg(test)]
+mod phoenix_xi_tests {
+    use super::*;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::MockClock;
+    use std::sync::Arc;
+
+    #[test]
+    fn phoenix_xi_capture_is_opt_in_and_copies_payload() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        let guid = [0x47; 16];
+        memory.write_bytes(0x10000, &guid).unwrap();
+        memory.write_bytes(0x10100, &[0x12;16]).unwrap();
+        memory.write_u64(0x10200, 0x10300).unwrap();
+        memory.write_u32(0x10208, 3).unwrap();
+        memory.write_bytes(0x10300, b"abc").unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert_eq!(event_register(&mut ctx, 0x10000, 0, 0, 0x10020).unwrap(), 0);
+        let handle = ctx.memory.read_u64(0x10020).unwrap();
+        assert_eq!(event_write(&mut ctx, handle, 0x10100, 1, 0x10200).unwrap(), 0);
+        assert!(state.drain_local_event_capture(guid).is_empty());
+        assert!(state.enable_local_event_capture(guid));
+        assert!(!state.enable_local_event_capture(guid));
+        assert_eq!(event_write(&mut ctx, handle, 0x10100, 1, 0x10200).unwrap(), 0);
+        ctx.memory.write_bytes(0x10300, b"xyz").unwrap();
+        let records = state.drain_local_event_capture(guid);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].payloads, vec![b"abc".to_vec()]);
+        assert_eq!(records[0].descriptor, [0x12;16]);
+        assert!(state.disable_local_event_capture(guid));
+        assert_eq!(event_unregister(&mut ctx, handle).unwrap(), 0);
+        assert_eq!(event_write(&mut ctx, handle, 0x10100, 1, 0x10200).unwrap(), 6);
+    }
+
+    #[test]
+    fn phoenix_xi_failed_registration_does_not_leak_provider() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_bytes(0x10000, &[0x47; 16]).unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert!(event_register(&mut ctx, 0x10000, 0, 0, 0x20000).is_err());
+        assert!(eventing(&state).providers.is_empty());
+    }
 }

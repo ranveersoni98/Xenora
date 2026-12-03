@@ -489,6 +489,7 @@ pub(crate) fn co_create_instance(
         eprintln!("[com-activate] clsid={} iid={} context={class_context:#x} outer={outer:#x} teb={:#x}",
             format_guid(&class), format_guid(&interface), context.teb);
     }
+
     if let Some(result) = super::wasapi::activate(
         context.state,
         context.memory,
@@ -513,6 +514,17 @@ pub(crate) fn co_create_instance(
             class_context,
         },
     )? {
+        return Ok(result);
+    }
+    let request = super::com_provider::ActivationRequest {
+        clsid: class,
+        iid: interface,
+        class_context,
+        outer: outer,
+        teb: context.teb,
+        factory: false,
+    };
+    if let Some(result) = super::com_provider::activate(context, request, object)? {
         return Ok(result);
     }
     // An outer object is refused only after a class is found.
@@ -568,6 +580,17 @@ pub(crate) fn co_get_class_object(
             class_context,
         },
     )? {
+        return Ok(result);
+    }
+    let request = super::com_provider::ActivationRequest {
+        clsid: class,
+        iid: interface,
+        class_context,
+        outer: 0,
+        teb: context.teb,
+        factory: true,
+    };
+    if let Some(result) = super::com_provider::activate(context, request, object)? {
         return Ok(result);
     }
     Ok(REGDB_E_CLASSNOTREG)

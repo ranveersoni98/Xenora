@@ -155,6 +155,8 @@ impl Drop for Delivery{fn drop(&mut self){if self.done{return;}let mut t=self.st
 impl CallbackTask for Delivery{
     fn resume(&mut self,result:u64,_:u64,m:&mut GuestMemory)->Result<CallbackStep,ExitReason>{
         if self.data!=0&&!m.release_heap_allocation(PROCESS_HEAP,self.data){return Err(LIMIT);}
+        // Already released: Drop must not enqueue the same allocation again.
+        self.data=0;
         let mut t=self.state.phoenix_wnf_subscriptions.lock().expect("guest WNF subscriptions");
         let sub=t.subs.get_mut(&self.id).ok_or(LIMIT)?;sub.active=false;
         if result as u32==0{sub.stamp=self.stamp;}
@@ -176,7 +178,11 @@ fn subscribe(s:&ServicesState,a:&Win64Args,teb:u64,m:&mut GuestMemory)->Result<u
 }
 fn pump(s:&Arc<ServicesState>,a:&Win64Args,teb:u64,m:&mut GuestMemory,scratch:u64)->Result<CallbackStart,ExitReason>{
     let mut t=s.phoenix_wnf_subscriptions.lock().expect("guest WNF subscriptions");
-    for p in std::mem::take(&mut t.retired){if !m.release_heap_allocation(PROCESS_HEAP,p){return Err(LIMIT);}}
+    // PHOENIX XI: retire only after successful release; retain unprocessed entries on failure.
+    while let Some(&p)=t.retired.last(){
+        if !m.release_heap_allocation(PROCESS_HEAP,p){return Err(LIMIT);}
+        t.retired.pop();
+    }
     let Some(sub)=t.subs.get(&a.rcx).copied() else{return Ok(CallbackStart::Return(BAD));};
     if sub.owner!=teb||sub.active{return Ok(CallbackStart::Return(UNSUPPORTED));}
     let snapshot=s.phoenix_wnf.lock().expect("guest WNF").get(&sub.name).cloned();

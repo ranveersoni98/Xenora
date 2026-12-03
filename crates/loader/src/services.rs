@@ -21,6 +21,7 @@ mod chad_dsp;
 mod codepages;
 mod com;
 mod com_ext;
+pub mod com_provider;
 pub mod com_fixture;
 mod compare;
 mod console;
@@ -516,7 +517,9 @@ pub struct ServicesState {
     console: Mutex<ConsoleState>,
     /// The COM apartment of each guest thread and the task allocator.
     com: Mutex<com::Com>,
+    com_providers: Mutex<std::collections::BTreeMap<[u8; 16], com_provider::Entry>>,
     com_fixture: Mutex<com_fixture::Fixture>,
+    runtime_dll_provider: Mutex<gaming_runtime::RuntimeDllProviderSlot>,
     pub(crate) com_ext: Mutex<com_ext::ComExt>,
     pub(crate) oleauto: Mutex<oleauto::OleAuto>,
     pub(crate) network: Mutex<network::Network>,
@@ -824,7 +827,9 @@ impl ServicesState {
             exit_notifications: Mutex::new(Vec::new()),
             console: Mutex::default(),
             com: Mutex::default(),
+            com_providers: Mutex::default(),
             com_fixture: Mutex::default(),
+            runtime_dll_provider: Mutex::default(),
             com_ext: Mutex::default(),
             oleauto: Mutex::default(),
             network: Mutex::default(),
@@ -2233,6 +2238,17 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     win32_compat_batch212::register(registry, &state);
     win32_compat_batch213::register(registry, &state);
     win32_compat_batch210::register(registry, &state);
+    // PHOENIX_PUBLIC_RTL_DISOWN: Application Verifier is not modeled.
+    // Microsoft documents this notification as a no-op without Verifier.
+    // Do not free, transfer, or modify any guest heap allocation here.
+    if !registry.has_binding("ntdll.dll", "RtlDisownModuleHeapAllocation") {
+        registry.register_with_status(
+            "ntdll.dll",
+            "RtlDisownModuleHeapAllocation",
+            crate::imports::ServiceStatus::Partial,
+            |_, _, _| Ok(0),
+        );
+    }
     modules::finalize_catalog214(registry);
 }
 

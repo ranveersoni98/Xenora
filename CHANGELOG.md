@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Recover the opt-in, session-scoped COM and authored Gaming Runtime provider routing, bounded event notifications, and the public `RtlDisownModuleHeapAllocation` no-op contract for hosts without Application Verifier. Provider activation still requires a real guest-backed interface and does not implement private Gaming Services classes.
+
 - Schedule delayed ordinary GDK ThreadPool callbacks on guest worker threads through the existing scheduler deadline path, including XAsync provider work. An original PE queue fixture checks delayed delivery and callback thread identity; synthetic validation does not establish external Gaming Runtime behavior.
 
 - Add pending original XMem import witnesses for the argument-order and null-free defects reported by the Oracle audit. The statistics source is NDA gated, so these witnesses do not certify a public contract or an implementation fix.

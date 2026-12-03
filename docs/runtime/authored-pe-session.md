@@ -66,6 +66,27 @@ lifecycle or version responses in that mode. `--package PATH` can be repeated
 for independently supplied companion modules. These options do not bypass
 authentication, package, licensing or entitlement checks.
 
+Use `--release` to build and run the optimized host executable. Cargo reuses
+an up-to-date build. The harness records `build_time_ms`,
+`executable_hash_time_ms`, `guest_execution_time_ms`, the requested runtime
+backend, and the observed graphics backend in `summary.txt`; build output is
+in `build.log`. `--graphics-backend metal` requests native Metal, but a
+successful process exit alone does not establish a submitted or presented
+frame. The summary reports graphics submission and frame presentation
+separately from the guest compatibility report. The general run command does
+not present session frames; use the session worker and its terminal `done`
+record to verify presentation.
+
+The independently authored runtime image fixture can be built with
+`sh tests/compat_fixtures/gdk_runtime_image/build.sh artifacts/gdk-runtime-image`.
+Its `gdk-dynamic.exe` uses `--runtime-image
+artifacts/gdk-runtime-image/xgameruntime.dll`; `gdk-static.exe` uses
+`--package artifacts/gdk-runtime-image/xgameruntime.dll`. The former exercises
+dynamic lookup and the latter exercises static imports. Both use the same
+authored DLL source. Missing and mismatched DLL variants provide negative
+coverage. These fixture interfaces do not grant access to services that need
+authentication or entitlements.
+
 The same command can read lines from a terminal. Each line contains one
 unsigned 32-bit decimal input followed by a newline. Closing stdin sends
 Stop. The launcher writes `ready` after startup, a numbered `frame` line

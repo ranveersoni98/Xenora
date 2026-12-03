@@ -38,6 +38,10 @@ EXPORTS
     GetTickCount64
     GetSystemTimeAsFileTime
     ExitProcess
+    LoadLibraryExW
+    GetProcAddress
+    GetLastError
+    FreeLibrary
     VirtualAlloc
     VirtualProtect
 DEF

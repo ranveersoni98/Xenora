@@ -84,6 +84,7 @@ const MODULE_BASE: u64 = 0x0000_0007_e000_0000;
 const UCRT_HANDLE: u64 = MODULE_BASE + 0x10000;
 const KERNELBASE_HANDLE: u64 = MODULE_BASE + 0x20000;
 const PHOENIX_SHELL32_HANDLE: u64 = MODULE_BASE + 0x30000;
+const SYNTHETIC_GDK_HANDLE: u64 = MODULE_BASE + 0x40000;
 
 /// `GET_MODULE_HANDLE_EX_FLAG_*`.
 const PIN: u32 = 1;
@@ -1236,6 +1237,9 @@ pub fn get_proc_address(
         references.is_loaded(memory, module)
     };
     if !loaded {
+        if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+            eprintln!("[proc-lookup] module={module:#x} result=invalid-handle last-error={ERROR_INVALID_HANDLE}");
+        }
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     }
     let export = if let Ok(ordinal) = u16::try_from(name) {
@@ -1255,8 +1259,18 @@ pub fn get_proc_address(
         );
     }
     match modules.procedure_address(memory, module, &export, &registry.trampolines) {
-        Some(address) => Ok(address),
-        None => state.fail(teb, PROCEDURE_NOT_FOUND, 0),
+        Some(address) => {
+            if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                eprintln!("[proc-lookup] result=resolved guest-address={address:#x}");
+            }
+            Ok(address)
+        }
+        None => {
+            if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                eprintln!("[proc-lookup] result=missing-export last-error={PROCEDURE_NOT_FOUND}");
+            }
+            state.fail(teb, PROCEDURE_NOT_FOUND, 0)
+        }
     }
 }
 
@@ -1361,6 +1375,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     let mut references = modules.references.lock().expect("module references");
                     if !references.add(handle) {
                         return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, CallbackStart::Return(0));
+                    }
+                    if diagnostic {
+                        eprintln!("[module-load] result=resident handle={handle:#x} flags={flags:#x}");
                     }
                     return Ok(CallbackStart::Return(handle));
                 }
@@ -1752,6 +1769,19 @@ pub(super) fn finalize_catalog214(registry: &ImportRegistry) {
     if !shell_exports.is_empty() {
         built_in.names.insert("shell32.dll".to_owned(), PHOENIX_SHELL32_HANDLE);
         built_in.exports.insert(PHOENIX_SHELL32_HANDLE, shell_exports);
+    }
+    // The opt-in fixture lifecycle is a discoverable built-in only when its
+    // initialization export was registered before catalog finalization.
+    if registry.has_binding("xgameruntime.dll", "XGameRuntimeInitialize") {
+        built_in.names.insert("xgameruntime.dll".to_owned(), SYNTHETIC_GDK_HANDLE);
+        built_in.exports.insert(
+            SYNTHETIC_GDK_HANDLE,
+            registry.canonical_exports("xgameruntime.dll")
+                .map(|(name, index)| (name.clone(), index))
+                .collect(),
+        );
+        built_in.references.get_mut().expect("module references")
+            .counts.insert(SYNTHETIC_GDK_HANDLE, 1);
     }
     built_in.runtime_keys = Some(crate::module_runtime::RuntimeServiceKeys::capture(registry));
     assert!(modules.inner.set(built_in).is_ok());

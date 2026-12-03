@@ -908,6 +908,14 @@ fn run_program(
     };
     state.set_standard_input(&input);
     let mut imports = ImportRegistry::new();
+    if options.gdk_runtime == xenora_loader::services::gaming_runtime::RuntimeBackend::Synthetic {
+        xenora_loader::services::gaming_runtime::select_runtime_backend(
+            &mut imports,
+            Arc::clone(&state),
+            &ProvisionedModuleStore::new(),
+            options.gdk_runtime,
+        )?;
+    }
     register_standard_services(&mut imports, Arc::clone(&state));
 
     let ModuleSnapshots {
@@ -915,13 +923,28 @@ fn run_program(
         provisioned,
     } = read_modules(options, name, &imports)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
-    xenora_loader::services::gaming_runtime::select_runtime_backend(
-        &mut imports,
-        Arc::clone(&state),
-        &provisioned,
-        options.gdk_runtime,
-    )
-    .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    let packaged_runtime = companions
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("xgameruntime.dll"));
+    if let Some((_, bytes)) = packaged_runtime {
+        if options.gdk_runtime
+            != xenora_loader::services::gaming_runtime::RuntimeBackend::ProvisionedImage
+        {
+            return Err("a packaged Gaming Runtime requires --gdk-runtime image".into());
+        }
+        // Reuse the runtime-image admission rule for a statically imported
+        // package DLL; the temporary store is discarded after identity check.
+        let mut identity = ProvisionedModuleStore::new();
+        identity.insert_runtime_image("xgameruntime.dll".to_owned(), bytes.clone(), &imports)?;
+    } else {
+        xenora_loader::services::gaming_runtime::select_runtime_backend(
+            &mut imports,
+            Arc::clone(&state),
+            &provisioned,
+            options.gdk_runtime,
+        )
+        .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    }
     if options.trace && !provisioned.is_empty() {
         eprintln!(
             "trace provisioned-modules={} store-bytes={}",

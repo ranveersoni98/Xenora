@@ -1091,6 +1091,9 @@ fn run_program(
         && graphics::native_draw_completed(&state)
     {
         reporter.stage(Stage::NativeGuestDrawCompleted);
+        if graphics::native_frame_presented(&state) {
+            reporter.stage(Stage::NativeGuestFramePresented);
+        }
     }
     if options.trace && options.graphics_backend.is_some() {
         graphics::trace(&state);

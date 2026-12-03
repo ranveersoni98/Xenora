@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 mod windows;
 mod phoenix_hooks;
 
+pub(super) use windows::WindowState;
+
 const MODULE: &str = "user32.dll";
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_INVALID_THREAD_ID: u32 = 1444;
@@ -251,7 +253,7 @@ fn register_message_queues(
 }
 
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let windows = Arc::new(Mutex::new(windows::WindowState::default()));
+    let windows = Arc::clone(&state.windows);
     let queues = Arc::new(Mutex::new(MessageQueues::new()));
     let hooks=phoenix_hooks::register(registry,state);
     register_message_queues(registry, state, &windows, &queues, &hooks);

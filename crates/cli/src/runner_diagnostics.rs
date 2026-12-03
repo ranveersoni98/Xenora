@@ -36,6 +36,7 @@ pub(super) enum Stage {
     EntryReturned,
     FramebufferVerified,
     NativeGuestDrawCompleted,
+    NativeGuestFramePresented,
 }
 
 const STAGES: [Stage; 8] = [
@@ -61,6 +62,7 @@ impl Stage {
             Self::EntryReturned => "entry_returned",
             Self::FramebufferVerified => "framebuffer_verified",
             Self::NativeGuestDrawCompleted => "native_guest_draw_completed",
+            Self::NativeGuestFramePresented => "native_guest_frame_presented",
         }
     }
 
@@ -77,6 +79,7 @@ impl Stage {
             Self::TlsCompleted => "runtime_initialization",
             Self::EntryStarted | Self::EntryReturned => "cpu_execution",
             Self::FramebufferVerified | Self::NativeGuestDrawCompleted => "graphics_submission",
+            Self::NativeGuestFramePresented => "frame_presentation",
         }
     }
 }
@@ -331,6 +334,14 @@ impl Report {
                 self.stages.push(Stage::NativeGuestDrawCompleted);
                 return true;
             }
+            (STAGE, [id])
+                if program
+                    && last == Some(Stage::NativeGuestDrawCompleted)
+                    && *id == Stage::NativeGuestFramePresented as u8 =>
+            {
+                self.stages.push(Stage::NativeGuestFramePresented);
+                return true;
+            }
             (VERIFIED, []) if !program && last == Some(Stage::FramebufferVerified) => {
                 Outcome::Verified
             }
@@ -343,6 +354,7 @@ impl Report {
                                 | Stage::TlsCompleted
                                 | Stage::EntryReturned
                                 | Stage::NativeGuestDrawCompleted
+                                | Stage::NativeGuestFramePresented
                         )
                     ) =>
             {
@@ -501,15 +513,23 @@ impl Report {
                 "no guest draw path in this worker",
             ));
         }
-        stages.push(SessionStage::unsupported(
-            "frame_presentation",
-            "no guest presentation path in this worker",
-        ));
-        let has_graphics = native_guest_draw || self.stages.contains(&Stage::FramebufferVerified);
-        let unsupported_capabilities: &[&str] = if has_graphics {
-            &["frame_presentation"]
+        let native_guest_presented = self.stages.contains(&Stage::NativeGuestFramePresented);
+        if native_guest_presented {
+            stages.push(SessionStage::completed(
+                "frame_presentation",
+                "native_guest_frame_presented",
+            ));
         } else {
-            &["graphics_submission", "frame_presentation"]
+            stages.push(SessionStage::unsupported(
+                "frame_presentation",
+                "no guest presentation path in this worker",
+            ));
+        }
+        let has_graphics = native_guest_draw || self.stages.contains(&Stage::FramebufferVerified);
+        let unsupported_capabilities: &[&str] = match (has_graphics, native_guest_presented) {
+            (true, true) => &[],
+            (true, false) => &["frame_presentation"],
+            (false, _) => &["graphics_submission", "frame_presentation"],
         };
 
         let kind = match self.outcome {
@@ -758,5 +778,53 @@ mod tests {
         let mut escaped = String::new();
         json_string(&mut escaped, "ž\n\u{001b}\"\\");
         assert_eq!(escaped, r#""ž\u000a\u001b\"\\""#);
+    }
+
+    #[test]
+    fn session_report_promotes_native_guest_frame_presented_when_reported() {
+        let mut draw_only = vec![];
+        for stage in &STAGES[..=Stage::EntryReturned as usize] {
+            draw_only.extend([STAGE, 1, 0, *stage as u8]);
+        }
+        draw_only.extend([STAGE, 1, 0, Stage::NativeGuestDrawCompleted as u8]);
+        draw_only.extend([GUEST_EXIT, 4, 0, 0, 0, 0, 0]);
+        let draw_json = Report::decode(&draw_only, true).session_json();
+        assert!(draw_json.contains(r#""graphics_backend":"metal""#), "{draw_json}");
+        assert!(
+            draw_json.contains(r#""category":"frame_presentation","state":"unsupported""#),
+            "{draw_json}"
+        );
+        assert!(
+            draw_json.contains(r#""unsupported_capabilities":["frame_presentation"]"#),
+            "{draw_json}"
+        );
+
+        let mut presented = vec![];
+        for stage in &STAGES[..=Stage::EntryReturned as usize] {
+            presented.extend([STAGE, 1, 0, *stage as u8]);
+        }
+        presented.extend([STAGE, 1, 0, Stage::NativeGuestDrawCompleted as u8]);
+        presented.extend([STAGE, 1, 0, Stage::NativeGuestFramePresented as u8]);
+        presented.extend([GUEST_EXIT, 4, 0, 0, 0, 0, 0]);
+        let report = Report::decode(&presented, true);
+        assert_eq!(report.protocol, "complete");
+        let startup_json = report.json();
+        assert!(startup_json.contains(r#""native_guest_frame_presented""#), "{startup_json}");
+        let presented_json = report.session_json();
+        assert!(
+            presented_json.contains(r#""category":"frame_presentation","state":"observed_completed","detail":"native_guest_frame_presented""#),
+            "{presented_json}"
+        );
+        assert!(
+            presented_json.contains(r#""unsupported_capabilities":[]"#),
+            "{presented_json}"
+        );
+
+        let mut out_of_order = vec![];
+        for stage in &STAGES[..=Stage::EntryReturned as usize] {
+            out_of_order.extend([STAGE, 1, 0, *stage as u8]);
+        }
+        out_of_order.extend([STAGE, 1, 0, Stage::NativeGuestFramePresented as u8]);
+        assert_eq!(Report::decode(&out_of_order, true).protocol, "malformed");
     }
 }

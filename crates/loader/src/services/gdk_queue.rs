@@ -1151,9 +1151,39 @@ pub(super) fn schedule_async_callback(
         }
     };
 
-    // Do not claim delayed execution or run a worker without a scheduler.
-    if delay_ms != 0 || !state.hooks.is_attached() {
+    // Delayed ordinary pool work enters the same scheduler-backed pending
+    // queue as serialized work. The scheduler starts it only at its deadline.
+    if !state.hooks.is_attached() {
         return Ok(Err(ERROR_NOT_SUPPORTED));
+    }
+    if delay_ms != 0 {
+        let callback = ScheduledCallback {
+            owner: 0,
+            termination: false,
+            ready_at: Instant::now() + Duration::from_millis(u64::from(delay_ms)),
+            ready_ticks: Some(
+                state
+                    .clock
+                    .performance_count()
+                    .saturating_add(u64::from(delay_ms).saturating_mul(TICKS_PER_MILLI)),
+            ),
+            invoke_args: Some(args),
+            callback: GuestCallback {
+                entry,
+                context: 0,
+                cancelled: false,
+            },
+        };
+        let result = state
+            .gdk_queues
+            .lock()
+            .expect("GDK queue handle table")
+            .submit(handle, port, callback);
+        if result.is_ok() {
+            state.gdk_queue_changed.notify_all();
+            state.hooks.signal();
+        }
+        return Ok(result);
     }
 
     let request = ThreadRequest {
@@ -1239,16 +1269,19 @@ pub(crate) fn pump_serialized_callback(
             .values()
             .copied()
             .flat_map(|queue| (0..2).map(move |port| (queue, port)))
-            .filter(|(queue, port)| queue.modes[*port] == SERIALIZED_THREAD_POOL)
+            .filter(|(queue, port)| {
+                matches!(queue.modes[*port], SERIALIZED_THREAD_POOL | THREAD_POOL)
+            })
             .collect();
         let mut selected = None;
         for (queue, port) in candidates {
-            if queues
-                .serialized_dispatches
-                .contains(&(queue.id, port as u32))
-                || queues.pool_workers.iter().any(|worker| {
-                    worker.owner == queue.id && worker.port == port as u32 && !worker.finished
-                })
+            if queue.modes[port] == SERIALIZED_THREAD_POOL
+                && (queues
+                    .serialized_dispatches
+                    .contains(&(queue.id, port as u32))
+                    || queues.pool_workers.iter().any(|worker| {
+                        worker.owner == queue.id && worker.port == port as u32 && !worker.finished
+                    }))
             {
                 continue;
             }
@@ -1334,13 +1367,16 @@ pub(crate) fn serialized_deadline(state: &ServicesState) -> Option<u64> {
         .values()
         .flat_map(|queue| {
             queue.ports.iter().enumerate().filter_map(|(port, handle)| {
-                if queue.modes[port] != SERIALIZED_THREAD_POOL
-                    || queues
-                        .serialized_dispatches
-                        .contains(&(queue.id, port as u32))
-                    || queues.pool_workers.iter().any(|worker| {
-                        worker.owner == queue.id && worker.port == port as u32 && !worker.finished
-                    })
+                if !matches!(queue.modes[port], SERIALIZED_THREAD_POOL | THREAD_POOL)
+                    || (queue.modes[port] == SERIALIZED_THREAD_POOL
+                        && (queues
+                            .serialized_dispatches
+                            .contains(&(queue.id, port as u32))
+                            || queues.pool_workers.iter().any(|worker| {
+                                worker.owner == queue.id
+                                    && worker.port == port as u32
+                                    && !worker.finished
+                            })))
                 {
                     return None;
                 }
@@ -1392,10 +1428,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     };
                     (*mode, queue.id)
                 };
-                if mode == THREAD_POOL {
-                    if delayed {
-                        return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)));
-                    }
+                if mode == THREAD_POOL && !delayed {
                     let request = ThreadRequest {
                         stack: 0,
                         start: entry,
@@ -1443,6 +1476,9 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         });
                     return Ok(HResult::OK.guest_return());
                 }
+                if mode == THREAD_POOL && !submit.hooks.is_attached() {
+                    return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)));
+                }
                 let ready_ticks = submit.hooks.is_attached().then(|| {
                     submit
                         .clock
@@ -1465,6 +1501,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 let result = queues.submit(args.rcx, selector, callback);
                 if result.is_ok() {
                     submit.gdk_queue_changed.notify_all();
+                    submit.hooks.signal();
                 }
                 Ok(guest_hresult(result))
             },

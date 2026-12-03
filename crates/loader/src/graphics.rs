@@ -151,6 +151,9 @@ pub enum GraphicsError {
     GpuAddressConflict,
     /// No reservation covers the translated address, or it is not mapped.
     GpuAddressNotMapped,
+    /// A previous execution failed and the list has not been reset. The
+    /// partially applied work cannot be retried safely.
+    SubmissionFailed,
     /// A descriptor heap, view, sampler, root signature, binding or draw
     /// outside the supported subset. Nothing is drawn.
     Unsupported(&'static str),
@@ -204,6 +207,10 @@ impl std::fmt::Display for GraphicsError {
             Self::InvalidGpuAddress => write!(f, "invalid guest GPU virtual address range"),
             Self::GpuAddressConflict => write!(f, "guest GPU virtual address range overlaps"),
             Self::GpuAddressNotMapped => write!(f, "guest GPU virtual address is not mapped"),
+            Self::SubmissionFailed => write!(
+                f,
+                "a previous submission failed; reset the command list before submitting it again"
+            ),
             Self::Unsupported(what) => write!(f, "unsupported graphics operation: {what}"),
         }
     }
@@ -3151,6 +3158,17 @@ impl GraphicsContext {
         }
         if cmd_list.commands.is_empty() {
             return Err(GraphicsError::EmptyCommandList);
+        }
+        // A failed execution leaves in-flight ownership attributed to the
+        // list. Re-running it would duplicate whatever partial work the
+        // backend performed before it returned the error.
+        if self.queues.values().any(|queue| {
+            queue
+                .in_flight
+                .iter()
+                .any(|submission| submission.list == list)
+        }) {
+            return Err(GraphicsError::SubmissionFailed);
         }
 
         self.apply_queue_waits(queue, backend_id)?;

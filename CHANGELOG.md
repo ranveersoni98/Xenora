@@ -10,6 +10,8 @@ exact revision and known limitations.
 
 - Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
 
+- Propagate a failed native or validation submission to the caller and refuse to re-execute the command list until it is reset, so partially applied work is never silently repeated. Fence waits that fail before submission remain retryable. A failed submission keeps its resources in flight until reset. Tests: `graphics_failed_submission`.
+
 ### Fixed
 
 - Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.

@@ -89,7 +89,9 @@ fn hresult(error: &GraphicsError) -> u64 {
         | GraphicsError::InvalidGpuAddress
         | GraphicsError::GpuAddressConflict
         | GraphicsError::GpuAddressNotMapped => invalid_arg(),
-        GraphicsError::ResourceLifetimeViolation => access_denied(),
+        GraphicsError::ResourceLifetimeViolation | GraphicsError::SubmissionFailed => {
+            access_denied()
+        }
         GraphicsError::FenceTimeout { .. } => HResult::from_win32(ERROR_TIMEOUT).guest_return(),
         _ => HResult::FAIL.guest_return(),
     }

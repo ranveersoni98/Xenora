@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add an internal bounded Unix-domain stream transport core for future COM remoting, with versioned framing, random session identifiers, call correlation, bounded payloads/queues/workers, timeouts, cooperative cancellation, malformed-frame rejection, concurrent calls and cooperative server shutdown. No network listener, COM activation integration, Microsoft RPC/OBJREF/ORPC/NDR compatibility or Gaming Services behavior is provided (#2734).
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

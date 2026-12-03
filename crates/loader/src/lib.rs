@@ -7,6 +7,7 @@
 
 pub mod arm64;
 pub(crate) mod bvh_reference;
+pub mod com_rpc;
 pub mod compat_report;
 pub mod cpu;
 pub mod dbt;

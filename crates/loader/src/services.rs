@@ -119,7 +119,7 @@ mod synch;
 pub mod sysinfo;
 mod task_fixture;
 mod texture_layout_fixture;
-mod threadpool;
+pub(crate) mod threadpool;
 pub(crate) mod threads;
 mod user32;
 pub mod wasapi;

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Correct the bounded COM stream seek and size contracts, reject unrepresentable stream growth, and release temporary stream storage on failed allocation or marshaling. Add focused regression tests; no private runtime ABI is added.
+
 - Harden public module-path writes, COM provider multi-interface admission, ETW payload and activity validation, critical-section ownership updates and InitOnce callback preflight against invalid guest memory; add focused regression witnesses. No private runtime ABI is added.
 
 - Preserve explicitly supplied authored-session companion DLLs when starting or restarting the same guest in the live display; clear them when a different executable is selected.

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Added a source-linked, research-only public Xbox GDK audit for the PHOENIX recovery snapshot, including API status, platform gaps, startup blockers and Apple Silicon measurement opportunities. It changes no runtime behavior and makes no Xbox hardware or game-execution claim.
+
 - Add scheduler-backed `SerializedThreadPool` task-queue ports. Queued callbacks start on guest worker threads one at a time per port; a nested submission waits for the active callback to return. The scheduler now ignores a queued callback's ready time while that port has an active worker, allowing sleeping guest threads to advance the clock. An authored PE fixture checks nested order, non-main-thread execution, XAsync provider/completion callbacks and synchronous queue termination on serialized and ordinary ThreadPool ports at quanta 64, 1024 and 1,000,000. Immediate dispatch and delayed ordinary ThreadPool callbacks remain unsupported.
 
 - Complete the bounded XAsync provider's terminal cleanup for canceled, failed and payload-free operations, and run cleanup after a failed payload retrieval. Completion now checks that an operation exists before reading its guest callback address and reserves callback scheduling before publishing a terminal result. Authored PE variants verify one cleanup after cancellation, no-payload completion and failed result retrieval. Payload-bearing operations that are never retrieved still retain provider context; wider queue dispatch modes remain separate work.

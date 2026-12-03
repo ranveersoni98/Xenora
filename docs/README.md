@@ -2,6 +2,7 @@
 
 ## Getting started
 
+- [Operation Oracle public Xbox GDK audit](research/oracle/README.md) — PHOENIX API inventory, runtime/graphics/storage/platform gaps, startup blockers, Apple Silicon measurement opportunities and source boundaries.
 - [Public GDK contract matrix](research/gdk-contract-matrix.md), [startup blockers](research/gdk-startup-blockers.md), and [machine-readable coverage](research/gdk-api-coverage.json) — Documented startup contracts, local evidence and ranked follow-up work.
 
 Start with the [project README](../README.md) for scope and build commands,

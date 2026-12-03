@@ -128,6 +128,40 @@ impl ServicesState {
     }
 }
 
+// PHOENIX XIX public COM interface validation.
+// Windows GUID memory order. Known public interfaces require their complete
+// inherited vtable span. Unknown interfaces retain only the IUnknown check;
+// the explicit provider is responsible for their complete ABI and ownership.
+const IID_ICLASSFACTORY: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+const IID_ISEQUENTIALSTREAM: [u8; 16] = [0x30, 0x3a, 0x73, 0x0c, 0x2a, 0x9c, 0xce, 0x11, 0xad, 0xe5, 0, 0xaa, 0, 0x44, 0x77, 0x3d];
+const IID_ISTREAM: [u8; 16] = [0x0c, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+
+fn validate_interface(memory: &GuestMemory, pointer: u64, iid: &[u8; 16]) -> bool {
+    let slots = match *iid {
+        IID_ICLASSFACTORY | IID_ISEQUENTIALSTREAM => 5u64,
+        IID_ISTREAM => 14,
+        _ => 3,
+    };
+    pointer != 0 && memory.read_u64(pointer).ok().filter(|table| *table != 0)
+        .is_some_and(|table| (0..slots).all(|i| {
+            table.checked_add(i * 8).and_then(|at| memory.read_u64(at).ok())
+                .is_some_and(|method| method != 0 && memory.fetch_instruction_byte(method).is_ok())
+        }))
+}
+
+fn fail_multi(memory: &mut GuestMemory, output: u64, count: usize, hr: i32)
+    -> Result<Option<i32>, ExitReason> {
+    // Caller preflights the complete array before invoking any provider.
+    // Preserve pIID and padding; publish only pItf and hr.
+    for i in 0..count {
+        let at = output + i as u64 * 24;
+        memory.write_u64(at + 8, 0).map_err(ExitReason::MemoryFault)?;
+        memory.write_u32(at + 16, hr as u32).map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(Some(hr))
+}
+
 pub(super) fn activate(
     context: &mut ServiceContext<'_>,
     request: ActivationRequest,
@@ -165,24 +199,7 @@ pub(super) fn activate(
         ActivationResult::Interface(pointer) => {
             // This bridge admits guest-backed interfaces only. Never return a
             // host pointer, NULL success or an unreadable/unexecutable vtable.
-            let valid = (|| -> Option<()> {
-                if pointer == 0 {
-                    return None;
-                }
-                let table = context.memory.read_u64(pointer).ok()?;
-                if table == 0 {
-                    return None;
-                }
-                for offset in [0u64, 8, 16] {
-                    let method = context.memory.read_u64(table.checked_add(offset)?).ok()?;
-                    if method == 0 {
-                        return None;
-                    }
-                    context.memory.fetch_instruction_byte(method).ok()?;
-                }
-                Some(())
-            })()
-            .is_some();
+            let valid = validate_interface(context.memory, pointer, &request.iid);
             if !valid {
                 context
                     .memory
@@ -219,9 +236,11 @@ pub(super) fn activate_multiple(
         Arc::clone(&entry.provider)
     };
     let Some(views) = provider.activate_multiple(request, iids, context.memory)? else {
-        return Ok(Some(0x8000_4002u32 as i32));
+        return fail_multi(context.memory, output, iids.len(), E_NOINTERFACE);
     };
-    if views.len() != iids.len() { return Ok(Some(E_UNEXPECTED)); }
+    if views.len() != iids.len() {
+        return fail_multi(context.memory, output, iids.len(), E_UNEXPECTED);
+    }
     let mut successes = 0;
     for (index, view) in views.into_iter().enumerate() {
         let slot = output + index as u64 * 24;
@@ -229,12 +248,7 @@ pub(super) fn activate_multiple(
             ActivationResult::Failed(hr) if hr < 0 => (0, hr),
             ActivationResult::Failed(_) => (0, E_UNEXPECTED),
             ActivationResult::Interface(pointer) => {
-                let valid = pointer != 0 && context.memory.read_u64(pointer).ok().filter(|table| *table != 0)
-                    .is_some_and(|table| (0..3).all(|i| {
-                        table.checked_add(i * 8).and_then(|at| context.memory.read_u64(at).ok()).is_some_and(|method| {
-                            method != 0 && context.memory.fetch_instruction_byte(method).is_ok()
-                        })
-                    }));
+                let valid = validate_interface(context.memory, pointer, &iids[index]);
                 if valid { successes += 1; (pointer, 0) } else { (0, E_UNEXPECTED) }
             }
         };
@@ -514,5 +528,103 @@ mod phoenix_xviii_lifecycle_tests {
         assert!(state.install_com_provider(A, 1, provider.clone()));
         assert_eq!(activate(&mut ctx, request(A), 0x10000), Ok(Some(REFUSED)));
         assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod phoenix_xix_validation_tests {
+    use super::*;
+    use crate::services::MockClock;
+    use crate::memory::MemoryPermissions;
+
+    fn memory() -> GuestMemory {
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m.map_region_with_data(0x20000, 1, MemoryPermissions::READ_EXECUTE, &[0xc3]).unwrap();
+        m.write_u64(0x10100, 0x10200).unwrap();
+        m
+    }
+    fn slots(m: &mut GuestMemory, n: u64) {
+        for i in 0..n { m.write_u64(0x10200 + i * 8, 0x20000).unwrap(); }
+    }
+    #[test]
+    fn public_vtables_require_all_inherited_slots() {
+        let mut m = memory();
+        slots(&mut m, 3);
+        assert!(validate_interface(&m, 0x10100, &[0x92;16]));
+        assert!(!validate_interface(&m, 0x10100, &IID_ICLASSFACTORY));
+        assert!(!validate_interface(&m, 0x10100, &IID_ISEQUENTIALSTREAM));
+        slots(&mut m, 5);
+        assert!(validate_interface(&m, 0x10100, &IID_ICLASSFACTORY));
+        assert!(validate_interface(&m, 0x10100, &IID_ISEQUENTIALSTREAM));
+        assert!(!validate_interface(&m, 0x10100, &IID_ISTREAM));
+        slots(&mut m, 14);
+        assert!(validate_interface(&m, 0x10100, &IID_ISTREAM));
+        m.write_u64(0x10200 + 13*8, 0x10000).unwrap();
+        assert!(!validate_interface(&m, 0x10100, &IID_ISTREAM));
+        assert!(!validate_interface(&m, 0, &IID_ICLASSFACTORY));
+    }
+    struct NoMulti;
+    impl ComProvider for NoMulti {
+        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory)
+            -> Result<ActivationResult, ExitReason> { Ok(ActivationResult::Failed(E_NOINTERFACE)) }
+    }
+    struct BadCount;
+    impl ComProvider for BadCount {
+        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory)
+            -> Result<ActivationResult, ExitReason> { Ok(ActivationResult::Failed(E_NOINTERFACE)) }
+        fn activate_multiple(&self, _: ActivationRequest, _: &[[u8;16]], _: &mut GuestMemory)
+            -> Result<Option<Vec<ActivationResult>>, ExitReason> { Ok(Some(vec![])) }
+    }
+    fn request() -> ActivationRequest {
+        ActivationRequest { clsid: [0x75;16], iid: IID_ICLASSFACTORY,
+            class_context: 4, outer: 0, teb: 1, factory: true }
+    }
+    #[test]
+    fn multi_failure_publishes_each_hresult_and_preserves_iid() {
+        for (provider, hr) in [(Arc::new(NoMulti) as Arc<dyn ComProvider>, E_NOINTERFACE),
+            (Arc::new(BadCount) as Arc<dyn ComProvider>, E_UNEXPECTED)] {
+            let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+            assert!(state.install_com_provider([0x75;16], 4, provider));
+            let mut m = memory();
+            for i in 0..2u64 {
+                let at = 0x10300 + i*24;
+                m.write_u64(at, 0x10000 + i*16).unwrap();
+                m.write_u64(at+8, 0).unwrap();
+                m.write_u32(at+16, 0).unwrap();
+                m.write_u32(at+20, 0xfeedface).unwrap();
+            }
+            let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut m };
+            assert_eq!(activate_multiple(&mut ctx, request(), &[IID_ICLASSFACTORY, IID_ISTREAM], 0x10300), Ok(Some(hr)));
+            for i in 0..2u64 {
+                let at = 0x10300 + i*24;
+                assert_eq!(ctx.memory.read_u64(at), Ok(0x10000 + i*16));
+                assert_eq!(ctx.memory.read_u64(at+8), Ok(0));
+                assert_eq!(ctx.memory.read_u32(at+16), Ok(hr as u32));
+                assert_eq!(ctx.memory.read_u32(at+20), Ok(0xfeedface));
+            }
+        }
+    }
+    struct IncompleteFactory;
+    impl ComProvider for IncompleteFactory {
+        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory)
+            -> Result<ActivationResult, ExitReason> { Ok(ActivationResult::Interface(0x10100)) }
+        fn activate_multiple(&self, _: ActivationRequest, _: &[[u8;16]], _: &mut GuestMemory)
+            -> Result<Option<Vec<ActivationResult>>, ExitReason> {
+                Ok(Some(vec![ActivationResult::Interface(0x10100)]))
+            }
+    }
+    #[test]
+    fn malformed_factory_rejected_on_both_paths() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        assert!(state.install_com_provider([0x75;16], 4, Arc::new(IncompleteFactory)));
+        let mut m = memory();
+        slots(&mut m, 3);
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut m };
+        assert_eq!(activate(&mut ctx, request(), 0x10300), Ok(Some(E_UNEXPECTED)));
+        assert_eq!(ctx.memory.read_u64(0x10300), Ok(0));
+        assert_eq!(activate_multiple(&mut ctx, request(), &[IID_ICLASSFACTORY], 0x10320), Ok(Some(E_NOINTERFACE)));
+        assert_eq!(ctx.memory.read_u64(0x10328), Ok(0));
+        assert_eq!(ctx.memory.read_u32(0x10330), Ok(E_UNEXPECTED as u32));
     }
 }

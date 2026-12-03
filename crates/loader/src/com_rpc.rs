@@ -894,18 +894,34 @@ impl RpcServer {
         for index in 0..config.worker_threads {
             let worker_shared = Arc::clone(&shared);
             let worker_handler = Arc::clone(&handler);
-            workers.push(
-                thread::Builder::new()
-                    .name(format!("xenora-rpc-worker-{index}"))
-                    .spawn(move || worker(worker_shared, worker_handler))
-                    .map_err(|error| RpcError::Io(error.to_string()))?,
-            );
+            let spawned = thread::Builder::new()
+                .name(format!("xenora-rpc-worker-{index}"))
+                .spawn(move || worker(worker_shared, worker_handler));
+            match spawned {
+                Ok(handle) => workers.push(handle),
+                Err(error) => {
+                    initiate_server_shutdown(&shared);
+                    for worker in workers.drain(..) {
+                        let _ = worker.join();
+                    }
+                    return Err(RpcError::Io(error.to_string()));
+                }
+            }
         }
         let reader_shared = Arc::clone(&shared);
-        let reader = thread::Builder::new()
+        let reader = match thread::Builder::new()
             .name("xenora-rpc-server".to_owned())
             .spawn(move || server_reader(reader_stream, reader_shared))
-            .map_err(|error| RpcError::Io(error.to_string()))?;
+        {
+            Ok(reader) => reader,
+            Err(error) => {
+                initiate_server_shutdown(&shared);
+                for worker in workers.drain(..) {
+                    let _ = worker.join();
+                }
+                return Err(RpcError::Io(error.to_string()));
+            }
+        };
         Ok(Self {
             shared,
             closer: stream,

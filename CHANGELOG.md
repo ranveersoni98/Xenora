@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
+
 - Add explicit host COM provider group registration, atomic visibility changes and revocation, with synthetic lifecycle tests. No guest class-registration exports, private Gaming Services interfaces or SCM transport are provided by this change.
 
 - Extend current-process GetModuleInformation to registered executable guest DLLs with bounded, validated PE32+ metadata reads. Built-in identities, data-file mappings and invalid image headers remain unsupported; add focused authored metadata witnesses.

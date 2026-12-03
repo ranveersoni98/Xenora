@@ -86,7 +86,9 @@ fn digest(bytes: &[u8]) -> [u8; 16] {
     }
     out
 }
-fn container(root: &RootSignature) -> Result<Vec<u8>, crate::root_signature_codec::RootError> {
+pub(super) fn container(
+    root: &RootSignature,
+) -> Result<Vec<u8>, crate::root_signature_codec::RootError> {
     let payload = root.encode_rts0()?;
     let size = 44 + payload.len();
     let mut data = Vec::with_capacity(size);

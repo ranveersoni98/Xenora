@@ -847,6 +847,15 @@ pub type SharedTexturedBackendRenderer =
 /// Primitive Draw Command recorded in a Command List.
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    SetProvisionedDxilPipeline {
+        id: u32,
+    },
+    SetProvisionedDxilRoot,
+    SetProvisionedDxilTarget {
+        target: GraphicsHandle,
+    },
+    SetProvisionedDxilTopology,
+    DrawProvisionedDxilTriangle,
     ResourceBarrier {
         resource: GraphicsHandle,
         before: ResourceStates,
@@ -1210,7 +1219,15 @@ impl GpuAddressSpace {
 const GPU_ADDRESS_ALIGNMENT: u64 = 4;
 
 /// Central Graphics Context maintaining guest-visible objects and mapping them to Metal.
+type ProvisionedDxilRender =
+    Arc<dyn Fn(u32, (usize, usize), &[u8]) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+struct ProvisionedDxil {
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    render: ProvisionedDxilRender,
+}
+
 pub struct GraphicsContext {
+    provisioned_dxil: Option<ProvisionedDxil>,
     next_id: u32,
     devices: HashMap<GraphicsHandle, bool>,
     queues: HashMap<GraphicsHandle, GraphicsCommandQueue>,
@@ -1243,6 +1260,7 @@ impl Default for GraphicsContext {
 impl GraphicsContext {
     pub fn new() -> Self {
         Self {
+            provisioned_dxil: None,
             next_id: 1,
             devices: HashMap::new(),
             queues: HashMap::new(),
@@ -1305,6 +1323,7 @@ impl GraphicsContext {
     /// Explicitly configure context to require native Metal without an attached backend.
     /// Useful for verifying that missing/unsupported Metal devices correctly fail execution.
     pub fn set_require_metal_without_backend(&mut self) {
+        self.provisioned_dxil = None;
         self.backend = None;
         self.textured_backend = None;
         self.backend_id = GraphicsBackendId::MetalNative;
@@ -1313,6 +1332,62 @@ impl GraphicsContext {
     /// Retrieve the currently configured backend ID.
     pub fn current_backend_id(&self) -> GraphicsBackendId {
         self.backend_id
+    }
+
+    /// Install a trusted host renderer for a finite collection of exact DXIL
+    /// pairs. Only resource-free, SV_VertexID triangle fixtures are admitted by
+    /// the COM layer. The caller must compile these exact shaders ahead of time.
+    pub fn set_provisioned_dxil_renderer<F>(
+        &mut self,
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+        render: F,
+    ) -> Result<(), GraphicsError>
+    where
+        F: Fn(u32, (usize, usize), &[u8]) -> Result<Vec<u8>, GraphicsError> + Send + Sync + 'static,
+    {
+        if self.provisioned_dxil.is_some()
+            || !self.command_lists.is_empty()
+            || pairs.is_empty()
+            || pairs.len() > 8
+            || pairs.iter().any(|(v, p)| {
+                [v, p]
+                    .into_iter()
+                    .any(|b| b.len() < 32 || b.len() > 1024 * 1024 || !b.starts_with(b"DXBC"))
+            })
+        {
+            return Err(GraphicsError::Unsupported(
+                "provisioned DXIL renderer configuration",
+            ));
+        }
+        self.provisioned_dxil = Some(ProvisionedDxil {
+            pairs,
+            render: Arc::new(render),
+        });
+        self.backend_id = GraphicsBackendId::MetalNative;
+        Ok(())
+    }
+    pub(crate) fn provisioned_dxil_id(&self, vs: &[u8], ps: &[u8]) -> Option<u32> {
+        self.provisioned_dxil
+            .as_ref()?
+            .pairs
+            .iter()
+            .position(|(v, p)| v.as_slice() == vs && p.as_slice() == ps)
+            .map(|n| n as u32)
+    }
+    pub(crate) fn record_provisioned_dxil(
+        &mut self,
+        list: GraphicsHandle,
+        cmd: GraphicsCommand,
+    ) -> Result<(), GraphicsError> {
+        if self.provisioned_dxil.is_none() {
+            return Err(GraphicsError::NativeMetalRequired);
+        }
+        let cl = self.recording_list(list)?;
+        if cl.list_type != CommandListType::Direct {
+            return Err(GraphicsError::Unsupported("DXIL requires a direct list"));
+        }
+        cl.commands.push(cmd);
+        Ok(())
     }
 
     fn allocate_handle(&mut self) -> GraphicsHandle {
@@ -3048,6 +3123,7 @@ impl GraphicsContext {
     /// Whether a recorded command names a resource.
     fn command_references_resource(command: &GraphicsCommand, resource: GraphicsHandle) -> bool {
         match command {
+            GraphicsCommand::SetProvisionedDxilTarget { target } => *target == resource,
             GraphicsCommand::ResourceBarrier {
                 resource: named, ..
             } => *named == resource,
@@ -3073,6 +3149,7 @@ impl GraphicsContext {
     fn collect_command_resources(command: &GraphicsCommand, out: &mut Vec<GraphicsHandle>) {
         let mut push = |handle: GraphicsHandle| out.push(handle);
         match command {
+            GraphicsCommand::SetProvisionedDxilTarget { target } => push(*target),
             GraphicsCommand::ResourceBarrier { resource, .. } => push(*resource),
             GraphicsCommand::SetRenderTargets {
                 color_target: Some(target),
@@ -3282,8 +3359,78 @@ impl GraphicsContext {
             }};
         }
 
+        let mut dxil_id = None;
+        let mut dxil_root = false;
+        let mut dxil_target = None;
+        let mut dxil_triangle = false;
         for cmd in &cmd_list.commands {
             match cmd {
+                GraphicsCommand::SetProvisionedDxilPipeline { id } => {
+                    dxil_id = Some(*id);
+                }
+                GraphicsCommand::SetProvisionedDxilRoot => {
+                    dxil_root = true;
+                }
+                GraphicsCommand::SetProvisionedDxilTarget { target } => {
+                    dxil_target = Some(*target);
+                    target_handle = Some(*target);
+                    pending_clear = false;
+                }
+                GraphicsCommand::SetProvisionedDxilTopology => {
+                    dxil_triangle = true;
+                }
+                GraphicsCommand::DrawProvisionedDxilTriangle => {
+                    if !dxil_root
+                        || !dxil_triangle
+                        || backend_id != GraphicsBackendId::MetalNative
+                        || cmd_list.list_type != CommandListType::Direct
+                        || self.queues[&queue].device != cmd_list.device
+                        || self.queues[&queue].list_type != CommandListType::Direct
+                    {
+                        return Err(GraphicsError::Unsupported("DXIL triangle state or backend"));
+                    }
+                    let id = dxil_id.ok_or(GraphicsError::Unsupported("no DXIL pipeline"))?;
+                    let h = dxil_target.ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let provider = self
+                        .provisioned_dxil
+                        .as_ref()
+                        .ok_or(GraphicsError::NativeMetalRequired)?;
+                    if id as usize >= provider.pairs.len() {
+                        return Err(GraphicsError::Unsupported("unprovisioned DXIL pipeline"));
+                    }
+                    let renderer = Arc::clone(&provider.render);
+                    let r = self
+                        .resources
+                        .get_mut(&h)
+                        .ok_or(GraphicsError::InvalidResourceHandle)?;
+                    let (w, hh) = viewport;
+                    if r.device != cmd_list.device
+                        || r.state != ResourceStates::RENDER_TARGET
+                        || r.texture_format != Some(TextureFormat::Rgba8Unorm)
+                        || w != r.desc.width as usize
+                        || hh != r.desc.height as usize
+                        || w == 0
+                        || hh == 0
+                        || w > 256
+                        || hh > 256
+                        || r.data.len() != w * hh * 4
+                        || scissor.is_some_and(|v| v != (0, 0, w as i32, hh as i32))
+                    {
+                        return Err(GraphicsError::Unsupported(
+                            "DXIL triangle target or scissor",
+                        ));
+                    }
+                    let pixels = renderer(id, viewport, &r.data)?;
+                    if pixels.len() != r.data.len() {
+                        return Err(GraphicsError::BackendError(
+                            "DXIL renderer returned wrong pixel length".into(),
+                        ));
+                    }
+                    r.data.copy_from_slice(&pixels);
+                    rendered_output = Some((viewport, pixels));
+                    pending_clear = false;
+                    draw_count += 1;
+                }
                 GraphicsCommand::ResourceBarrier {
                     resource,
                     before,

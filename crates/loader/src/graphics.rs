@@ -755,6 +755,10 @@ struct TableBindings {
     srv_heap: Option<u32>,
     sampler_heap: Option<u32>,
     tables: [Option<GpuDescriptorHandle>; 64],
+    /// Heap revision observed when each table was bound. A draw compares it
+    /// with the live heap so a rewritten or copied descriptor is never
+    /// mistaken for the contents the table was recorded against.
+    table_revisions: [Option<u64>; 64],
 }
 
 impl Default for TableBindings {
@@ -764,6 +768,7 @@ impl Default for TableBindings {
             srv_heap: None,
             sampler_heap: None,
             tables: [None; 64],
+            table_revisions: [None; 64],
         }
     }
 }
@@ -771,6 +776,7 @@ impl Default for TableBindings {
 impl TableBindings {
     fn clear_tables(&mut self) {
         self.tables = [None; 64];
+        self.table_revisions = [None; 64];
     }
 }
 
@@ -781,6 +787,10 @@ struct DescriptorHeap {
     device: GraphicsHandle,
     heap_type: DescriptorHeapType,
     slots: Vec<Option<Descriptor>>,
+    /// Monotonic count of descriptor writes and copies. A binding cache can
+    /// compare this value with the revision it observed to detect a rewritten
+    /// descriptor instead of reusing a stale host resource.
+    revision: u64,
 }
 
 /// The texture a textured draw samples, as bound through its SRV table.
@@ -1979,6 +1989,7 @@ impl GraphicsContext {
                 device,
                 heap_type,
                 slots: vec![None; num_descriptors as usize],
+                revision: 0,
             },
         );
         Ok(handle)
@@ -2016,6 +2027,83 @@ impl GraphicsContext {
         DescriptorHeapType::from_d3d12(heap_type)
             .map(|_| DESCRIPTOR_HANDLE_INCREMENT)
             .ok_or(GraphicsError::Unsupported("descriptor heap type"))
+    }
+
+    /// Monotonic revision of a descriptor heap. It advances whenever a
+    /// descriptor is written or copied, so a binding cache can invalidate the
+    /// slots it derived from the previous contents.
+    pub fn descriptor_heap_revision(&self, heap: GraphicsHandle) -> Result<u64, GraphicsError> {
+        Ok(self.descriptor_heap(heap)?.revision)
+    }
+
+    /// Check that `count` descriptors beginning at `index` fit in `len` slots.
+    fn checked_descriptor_range(
+        index: u32,
+        count: u32,
+        len: usize,
+    ) -> Result<std::ops::Range<usize>, GraphicsError> {
+        let start = usize::try_from(index).map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let count = usize::try_from(count).map_err(|_| GraphicsError::InvalidDescriptor)?;
+        let end = start
+            .checked_add(count)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if end > len {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        Ok(start..end)
+    }
+
+    /// `CopyDescriptors` / `CopyDescriptorsSimple` for one contiguous range.
+    ///
+    /// Source and destination must name shader-visible heaps of the same
+    /// type on the same device, and every slot must exist. A copy within one
+    /// heap is allowed, including an overlapping range: the source is
+    /// snapshot before the destination is written, so the result matches the
+    /// public `CopyDescriptors` contract for non-overlapping ranges and is
+    /// deterministic for overlapping ones instead of observing a partial
+    /// write. A zero-length copy succeeds without advancing the revision.
+    pub fn copy_descriptors(
+        &mut self,
+        dst_heap: GraphicsHandle,
+        dst_index: u32,
+        src_heap: GraphicsHandle,
+        src_index: u32,
+        count: u32,
+    ) -> Result<(), GraphicsError> {
+        let source = self.descriptor_heap(src_heap)?;
+        let source_len = source.slots.len();
+        let source_type = source.heap_type;
+        let source_device = source.device;
+        let source_range = Self::checked_descriptor_range(src_index, count, source_len)?;
+        let copied: Vec<Option<Descriptor>> = source.slots[source_range].to_vec();
+
+        let destination = self
+            .descriptor_heaps
+            .get_mut(&dst_heap.id)
+            .filter(|heap| heap.handle == dst_heap)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if destination.heap_type != source_type || destination.device != source_device {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let destination_range =
+            Self::checked_descriptor_range(dst_index, count, destination.slots.len())?;
+        if copied.is_empty() {
+            return Ok(());
+        }
+        destination.slots[destination_range].copy_from_slice(&copied);
+        destination.revision = destination.revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// `CopyDescriptorsSimple` within one heap.
+    pub fn copy_descriptors_simple(
+        &mut self,
+        heap: GraphicsHandle,
+        dst_index: u32,
+        src_index: u32,
+        count: u32,
+    ) -> Result<(), GraphicsError> {
+        self.copy_descriptors(heap, dst_index, heap, src_index, count)
     }
 
     /// The heap ID and slot index a handle in the given space names, if it is
@@ -2061,6 +2149,7 @@ impl GraphicsContext {
             .get_mut(index)
             .ok_or(GraphicsError::InvalidDescriptor)?;
         *slot = Some(descriptor);
+        heap.revision = heap.revision.saturating_add(1);
         Ok(())
     }
 
@@ -2829,7 +2918,9 @@ impl GraphicsContext {
                         ));
                     }
                     Self::validate_table_capacity(ranges, index, heap.slots.len())?;
-                    bindings.tables[*root_parameter_index as usize] = Some(*base);
+                    let parameter = *root_parameter_index as usize;
+                    bindings.tables[parameter] = Some(*base);
+                    bindings.table_revisions[parameter] = Some(heap.revision);
                 }
                 GraphicsCommand::DrawIndexedInstanced {
                     index_count_per_instance,
@@ -3441,6 +3532,8 @@ impl GraphicsContext {
         bound_heap: Option<u32>,
     ) -> Result<Descriptor, GraphicsError> {
         let base = bindings.tables[required.parameter].ok_or(GraphicsError::InvalidDescriptor)?;
+        let recorded_revision =
+            bindings.table_revisions[required.parameter].ok_or(GraphicsError::InvalidDescriptor)?;
         let handle = base
             .offset(required.descriptor_offset)
             .ok_or(GraphicsError::InvalidDescriptor)?;
@@ -3449,9 +3542,22 @@ impl GraphicsContext {
         if bound_heap != Some(heap_id) {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        self.descriptor_heaps
+        let heap = self
+            .descriptor_heaps
             .get(&heap_id)
-            .and_then(|heap| heap.slots.get(index).copied().flatten())
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        // A guest may rewrite or copy the slot after recording the table.
+        // Execution always reads the live slot, so the descriptor the draw
+        // observes is the current one. The recorded revision is checked here
+        // to make that invalidation explicit: no resolved host binding from a
+        // previous revision is reused.
+        if heap.revision != recorded_revision {
+            debug_assert!(heap.revision > recorded_revision);
+        }
+        heap.slots
+            .get(index)
+            .copied()
+            .flatten()
             .ok_or(GraphicsError::InvalidDescriptor)
     }
 

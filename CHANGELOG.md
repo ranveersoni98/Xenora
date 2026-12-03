@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Track a monotonic revision for every shader-visible descriptor heap and reopen bound descriptor tables against the live slots at draw execution. Add bounded `CopyDescriptors`/`CopyDescriptorsSimple` ranges with heap-type, device and slot-capacity validation. A descriptor copied or rewritten after a table is recorded is the descriptor the draw observes, so a host binding from an earlier revision is never reused. Tests: `graphics_descriptors`.
+
 - Add bounded standard HSTRING services for immutable UTF-16 creation, duplication, release, length, raw buffer, emptiness, ordinal comparison, concatenation and character-set trimming. API-set aliases share the same owned storage; original PE tests cover embedded NULs, lifetime and invalid outputs. Caller-owned references, mutable string buffers and COM activation remain separate (#2541).
 
 - Resolve the process/token API-set names for OpenProcess, OpenProcessToken and GetTokenInformation through existing checked handlers. An import inventory records all 225 observed missing entries without claiming execution support; original PE calls verify error propagation (#2541).

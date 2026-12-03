@@ -1938,7 +1938,43 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     // Last: the module catalog lists every service registered before it.
     wave87_register_api_sets(registry);
     wave87b_crt::register(registry);
+    register_msvcp_win_aliases(registry);
     modules::register(registry, &state);
+}
+
+// msvcp_win.dll is the Windows-shipped import name for the same documented
+// MSVC STL ABI implemented by the existing msvcp140 services.  Alias only
+// symbols with a concrete implementation; unsupported exports remain errors.
+fn register_msvcp_win_aliases(registry: &mut ImportRegistry) {
+    let symbols = [
+        "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+        "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+        "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+        "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+        "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+        "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+        "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+        "?_Incref@facet@locale@std@@UEAAXXZ",
+        "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+        "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
+        "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ",
+        "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+        "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+        "??1_Locinfo@std@@QEAA@XZ",
+        "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+        "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z",
+        "??1_Lockit@std@@QEAA@XZ",
+        "??0_Lockit@std@@QEAA@H@Z",
+        "_Cnd_broadcast", "_Cnd_wait", "_Cnd_destroy_in_situ", "_Cnd_init_in_situ",
+        "_Mtx_unlock", "_Mtx_lock", "_Mtx_destroy_in_situ",
+        "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ",
+        "_Mtx_init_in_situ",
+        "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
+    ];
+    for symbol in symbols {
+        registry.alias("msvcp_win.dll", "msvcp140.dll", symbol);
+    }
 }
 
 /// Implementations behind the generated adapters. A failure the guest can

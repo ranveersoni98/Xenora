@@ -6,6 +6,13 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:
+  - D3D12 synchronization and barriers: implement `ID3D12CommandQueue::Wait`, `ID3D12Fence::SetEventOnCompletion` and `Signal` integrated with Win32 event waitables, queue completion statistics, UAV barriers, and multi-command-list submission on native Metal and reference backends.
+  - DXGI COM layer: add `CreateDXGIFactory2`, `IDXGIFactory4` (`EnumAdapters`/`EnumAdapters1`/`EnumAdapterByLuid`/`CreateSwapChainForHwnd`), `IDXGIAdapter3` (`GetDesc1`/`QueryVideoMemoryInfo`), and `IDXGISwapChain3` (`GetBuffer` with COM identity preservation, `GetCurrentBackBufferIndex`, `ResizeBuffers`/`ResizeBuffers1` reference/in-flight guards, `Present`/`Present1`).
+  - Graphics descriptors, roots, draws and mipmaps: support all four `D3D12_DESCRIPTOR_HEAP_TYPE` values, CBV/SRV/UAV/Sampler creation and copy descriptors, RTS0 COM root signatures with descriptor tables and 32-bit root constants, `DrawIndexedInstanced`, instanced draws, mipmapped `Texture2D` upload copies and views, and resource lifetime/cross-device checks.
+  - Genuine presentation pipeline: separate command submission from GPU completion and rendering from explicit `Present`/`Present1`, verify rendered state and pixel integrity (rejecting clear-only, copy-only, stale, or window-creation frames), upload completed swapchain frames through `MetalPresenter` (`PresentFrame::encode_upload_rgba8`) with readback verification and SHA-256 frame records, and emit `NativeGuestFramePresented` (`frame_presentation`) session diagnostics.
+  - Independently authored acceptance PE32+ fixture (`fixtures/pe/phoenix-d3d12-dxgi-present.exe` via `build-phoenix-d3d12-dxgi-present.sh`) executing three distinct guest-generated frames across mipmapped indexed draws, `ResizeBuffers`, and root-constant instanced draws with clean shutdown on reference and native Apple Silicon Metal backends.
+
 - Preserve explicitly supplied authored-session companion DLLs when starting or restarting the same guest in the live display; clear them when a different executable is selected.
 
 - Allow the opt-in native authored-first-frame window launcher to pass explicitly named companion DLLs into the existing authored PE session worker. The window path remains separate from DXGI swapchain presentation.

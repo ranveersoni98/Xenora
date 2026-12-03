@@ -7,21 +7,23 @@
 //! resource states and default-buffer contents, so that a failing list
 //! changes nothing, then submits the plan to the backend.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use xenora_frame::{
-    BufferSlice, Draw, Elements, FrameBackend, MAX_DRAW_ELEMENTS, MAX_DRAW_INSTANCES,
-    MAX_PASS_DRAWS, MAX_VERTEX_STRIDE, MIN_VERTEX_STRIDE, Op, PipelineDesc, Program, Readback,
-    Region, SamplerDesc, StencilMode, TextureBinding, TextureDesc, VertexStream, validate_op,
+    BufferSlice, Draw, Elements, MAX_DRAW_ELEMENTS, MAX_DRAW_INSTANCES, MAX_PASS_DRAWS,
+    MAX_VERTEX_STRIDE, MIN_VERTEX_STRIDE, Op, PipelineDesc, Program, Readback, Region, SamplerDesc,
+    StencilMode, Submission, TextureBinding, TextureDesc, VertexStream, validate_op,
 };
 
 use super::{
-    Command, ExecutionStats, Footprint, FrameError, FrameState, HeapType, Storage,
-    TEXTURE_PITCH_ALIGNMENT, TEXTURE_PLACEMENT_ALIGNMENT, View,
+    Command, ExecutionStats, Footprint, FrameError, FrameState, HeapType, MAX_FRAME_WAIT,
+    MAX_PENDING_SUBMISSIONS, Storage, TEXTURE_PITCH_ALIGNMENT, TEXTURE_PLACEMENT_ALIGNMENT, View,
 };
-use crate::graphics::{GraphicsContext, GraphicsHandle, IndexFormat, ResourceStates};
+use crate::graphics::{
+    FenceOperation, GraphicsContext, GraphicsHandle, IndexFormat, ResourceStates,
+};
 use crate::memory::GuestMemory;
 
 /// Longest a synchronous execution waits for its backend.
@@ -371,6 +373,41 @@ struct Plan {
     buffers: HashMap<GraphicsHandle, (Arc<Vec<u8>>, u64)>,
     writes: Vec<GuestWrite>,
     stats: ExecutionStats,
+    /// Every resource the list reads or writes.
+    uses: HashSet<GraphicsHandle>,
+}
+
+/// A backend submission, the guest writes to apply when it completes and the
+/// resources it reads or writes.
+type Submitted = (
+    Box<dyn Submission>,
+    Vec<GuestWrite>,
+    HashSet<GraphicsHandle>,
+);
+
+/// A submitted list whose completion has not been observed yet.
+pub(super) struct PendingSubmission {
+    queue: GraphicsHandle,
+    fence: GraphicsHandle,
+    value: u64,
+    submission: Box<dyn Submission>,
+    writes: Vec<GuestWrite>,
+    uses: HashSet<GraphicsHandle>,
+}
+
+impl PendingSubmission {
+    pub(super) fn queue(&self) -> GraphicsHandle {
+        self.queue
+    }
+
+    /// The fence and value the submission signals.
+    pub(super) fn signal(&self) -> (GraphicsHandle, u64) {
+        (self.fence, self.value)
+    }
+
+    pub(super) fn uses(&self, resource: GraphicsHandle) -> bool {
+        self.uses.contains(&resource)
+    }
 }
 
 /// Bindings in force while a list is planned.
@@ -439,6 +476,7 @@ impl Planner<'_> {
         offset: u64,
         len: u64,
     ) -> Result<BufferSlice, FrameError> {
+        self.plan.uses.insert(handle);
         let resource = self.state.buffer(handle)?;
         if !span(offset, len, resource.len) {
             return Err(FrameError::Invalid("buffer range"));
@@ -623,7 +661,7 @@ impl Planner<'_> {
     /// The view the bound heap holds for texture register `register`, in the
     /// pixel-shader resource state.
     fn shader_resource(
-        &self,
+        &mut self,
         bindings: &Bindings,
         register: usize,
     ) -> Result<TextureBinding, FrameError> {
@@ -641,6 +679,7 @@ impl Planner<'_> {
             return Err(FrameError::Invalid("not a shader resource view"));
         };
         self.require_read(resource, ResourceStates::PIXEL_SHADER_RESOURCE)?;
+        self.plan.uses.insert(resource);
         Ok(TextureBinding {
             id: resource.to_u64(),
             first_level,
@@ -852,6 +891,7 @@ impl Planner<'_> {
         // Objects may have been destroyed after the command was recorded.
         for resource in command.resources().into_iter().flatten() {
             self.state.resource(resource)?;
+            self.plan.uses.insert(resource);
         }
         match *command {
             Command::Barrier {
@@ -970,6 +1010,7 @@ fn plan(
             buffers: HashMap::new(),
             writes: Vec::new(),
             stats: ExecutionStats::default(),
+            uses: HashSet::new(),
         },
     };
     let mut bindings = Bindings::default();
@@ -1032,30 +1073,14 @@ fn commit(
     }
 }
 
-fn submit(backend: &mut Box<dyn FrameBackend>, ops: &[Op]) -> Result<Vec<Readback>, FrameError> {
-    if ops.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut submission = backend.submit(ops)?;
-    submission
-        .wait(SYNCHRONOUS_TIMEOUT)?
-        .ok_or_else(|| FrameError::Backend("the submission did not complete".into()))
-}
-
 impl GraphicsContext {
-    /// `ExecuteCommandLists` with one closed list: render, apply the copies
-    /// and write the readback buffers before returning.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the list does not validate, in which case nothing
-    /// changes, or if the backend fails.
-    pub fn frame_execute(
+    /// Check a list for execution on a queue and plan it.
+    fn plan_list(
         &mut self,
         queue: GraphicsHandle,
         list: GraphicsHandle,
-        memory: &mut GuestMemory,
-    ) -> Result<(), FrameError> {
+        memory: &GuestMemory,
+    ) -> Result<Plan, FrameError> {
         self.check_frame_backend()?;
         let device = self
             .queues
@@ -1078,17 +1103,226 @@ impl GraphicsContext {
         }
         let (planned, version) = plan(&self.frame, &entry.commands, memory);
         self.frame.version = version;
-        let plan = planned?;
+        planned
+    }
+
+    /// Apply the queue's waits, submit a plan and commit its states and
+    /// buffer contents.
+    fn submit_plan(&mut self, queue: GraphicsHandle, plan: Plan) -> Result<Submitted, FrameError> {
         self.apply_queue_waits(queue, self.backend_id)?;
-        let results = submit(&mut self.frame.backend, &plan.ops)?;
+        let submission = self.frame.backend.submit(&plan.ops)?;
         commit(&mut self.frame, plan.states, plan.buffers);
-        let written = apply_writes(plan.writes, &results, memory)?;
         let total = &mut self.frame.stats;
         total.submissions += 1;
         total.passes += plan.stats.passes;
         total.draws += plan.stats.draws;
         total.bytes_uploaded += plan.stats.bytes_uploaded;
-        total.bytes_read_back += written;
+        Ok((submission, plan.writes, plan.uses))
+    }
+
+    /// `ExecuteCommandLists` with one closed list: render, apply the copies
+    /// and write the readback buffers before returning. Earlier asynchronous
+    /// submissions complete first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the list does not validate, in which case nothing
+    /// changes, or if the backend fails.
+    pub fn frame_execute(
+        &mut self,
+        queue: GraphicsHandle,
+        list: GraphicsHandle,
+        memory: &mut GuestMemory,
+    ) -> Result<(), FrameError> {
+        self.frame_drain(memory)?;
+        let plan = self.plan_list(queue, list, memory)?;
+        let (mut submission, writes, _) = self.submit_plan(queue, plan)?;
+        let results = submission
+            .wait(SYNCHRONOUS_TIMEOUT)?
+            .ok_or_else(|| FrameError::Backend("the submission did not complete".into()))?;
+        self.frame.stats.bytes_read_back += apply_writes(writes, &results, memory)?;
         Ok(())
+    }
+
+    /// Execute a closed list without waiting for it, then signal `fence` with
+    /// `value`. The completion, the signal and the readback writes become
+    /// visible when it is collected: by [`Self::frame_poll`], a fence wait,
+    /// or the next synchronous work. Upload buffers are read now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the list or fence does not validate, if
+    /// [`MAX_PENDING_SUBMISSIONS`] submissions are still pending, or if the
+    /// backend fails.
+    pub fn frame_execute_async(
+        &mut self,
+        queue: GraphicsHandle,
+        list: GraphicsHandle,
+        fence: GraphicsHandle,
+        value: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<(), FrameError> {
+        self.check_queue_fence(queue, fence)?;
+        let reserved = self
+            .frame
+            .pending
+            .iter()
+            .filter(|item| item.fence == fence)
+            .map(|item| item.value)
+            .max()
+            .unwrap_or(0)
+            .max(self.fence(fence)?.last_signal);
+        if value == u64::MAX || value < reserved {
+            return Err(FrameError::Invalid("reserved or decreasing fence value"));
+        }
+        if self.frame.pending.len() >= MAX_PENDING_SUBMISSIONS {
+            self.frame_poll(memory)?;
+        }
+        if self.frame.pending.len() >= MAX_PENDING_SUBMISSIONS {
+            return Err(FrameError::OutOfMemory("pending submissions"));
+        }
+        let plan = self.plan_list(queue, list, memory)?;
+        let (submission, writes, uses) = self.submit_plan(queue, plan)?;
+        self.frame.pending.push_back(PendingSubmission {
+            queue,
+            fence,
+            value,
+            submission,
+            writes,
+            uses,
+        });
+        Ok(())
+    }
+
+    /// Asynchronous submissions not collected yet.
+    pub fn frame_pending_submissions(&self) -> usize {
+        self.frame.pending.len()
+    }
+
+    /// Collect pending submissions in order while `more` holds, waiting at
+    /// most `timeout` in all. Returns false if the time ran out.
+    fn frame_collect(
+        &mut self,
+        memory: &mut GuestMemory,
+        timeout: Duration,
+        more: impl Fn(&Self) -> bool,
+    ) -> Result<bool, FrameError> {
+        let started = Instant::now();
+        while more(self) {
+            let Some(front) = self.frame.pending.front_mut() else {
+                break;
+            };
+            let waited = front
+                .submission
+                .wait(timeout.saturating_sub(started.elapsed()));
+            let results = match waited {
+                Ok(Some(results)) => results,
+                Ok(None) => return Ok(false),
+                Err(error) => {
+                    // A failed submission never signals.
+                    self.frame.pending.pop_front();
+                    return Err(error.into());
+                }
+            };
+            let Some(done) = self.frame.pending.pop_front() else {
+                break;
+            };
+            self.frame.stats.bytes_read_back += apply_writes(done.writes, &results, memory)?;
+            self.signal_completed(done.fence, done.value)?;
+        }
+        Ok(true)
+    }
+
+    /// Signal a fence for a collected submission.
+    fn signal_completed(&mut self, fence: GraphicsHandle, value: u64) -> Result<(), FrameError> {
+        let timeline = self
+            .fences
+            .get_mut(&fence)
+            .ok_or(FrameError::InvalidHandle("fence"))?;
+        if let Some(native) = &timeline.native {
+            native(FenceOperation::Signal(value))?;
+        }
+        timeline.last_signal = value;
+        Ok(())
+    }
+
+    /// Collect the submissions that have already completed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend or guest-memory failure of a collected submission.
+    pub fn frame_poll(&mut self, memory: &mut GuestMemory) -> Result<(), FrameError> {
+        self.frame_collect(memory, Duration::ZERO, |_| true)
+            .map(|_| ())
+    }
+
+    /// Wait for every pending submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns a failure of a submission, or an error if one does not
+    /// complete in time.
+    pub fn frame_drain(&mut self, memory: &mut GuestMemory) -> Result<(), FrameError> {
+        if self.frame_collect(memory, SYNCHRONOUS_TIMEOUT, |_| true)? {
+            Ok(())
+        } else {
+            Err(FrameError::Backend("a submission did not complete".into()))
+        }
+    }
+
+    /// Wait for every pending submission made on `queue`, and those before
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::frame_drain`].
+    pub fn frame_drain_queue(
+        &mut self,
+        queue: GraphicsHandle,
+        memory: &mut GuestMemory,
+    ) -> Result<(), FrameError> {
+        let waiting = move |context: &Self| context.frame.pending_on(queue);
+        if self.frame_collect(memory, SYNCHRONOUS_TIMEOUT, waiting)? {
+            Ok(())
+        } else {
+            Err(FrameError::Backend("a submission did not complete".into()))
+        }
+    }
+
+    /// Block until `fence` reaches `value`, collecting the submissions that
+    /// lead to it, for at most `timeout`, which may not exceed
+    /// [`MAX_FRAME_WAIT`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphicsError::FenceTimeout`] if the value is not reached in
+    /// time.
+    pub fn frame_wait_fence(
+        &mut self,
+        fence: GraphicsHandle,
+        value: u64,
+        timeout: Duration,
+        memory: &mut GuestMemory,
+    ) -> Result<(), FrameError> {
+        self.fence(fence)?;
+        if timeout > MAX_FRAME_WAIT || value == u64::MAX {
+            return Err(FrameError::Invalid("fence wait value or timeout"));
+        }
+        let started = Instant::now();
+        let reaching = move |context: &Self| {
+            context
+                .fence(fence)
+                .is_ok_and(|timeline| timeline.last_signal < value)
+                && context
+                    .frame
+                    .pending
+                    .iter()
+                    .any(|item| item.fence == fence && item.value >= value)
+        };
+        self.frame_collect(memory, timeout, reaching)?;
+        let remaining = timeout
+            .saturating_sub(started.elapsed())
+            .min(crate::graphics::MAX_FENCE_WAIT);
+        Ok(self.wait_for_fence(fence, value, remaining)?)
     }
 }

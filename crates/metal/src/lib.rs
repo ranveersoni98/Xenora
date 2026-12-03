@@ -53,7 +53,7 @@ pub mod timeline;
 
 pub use timeline::{
     MAX_TIMELINE_DEPENDENCIES, MAX_TIMELINE_IN_FLIGHT, MetalTimeline, MetalTimelineCompletion,
-    MetalTimelineDependency, MetalTimelineQueue, MetalTimelineSubmission,
+    MetalTimelineDependency, MetalTimelineQueue, MetalTimelineSubmission, MetalTimelineTicket,
 };
 
 pub mod uma;

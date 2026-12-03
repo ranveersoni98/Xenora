@@ -326,34 +326,85 @@ impl MetalTimeline {
                 "result has already been collected",
             ));
         }
-        let id = submission.id;
-        let queue = submission.queue;
-        let value = submission.value;
+        match self.collect(submission.id, submission.queue, submission.value, timeout)? {
+            Some(result) => {
+                submission.collected.set(true);
+                Ok(result)
+            }
+            None => Err(MetalError::new(
+                "timeline wait",
+                format!(
+                    "submission did not complete within {:?}",
+                    timeout.min(TIMELINE_WAIT_LIMIT)
+                ),
+            )),
+        }
+    }
+
+    /// Wait for the detached submission `ticket` for at most `timeout`,
+    /// capped at one second. `Ok(None)` leaves it pending; a completed result
+    /// is returned exactly once.
+    pub fn wait_ticket(
+        &self,
+        ticket: &MetalTimelineTicket,
+        timeout: Duration,
+    ) -> Result<Option<MetalTimelineCompletion>, MetalError> {
+        if ticket.scheduler != self.scheduler {
+            return Err(MetalError::new(
+                "timeline submission",
+                "ticket belongs to another scheduler",
+            ));
+        }
+        self.collect(ticket.id, ticket.queue, ticket.value, timeout)
+    }
+
+    /// Give up a detached submission: its entry is released once complete.
+    pub fn abandon(&self, ticket: MetalTimelineTicket) {
+        if ticket.scheduler == self.scheduler {
+            self.release(ticket.id);
+        }
+    }
+
+    fn release(&self, id: u64) {
+        let mut state = self.state();
+        if let Some(entry) = state.entries.get_mut(&id) {
+            if entry.result.is_some() {
+                state.entries.remove(&id);
+            } else {
+                entry.abandoned = true;
+            }
+        }
+    }
+
+    /// Collect the result of entry `id`, waiting up to `timeout`.
+    fn collect(
+        &self,
+        id: u64,
+        queue: MetalTimelineQueue,
+        value: u64,
+        timeout: Duration,
+    ) -> Result<Option<MetalTimelineCompletion>, MetalError> {
         let budget = timeout.min(TIMELINE_WAIT_LIMIT);
         let started = Instant::now();
         loop {
             {
                 let mut state = self.state();
                 self.retire_locked(&mut state);
-                if state
-                    .entries
-                    .get(&id)
-                    .and_then(|entry| entry.result.as_ref())
-                    .is_some()
-                {
+                let Some(entry) = state.entries.get(&id) else {
+                    return Err(MetalError::new(
+                        "timeline submission",
+                        "result has already been collected",
+                    ));
+                };
+                if entry.result.is_some() {
                     let mut entry = state.entries.remove(&id).expect("entry checked above");
-                    let result = entry.result.take().expect("result checked above");
-                    submission.collected.set(true);
-                    let mut result = result?;
+                    let mut result = entry.result.take().expect("result checked above")?;
                     result.wait_seconds = started.elapsed().as_secs_f64();
-                    return Ok(result);
+                    return Ok(Some(result));
                 }
             }
             if started.elapsed() >= budget {
-                return Err(MetalError::new(
-                    "timeline wait",
-                    format!("submission did not complete within {budget:?}"),
-                ));
+                return Ok(None);
             }
             let remaining = budget.saturating_sub(started.elapsed());
             let millis = u64::try_from(remaining.max(Duration::from_millis(1)).as_millis())
@@ -521,18 +572,36 @@ impl MetalTimelineSubmission<'_> {
     pub fn value(&self) -> u64 {
         self.value
     }
+
+    /// Release the borrow of the scheduler for an owner that keeps both. The
+    /// ticket must be waited on with [`MetalTimeline::wait_ticket`] or given
+    /// to [`MetalTimeline::abandon`].
+    pub fn detach(self) -> MetalTimelineTicket {
+        let ticket = MetalTimelineTicket {
+            scheduler: self.scheduler.scheduler,
+            id: self.id,
+            queue: self.queue,
+            value: self.value,
+        };
+        // The entry now belongs to the ticket, so dropping must not abandon.
+        std::mem::forget(self);
+        ticket
+    }
+}
+
+/// A submission detached from its borrow of the scheduler.
+#[derive(Debug)]
+#[must_use]
+pub struct MetalTimelineTicket {
+    scheduler: u64,
+    id: u64,
+    queue: MetalTimelineQueue,
+    value: u64,
 }
 
 impl Drop for MetalTimelineSubmission<'_> {
     fn drop(&mut self) {
-        let mut state = self.scheduler.state();
-        if let Some(entry) = state.entries.get_mut(&self.id) {
-            if entry.result.is_some() {
-                state.entries.remove(&self.id);
-            } else {
-                entry.abandoned = true;
-            }
-        }
+        self.scheduler.release(self.id);
     }
 }
 

@@ -34,6 +34,8 @@
 //   1..6  the number of the check that failed
 //   7   the CLI variant could not export its guest framebuffer
 //   8   an invalid sampler descriptor did not return E_INVALIDARG
+//   9   a mip chain longer than the full one was not refused
+//  10   a view past the last level was not refused
 //
 // Build with tests/compat_fixtures/build-guest-textured.sh.
 
@@ -42,6 +44,18 @@ typedef unsigned int u32;
 
 #define IMPORT __declspec(dllimport)
 
+#if defined(GATE_MIPS0) || defined(GATE_MIPS1) || defined(GATE_MIPS2) || defined(GATE_MIPS_BC1)
+// Mip variants: a texture from a D3D12_RESOURCE_DESC and a view of one level.
+#define GATE_MIPS
+#if defined(GATE_MIPS0)
+#define MIP_LEVEL 0
+#elif defined(GATE_MIPS2)
+#define MIP_LEVEL 2
+#else
+#define MIP_LEVEL 1
+#endif
+#endif
+
 #ifdef GATE_BC1_EXPORT
 #define GATE_BC1
 #define FRAME_EXPORT_PATH "C:\\bc1-frame.rgba"
@@ -49,6 +63,8 @@ typedef unsigned int u32;
 #define FRAME_EXPORT_PATH "C:\\desc-frame.rgba"
 #elif defined(GATE_MIRROR_EXPORT)
 #define FRAME_EXPORT_PATH "C:\\mirror-frame.rgba"
+#elif defined(GATE_MIPS)
+#define FRAME_EXPORT_PATH "C:\\mip-frame.rgba"
 #endif
 
 #ifdef FRAME_EXPORT_PATH
@@ -62,6 +78,45 @@ IMPORT int CloseHandle(u64);
 // zero bias, anisotropy 1, NEVER, white border and mip range [0,1].
 static const u32 sampler_desc[13] = {0,1,4,3,0,1,1,0x3f800000,0x3f800000,0x3f800000,0x3f800000,0,0x3f800000};
 IMPORT int XenoraCreateSamplerFromDesc(u64 device,u64 heap,u32 slot,const u32 *desc);
+#endif
+
+#ifdef GATE_MIPS
+// The Win64 D3D12_RESOURCE_DESC followed by the guest address of the tightly
+// packed mip chain.
+struct guest_texture_desc {
+    u32 dimension;
+    u32 padding0;
+    u64 alignment;
+    u64 width;
+    u32 height;
+    unsigned short depth;
+    unsigned short mip_levels;
+    u32 format;
+    u32 sample_count;
+    u32 sample_quality;
+    u32 layout;
+    u32 flags;
+    u32 padding1;
+    u64 backing;
+};
+_Static_assert(sizeof(struct guest_texture_desc) == 64, "resource description size");
+// The Win64 D3D12_SHADER_RESOURCE_VIEW_DESC of a Texture2D.
+struct guest_view_desc {
+    u32 format;
+    u32 dimension;
+    u32 component_mapping;
+    u32 padding0;
+    u32 most_detailed_mip;
+    u32 mip_levels;
+    u32 plane_slice;
+    float min_lod;
+    u32 padding1[2];
+};
+_Static_assert(sizeof(struct guest_view_desc) == 40, "view description size");
+IMPORT int XenoraCreateTexture2DFromDesc(u64 device, const struct guest_texture_desc *desc,
+                                         u64 *ppResource);
+IMPORT int XenoraCreateShaderResourceViewFromDesc(u64 device, u64 heap, u32 slot, u64 resource,
+                                                  const struct guest_view_desc *desc);
 #endif
 
 // xenora_graphics.dll. Every export returns an HRESULT: 0 is S_OK.
@@ -121,7 +176,21 @@ IMPORT void XenoraNoSuchService(void);
 // The stride of one vertex record: a float4 position followed by a float4
 // texture coordinate.
 #define VERTEX_STRIDE_TEXTURED 32
-#ifdef GATE_BC1
+#if defined(GATE_MIPS_BC1)
+// An 8 by 8 BC1 texture with two levels: four blocks and one block.
+#define TEXTURE_WIDTH 8
+#define TEXTURE_HEIGHT 8
+#define TEXTURE_BYTES 40
+#define TEXTURE_FORMAT 71 /* DXGI_FORMAT_BC1_UNORM */
+#define TEXTURE_LEVELS 2
+#elif defined(GATE_MIPS)
+// A 4 by 4 RGBA8 texture with its full three-level chain: 16, 4 and 1 texels.
+#define TEXTURE_WIDTH 4
+#define TEXTURE_HEIGHT 4
+#define TEXTURE_BYTES 84
+#define TEXTURE_FORMAT 28
+#define TEXTURE_LEVELS 3
+#elif defined(GATE_BC1)
 #define TEXTURE_WIDTH 4
 #define TEXTURE_HEIGHT 4
 #define TEXTURE_BYTES 8
@@ -192,7 +261,30 @@ struct guest_textured_result {
 __declspec(allocate(".gate")) struct guest_textured_result guest_textured_result = {
     0x67727478u, 0, 0, 0, 0, 0, 0, 0};
 
-#ifdef GATE_BC1
+#if defined(GATE_MIPS_BC1)
+// Level 0: four blocks whose texels are all the green endpoint; level 1: one
+// block of the red endpoint.
+static unsigned char texture_pixels[TEXTURE_BYTES] = {
+    0xe0,0x07,0,0,0,0,0,0, 0xe0,0x07,0,0,0,0,0,0,
+    0xe0,0x07,0,0,0,0,0,0, 0xe0,0x07,0,0,0,0,0,0,
+    0x00,0xf8,0,0,0,0,0,0};
+#elif defined(GATE_MIPS)
+// Filled at start so that every texel of every level is distinct.
+static unsigned char texture_pixels[TEXTURE_BYTES];
+
+static void write_mip_chain(void) {
+    u32 at = 0;
+    for (u32 level = 0; level < TEXTURE_LEVELS; level++) {
+        u32 size = TEXTURE_WIDTH >> level;
+        for (u32 i = 0; i < size * size; i++) {
+            texture_pixels[at++] = (unsigned char)(10 + 60 * level + i);
+            texture_pixels[at++] = (unsigned char)(200 - 60 * level);
+            texture_pixels[at++] = (unsigned char)(5 * i);
+            texture_pixels[at++] = 255;
+        }
+    }
+}
+#elif defined(GATE_BC1)
 // One little-endian BC1 block. Endpoints are red and green. Only texel
 // (1,2), sampled at UV (0.25,0.5), selects the green endpoint.
 static unsigned char texture_pixels[TEXTURE_BYTES] = {0x00,0xf8,0xe0,0x07,0,0,4,0};
@@ -323,9 +415,27 @@ static u32 run(void) {
         XenoraCreateCommandList(device_handle, outcome.allocator, LIST_DIRECT, &outcome.list);
 
     // The texture and the vertex buffer both live in guest memory.
+#ifdef GATE_MIPS
+#ifndef GATE_MIPS_BC1
+    write_mip_chain();
+#endif
+    struct guest_texture_desc texture_desc = {3, 0, 0, TEXTURE_WIDTH, TEXTURE_HEIGHT, 1,
+                                              TEXTURE_LEVELS, TEXTURE_FORMAT, 1, 0, 0, 0, 0,
+                                              (u64)texture_pixels};
+    // One level more than the full chain is refused and creates nothing.
+    struct guest_texture_desc long_chain = texture_desc;
+    long_chain.mip_levels = TEXTURE_LEVELS + 2;
+    u64 refused = 0;
+    if ((u32)XenoraCreateTexture2DFromDesc(device_handle, &long_chain, &refused) != 0x80070057u ||
+        refused != 0)
+        return 9;
+    outcome.create_texture =
+        XenoraCreateTexture2DFromDesc(device_handle, &texture_desc, &outcome.texture);
+#else
     outcome.create_texture =
         XenoraCreateTexture2D(device_handle, TEXTURE_WIDTH, TEXTURE_HEIGHT, TEXTURE_FORMAT,
                               (u64)texture_pixels, &outcome.texture);
+#endif
     outcome.create_buffer =
         XenoraCreateBuffer(device_handle, (u64)scene, sizeof scene, &outcome.vertex_buffer);
 #if defined(INDEX_FORMAT)
@@ -342,9 +452,22 @@ static u32 run(void) {
         XenoraCreateDescriptorHeap(device_handle, HEAP_CBV_SRV_UAV, 1, &outcome.srv_heap);
     outcome.create_sampler_heap =
         XenoraCreateDescriptorHeap(device_handle, HEAP_SAMPLER, 1, &outcome.sampler_heap);
+#ifdef GATE_MIPS
+    struct guest_view_desc view_desc = {TEXTURE_FORMAT, 4, 0x1688, 0, MIP_LEVEL, 0xffffffffu,
+                                        0, 0.0f, {0, 0}};
+    outcome.create_srv = XenoraCreateShaderResourceViewFromDesc(device_handle, outcome.srv_heap,
+                                                                0, outcome.texture, &view_desc);
+    // A view past the last level is refused and keeps the one above.
+    struct guest_view_desc past = view_desc;
+    past.most_detailed_mip = TEXTURE_LEVELS;
+    if ((u32)XenoraCreateShaderResourceViewFromDesc(device_handle, outcome.srv_heap, 0,
+                                                    outcome.texture, &past) != 0x80070057u)
+        return 10;
+#else
     outcome.create_srv =
         XenoraCreateShaderResourceView(device_handle, outcome.srv_heap, 0, outcome.texture,
                                        TEXTURE_FORMAT);
+#endif
 #ifdef GATE_DESC_EXPORT
     outcome.create_sampler = XenoraCreateSamplerFromDesc(device_handle, outcome.sampler_heap, 0,
                                                         sampler_desc);

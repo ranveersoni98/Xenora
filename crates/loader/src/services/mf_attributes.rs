@@ -955,10 +955,10 @@ mod pcm {
             };
             let wave = {
                 let disk = drive.objects.lock().expect("guest object state");
-                let Some(bytes) = disk.drive_file(&path) else {
+                let Some(bytes) = disk.drive_file_bytes(&path) else {
                     return Ok(0x80070002);
                 };
-                Wave::parse(bytes)
+                Wave::parse(&bytes)
             };
             let Some(wave) = wave else {
                 return Ok(E_FORMAT);

@@ -537,7 +537,7 @@ pub(crate) fn shift_by(op: Op, value: u128, count: u64) -> u128 {
 /// general register or memory.
 pub(crate) fn insert_general(
     cpu: &CpuState,
-    memory: &GuestMemory,
+    memory: &mut GuestMemory,
     insn: &Insn,
     old: u128,
 ) -> Result<u128, ExitReason> {
@@ -573,7 +573,7 @@ fn aligned_address(cpu: &CpuState, insn: &Insn) -> Result<Option<u64>, ExitReaso
     Ok(Some(address))
 }
 
-fn read_vector(memory: &GuestMemory, address: u64, size: u8) -> Result<u128, ExitReason> {
+fn read_vector(memory: &mut GuestMemory, address: u64, size: u8) -> Result<u128, ExitReason> {
     if size < 16 {
         return read_mem(memory, address, size).map(u128::from);
     }
@@ -582,7 +582,7 @@ fn read_vector(memory: &GuestMemory, address: u64, size: u8) -> Result<u128, Exi
     }
     let mut bytes = [0; 16];
     memory
-        .read_bytes(address, &mut bytes)
+        .guest_read_bytes(address, &mut bytes)
         .map_err(ExitReason::MemoryFault)?;
     Ok(u128::from_le_bytes(bytes))
 }
@@ -600,7 +600,7 @@ fn write_vector(
         return Err(ExitReason::GeneralProtection);
     }
     memory
-        .write_bytes(address, &value.to_le_bytes())
+        .guest_write_bytes(address, &value.to_le_bytes())
         .map_err(ExitReason::MemoryFault)
 }
 
@@ -611,7 +611,7 @@ fn xmm(reg: RegOperand) -> usize {
 /// Full XMM register, or zero-extended memory, named by ModRM `rm`.
 pub(crate) fn read_rm(
     cpu: &CpuState,
-    memory: &GuestMemory,
+    memory: &mut GuestMemory,
     insn: &Insn,
 ) -> Result<u128, ExitReason> {
     match (aligned_address(cpu, insn)?, rm_operand(insn)?) {

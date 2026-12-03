@@ -3,6 +3,16 @@
     {
       "api_set": true,
       "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetCurrentPackageId",
+      "kind": "name",
+      "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetCurrentPackageId"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
       "canonical_library": "combase.dll",
       "canonical_symbol": "CLSIDFromString",
       "kind": "name",
@@ -784,6 +794,26 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "DelayLoadFailureHook",
+      "kind": "name",
+      "library": "api-ms-win-core-delayload-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "DelayLoadFailureHook"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "ResolveDelayLoadedAPI",
+      "kind": "name",
+      "library": "api-ms-win-core-delayload-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "ResolveDelayLoadedAPI"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FormatMessageA",
       "kind": "name",
       "library": "api-ms-win-core-errorhandling-l1-1-0.dll",
@@ -979,6 +1009,16 @@
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "CreateDirectoryW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateFileA",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateFileA"
     },
     {
       "api_set": true,
@@ -1214,6 +1254,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetDiskFreeSpaceExA",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetDiskFreeSpaceExA"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "GetDiskFreeSpaceExW",
       "kind": "name",
       "library": "api-ms-win-core-file-l1-1-0.dll",
@@ -1279,6 +1329,16 @@
       "library": "api-ms-win-core-file-l1-1-0.dll",
       "status": "partial",
       "symbol": "GetFileInformationByHandle"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GetFileSize",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "GetFileSize"
     },
     {
       "api_set": true,
@@ -1729,6 +1789,16 @@
       "library": "api-ms-win-core-heap-l1-1-0.dll",
       "status": "partial",
       "symbol": "HeapValidate"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "GlobalFree",
+      "kind": "name",
+      "library": "api-ms-win-core-heap-l2-1-0.dll",
+      "status": "partial",
+      "symbol": "GlobalFree"
     },
     {
       "api_set": true,
@@ -3224,6 +3294,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "OpenFileMappingW",
+      "kind": "name",
+      "library": "api-ms-win-core-memory-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "OpenFileMappingW"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "UnmapViewOfFile",
       "kind": "name",
       "library": "api-ms-win-core-memory-l1-1-0.dll",
@@ -3699,6 +3779,16 @@
       "library": "api-ms-win-core-processthreads-l1-1-0.dll",
       "status": "partial",
       "symbol": "OpenThread"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "QueueUserAPC",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "QueueUserAPC"
     },
     {
       "api_set": true,
@@ -4319,6 +4409,26 @@
       "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
       "status": "partial",
       "symbol": "RtlPcToFileHeader"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlUnwind",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RtlUnwind"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlUnwindEx",
+      "kind": "name",
+      "library": "api-ms-win-core-rtlsupport-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RtlUnwindEx"
     },
     {
       "api_set": true,
@@ -5414,6 +5524,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CallbackMayRunLong",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "CallbackMayRunLong"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "CloseThreadpoolTimer",
       "kind": "name",
       "library": "api-ms-win-core-threadpool-l1-2-0.dll",
@@ -5469,6 +5589,16 @@
       "library": "api-ms-win-core-threadpool-l1-2-0.dll",
       "status": "partial",
       "symbol": "CreateThreadpoolWork"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "DisassociateCurrentThreadFromCallback",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-l1-2-0.dll",
+      "status": "partial",
+      "symbol": "DisassociateCurrentThreadFromCallback"
     },
     {
       "api_set": true,
@@ -5534,6 +5664,36 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "kernel32.dll",
+      "canonical_symbol": "CreateTimerQueueTimer",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-legacy-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CreateTimerQueueTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "DeleteTimerQueueTimer",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-legacy-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "DeleteTimerQueueTimer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "QueueUserWorkItem",
+      "kind": "name",
+      "library": "api-ms-win-core-threadpool-legacy-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "QueueUserWorkItem"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
       "canonical_symbol": "FileTimeToSystemTime",
       "kind": "name",
       "library": "api-ms-win-core-timezone-l1-1-0.dll",
@@ -5549,6 +5709,26 @@
       "library": "api-ms-win-core-timezone-l1-1-0.dll",
       "status": "partial",
       "symbol": "SystemTimeToFileTime"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "DecodePointer",
+      "kind": "name",
+      "library": "api-ms-win-core-util-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "DecodePointer"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "EncodePointer",
+      "kind": "name",
+      "library": "api-ms-win-core-util-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "EncodePointer"
     },
     {
       "api_set": true,
@@ -5679,6 +5859,26 @@
       "library": "api-ms-win-core-winrt-l1-1-0.dll",
       "status": "partial",
       "symbol": "RoGetActivationFactory"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoInitialize",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "RoInitialize"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "RoUninitialize",
+      "kind": "name",
+      "library": "api-ms-win-core-winrt-l1-1-0.dll",
+      "status": "implemented",
+      "symbol": "RoUninitialize"
     },
     {
       "api_set": true,
@@ -6673,6 +6873,16 @@
     {
       "api_set": true,
       "canonical_kind": "name",
+      "canonical_library": "msvcrt.dll",
+      "canonical_symbol": "___mb_cur_max_func",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "___mb_cur_max_func"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_configthreadlocale",
       "kind": "name",
@@ -7443,6 +7653,16 @@
     {
       "api_set": true,
       "canonical_kind": "name",
+      "canonical_library": "vcruntime140.dll",
+      "canonical_symbol": "_CxxThrowException",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_CxxThrowException"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "__C_specific_handler",
       "kind": "name",
@@ -7453,12 +7673,42 @@
     {
       "api_set": true,
       "canonical_kind": "name",
+      "canonical_library": "vcruntime140.dll",
+      "canonical_symbol": "__CxxFrameHandler3",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "__CxxFrameHandler3"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "__intrinsic_setjmp",
       "kind": "name",
       "library": "api-ms-win-crt-private-l1-1-0.dll",
       "status": "partial",
       "symbol": "__intrinsic_setjmp"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "vcruntime140.dll",
+      "canonical_symbol": "__std_terminate",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "__std_terminate"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "vcruntime140.dll",
+      "canonical_symbol": "__std_type_info_compare",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "__std_type_info_compare"
     },
     {
       "api_set": true,
@@ -10004,6 +10254,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "advapi32.dll",
+      "canonical_symbol": "TraceMessage",
+      "kind": "name",
+      "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "TraceMessage"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
       "canonical_symbol": "EventActivityIdControl",
       "kind": "name",
       "library": "api-ms-win-eventing-provider-l1-1-0.dll",
@@ -10054,11 +10314,81 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "advapi32.dll",
+      "canonical_symbol": "DuplicateTokenEx",
+      "kind": "name",
+      "library": "api-ms-win-security-base-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "DuplicateTokenEx"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
       "canonical_symbol": "GetTokenInformation",
       "kind": "name",
       "library": "api-ms-win-security-base-l1-1-0.dll",
       "status": "partial",
       "symbol": "GetTokenInformation"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "ImpersonateLoggedOnUser",
+      "kind": "name",
+      "library": "api-ms-win-security-base-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "ImpersonateLoggedOnUser"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "RevertToSelf",
+      "kind": "name",
+      "library": "api-ms-win-security-base-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "RevertToSelf"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "advapi32.dll",
+      "canonical_symbol": "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+      "kind": "name",
+      "library": "api-ms-win-security-sddl-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
+      "canonical_symbol": "CoImpersonateClient",
+      "kind": "name",
+      "library": "combase.dll",
+      "status": "partial",
+      "symbol": "CoImpersonateClient"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
+      "canonical_symbol": "CoRevertToSelf",
+      "kind": "name",
+      "library": "combase.dll",
+      "status": "partial",
+      "symbol": "CoRevertToSelf"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
+      "canonical_symbol": "CoSetProxyBlanket",
+      "kind": "name",
+      "library": "combase.dll",
+      "status": "partial",
+      "symbol": "CoSetProxyBlanket"
     },
     {
       "api_set": false,
@@ -10293,6 +10623,16 @@
     {
       "api_set": false,
       "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "VirtualAlloc2",
+      "kind": "name",
+      "library": "kernelbase.dll",
+      "status": "partial",
+      "symbol": "VirtualAlloc2"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
       "canonical_library": "msvcp140.dll",
       "canonical_symbol": "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
       "kind": "name",
@@ -10309,6 +10649,16 @@
       "library": "msvcp_win.dll",
       "status": "partial",
       "symbol": "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ"
     },
     {
       "api_set": false,
@@ -10344,6 +10694,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
       "canonical_symbol": "??1_Locinfo@std@@QEAA@XZ",
       "kind": "name",
       "library": "msvcp_win.dll",
@@ -10364,6 +10724,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "??Bid@locale@std@@QEAA_KXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "implemented",
+      "symbol": "??Bid@locale@std@@QEAA_KXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
       "canonical_symbol": "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ",
       "kind": "name",
       "library": "msvcp_win.dll",
@@ -10374,11 +10744,41 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
       "canonical_symbol": "?_Incref@facet@locale@std@@UEAAXXZ",
       "kind": "name",
       "library": "msvcp_win.dll",
       "status": "partial",
       "symbol": "?_Incref@facet@locale@std@@UEAAXXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z"
     },
     {
       "api_set": false,
@@ -10404,11 +10804,81 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Syserror_map@std@@YAPEBDH@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Syserror_map@std@@YAPEBDH@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Throw_C_error@std@@YAXH@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Throw_C_error@std@@YAXH@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
       "canonical_symbol": "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
       "kind": "name",
       "library": "msvcp_win.dll",
       "status": "partial",
       "symbol": "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Xbad_alloc@std@@YAXXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Xbad_alloc@std@@YAXXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Xbad_function_call@std@@YAXXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Xbad_function_call@std@@YAXXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Xinvalid_argument@std@@YAXPEBD@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Xinvalid_argument@std@@YAXPEBD@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Xlength_error@std@@YAXPEBD@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Xlength_error@std@@YAXPEBD@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?_Xout_of_range@std@@YAXPEBD@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?_Xout_of_range@std@@YAXPEBD@Z"
     },
     {
       "api_set": false,
@@ -10464,6 +10934,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
       "canonical_symbol": "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
       "kind": "name",
       "library": "msvcp_win.dll",
@@ -10484,6 +10964,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
       "canonical_symbol": "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
       "kind": "name",
       "library": "msvcp_win.dll",
@@ -10494,11 +10984,51 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
       "canonical_symbol": "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
       "kind": "name",
       "library": "msvcp_win.dll",
       "status": "partial",
       "symbol": "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "msvcp140.dll",
+      "canonical_symbol": "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "status": "partial",
+      "symbol": "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z"
     },
     {
       "api_set": false,
@@ -12033,6 +12563,16 @@
     {
       "api_set": false,
       "canonical_kind": "name",
+      "canonical_library": "kernel32.dll",
+      "canonical_symbol": "RtlUnwind",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "status": "partial",
+      "symbol": "RtlUnwind"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
       "canonical_library": "combase.dll",
       "canonical_symbol": "CLSIDFromString",
       "kind": "name",
@@ -12083,6 +12623,16 @@
     {
       "api_set": false,
       "canonical_kind": "name",
+      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
+      "canonical_symbol": "CoImpersonateClient",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoImpersonateClient"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
       "canonical_library": "combase.dll",
       "canonical_symbol": "CoInitialize",
       "kind": "name",
@@ -12099,6 +12649,26 @@
       "library": "ole32.dll",
       "status": "partial",
       "symbol": "CoInitializeEx"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
+      "canonical_symbol": "CoRevertToSelf",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoRevertToSelf"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
+      "canonical_symbol": "CoSetProxyBlanket",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoSetProxyBlanket"
     },
     {
       "api_set": false,
@@ -12174,11 +12744,71 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "SafeArrayGetUBound",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "partial",
+      "symbol": "Ordinal#19"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
       "canonical_symbol": "SysAllocString",
       "kind": "ordinal",
       "library": "oleaut32.dll",
       "status": "implemented",
       "symbol": "Ordinal#2"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "SafeArrayGetLBound",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "partial",
+      "symbol": "Ordinal#20"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "SafeArrayGetElement",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "partial",
+      "symbol": "Ordinal#25"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "SafeArrayPutElement",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "partial",
+      "symbol": "Ordinal#26"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "SysAllocStringLen",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "implemented",
+      "symbol": "Ordinal#4"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "oleaut32.dll",
+      "canonical_symbol": "SafeArrayCreateVector",
+      "kind": "ordinal",
+      "library": "oleaut32.dll",
+      "status": "partial",
+      "symbol": "Ordinal#411"
     },
     {
       "api_set": false,
@@ -12666,6 +13296,251 @@
     "api_set_canonical_services": [
       {
         "kind": "name",
+        "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetCurrentPackageFamilyName"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetCurrentPackageFullName"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetCurrentPackagePath"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "PackageFamilyNameFromFullName"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "PackageNameAndPublisherIdFromFamilyName"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-appmodel-runtime-l1-1-3.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetCurrentPackagePath2"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-com-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CoCancelCall"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-com-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CoDisableCallCancellation"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-com-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CoEnableCallCancellation"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-com-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CoGetCallContext"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-com-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CoGetMalloc"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-com-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CoImpersonateClient"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-com-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CoRevertToSelf"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-com-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CoSetProxyBlanket"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-com-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CoSwitchCallContext"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-file-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CompareFileTime"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-file-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "DeleteFileA"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-handle-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CompareObjectHandles"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "PowerClearRequest"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "PowerCreateRequest"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "PowerSetRequest"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "LoadResource"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "LockResource"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "SizeofResource"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-libraryloader-l1-2-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "FindResourceW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-localization-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetGeoInfoW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-localization-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetUserGeoID"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-localization-l1-2-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "LCMapStringEx"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetCurrentDirectoryW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "SearchPathW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "SetCurrentDirectoryW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-processthreads-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "OpenThreadToken"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-processthreads-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "ProcessIdToSessionId"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-psapi-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "K32EnumProcesses"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-psapi-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "K32GetProcessImageFileNameW"
+      },
+      {
+        "kind": "name",
         "library": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
         "source": "manual",
         "status": "partial",
@@ -12694,6 +13569,615 @@
       },
       {
         "kind": "name",
+        "library": "api-ms-win-core-realtime-l1-1-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "QueryInterruptTimePrecise"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-registry-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "RegEnumKeyExW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-registry-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "RegGetValueW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-registry-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "RegOpenCurrentUser"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-registry-l1-1-1.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "RegSetKeyValueW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-registry-l1-1-2.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "RegQueryMultipleValuesW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-registry-l2-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "RegDeleteKeyW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-shlwapi-legacy-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "PathIsUNCW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-string-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CompareStringEx"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-string-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CompareStringOrdinal"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-synch-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "OpenEventW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-synch-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "OpenMutexW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-url-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "UrlEscapeW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "WerRegisterMemoryBlock"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "WerUnregisterMemoryBlock"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-convert-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_itow_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-convert-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_ui64tow"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-convert-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_ui64tow_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-convert-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_ultow_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-convert-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_wcstod_l"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-convert-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_wtoi"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-convert-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_wtol"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-convert-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "atol"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-convert-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "mbstowcs_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-heap-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_callnewh"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-heap-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_calloc_base"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-heap-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_free_base"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-heap-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_malloc_base"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-locale-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "___lc_codepage_func"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-locale-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "___lc_collate_cp_func"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-locale-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "___lc_locale_name_func"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-locale-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "__pctype_func"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-locale-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_create_locale"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-locale-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_free_locale"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-locale-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "setlocale"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-math-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_dclass"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-math-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_dsign"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-math-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_ldclass"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o___std_exception_copy"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o___std_exception_destroy"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o___std_type_info_destroy_list"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o___stdio_common_vsnprintf_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o___stdio_common_vsprintf"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o___stdio_common_vsprintf_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o___stdio_common_vswprintf"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o___stdio_common_vswprintf_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__aligned_free"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__aligned_malloc"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__callnewh"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__cexit"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__configure_narrow_argv"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__crt_atexit"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__errno"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__execute_onexit_table"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__initialize_narrow_environment"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__initialize_onexit_table"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__invalid_parameter_noinfo"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__invalid_parameter_noinfo_noreturn"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__mktime64"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__purecall"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__query_new_handler"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__register_onexit_function"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__seh_filter_dll"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__set_errno"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__set_new_handler"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__stricmp"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__ultow_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__wcsicmp"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__wcsnicmp"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__wcstoi64"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__wcstoui64"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o__wtoi"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_atol"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_free"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_malloc"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_mbstowcs_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_rand"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_realloc"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_strcpy_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_strncpy_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_strtol"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_terminate"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_toupper"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_wcscpy_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_wcstod"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_wcstoul"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-private-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_o_wcstoull"
+      },
+      {
+        "kind": "name",
         "library": "api-ms-win-crt-private-l1-1-0.dll",
         "source": "manual",
         "status": "implemented",
@@ -12705,6 +14189,174 @@
         "source": "manual",
         "status": "implemented",
         "symbol": "wcsstr"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-runtime-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_seh_filter_dll"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-stdio-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "__stdio_common_vsnprintf_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-string-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "__strncnt"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-string-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_wcsicmp"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-string-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_wcslwr"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-string-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "_wcsupr"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-string-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "wcscpy_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-string-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "wcscspn"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-crt-string-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "wcstok_s"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetTraceEnableFlags"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetTraceEnableLevel"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "GetTraceLoggerHandle"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "RegisterTraceGuidsW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "UnregisterTraceGuids"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-eventing-provider-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "EventWriteEx"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-security-base-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CreateWellKnownSid"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-security-credentials-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CredDeleteW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-security-credentials-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CredEnumerateW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-security-credentials-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CredFree"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-security-credentials-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "CredWriteW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-security-lsalookup-l2-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "LookupAccountNameW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-security-sddl-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "ConvertSidToStringSidW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-shcore-stream-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "SHCreateStreamOnFileW"
+      },
+      {
+        "kind": "name",
+        "library": "api-ms-win-shcore-unicodeansi-l1-1-0.dll",
+        "source": "manual",
+        "status": "partial",
+        "symbol": "SHUnicodeToAnsi"
       }
     ],
     "conflicting_resolution_keys": [],
@@ -12968,6 +14620,16 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -13002,6 +14664,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "DuplicateToken"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DuplicateTokenEx"
     },
     {
       "data_import": false,
@@ -13138,6 +14810,16 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ImpersonateLoggedOnUser"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -13228,6 +14910,16 @@
       "family": "windows-system",
       "kind": "name",
       "library": "advapi32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RevertToSelf"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -13275,6 +14967,16 @@
     },
     {
       "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "advapi32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "TraceMessage"
+    },
+    {
+      "data_import": false,
       "family": "other",
       "kind": "name",
       "library": "amd_fidelityfx_loader_xbox.dll",
@@ -13312,6 +15014,356 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "ffxQuery"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetCurrentPackageFamilyName"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetCurrentPackageFullName"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetCurrentPackagePath"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PackageFamilyNameFromFullName"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-appmodel-runtime-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PackageNameAndPublisherIdFromFamilyName"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-appmodel-runtime-l1-1-3.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetCurrentPackagePath2"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoCancelCall"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoDisableCallCancellation"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoEnableCallCancellation"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoGetCallContext"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoGetMalloc"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoImpersonateClient"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoRevertToSelf"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoSetProxyBlanket"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoSwitchCallContext"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CompareFileTime"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-file-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DeleteFileA"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-handle-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CompareObjectHandles"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PowerClearRequest"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PowerCreateRequest"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PowerSetRequest"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-libraryloader-l1-2-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LoadResource"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-libraryloader-l1-2-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LockResource"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-libraryloader-l1-2-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SizeofResource"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-libraryloader-l1-2-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FindResourceW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetGeoInfoW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetUserGeoID"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-localization-l1-2-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LCMapStringEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetCurrentDirectoryW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SearchPathW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-processenvironment-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetCurrentDirectoryW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "OpenThreadToken"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-processthreads-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ProcessIdToSessionId"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-psapi-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "K32EnumProcesses"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-psapi-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "K32GetProcessImageFileNameW"
     },
     {
       "data_import": false,
@@ -13355,6 +15407,876 @@
     },
     {
       "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-realtime-l1-1-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueryInterruptTimePrecise"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-registry-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegEnumKeyExW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-registry-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegGetValueW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-registry-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegOpenCurrentUser"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-registry-l1-1-1.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegSetKeyValueW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-registry-l1-1-2.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegQueryMultipleValuesW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-registry-l2-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegDeleteKeyW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-shlwapi-legacy-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PathIsUNCW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-string-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CompareStringEx"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-string-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CompareStringOrdinal"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "OpenEventW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-synch-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "OpenMutexW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-url-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UrlEscapeW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WerRegisterMemoryBlock"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WerUnregisterMemoryBlock"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_itow_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_ui64tow"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_ui64tow_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_ultow_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_wcstod_l"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_wtoi"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_wtol"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "atol"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-convert-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "mbstowcs_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_callnewh"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_calloc_base"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_free_base"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_malloc_base"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "___lc_codepage_func"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "___lc_collate_cp_func"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "___lc_locale_name_func"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__pctype_func"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_create_locale"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_free_locale"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-locale-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "setlocale"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_dclass"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_dsign"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-math-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_ldclass"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o___std_exception_copy"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o___std_exception_destroy"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o___std_type_info_destroy_list"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o___stdio_common_vsnprintf_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o___stdio_common_vsprintf"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o___stdio_common_vsprintf_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o___stdio_common_vswprintf"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o___stdio_common_vswprintf_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__aligned_free"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__aligned_malloc"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__callnewh"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__cexit"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__configure_narrow_argv"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__crt_atexit"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__errno"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__execute_onexit_table"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__initialize_narrow_environment"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__initialize_onexit_table"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__invalid_parameter_noinfo"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__invalid_parameter_noinfo_noreturn"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__mktime64"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__purecall"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__query_new_handler"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__register_onexit_function"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__seh_filter_dll"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__set_errno"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__set_new_handler"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__stricmp"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__ultow_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__wcsicmp"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__wcsnicmp"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__wcstoi64"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__wcstoui64"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o__wtoi"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_atol"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_free"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_malloc"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_mbstowcs_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_rand"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_realloc"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_strcpy_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_strncpy_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_strtol"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_terminate"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_toupper"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_wcscpy_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_wcstod"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_wcstoul"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-private-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_o_wcstoull"
+    },
+    {
+      "data_import": false,
       "family": "c-runtime",
       "kind": "name",
       "library": "api-ms-win-crt-private-l1-1-0.dll",
@@ -13372,6 +16294,246 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "wcsstr"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-runtime-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_seh_filter_dll"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-stdio-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__stdio_common_vsnprintf_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "__strncnt"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_wcsicmp"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_wcslwr"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_wcsupr"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "wcscpy_s"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "wcscspn"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "api-ms-win-crt-string-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "wcstok_s"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetTraceEnableFlags"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetTraceEnableLevel"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetTraceLoggerHandle"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RegisterTraceGuidsW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-eventing-classicprovider-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UnregisterTraceGuids"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-eventing-provider-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "EventWriteEx"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-security-base-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateWellKnownSid"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-security-credentials-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CredDeleteW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-security-credentials-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CredEnumerateW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-security-credentials-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CredFree"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-security-credentials-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CredWriteW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-security-lsalookup-l2-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "LookupAccountNameW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-security-sddl-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ConvertSidToStringSidW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-shcore-stream-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SHCreateStreamOnFileW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "api-ms-win-shcore-unicodeansi-l1-1-0.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SHUnicodeToAnsi"
     },
     {
       "data_import": false,
@@ -13408,10 +16570,40 @@
       "family": "other",
       "kind": "name",
       "library": "bcrypt.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BCryptDestroyKey"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "BCryptDuplicateHash"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BCryptExportKey"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BCryptFinalizeKeyPair"
     },
     {
       "data_import": false,
@@ -13432,6 +16624,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "BCryptGenRandom"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BCryptGenerateKeyPair"
     },
     {
       "data_import": false,
@@ -13468,10 +16670,30 @@
       "family": "other",
       "kind": "name",
       "library": "bcrypt.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BCryptImportKeyPair"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "BCryptOpenAlgorithmProvider"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "bcrypt.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "BCryptSignHash"
     },
     {
       "data_import": false,
@@ -14367,6 +17589,166 @@
       "data_import": false,
       "family": "other",
       "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertCloseStore"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertCompareCertificate"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertDuplicateCertificateContext"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertFindCertificateInStore"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertFindChainInStore"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertFreeCertificateChain"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertFreeCertificateContext"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertGetCertificateChain"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertGetCertificateContextProperty"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertGetEnhancedKeyUsage"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertGetNameStringA"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CertOpenSystemStoreW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CryptMsgClose"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CryptMsgGetParam"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "crypt32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CryptQueryObject"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "d3d12.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "D3D12CreateDevice"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
       "library": "d3d12.dll",
       "source": "manual",
       "status": "partial",
@@ -14397,11 +17779,121 @@
       "data_import": false,
       "family": "other",
       "kind": "name",
+      "library": "dxgi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateDXGIFactory2"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gameconfighelper.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetCurrentPackageGameConfig"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
       "library": "gameinput.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
       "symbol": "GameInputCreate"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gdiplus.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GdipAlloc"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gdiplus.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GdipCloneImage"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gdiplus.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GdipDisposeImage"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gdiplus.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GdipFree"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gdiplus.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GdipGetImageHeight"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gdiplus.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GdipGetImageWidth"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gdiplus.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GdipLoadImageFromFile"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gdiplus.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GdiplusShutdown"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "gdiplus.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GdiplusStartup"
     },
     {
       "data_import": false,
@@ -14702,6 +18194,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "AreFileApisANSI"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CallbackMayRunLong"
     },
     {
       "data_import": false,
@@ -15118,6 +18620,16 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateTimerQueueTimer"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -15148,6 +18660,16 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DelayLoadFailureHook"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -15168,6 +18690,16 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DeleteTimerQueueTimer"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -15182,6 +18714,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "DisableThreadLibraryCalls"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DisassociateCurrentThreadFromCallback"
     },
     {
       "data_import": false,
@@ -15702,6 +19244,16 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "GetConsoleWindow"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetCurrentPackageId"
     },
     {
       "data_import": false,
@@ -17128,6 +20680,16 @@
       "family": "windows-system",
       "kind": "name",
       "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "OpenFileMappingW"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
@@ -17311,6 +20873,26 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "QueueUserAPC"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueUserWorkItem"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "RaiseException"
     },
     {
@@ -17471,6 +21053,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ResolveDelayLoadedAPI"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "ResumeThread"
     },
     {
@@ -17512,6 +21104,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "RtlPcToFileHeader"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlUnwind"
     },
     {
       "data_import": false,
@@ -18122,6 +21724,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "VirtualAlloc"
+    },
+    {
+      "data_import": false,
+      "family": "windows-system",
+      "kind": "name",
+      "library": "kernel32.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "VirtualAlloc2"
     },
     {
       "data_import": false,
@@ -21691,6 +25303,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp140.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z"
     },
     {
@@ -22545,6 +26167,156 @@
     },
     {
       "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0_Locinfo@std@@QEAA@PEBD@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??0facet@locale@std@@IEAA@_K@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??1facet@locale@std@@MEAA@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "??Bios_base@std@@QEBA_NXZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Getcoll@_Locinfo@std@@QEBA?AU_Collvec@@XZ"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z"
+    },
+    {
+      "data_import": true,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?id@?$collate@D@std@@2V0locale@2@A"
+    },
+    {
+      "data_import": true,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?id@?$ctype@D@std@@2V0locale@2@A"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?is@?$ctype@D@std@@QEBA_NFD@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?tolower@?$ctype@D@std@@QEBADD@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "?tolower@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Strcoll"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "msvcp_win.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_Strxfrm"
+    },
+    {
+      "data_import": false,
       "family": "c-runtime",
       "kind": "name",
       "library": "msvcrt.dll",
@@ -22937,6 +26709,86 @@
       "data_import": false,
       "family": "other",
       "kind": "name",
+      "library": "nsi.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "NsiGetAllParameters"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DbgPrintEx"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "NtQueryInformationProcess"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "NtQueryLicenseValue"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "NtQueryWnfStateData"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlConvertDeviceFamilyInfoToString"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlDisownModuleHeapAllocation"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlDllShutdownInProgress"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
       "library": "ntdll.dll",
       "source": "typed",
       "status": "implemented",
@@ -22972,6 +26824,26 @@
       "status": "implemented",
       "status_explicit": true,
       "symbol": "RtlEthernetStringToAddressW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlGetDeviceFamilyInfoEnum"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlInitUnicodeString"
     },
     {
       "data_import": false,
@@ -23137,11 +27009,141 @@
       "data_import": false,
       "family": "other",
       "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlSubscribeWnfStateChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlUnsubscribeWnfNotificationWaitForCompletion"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtlUnsubscribeWnfStateChangeNotification"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
       "library": "oleaut32.dll",
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
       "symbol": "DosDateTimeToVariantTime"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayAccessData"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayCreate"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayCreateVector"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayDestroy"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayGetDim"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayGetElement"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayGetLBound"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayGetUBound"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayPutElement"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "oleaut32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SafeArrayUnaccessData"
     },
     {
       "data_import": false,
@@ -23348,10 +27350,110 @@
       "family": "other",
       "kind": "name",
       "library": "rpcrt4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "I_RpcExceptionFilter"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "NdrClientCall3"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RpcBindingFree"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RpcBindingFromStringBindingW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RpcBindingSetAuthInfoExW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RpcServerInqCallAttributesW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RpcStringBindingComposeW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RpcStringFreeW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
       "symbol": "UuidCreate"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "rpcrt4.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UuidFromStringW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "shell32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ShellExecuteW"
     },
     {
       "data_import": false,
@@ -24308,6 +28410,16 @@
       "family": "c-runtime",
       "kind": "name",
       "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_query_new_handler"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
@@ -24392,6 +28504,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_set_invalid_parameter_handler"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_set_new_handler"
     },
     {
       "data_import": false,
@@ -26931,6 +31053,36 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "AllowSetForegroundWindow"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CallNextHookEx"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CallWindowProcW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CreateWindowExA"
     },
     {
@@ -26971,6 +31123,66 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "EnumWindows"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetForegroundWindow"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetWindow"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetWindowLongW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetWindowPlacement"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetWindowThreadProcessId"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "IsIconic"
     },
     {
@@ -26982,6 +31194,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "IsWindowVisible"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "MessageBoxW"
     },
     {
       "data_import": false,
@@ -27061,6 +31283,46 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "SetForegroundWindow"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetWindowLongPtrW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetWindowsHookExW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetWindowsHookW"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "ShowWindow"
     },
     {
@@ -27081,7 +31343,37 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "UnhookWindowsHook"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "UnhookWindowsHookEx"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "user32.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "UnregisterClassA"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "userenv.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetUserProfileDirectoryW"
     },
     {
       "data_import": false,
@@ -27321,6 +31613,26 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "WinHttpGetIEProxyConfigForCurrentUser"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "winhttp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WinHttpGetProxyForUrl"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "winhttp.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "WinHttpOpen"
     },
     {
@@ -27452,6 +31764,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "WinHttpWriteData"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "wintrust.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WinVerifyTrust"
     },
     {
       "data_import": false,
@@ -29001,6 +33323,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "StreamCopyTo"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "StreamRead"
     },
     {
@@ -29058,6 +33390,356 @@
       "family": "xenora-fixture",
       "kind": "name",
       "library": "xenora_com_objects.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Unsupported"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AllocatorReset"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateCommandAllocator"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateCommandList"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateCommandQueue"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateCommittedResource"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateDxilGraphicsPipeline"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateEmptyRootSignature"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateFence"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateRtv"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateRtvHeap"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FenceCompleted"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetNodeCount"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListClearRtv"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListClose"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListCopyBuffer"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListDxilDraw"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListDxilPipeline"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListDxilRoot"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListDxilTarget"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListDxilTopology"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListReset"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListScissor"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListVertexBuffers"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ListViewport"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueExecute"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueSignal"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ResourceGpuVa"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ResourceMap"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ResourceUnmap"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtvCpuStart"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "RtvIncrement"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
@@ -30617,6 +35299,96 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
+      "library": "xenora_malloc201.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "AddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_malloc201.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Alloc"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_malloc201.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DidAlloc"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_malloc201.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Free"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_malloc201.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "GetSize"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_malloc201.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "HeapMinimize"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_malloc201.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_malloc201.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Realloc"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_malloc201.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
       "library": "xenora_mf_attributes.dll",
       "source": "manual",
       "status": "partial",
@@ -32077,6 +36849,36 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
+      "library": "xenora_phoenix_facet.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Decref"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_facet.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Delete"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_phoenix_facet.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "Incref"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
       "library": "xenora_shape_fixture.dll",
       "source": "manual",
       "status": "partial",
@@ -32472,6 +37274,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "IMMDeviceEnumerator.UnregisterEndpointNotificationCallback"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_wnf.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XenoraDispatchWnfNotification"
     },
     {
       "data_import": false,
@@ -33665,21 +38477,21 @@
     }
   ],
   "summary": {
-    "aliases": 1266,
-    "api_set_aliases": 1013,
-    "canonical_services": 2081,
-    "data_import_services": 23,
+    "aliases": 1329,
+    "api_set_aliases": 1043,
+    "canonical_services": 2397,
+    "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 431,
     "implicit_status_services": 19,
-    "libraries": 68,
-    "manual_services": 932,
-    "ordinal_aliases": 41,
-    "partial": 1572,
-    "structural_consistency_findings": 6,
+    "libraries": 118,
+    "manual_services": 1247,
+    "ordinal_aliases": 47,
+    "partial": 1888,
+    "structural_consistency_findings": 152,
     "stub": 78,
-    "typed_registry_entries": 1149,
-    "typed_services": 1149,
+    "typed_registry_entries": 1150,
+    "typed_services": 1150,
     "wanted_imports": null,
     "wanted_missing": null
   },

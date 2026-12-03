@@ -12,6 +12,17 @@ exact revision and known limitations.
   - Graphics descriptors, roots, draws and mipmaps: support all four `D3D12_DESCRIPTOR_HEAP_TYPE` values, CBV/SRV/UAV/Sampler creation and copy descriptors, RTS0 COM root signatures with descriptor tables and 32-bit root constants, `DrawIndexedInstanced`, instanced draws, mipmapped `Texture2D` upload copies and views, and resource lifetime/cross-device checks.
   - Genuine presentation pipeline: separate command submission from GPU completion and rendering from explicit `Present`/`Present1`, verify rendered state and pixel integrity (rejecting clear-only, copy-only, stale, or window-creation frames), upload completed swapchain frames through `MetalPresenter` (`PresentFrame::encode_upload_rgba8`) with readback verification and SHA-256 frame records, and emit `NativeGuestFramePresented` (`frame_presentation`) session diagnostics.
   - Independently authored acceptance PE32+ fixture (`fixtures/pe/phoenix-d3d12-dxgi-present.exe` via `build-phoenix-d3d12-dxgi-present.sh`) executing three distinct guest-generated frames across mipmapped indexed draws, `ResizeBuffers`, and root-constant instanced draws with clean shutdown on reference and native Apple Silicon Metal backends.
+- Add explicit host COM provider group registration, atomic visibility changes and revocation, with synthetic lifecycle tests. No guest class-registration exports, private Gaming Services interfaces or SCM transport are provided by this change.
+
+- Extend current-process GetModuleInformation to registered executable guest DLLs with bounded, validated PE32+ metadata reads. Built-in identities, data-file mappings and invalid image headers remain unsupported; add focused authored metadata witnesses.
+
+- Implement ISequentialStream identity and a bounded IStream::CopyTo path between distinct Xenora-owned stream backings; preserve both transfer counts and positions on successful copies. Foreign streams, shared backing, and copies above 16 MiB remain unsupported.
+
+- Interpret dynamic DLL attach results as Win64 BOOL values, avoid extending streams on empty writes, preflight stream transfer outputs and critical-section spin-count writes, and add focused original regression tests.
+
+- Correct the bounded COM stream seek and size contracts, reject unrepresentable stream growth, and release temporary stream storage on failed allocation or marshaling. Add focused regression tests; no private runtime ABI is added.
+
+- Harden public module-path writes, COM provider multi-interface admission, ETW payload and activity validation, critical-section ownership updates and InitOnce callback preflight against invalid guest memory; add focused regression witnesses. No private runtime ABI is added.
 
 - Preserve explicitly supplied authored-session companion DLLs when starting or restarting the same guest in the live display; clear them when a different executable is selected.
 
@@ -46,6 +57,8 @@ exact revision and known limitations.
 - Added an opt-in `XSystemGetRuntimeInfo` guest return path for the synthetic Gaming Runtime fixture. An independently authored MSVC x64 PE verifies the hidden return pointer in RCX, and the handler writes two zero versions because no installed Gaming Runtime service version is available. The result makes no claim about a real runtime image or Xbox hardware.
 
 - Added a public GDK startup contract matrix, ranked blocker record and machine-readable coverage inventory. The opt-in synthetic Gaming Runtime lifecycle now accepts the documented default `XGameRuntimeInitializeWithOptions` guest layout and explicitly refuses inline or file configuration without package support. Local synthetic verification does not demonstrate progress beyond the recorded 186,281,459-step runtime-image lookup failure.
+
+- Implemented the advanced Win32 virtual memory and section-mapping runtime contracts (`#2502`): `VirtualAlloc`, `VirtualAlloc2`, `VirtualFree`, `VirtualProtect` and `VirtualQuery` now support large sparse virtual reservations, sub-range commit and `MEM_DECOMMIT`, `MEM_FREE` queries, `MEM_EXTENDED_PARAMETER` address-requirement placement (`LowestStartingAddress`, inclusive `HighestEndingAddress` and power-of-two alignment), and one-shot `PAGE_GUARD` consumption across both the ARM64 DBT and x86-64 interpreter. Anonymous and sparse synthetic `C:` file-backed `CreateFileMappingA`/`W` sections and `MapViewOfFile`/`Ex` views now map directly into `GuestMemory` as coherent shared, read-only, placed or page-local copy-on-write views preserving offsets above 4 GiB sparsely. All 9 active tests in `runtime_advanced_memory_contract` and its ignored >4 GiB sparse witness passed locally; executable protections in `VirtualAlloc`/`VirtualProtect` and hardware SEH exception dispatch on guard traps remain unsupported boundaries.
 
 - Added bounded pixel depth exports `EXP MRTZ` to the translated gfx1030 graphics pipeline. The decoder and compiler accept uncompressed VM-marked depth exports with depth in the X component, require DONE only on the final color-or-depth export in program order, and generate a Metal `[[depth(any)]]` pixel output. The new fixture passed native Apple Silicon Metal validation with exact red color and Depth32Float readback. Stencil, sample-mask, compressed exports and Xbox hardware verification remain unsupported.
 

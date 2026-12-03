@@ -58,12 +58,12 @@ fn shared_memory_mappings_are_zeroed_views_the_program_releases() {
     // The object closes through the uniform handle path.
     assert_eq!(guest.call("CloseHandle", &[object]), 1);
 
-    // A real file is honest: not supported.
+    // An unallocated non-INVALID_HANDLE file argument is rejected as invalid.
     assert_eq!(
         guest.call("CreateFileMappingA", &[0x2000, 0, 4, 0, 4096, 0]),
         0
     );
-    assert_eq!(guest.error(), 50);
+    assert_eq!(guest.error(), 6);
     // A zero size is the documented file-invalid answer.
     assert_eq!(
         guest.call("CreateFileMappingA", &[INVALID_FILE, 0, 4, 0, 0, 0]),
@@ -127,10 +127,10 @@ fn oversized_view_requests_fail_without_disturbing_the_mapping() {
         assert_eq!(guest.call(symbol, &[0xdead, 2, 0, 0, 4097, 0]), 0);
         assert_eq!(guest.error(), 6);
         assert_eq!(guest.call(symbol, &[object, 2, 0, 1, 4097, 0]), 0);
-        assert_eq!(guest.error(), 50);
+        assert_eq!(guest.error(), 87);
         if symbol == "MapViewOfFileEx" {
             assert_eq!(guest.call(symbol, &[object, 2, 0, 0, 4097, 0x10000]), 0);
-            assert_eq!(guest.error(), 50);
+            assert_eq!(guest.error(), 87);
         }
 
         let whole_view = guest.call(symbol, &[object, 2, 0, 0, 0, 0]);

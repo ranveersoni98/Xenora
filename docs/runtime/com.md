@@ -118,21 +118,36 @@ second CLSID constant, a null outer object, the hard-coded context
 `CLSCTX_LOCAL_SERVER` (`0x4`) and the second IID constant to the exact import
 slot for `CoCreateInstance`. This is direct evidence that this build requests
 the second IID for an object the client factory exposes as
-`IGameCoreTelemetryService_V1`. The function exactly identified by the public
-symbol `QueryApiService` also compares a caller-supplied class GUID with the
-second CLSID before invoking this factory and then querying the created object
-for the caller-requested interface.
-Neither fact reveals the interface's methods.
+`IGameCoreTelemetryService_V1`. The factory zeroes its output before
+activation. On success it performs one `AddRef`/`Release` pair around the
+transfer so the caller receives the same activated object with a net owned
+reference; it does not cache the object in this build.
+
+The function exactly identified by the public symbol `QueryApiService` compares
+a caller-supplied class GUID with the second CLSID, invokes this factory into a
+stack-local object pointer, and then invokes vtable slot zero (`QueryInterface`)
+on the created object with the caller-requested IID and output pointer. The
+local factory reference is released after the query. This path therefore creates
+a new activated telemetry object for each such request rather than returning a
+process-global singleton. Neither fact reveals the interface's non-`IUnknown`
+methods.
 
 A separate public symbol demangles to `public: static long __cdecl
 GRTSTelemetry::IsWinExtSupported(unsigned char, unsigned char *)`. The unwind
 table confirms that this exact function passes the same second CLSID/IID pair
 to `CoCreateInstance` with context `0x5`, matching the externally observed
-context. On successful activation it invokes the first non-`IUnknown` vtable
-slot (offset `0x18`) with one output pointer whose value is subsequently read as
-a byte. This directly establishes the shape of that call path and strongly
-associates it with the wrapper's capability query, but the public PDB does not
-establish the COM method's own name.
+context. Before that activation it acquires the exact `CoIncrementMTAUsage`
+import, and its normal cleanup releases the returned cookie through
+`CoDecrementMTAUsage`; this is a different COM initialization mechanism from
+the GameWnf helper's direct `CoInitializeEx` call. On successful activation it
+invokes the first non-`IUnknown` vtable slot (offset `0x18`) with one output
+pointer whose value is subsequently read as a byte, then releases the activated
+object. This directly establishes the shape of that call path and strongly
+associates it with the wrapper's capability query. The function also contains
+process-global byte/tick-count state using `GetTickCount64`, so activation is
+not necessarily repeated for every wrapper call, but this record does not
+interpret that larger cache state machine as a contract. The public PDB does
+not establish the COM method's own name.
 
 The neighboring public symbol `public: static long __cdecl
 GRTSTelemetry::IsOptionalTelemetryConsented(unsigned char, unsigned char *)`

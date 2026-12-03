@@ -153,6 +153,13 @@ pub(super) fn activate_multiple(
     iids: &[[u8; 16]],
     output: u64,
 ) -> Result<Option<i32>, ExitReason> {
+    if request.class_context & REMOTE_SERVER != 0 {
+        return Ok(None);
+    }
+    if iids.is_empty() || iids.len() > 64 || output == 0 {
+        return Ok(Some(super::com::E_INVALIDARG));
+    }
+    context.memory.check_write(output, iids.len() * 24).map_err(ExitReason::MemoryFault)?;
     let provider = {
         let entries = context.state.com_providers.lock().expect("COM providers");
         let Some(entry) = entries.get(&request.clsid) else { return Ok(None) };
@@ -170,7 +177,7 @@ pub(super) fn activate_multiple(
             ActivationResult::Failed(hr) if hr < 0 => (0, hr),
             ActivationResult::Failed(_) => (0, E_UNEXPECTED),
             ActivationResult::Interface(pointer) => {
-                let valid = context.memory.read_u64(pointer).ok().filter(|table| *table != 0)
+                let valid = pointer != 0 && context.memory.read_u64(pointer).ok().filter(|table| *table != 0)
                     .is_some_and(|table| (0..3).all(|i| {
                         table.checked_add(i * 8).and_then(|at| context.memory.read_u64(at).ok()).is_some_and(|method| {
                             method != 0 && context.memory.fetch_instruction_byte(method).is_ok()
@@ -326,5 +333,45 @@ mod tests {
         assert_eq!(context.memory.read_u32(0x10310), Ok(0));
         assert_eq!(context.memory.read_u64(0x10320), Ok(0));
         assert_eq!(context.memory.read_u32(0x10328), Ok(E_NOINTERFACE as u32));
+    }
+}
+
+#[cfg(test)]
+mod phoenix_xvii_batch02_com_tests {
+    use super::*;
+    use crate::services::MockClock;
+    use crate::memory::MemoryPermissions;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Probe(AtomicUsize);
+    impl ComProvider for Probe {
+        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory) -> Result<ActivationResult, ExitReason> {
+            Ok(ActivationResult::Failed(E_UNEXPECTED))
+        }
+        fn activate_multiple(&self, _: ActivationRequest, _: &[[u8; 16]], _: &mut GuestMemory)
+            -> Result<Option<Vec<ActivationResult>>, ExitReason> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(vec![ActivationResult::Interface(0)]))
+        }
+    }
+
+    #[test]
+    fn phoenix_xvii_batch02_com_multi_preflight_and_remote_refusal() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let probe = Arc::new(Probe(AtomicUsize::new(0)));
+        assert!(state.install_com_provider([1; 16], 1, probe.clone()));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        let mut req = ActivationRequest { clsid: [1; 16], iid: [2; 16], class_context: 1 | REMOTE_SERVER,
+            outer: 0, teb: 1, factory: false };
+        assert_eq!(activate_multiple(&mut ctx, req, &[[2;16]], 0x10000), Ok(None));
+        req.class_context = 1;
+        assert!(activate_multiple(&mut ctx, req, &[[2;16]], 0x10ff8).is_err());
+        assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+        assert_eq!(activate_multiple(&mut ctx, req, &[[2;16]], 0x10000), Ok(Some(0x8000_4002u32 as i32)));
+        assert_eq!(ctx.memory.read_u64(0x10008), Ok(0));
+        assert_eq!(ctx.memory.read_u32(0x10010), Ok(E_UNEXPECTED as u32));
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1);
     }
 }

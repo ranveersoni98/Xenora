@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Harden public module-path writes, COM provider multi-interface admission, ETW payload and activity validation, critical-section ownership updates and InitOnce callback preflight against invalid guest memory; add focused regression witnesses. No private runtime ABI is added.
+
 - Preserve explicitly supplied authored-session companion DLLs when starting or restarting the same guest in the live display; clear them when a different executable is selected.
 
 - Allow the opt-in native authored-first-frame window launcher to pass explicitly named companion DLLs into the existing authored PE session worker. The window path remains separate from DXGI swapchain presentation.

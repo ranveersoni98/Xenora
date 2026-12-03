@@ -106,17 +106,7 @@ fn validate_event_data(context: &mut ServiceContext<'_>, count: u32, data: u64) 
         let size_at = base.checked_add(8).ok_or_else(|| fault(MemoryError::Overflow))?;
         let size = context.memory.read_u32(size_at).map_err(fault)?;
         if size != 0 {
-            let mut byte = [0u8; 1];
-            context
-                .memory
-                .read_bytes(pointer, &mut byte)
-                .map_err(fault)?;
-            if size > 1 {
-                context
-                    .memory
-                    .read_bytes(pointer.checked_add(u64::from(size) - 1).ok_or_else(|| fault(MemoryError::Overflow))?, &mut byte)
-                    .map_err(fault)?;
-            }
+            context.memory.validate_access(pointer, size as usize, "read").map_err(fault)?;
         }
     }
     Ok(ERROR_SUCCESS)
@@ -275,6 +265,7 @@ pub(crate) fn event_activity_id_control(
             context.memory.write_bytes(activity, &id).map_err(fault)?;
         }
         4 => {
+            context.memory.check_write(activity, 16).map_err(fault)?;
             let mut input = [0; 16];
             context
                 .memory
@@ -294,6 +285,7 @@ pub(crate) fn event_activity_id_control(
                 .map_err(fault)?;
         }
         5 => {
+            context.memory.check_write(activity, 16).map_err(fault)?;
             let id = uuid();
             let current = eventing(context.state)
                 .activities
@@ -490,5 +482,41 @@ mod phoenix_xi_tests {
         let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
         assert!(event_register(&mut ctx, 0x10000, 0, 0, 0x20000).is_err());
         assert!(eventing(&state).providers.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod phoenix_xvii_batch02_event_tests {
+    use super::*;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::MockClock;
+    use std::sync::Arc;
+
+    #[test]
+    fn phoenix_xvii_batch02_event_payload_rejects_unmapped_interior() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map_region(0x22000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_u64(0x10000, 0x20fff).unwrap();
+        memory.write_u32(0x10008, 4098).unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        assert!(validate_event_data(&mut ctx, 1, 0x10000).is_err());
+        ctx.memory.map_region(0x21000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        assert_eq!(validate_event_data(&mut ctx, 1, 0x10000), Ok(ERROR_SUCCESS));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch02_event_activity_failure_preserves_thread_state() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory.map_region_with_data(0x10000, 16, MemoryPermissions::READ_EXECUTE, &[0x77; 16]).unwrap();
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut memory };
+        eventing(&state).activities.insert(1, [0x11; 16]);
+        assert!(event_activity_id_control(&mut ctx, 4, 0x10000).is_err());
+        assert_eq!(eventing(&state).activities.get(&1), Some(&[0x11; 16]));
+        assert!(event_activity_id_control(&mut ctx, 5, 0x10000).is_err());
+        assert_eq!(eventing(&state).activities.get(&1), Some(&[0x11; 16]));
     }
 }

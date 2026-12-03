@@ -13,6 +13,27 @@ exact revision and known limitations.
 - Added a live standalone RTS0 root-signature creation path for guest graphics and generalized its bounded descriptor-table runtime. `xenora_graphics.dll!XenoraCreateRootSignatureRts0` reads an aligned, bounded RTS0 payload from guest memory, decodes it through the shared root-signature codec, rejects malformed trailing or gapped bytes, and admits root signatures whose pixel-visible `t0` SRV and `s0` sampler bindings are unambiguous. Tables may use multi-descriptor SRV/sampler ranges with explicit or `APPEND` offsets and additional unused non-pixel tables; execution validates that each whole declared table fits the bound 64-descriptor heap and resolves register zero through the declared offset. Cross-device descriptor heaps, views and root signatures are rejected. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags remain explicit errors. Loader tests cover RTS0 creation validation, appended-range resolution, heap-capacity rejection, cross-device rejection and end-to-end textured execution; Metal reflection now validates the fixed translated texture/sampler binding contract, but arbitrary guest root-signature reflection is not yet implemented.
 
 ### Added
+- Validate command allocator and command list lifecycle: creating or resetting a list rejects an allocator from another device or of another list type, resetting adopts the allocator and reopens the list, and `reset_command_allocator` refuses while a list still records or a failed submission is in flight. Guest exports `XenoraResetCommandList` and `XenoraResetCommandAllocator` use the same checks. Tests: `graphics_lifecycle`.
+
+- Propagate a failed native or validation submission to the caller and refuse to re-execute the command list until it is reset, so partially applied work is never silently repeated. Fence waits that fail before submission remain retryable. A failed submission keeps its resources in flight until reset. Tests: `graphics_failed_submission`.
+
+- Expand the guest graphics ABI with `XenoraReserveGpuAddress`, `XenoraMapGpuAddress`, `XenoraUnmapGpuAddress`, `XenoraReleaseGpuAddress` and `XenoraTranslateGpuAddress`, plus the descriptor, reset and destroy exports above. All take Win64 arguments, validate writable outputs before writing and return their documented HRESULT. A guest-ABI unit test drives reserve, map, translate, rejection, unmap and release against independently authored guest memory. The runtime inventory is regenerated.
+
+### Fixed
+
+- Refuse a native render-fence queue wait for a value that was never enqueued instead of treating it as complete, and let an already-reached value satisfy a zero-budget wait. Signal values stay monotonic and reserved `u64::MAX` values are rejected. Native tests: `native_compute::render_fence`.
+
+### Added
+
+- Split resource ownership into recorded references (live command lists), descriptor references (shader resource views in heaps), guest GPU mappings, and in-flight submissions. `destroy_resource` refuses while any category is live, and a failed submission keeps its resources attributed until the list is reset. In-flight ownership is retired only when the synchronous executor returns successfully; `queue_retired_submissions` is explicitly not a GPU-fence signal. Tests: `graphics_resource_lifetime`.
+
+- Add `destroy_descriptor_heap` and `destroy_root_signature` with negative controls for a binding recorded by a live command list. Destroying a heap clears its slots, so shader resource views stop holding textures and device teardown can finish. Guest exports `XenoraDestroyDescriptorHeap` and `XenoraDestroyRootSignature` also drop the guest heap inventory. Tests: `graphics_resource_lifetime`.
+
+- Add an explicit guest GPU virtual address model with bounded reserve, map, unmap, release and translate operations. Ranges must be nonzero, 4-byte aligned and non-overlapping; a mapped resource or a live reservation blocks resource and device destruction. The model is caller-chosen and makes no claim about the Xbox GPU page-table layout. Tests: `graphics_gpu_virtual`.
+
+- Track a monotonic revision for every shader-visible descriptor heap and reopen bound descriptor tables against the live slots at draw execution. Add bounded `CopyDescriptors`/`CopyDescriptorsSimple` ranges with heap-type, device and slot-capacity validation. A descriptor copied or rewritten after a table is recorded is the descriptor the draw observes, so a host binding from an earlier revision is never reused. Tests: `graphics_descriptors`.
+
+- Add bounded standard HSTRING services for immutable UTF-16 creation, duplication, release, length, raw buffer, emptiness, ordinal comparison, concatenation and character-set trimming. API-set aliases share the same owned storage; original PE tests cover embedded NULs, lifetime and invalid outputs. Caller-owned references, mutable string buffers and COM activation remain separate (#2541).
 
 - Resolve the process/token API-set names for OpenProcess, OpenProcessToken and GetTokenInformation through existing checked handlers. An import inventory records all 225 observed missing entries without claiming execution support; original PE calls verify error propagation (#2541).
 

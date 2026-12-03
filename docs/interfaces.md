@@ -2656,9 +2656,21 @@ dependency and the deterministic software reference rasteriser remains the
 default on a host without a GPU.
 
 Destruction is ordered and enforced: a device outlives its queues, allocators,
-command lists and resources, an allocator outlives its command lists, a
-resource outlives the recording lists that reference it, and a recording list
-must be closed before it is destroyed. A refusal is an explicit error.
+command lists, resources, descriptor heaps, root signatures, fences and GPU
+address reservations; an allocator outlives its command lists; a resource
+outlives the recorded lists, descriptor views, mappings and failed submissions
+that reference it; and a recording list must be closed before it is destroyed.
+A descriptor heap or root signature still bound by a live list is held, and
+destroying a heap clears its slots so the views stop holding textures. A failed
+submission must be reset before the list runs again. A refusal is an explicit
+error.
+
+Descriptor heaps carry a monotonic revision. A descriptor rewritten or copied
+after a table is recorded is the descriptor the draw reads at execution, and a
+descriptor copied between heaps requires the same type and device. Guest GPU
+virtual addresses are an explicit reservation and mapping model with bounds,
+overlap, alignment and translation checks; no guest address is cast to a host
+pointer and the model makes no Xbox page-table claim.
 
 The exact exports, arguments and limits are in the
 [guest graphics command path](runtime/guest-graphics.md).

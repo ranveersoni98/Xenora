@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Extend explicit COM providers with a bounded `CoCreateInstanceEx` interface-array path. A provider must supply views of one object with shared `IUnknown` identity; mixed available and unavailable views return per-interface results and `CO_S_NOTALLINTERFACES`. No private class is registered by default.
+
 - Recover the opt-in, session-scoped COM and authored Gaming Runtime provider routing, bounded event notifications, and the public `RtlDisownModuleHeapAllocation` no-op contract for hosts without Application Verifier. Provider activation still requires a real guest-backed interface and does not implement private Gaming Services classes.
 
 - Schedule delayed ordinary GDK ThreadPool callbacks on guest worker threads through the existing scheduler deadline path, including XAsync provider work. An original PE queue fixture checks delayed delivery and callback thread identity; synthetic validation does not establish external Gaming Runtime behavior.

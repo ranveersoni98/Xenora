@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Implement ISequentialStream identity and a bounded IStream::CopyTo path between distinct Xenora-owned stream backings; preserve both transfer counts and positions on successful copies. Foreign streams, shared backing, and copies above 16 MiB remain unsupported.
+
 - Interpret dynamic DLL attach results as Win64 BOOL values, avoid extending streams on empty writes, preflight stream transfer outputs and critical-section spin-count writes, and add focused original regression tests.
 
 - Correct the bounded COM stream seek and size contracts, reject unrepresentable stream growth, and release temporary stream storage on failed allocation or marshaling. Add focused regression tests; no private runtime ABI is added.

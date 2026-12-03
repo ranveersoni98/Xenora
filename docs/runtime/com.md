@@ -147,21 +147,49 @@ named `RegisterWnfClient`, `TerminateWnfClient`, `GameWnfState`,
 `IGameWnfClient` and `IGameWnfServer`. Embedded object paths place them in the
 GameWnf static-library sources. The x64 unwind table confirms that
 `InitializeApiServiceSingletons` is the exact containing function which passes
-the first CLSID constant to `RegisterWnfClient`. After rejecting a null GUID,
-`RegisterWnfClient` reaches a helper that initializes COM and requests the
-caller-supplied class with context `CLSCTX_LOCAL_SERVER`
-(`0x4`) and the first IID constant through `CoCreateInstance`.
+the first CLSID constant to `RegisterWnfClient`. `RegisterWnfClient` is a
+process-wide one-shot registration in this build: under a critical section it
+requires the stored class GUID still to be `GUID_NULL`; any nonzero stored GUID
+produces `0x800704DA` without first comparing that stored GUID with the new
+request, so the evidence does not distinguish a repeated registration from a
+different one. A caller-supplied `GUID_NULL` is rejected with `E_INVALIDARG`.
+After successful initialization the requested CLSID is copied into that global
+state.
+
+The activation helper calls the exact `CoInitializeEx` import with a null
+reserved pointer and `dwCoInit` zero (`COINIT_MULTITHREADED`)
+before requesting the caller-supplied class with context `CLSCTX_LOCAL_SERVER` (`0x4`) and the first
+IID constant through the exact `CoCreateInstance` import. It explicitly accepts
+`RPC_E_CHANGED_MODE` as usable for the activation attempt. The normal cleanup
+path tests the value retained from initialization and calls `CoUninitialize` only when that
+value is non-negative; consequently the negative `RPC_E_CHANGED_MODE` result is
+not balanced there. This is direct behavior of this client
+build, not a public initialization contract for callers.
 
 On successful activation, the helper calls the first non-`IUnknown` vtable slot
-of the activated object to obtain a second object or interface pointer. It then
-calls the first non-`IUnknown` slot of that second object; the output value
-written by that call is passed directly to `WindowsGetStringRawBuffer`, treating
-it as an HSTRING in this build. The resulting buffer is used as the name
-argument to `OpenEventW` with `SYNCHRONIZE` access,
-followed by threadpool wait registration. This is direct evidence that the
-first activation participates in a GameWnf client notification/synchronization
-path. It does not prove which of `IGameWnfServer` or `IGameWnfClient` is the
-first IID, nor the names or full signatures of either vtable method.
+of the activated object with one output pointer, producing a second object or
+interface pointer. It calls the first non-`IUnknown` slot of that second object
+with another output pointer. The second output is passed as the first argument
+to `WindowsGetStringRawBuffer` with a null length output, treating it as an
+HSTRING in this build. The resulting buffer is the name argument to
+`OpenEventW` with `SYNCHRONIZE` access and a false inherit-handle flag. The
+helper then creates a threadpool wait with the internal callback at x64 VA
+`0x18001aee0` and registers the opened event through `SetThreadpoolWait`. This
+is direct evidence that the first activation participates in a GameWnf client
+notification/synchronization path. It does not prove which of `IGameWnfServer`
+or `IGameWnfClient` is the first IID, nor the names or full signatures of either
+vtable method.
+
+The unwind table also identifies `TerminateWnfClient` exactly. Its only visible
+direct caller in this DLL is inside the exact unwind range of
+`UninitializeApiServiceSingletons`. Termination first replaces any existing
+threadpool wait registration with `SetThreadpoolWait(wait, NULL, NULL)`, waits
+for callbacks with `WaitForThreadpoolWaitCallbacks(wait, TRUE)` and closes the
+wait object. It closes the stored event handle with `CloseHandle`; both cleanup
+paths preserve and restore the last-error value. If a subsequent internal
+cleanup helper reports success, the stored class GUID is reset to `GUID_NULL`
+and the function returns true; otherwise it returns false. These are observable
+client lifetime behaviors, not evidence of any server interface method.
 
 ### Remaining unknowns
 

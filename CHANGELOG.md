@@ -6,7 +6,7 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
-- Document the verified public evidence and remaining unknowns for the two unresolved Gaming Services COM activations, including exact public-symbol evidence tying the second IID to the client-side `IGameCoreTelemetryService_V1` factory type and the first activation to a GameWnf notification path. No interface method contract, dummy provider or runtime initialization behavior is claimed (#2742).
+- Document the verified public evidence and remaining unknowns for the two unresolved Gaming Services COM activations, including exact public-symbol evidence tying the second IID to the client-side `IGameCoreTelemetryService_V1` factory type and direct GameWnf registration, notification and teardown behavior in the public x64 runtime build. No interface method contract, dummy provider or runtime initialization behavior is claimed (#2742).
 
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 

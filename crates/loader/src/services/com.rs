@@ -290,6 +290,11 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// `CoFreeAllLibraries`: vacuously a no-op because Xenora has no COM-loaded DLL list.
+pub(crate) fn co_free_all_libraries(_: &mut ServiceContext<'_>) -> Outcome<()> {
+    Ok(())
+}
+
 /// `CoCreateGuid`: a version 4 (random) GUID.
 ///
 /// Xenora chooses the version-4 layout and obtains randomness from the host.

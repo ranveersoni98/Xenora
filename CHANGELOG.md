@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Declare `CoFreeAllLibraries` as vacuously inert because Xenora does not implement `CoLoadLibrary` and maintains no COM-loaded DLL list.
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

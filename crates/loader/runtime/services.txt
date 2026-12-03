@@ -2586,6 +2586,13 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+service ole32.dll CoFreeAllLibraries() -> void
+    handler co_free_all_libraries
+    status implemented
+    fails never; Xenora does not implement CoLoadLibrary and has no COM-loaded DLL list to release
+    ref objbase.h CoFreeAllLibraries
+    test runtime_com_extensions::co_free_all_libraries_is_vacuously_inert
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial

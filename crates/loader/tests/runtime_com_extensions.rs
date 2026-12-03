@@ -8,8 +8,10 @@ use support::{Guest, SCRATCH, routine};
 
 const COM: &str = "combase.dll";
 const KERNEL32: &str = "kernel32.dll";
+const OLE32: &str = "ole32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
+    (OLE32, "CoFreeAllLibraries"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
@@ -128,6 +130,14 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn co_free_all_libraries_is_vacuously_inert() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    // Xenora has no CoLoadLibrary-loaded DLL list, so the void cleanup has no
+    // object to act on and requires no COM initialization.
+    guest.call("CoFreeAllLibraries", &[]);
 }
 
 #[test]

@@ -3091,7 +3091,8 @@ pub(crate) mod handlers {
     // handlers stay together; the generated adapters still reach them here.
     pub(crate) use super::com::{
         clsid_from_string, co_create_guid, co_create_instance, co_create_instance_ex,
-        co_get_class_object, co_initialize, co_initialize_ex, co_task_mem_alloc, co_task_mem_free,
+        co_free_all_libraries, co_get_class_object, co_initialize, co_initialize_ex,
+        co_task_mem_alloc, co_task_mem_free,
         co_task_mem_realloc, co_uninitialize, iid_from_string, prop_variant_clear,
         string_from_guid2,
     };

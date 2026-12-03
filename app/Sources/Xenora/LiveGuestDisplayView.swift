@@ -20,6 +20,7 @@ struct LiveGuestDisplayView: View {
     @State private var executable: URL?
     @State private var backend: AuthoredPESessionBackend = .metal
     @State private var importing = false
+    @State private var phoenixFirstFrameStarted = false
     @State private var rendererError: String?
     @Bindable var graphics: GraphicsSettingsStore
     @State private var presentationReport: GuestPresentationReport?
@@ -49,6 +50,26 @@ struct LiveGuestDisplayView: View {
             statistics
         }
         .frame(minWidth: 680, minHeight: 520)
+        .onAppear {
+            guard !phoenixFirstFrameStarted,
+                  let index = CommandLine.arguments.firstIndex(of: "--authored-first-frame"),
+                  index + 1 < CommandLine.arguments.count else { return }
+            phoenixFirstFrameStarted = true
+            let url = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+            let arguments = CommandLine.arguments
+            let companions = arguments.indices.compactMap { position -> AuthoredPESessionImage? in
+                guard arguments[position] == "--authored-companion",
+                      position + 1 < arguments.count else { return nil }
+                return AuthoredPESessionImage(url: URL(fileURLWithPath: arguments[position + 1]))
+            }
+            executable = url
+            backend = .metal
+            model.start(AuthoredPESessionConfiguration(
+                executable: AuthoredPESessionImage(url: url),
+                companions: companions,
+                backend: .metal
+            ))
+        }
         .onDisappear { model.cancel() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
             if case .success(let url) = result { executable = url }

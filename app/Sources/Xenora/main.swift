@@ -958,10 +958,19 @@ struct XenoraApp: App {
     /// Owns the `AppModel`; see AppModel.swift.
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @Environment(\.openWindow) private var openWindow
+    @State private var phoenixFirstFrameWindowOpened = false
 
     var body: some Scene {
         let app = delegate.app
-        WindowGroup("Xenora") { ContentView(app: app) }
+        WindowGroup("Xenora") {
+            ContentView(app: app)
+                .onAppear {
+                    guard !phoenixFirstFrameWindowOpened,
+                          CommandLine.arguments.contains("--authored-first-frame") else { return }
+                    phoenixFirstFrameWindowOpened = true
+                    openWindow(id: LiveGuestDisplayView.windowID)
+                }
+        }
             .commands {
                 CommandGroup(after: .newItem) {
                     Button("Open Executable…") { app.inspection.requestImport() }

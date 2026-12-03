@@ -2586,6 +2586,33 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+callback combase.dll CoImpersonateClient() -> i32
+    handler co_impersonate_client
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias ole32.dll
+    fails CO_E_NOTINITIALIZED for an uninitialized thread and E_NOINTERFACE when there is no suitable guest-owned context implementation; the guest IServerSecurity method may return its own HRESULT and Xenora never fabricates an authentication token
+    ref combaseapi.h CoImpersonateClient
+    test runtime_win32_batch210::security_delegates_and_releases
+
+callback combase.dll CoRevertToSelf() -> i32
+    handler co_revert_to_self
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias ole32.dll
+    fails CO_E_NOTINITIALIZED for an uninitialized thread and E_NOINTERFACE when there is no suitable guest-owned context implementation; the guest IServerSecurity method may return its own HRESULT and Xenora never fabricates an authentication token
+    ref combaseapi.h CoRevertToSelf
+    test runtime_win32_batch210::security_delegates_and_releases
+
+callback combase.dll CoSetProxyBlanket(proxy: ptr, authn_service: u32, authz_service: u32, server_princ_name: ptr, authn_level: u32, impersonation_level: u32, client_identity: ptr, capabilities: u32) -> i32
+    handler co_set_proxy_blanket
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias ole32.dll
+    fails CO_E_NOTINITIALIZED for an uninitialized thread, E_INVALIDARG for a null proxy, and E_NOINTERFACE when the proxy is not a guest-owned IUnknown implementation; opaque security arguments are forwarded to the real guest IClientSecurity method without claiming an authentication provider
+    ref combaseapi.h CoSetProxyBlanket
+    test runtime_win32_batch210::security_delegates_and_releases
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial

@@ -43,6 +43,15 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoImpersonateClient` and `CoRevertToSelf` delegate to the current call
+context's real guest `IServerSecurity` implementation when one exists.
+`CoSetProxyBlanket` likewise forwards its opaque security arguments to the
+proxy's real guest `IClientSecurity::SetBlanket` method and releases the
+queried interface after the call. Xenora does not parse credentials, select an
+authentication provider, fabricate an impersonation token or implement DCOM.
+Host-owned objects are deliberately rejected on this path because Xenora has
+no truthful host security implementation to invoke.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

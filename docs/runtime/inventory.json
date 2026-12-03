@@ -104,6 +104,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoImpersonateClient",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoImpersonateClient"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoIncrementMTAUsage",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -139,6 +149,26 @@
       "library": "api-ms-win-core-com-l1-1-0.dll",
       "status": "partial",
       "symbol": "CoReleaseMarshalData"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoRevertToSelf",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoRevertToSelf"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoSetProxyBlanket",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoSetProxyBlanket"
     },
     {
       "api_set": true,
@@ -10363,36 +10393,6 @@
     {
       "api_set": false,
       "canonical_kind": "name",
-      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
-      "canonical_symbol": "CoImpersonateClient",
-      "kind": "name",
-      "library": "combase.dll",
-      "status": "partial",
-      "symbol": "CoImpersonateClient"
-    },
-    {
-      "api_set": false,
-      "canonical_kind": "name",
-      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
-      "canonical_symbol": "CoRevertToSelf",
-      "kind": "name",
-      "library": "combase.dll",
-      "status": "partial",
-      "symbol": "CoRevertToSelf"
-    },
-    {
-      "api_set": false,
-      "canonical_kind": "name",
-      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
-      "canonical_symbol": "CoSetProxyBlanket",
-      "kind": "name",
-      "library": "combase.dll",
-      "status": "partial",
-      "symbol": "CoSetProxyBlanket"
-    },
-    {
-      "api_set": false,
-      "canonical_kind": "name",
       "canonical_library": "d3d12.dll",
       "canonical_symbol": "D3D12SerializeVersionedRootSignature",
       "kind": "name",
@@ -12623,7 +12623,7 @@
     {
       "api_set": false,
       "canonical_kind": "name",
-      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoImpersonateClient",
       "kind": "name",
       "library": "ole32.dll",
@@ -12653,7 +12653,7 @@
     {
       "api_set": false,
       "canonical_kind": "name",
-      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoRevertToSelf",
       "kind": "name",
       "library": "ole32.dll",
@@ -12663,7 +12663,7 @@
     {
       "api_set": false,
       "canonical_kind": "name",
-      "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoSetProxyBlanket",
       "kind": "name",
       "library": "ole32.dll",
@@ -13370,27 +13370,6 @@
         "source": "manual",
         "status": "partial",
         "symbol": "CoGetMalloc"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-com-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "CoImpersonateClient"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-com-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "CoRevertToSelf"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-com-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "CoSetProxyBlanket"
       },
       {
         "kind": "name",
@@ -15124,36 +15103,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoGetMalloc"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-com-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "CoImpersonateClient"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-com-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "CoRevertToSelf"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-com-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "CoSetProxyBlanket"
     },
     {
       "data_import": false,
@@ -17123,6 +17072,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CoImpersonateClient"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CoIncrementMTAUsage"
     },
     {
@@ -17174,6 +17133,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoReleaseMarshalData"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoRevertToSelf"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoSetProxyBlanket"
     },
     {
       "data_import": false,
@@ -39038,20 +39017,20 @@
   ],
   "summary": {
     "aliases": 1329,
-    "api_set_aliases": 1043,
+    "api_set_aliases": 1046,
     "canonical_services": 2453,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 435,
     "implicit_status_services": 19,
     "libraries": 119,
-    "manual_services": 1303,
+    "manual_services": 1300,
     "ordinal_aliases": 47,
     "partial": 1940,
-    "structural_consistency_findings": 152,
+    "structural_consistency_findings": 149,
     "stub": 78,
-    "typed_registry_entries": 1150,
-    "typed_services": 1150,
+    "typed_registry_entries": 1153,
+    "typed_services": 1153,
     "wanted_imports": null,
     "wanted_missing": null
   },

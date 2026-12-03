@@ -3147,6 +3147,12 @@ pub(crate) mod handlers {
         ro_get_agile_reference,
     };
 
+    // COM security delegation services. They call real guest IClientSecurity
+    // or IServerSecurity methods and never fabricate an authentication token.
+    pub(crate) use super::win32_compat_batch210::{
+        co_impersonate_client, co_revert_to_self, co_set_proxy_blanket,
+    };
+
     // WinRT activation and restricted-error services.
     pub(crate) use super::winrt_activation::{
         get_restricted_error_info, is_error_propagation_enabled, ro_activate_instance,

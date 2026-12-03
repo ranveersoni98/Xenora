@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1150] = [
+pub static SERVICES: [ServiceMetadata; 1153] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3213,6 +3213,39 @@ pub static SERVICES: [ServiceMetadata; 1150] = [
         failure: "never; a thread with no outstanding initialization is left unchanged",
         reference: "combaseapi.h CoUninitialize",
         tests: &["co_uninitialize_balances_each_initialization"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoImpersonateClient",
+        parameters: &[],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "ole32.dll"],
+        failure: "CO_E_NOTINITIALIZED for an uninitialized thread and E_NOINTERFACE when there is no suitable guest-owned context implementation; the guest IServerSecurity method may return its own HRESULT and Xenora never fabricates an authentication token",
+        reference: "combaseapi.h CoImpersonateClient",
+        tests: &["runtime_win32_batch210::security_delegates_and_releases"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoRevertToSelf",
+        parameters: &[],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "ole32.dll"],
+        failure: "CO_E_NOTINITIALIZED for an uninitialized thread and E_NOINTERFACE when there is no suitable guest-owned context implementation; the guest IServerSecurity method may return its own HRESULT and Xenora never fabricates an authentication token",
+        reference: "combaseapi.h CoRevertToSelf",
+        tests: &["runtime_win32_batch210::security_delegates_and_releases"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoSetProxyBlanket",
+        parameters: &[Parameter { name: "proxy", kind: "ptr" }, Parameter { name: "authn_service", kind: "u32" }, Parameter { name: "authz_service", kind: "u32" }, Parameter { name: "server_princ_name", kind: "ptr" }, Parameter { name: "authn_level", kind: "u32" }, Parameter { name: "impersonation_level", kind: "u32" }, Parameter { name: "client_identity", kind: "ptr" }, Parameter { name: "capabilities", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "ole32.dll"],
+        failure: "CO_E_NOTINITIALIZED for an uninitialized thread, E_INVALIDARG for a null proxy, and E_NOINTERFACE when the proxy is not a guest-owned IUnknown implementation; opaque security arguments are forwarded to the real guest IClientSecurity method without claiming an authentication provider",
+        reference: "combaseapi.h CoSetProxyBlanket",
+        tests: &["runtime_win32_batch210::security_delegates_and_releases"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -15237,6 +15270,26 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_uninitialize(&mut context)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_callback_task("combase.dll", "CoImpersonateClient", ServiceStatus::Partial, move |_args, teb, memory, scratch| {
+        handlers::co_impersonate_client(&s, memory, teb, scratch)
+    });
+    let s = state.clone();
+    registry.register_callback_task("combase.dll", "CoRevertToSelf", ServiceStatus::Partial, move |_args, teb, memory, scratch| {
+        handlers::co_revert_to_self(&s, memory, teb, scratch)
+    });
+    let s = state.clone();
+    registry.register_callback_task("combase.dll", "CoSetProxyBlanket", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)? as u32;
+        let a2 = args.get(2, memory).map_err(crate::cpu::ExitReason::MemoryFault)? as u32;
+        let a3 = args.get(3, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a4 = args.get(4, memory).map_err(crate::cpu::ExitReason::MemoryFault)? as u32;
+        let a5 = args.get(5, memory).map_err(crate::cpu::ExitReason::MemoryFault)? as u32;
+        let a6 = args.get(6, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a7 = args.get(7, memory).map_err(crate::cpu::ExitReason::MemoryFault)? as u32;
+        handlers::co_set_proxy_blanket(&s, memory, teb, scratch, a0, a1, a2, a3, a4, a5, a6, a7)
     });
     let s = state.clone();
     registry.register_with_status("combase.dll", "CoCreateGuid", ServiceStatus::Partial, move |args, cpu, memory| {

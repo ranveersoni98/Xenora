@@ -23,7 +23,8 @@ fn object(g:&mut Guest,p:u64,table:u64,iid:u32,method4:usize,method5:usize){
     g.memory.write_u64(p,table).unwrap();g.memory.write_u32(p+8,1).unwrap();g.memory.write_u32(p+24,iid).unwrap();
     for (i,j) in [0,1,2,3,method4,method5].into_iter().enumerate(){g.memory.write_u64(table+8*i as u64,routine(j)).unwrap();}
 }
-#[test]fn security_delegates_and_releases(){
+#[test]
+fn security_delegates_and_releases() {
     let mut g=fixture();let p=SCRATCH;let server=p+256;let client=p+512;
     object(&mut g,server,p+768,0x13e,3,4);object(&mut g,client,p+864,0x13d,5,4);
     assert_eq!(g.call("CoImpersonateClient",&[]),0x800401f0);

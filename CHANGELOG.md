@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Move `CoImpersonateClient`, `CoRevertToSelf` and `CoSetProxyBlanket` into the declarative runtime-service inventory while preserving real guest `IClientSecurity`/`IServerSecurity` callback delegation and release ordering. Xenora still provides no DCOM authentication provider, fabricated impersonation token or remote COM security (#2772).
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

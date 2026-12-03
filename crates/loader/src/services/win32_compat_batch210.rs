@@ -4,7 +4,7 @@
 //! remote clients, confer host rights, or treat a call context as a token.
 use super::ServicesState;
 use crate::cpu::ExitReason;
-use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus, Win64Args};
+use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, Win64Args};
 use crate::memory::GuestMemory;
 use std::sync::Arc;
 
@@ -100,27 +100,112 @@ fn begin(m:&mut GuestMemory,scratch:u64,object:u64,iid:u64,out:u64,op:Operation)
     m.write_u64(out,0).map_err(fault)?;
     Ok(CallbackStart::Call{task:Box::new(Task{scratch,op,stage:Stage::Query}),entry,args:[object,iid,out,0]})
 }
-fn security(s:&ServicesState,a:&Win64Args,teb:u64,m:&mut GuestMemory,scratch:u64,slot:Option<u64>)->Result<CallbackStart,ExitReason>{
-    let current=s.com().call_context206(teb);
-    if current.is_none(){return Ok(CallbackStart::Return(CO_E_NOTINITIALIZED));}
-    let (object,iid,op)=if let Some(slot)=slot {
-        (current.unwrap_or(0),IID_SERVER,Operation::Server{slot})
-    } else {
-        if a.rcx==0 {return Ok(CallbackStart::Return(E_INVALIDARG));}
-        let mut extra=[0u64;4];
-        for (i,x) in extra.iter_mut().enumerate() {
-            match a.get(i+4,m){Ok(v)=>*x=v,Err(_)=>return Ok(CallbackStart::Return(E_INVALIDARG))}
-        }
-        // Forward opaque guest arguments to the real interface; neither parse
-        // credentials nor claim that an authentication provider exists.
-        let stack=[a.r9,extra[0] as u32 as u64,extra[1] as u32 as u64,extra[2],extra[3] as u32 as u64];
-        (a.rcx,IID_CLIENT,Operation::Client{proxy:a.rcx,authn:a.rdx as u32 as u64,authz:a.r8 as u32 as u64,stack})
-    };
-    if object==0 || super::com_ext::object_data(s,object).is_some() || !guest_unknown(m,object) {
+fn begin_security(
+    s: &ServicesState,
+    m: &mut GuestMemory,
+    scratch: u64,
+    object: u64,
+    iid: [u8; 16],
+    op: Operation,
+) -> Result<CallbackStart, ExitReason> {
+    if object == 0 || super::com_ext::object_data(s, object).is_some() || !guest_unknown(m, object)
+    {
         return Ok(CallbackStart::Return(E_NOINTERFACE));
     }
-    m.write_bytes(scratch,&iid).map_err(fault)?;
-    begin(m,scratch,object,scratch,scratch+16,op)
+    m.write_bytes(scratch, &iid).map_err(fault)?;
+    begin(m, scratch, object, scratch, scratch + 16, op)
+}
+
+fn server_security(
+    s: &ServicesState,
+    m: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+    slot: u64,
+) -> Result<CallbackStart, ExitReason> {
+    let current = s.com().call_context206(teb);
+    if current.is_none() {
+        return Ok(CallbackStart::Return(CO_E_NOTINITIALIZED));
+    }
+    begin_security(
+        s,
+        m,
+        scratch,
+        current.unwrap_or(0),
+        IID_SERVER,
+        Operation::Server { slot },
+    )
+}
+
+/// `CoImpersonateClient`: delegate to the current context's real guest
+/// `IServerSecurity::ImpersonateClient` implementation. Xenora does not
+/// fabricate or attach a security token.
+pub(crate) fn co_impersonate_client(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+) -> Result<CallbackStart, ExitReason> {
+    server_security(state, memory, teb, scratch, 4)
+}
+
+/// `CoRevertToSelf`: delegate to the current context's real guest
+/// `IServerSecurity::RevertToSelf` implementation and release that interface
+/// after the method returns.
+pub(crate) fn co_revert_to_self(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+) -> Result<CallbackStart, ExitReason> {
+    server_security(state, memory, teb, scratch, 5)
+}
+
+/// `CoSetProxyBlanket`: forward opaque arguments to the proxy's real guest
+/// `IClientSecurity::SetBlanket` implementation. Xenora neither parses the
+/// credentials nor claims that an authentication provider exists.
+#[allow(clippy::too_many_arguments)] // Callback adapter preserves the guest ABI.
+pub(crate) fn co_set_proxy_blanket(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+    proxy: u64,
+    authn_service: u32,
+    authz_service: u32,
+    server_princ_name: u64,
+    authn_level: u32,
+    impersonation_level: u32,
+    client_identity: u64,
+    capabilities: u32,
+) -> Result<CallbackStart, ExitReason> {
+    let current = state.com().call_context206(teb);
+    if current.is_none() {
+        return Ok(CallbackStart::Return(CO_E_NOTINITIALIZED));
+    }
+    if proxy == 0 {
+        return Ok(CallbackStart::Return(E_INVALIDARG));
+    }
+    let stack = [
+        server_princ_name,
+        u64::from(authn_level),
+        u64::from(impersonation_level),
+        client_identity,
+        u64::from(capabilities),
+    ];
+    begin_security(
+        state,
+        memory,
+        scratch,
+        proxy,
+        IID_CLIENT,
+        Operation::Client {
+            proxy,
+            authn: u64::from(authn_service),
+            authz: u64::from(authz_service),
+            stack,
+        },
+    )
 }
 fn get_context(s:&ServicesState,a:&Win64Args,teb:u64,m:&mut GuestMemory,scratch:u64)->Result<CallbackStart,ExitReason>{
     if a.rcx==0||a.rdx==0||!m.can_read(a.rcx,16)||!m.can_write(a.rdx,8){return Ok(CallbackStart::Return(E_INVALIDARG));}
@@ -143,11 +228,4 @@ fn get_context(s:&ServicesState,a:&Win64Args,teb:u64,m:&mut GuestMemory,scratch:
 pub(super) fn register(r:&mut ImportRegistry,s:&Arc<ServicesState>){
     let st=s.clone();
     r.attach_phoenix_callback(COM,"CoGetCallContext",move |a,t,m,x|get_context(&st,a,t,m,x));
-    for (name,slot) in [("CoImpersonateClient",Some(4)),("CoRevertToSelf",Some(5)),("CoSetProxyBlanket",None)] {
-        let st=s.clone();
-        r.register_callback_task(COM,name,ServiceStatus::Partial,move |a,t,m,x|security(&st,a,t,m,x,slot));
-        for module in ["ole32.dll","combase.dll"] {
-            if r.binding(module,name).is_none(){r.try_alias(module,COM,name).expect("COM security alias");}
-        }
-    }
 }

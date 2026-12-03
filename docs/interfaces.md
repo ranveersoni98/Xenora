@@ -3090,6 +3090,38 @@ A null, unmapped or partially unwritable output pointer returns `HRESULT_FROM_WI
 
 Sources: [XNetworkingGetConnectivityHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkinggetconnectivityhint), [XNetworkingConnectivityHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/structs/xnetworkingconnectivityhint), [XNetworkingConnectivityLevelHint](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingconnectivitylevelhint), [XNetworkingQueryStatistics](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingquerystatistics), [XNetworkingStatisticsType](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingstatisticstype), [XNetworkingTcpQueuedReceivedBufferUsageStatistics](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/structs/xnetworkingtcpqueuedreceivedbufferusagestatistics), [XNetworkingQueryConfigurationSetting](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingqueryconfigurationsetting), [XNetworkingConfigurationSetting](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/enums/xnetworkingconfigurationsetting), [XNetworkingQueryPreferredLocalUdpMultiplayerPort](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkingquerypreferredlocaludpmultiplayerport), and [network initialization and connectivity](https://docs.xbox.com/build/console-features/networking/initialization-connectivity-networking).
 
+## Dynamic module lookup diagnostics
+
+For dynamic module investigations, set `XENORA_MODULE_TRACE=1` on an
+experimental run. The diagnostic writes loader flags, the requested DLL name,
+its normalized lookup key, provisioned module locations, normalized
+`GetFileAttributesW` paths and missing-lookup error codes to standard error.
+It does not change service results. A module name in this trace records a
+guest request; it does not prove that the module was admitted or initialized.
+
+A local startup trace at 186,281,459 guest entry steps requests
+`xgameruntime.dll` with `LOAD_LIBRARY_SEARCH_SYSTEM32` (`0x800`). The
+provisioned store is empty, so lookup returns `ERROR_MOD_NOT_FOUND` (126);
+the preceding `GetFileAttributesW` returns `ERROR_FILE_NOT_FOUND` (2) for
+the same normalized name. These are local observations, not evidence of
+DLL initialization or Xbox execution. Xenora's standard registry already
+owns `xgameruntime.dll` service names.
+
+Ordinary `--module` and `--system-fixture` admission still rejects any
+same-name image. Explicit `--runtime-image` admission checks that the PE is a
+DLL and that its export-table module name matches the requested identity;
+only this path may overlap a synthetic service module. A dynamic load selects
+the provisioned image as the sole owner of its PE exports and gives it an
+image-base handle after successful dependency binding and initialization.
+`GetProcAddress` on that handle reads the image export table. A missing image
+export fails the load with `ERROR_PROC_NOT_FOUND` (127) even when a synthetic
+service has the same name and symbol. Earlier static imports remain bound to
+their synthetic services. Reference counting, dependency release, TLS and
+initializer rollback follow the ordinary runtime-module lifecycle. An empty
+store still cannot produce a module handle. This policy is verified with
+original byte-built PE fixtures, not with the supplied runtime DLL or Xbox
+hardware. The supplied DLL's wider dependency coverage remains unverified.
+
 ## Opt-in synthetic Gaming Runtime lifecycle
 
 `services::gaming_runtime::register_synthetic_lifecycle` registers partial

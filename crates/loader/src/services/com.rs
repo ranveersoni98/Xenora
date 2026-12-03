@@ -653,9 +653,15 @@ pub(crate) fn co_create_instance_ex(
             class_context,
             output: results,
             records,
-            iids,
+            iids: iids.clone(),
         },
     )? {
+        return Ok(result);
+    }
+    let request = super::com_provider::ActivationRequest {
+        clsid: class, iid: iids[0], class_context, outer, teb: context.teb, factory: false,
+    };
+    if let Some(result) = super::com_provider::activate_multiple(context, request, &iids, results)? {
         return Ok(result);
     }
     // No QueryInterface occurs when class lookup fails. The exact Windows

@@ -36,6 +36,17 @@ pub trait ComProvider: Send + Sync {
         request: ActivationRequest,
         memory: &mut GuestMemory,
     ) -> Result<ActivationResult, ExitReason>;
+
+    /// Return views of one object, each with one owned reference. Providers
+    /// that cannot guarantee shared IUnknown identity leave this unsupported.
+    fn activate_multiple(
+        &self,
+        _request: ActivationRequest,
+        _iids: &[[u8; 16]],
+        _memory: &mut GuestMemory,
+    ) -> Result<Option<Vec<ActivationResult>>, ExitReason> {
+        Ok(None)
+    }
 }
 
 pub(super) struct Entry {
@@ -134,6 +145,46 @@ pub(super) fn activate(
             Ok(Some(0))
         }
     }
+}
+
+pub(super) fn activate_multiple(
+    context: &mut ServiceContext<'_>,
+    request: ActivationRequest,
+    iids: &[[u8; 16]],
+    output: u64,
+) -> Result<Option<i32>, ExitReason> {
+    let provider = {
+        let entries = context.state.com_providers.lock().expect("COM providers");
+        let Some(entry) = entries.get(&request.clsid) else { return Ok(None) };
+        if entry.contexts & request.class_context == 0 { return Ok(None) }
+        Arc::clone(&entry.provider)
+    };
+    let Some(views) = provider.activate_multiple(request, iids, context.memory)? else {
+        return Ok(Some(0x8000_4002u32 as i32));
+    };
+    if views.len() != iids.len() { return Ok(Some(E_UNEXPECTED)); }
+    let mut successes = 0;
+    for (index, view) in views.into_iter().enumerate() {
+        let slot = output + index as u64 * 24;
+        let (pointer, hr) = match view {
+            ActivationResult::Failed(hr) if hr < 0 => (0, hr),
+            ActivationResult::Failed(_) => (0, E_UNEXPECTED),
+            ActivationResult::Interface(pointer) => {
+                let valid = context.memory.read_u64(pointer).ok().filter(|table| *table != 0)
+                    .is_some_and(|table| (0..3).all(|i| {
+                        table.checked_add(i * 8).and_then(|at| context.memory.read_u64(at).ok()).is_some_and(|method| {
+                            method != 0 && context.memory.fetch_instruction_byte(method).is_ok()
+                        })
+                    }));
+                if valid { successes += 1; (pointer, 0) } else { (0, E_UNEXPECTED) }
+            }
+        };
+        context.memory.write_u64(slot + 8, pointer).map_err(ExitReason::MemoryFault)?;
+        context.memory.write_u32(slot + 16, hr as u32).map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(Some(if successes == iids.len() { 0 } else if successes == 0 {
+        0x8000_4002u32 as i32
+    } else { 0x0008_0012 }))
 }
 
 #[cfg(test)]
@@ -243,5 +294,37 @@ mod tests {
             Ok(Some(E_UNEXPECTED))
         );
         assert_eq!(context.memory.read_u64(0x10000), Ok(0));
+    }
+
+    struct MultiProvider;
+    impl ComProvider for MultiProvider {
+        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory) -> Result<ActivationResult, ExitReason> {
+            Ok(ActivationResult::Failed(E_NOINTERFACE))
+        }
+        fn activate_multiple(&self, request: ActivationRequest, iids: &[[u8; 16]], _: &mut GuestMemory)
+            -> Result<Option<Vec<ActivationResult>>, ExitReason> {
+            assert_eq!(request.clsid, CLASS);
+            assert_eq!(iids, &[IID, [0x94; 16]]);
+            Ok(Some(vec![ActivationResult::Interface(0x10100), ActivationResult::Failed(E_NOINTERFACE)]))
+        }
+    }
+
+    #[test]
+    fn provider_multi_interface_reports_partial_success_and_validates_guest_view() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        assert!(state.install_com_provider(CLASS, 1, Arc::new(MultiProvider)));
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x10000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map_region_with_data(0x20000, 1, MemoryPermissions::READ_EXECUTE, &[0xc3]).unwrap();
+        memory.write_u64(0x10100, 0x10200).unwrap();
+        for offset in [0, 8, 16] { memory.write_u64(0x10200 + offset, 0x20000).unwrap(); }
+        let mut context = ServiceContext { state: &state, teb: 0x30000, memory: &mut memory };
+        let request = ActivationRequest { clsid: CLASS, iid: IID, class_context: 1, outer: 0,
+            teb: context.teb, factory: false };
+        assert_eq!(activate_multiple(&mut context, request, &[IID, [0x94; 16]], 0x10300), Ok(Some(0x0008_0012)));
+        assert_eq!(context.memory.read_u64(0x10308), Ok(0x10100));
+        assert_eq!(context.memory.read_u32(0x10310), Ok(0));
+        assert_eq!(context.memory.read_u64(0x10320), Ok(0));
+        assert_eq!(context.memory.read_u32(0x10328), Ok(E_NOINTERFACE as u32));
     }
 }

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add a bounded Xenora wire value codec for future local COM remoting, covering directional HRESULT, integer, GUID, bounded array and UTF-16 string parameters with strict length and malformed-input validation. No Microsoft NDR/OBJREF/ORPC compatibility, object reference marshaling, COM dispatch or Gaming Services behavior is provided (#2737).
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

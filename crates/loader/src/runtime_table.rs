@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1150] = [
+pub static SERVICES: [ServiceMetadata; 1151] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3213,6 +3213,17 @@ pub static SERVICES: [ServiceMetadata; 1150] = [
         failure: "never; a thread with no outstanding initialization is left unchanged",
         reference: "combaseapi.h CoUninitialize",
         tests: &["co_uninitialize_balances_each_initialization"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoFileTimeNow",
+        parameters: &[Parameter { name: "time", kind: "out<8>" }],
+        result: "i32",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-core-com-l1-1-2.dll", "ole32.dll"],
+        failure: "guest fault on an invalid output pointer; no COM initialization is required and the value is the injected guest clock's UTC FILETIME",
+        reference: "combaseapi.h CoFileTimeNow",
+        tests: &["runtime_com_extensions::co_file_time_now_uses_the_injected_clock"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -15237,6 +15248,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_uninitialize(&mut context)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoFileTimeNow", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.out::<8>(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_file_time_now(&mut context, a0)?;
+        Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("combase.dll", "CoCreateGuid", ServiceStatus::Partial, move |args, cpu, memory| {

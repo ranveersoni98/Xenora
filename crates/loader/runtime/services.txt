@@ -2586,6 +2586,15 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+service combase.dll CoFileTimeNow(time: out<8>) -> i32
+    handler co_file_time_now
+    status implemented
+    alias api-ms-win-core-com-l1-1-2.dll
+    alias ole32.dll
+    fails guest fault on an invalid output pointer; no COM initialization is required and the value is the injected guest clock's UTC FILETIME
+    ref combaseapi.h CoFileTimeNow
+    test runtime_com_extensions::co_file_time_now_uses_the_injected_clock
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial

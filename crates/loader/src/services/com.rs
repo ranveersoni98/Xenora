@@ -290,6 +290,17 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// `CoFileTimeNow`: write the injected clock's current UTC FILETIME. This
+/// compatibility API does not require COM initialization.
+pub(crate) fn co_file_time_now(context: &mut ServiceContext<'_>, time: OutPtr<8>) -> Outcome<i32> {
+    time.store(
+        context.memory,
+        context.state.clock.now_filetime().to_le_bytes(),
+    )
+    .map_err(fault)?;
+    Ok(S_OK)
+}
+
 /// `CoCreateGuid`: a version 4 (random) GUID.
 ///
 /// Xenora chooses the version-4 layout and obtains randomness from the host.

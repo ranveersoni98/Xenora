@@ -5,11 +5,14 @@
 mod support;
 
 use support::{Guest, SCRATCH, routine};
+use std::sync::Arc;
+use xenora_loader::services::{MockClock, ServicesState};
 
 const COM: &str = "combase.dll";
 const KERNEL32: &str = "kernel32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
+    (COM, "CoFileTimeNow"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
@@ -128,6 +131,15 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn co_file_time_now_uses_the_injected_clock() {
+    const NOW: u64 = 0x01dc_0000_0000_0000;
+    let state = ServicesState::new(Arc::new(MockClock::new(NOW)));
+    let mut guest = Guest::with_state(IMPORTS, &routines(), state);
+    assert_eq!(guest.call("CoFileTimeNow", &[OUT]), S_OK);
+    assert_eq!(guest.u64_at(OUT), NOW);
 }
 
 #[test]

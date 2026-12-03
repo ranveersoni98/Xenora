@@ -43,6 +43,10 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoFileTimeNow` writes the injected guest clock's current UTC FILETIME and
+does not require COM initialization. It is a compatibility surface only; the
+MS-DOS date/time conversion functions remain unsupported.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

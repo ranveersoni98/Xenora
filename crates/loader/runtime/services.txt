@@ -2586,6 +2586,36 @@ service combase.dll CoUninitialize() -> void
     ref combaseapi.h CoUninitialize
     test co_uninitialize_balances_each_initialization
 
+service combase.dll CoEnableCallCancellation(reserved: ptr) -> i32
+    handler co_enable_call_cancellation
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    alias ole32.dll
+    fails E_INVALIDARG for a non-null reserved pointer, CO_E_NOTINITIALIZED for an uninitialized thread under Xenora's apartment-scoped policy, and E_OUTOFMEMORY if the nested enable count cannot grow; Xenora stores configuration only and creates no cancel object
+    ref combaseapi.h CoEnableCallCancellation
+    test runtime_win32_batch199::com_no_transport
+
+service combase.dll CoDisableCallCancellation(reserved: ptr) -> i32
+    handler co_disable_call_cancellation
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    alias ole32.dll
+    fails E_INVALIDARG for a non-null reserved pointer, CO_E_NOTINITIALIZED for an uninitialized thread under Xenora's apartment-scoped policy, and CO_E_CANCEL_DISABLED when there is no outstanding enable call on the apartment membership
+    ref combaseapi.h CoDisableCallCancellation
+    test runtime_win32_batch199::com_no_transport
+
+service combase.dll CoCancelCall(thread_id: u32, timeout: u32) -> i32
+    handler co_cancel_call
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    alias ole32.dll
+    fails E_NOINTERFACE for a nonzero thread other than the caller or because Xenora has no outbound DCOM call and therefore no cancel object, CO_E_NOTINITIALIZED for an uninitialized thread under Xenora's apartment-scoped policy, and CO_E_CANCEL_DISABLED when cancellation is disabled; the timeout is unused without a pending outbound call
+    ref combaseapi.h CoCancelCall
+    test runtime_win32_batch199::com_no_transport
+
 service combase.dll CoCreateGuid(guid: out<16>) -> i32
     handler co_create_guid
     status partial

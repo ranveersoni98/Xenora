@@ -24,6 +24,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoCancelCall",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoCancelCall"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoCreateFreeThreadedMarshaler",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -69,6 +79,26 @@
       "library": "api-ms-win-core-com-l1-1-0.dll",
       "status": "partial",
       "symbol": "CoDecrementMTAUsage"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoDisableCallCancellation",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoDisableCallCancellation"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoEnableCallCancellation",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoEnableCallCancellation"
     },
     {
       "api_set": true,
@@ -244,6 +274,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoCancelCall",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoCancelCall"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoCreateFreeThreadedMarshaler",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-1.dll",
@@ -269,6 +309,26 @@
       "library": "api-ms-win-core-com-l1-1-1.dll",
       "status": "partial",
       "symbol": "CoDecrementMTAUsage"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoDisableCallCancellation",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoDisableCallCancellation"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoEnableCallCancellation",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoEnableCallCancellation"
     },
     {
       "api_set": true,
@@ -12584,6 +12644,16 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoCancelCall",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoCancelCall"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoCreateGuid",
       "kind": "name",
       "library": "ole32.dll",
@@ -12609,6 +12679,26 @@
       "library": "ole32.dll",
       "status": "partial",
       "symbol": "CoCreateInstanceEx"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoDisableCallCancellation",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoDisableCallCancellation"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoEnableCallCancellation",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoEnableCallCancellation"
     },
     {
       "api_set": false,
@@ -13335,27 +13425,6 @@
         "source": "manual",
         "status": "partial",
         "symbol": "GetCurrentPackagePath2"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-com-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "CoCancelCall"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-com-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "CoDisableCallCancellation"
-      },
-      {
-        "kind": "name",
-        "library": "api-ms-win-core-com-l1-1-0.dll",
-        "source": "manual",
-        "status": "partial",
-        "symbol": "CoEnableCallCancellation"
       },
       {
         "kind": "name",
@@ -15074,36 +15143,6 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "GetCurrentPackagePath2"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-com-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "CoCancelCall"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-com-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "CoDisableCallCancellation"
-    },
-    {
-      "data_import": false,
-      "family": "windows-system",
-      "kind": "name",
-      "library": "api-ms-win-core-com-l1-1-0.dll",
-      "source": "manual",
-      "status": "partial",
-      "status_explicit": true,
-      "symbol": "CoEnableCallCancellation"
     },
     {
       "data_import": false,
@@ -17033,6 +17072,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CoCancelCall"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CoCreateFreeThreadedMarshaler"
     },
     {
@@ -17074,6 +17123,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoDecrementMTAUsage"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoDisableCallCancellation"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoEnableCallCancellation"
     },
     {
       "data_import": false,
@@ -39037,21 +39106,21 @@
     }
   ],
   "summary": {
-    "aliases": 1329,
-    "api_set_aliases": 1043,
+    "aliases": 1338,
+    "api_set_aliases": 1049,
     "canonical_services": 2453,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 435,
     "implicit_status_services": 19,
     "libraries": 119,
-    "manual_services": 1303,
+    "manual_services": 1300,
     "ordinal_aliases": 47,
     "partial": 1940,
-    "structural_consistency_findings": 152,
+    "structural_consistency_findings": 149,
     "stub": 78,
-    "typed_registry_entries": 1150,
-    "typed_services": 1150,
+    "typed_registry_entries": 1153,
+    "typed_services": 1153,
     "wanted_imports": null,
     "wanted_missing": null
   },

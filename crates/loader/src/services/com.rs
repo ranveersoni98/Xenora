@@ -33,6 +33,12 @@ pub(crate) const E_POINTER: i32 = 0x8000_4003u32 as i32;
 pub(crate) const E_UNEXPECTED: i32 = 0x8000_FFFFu32 as i32;
 /// `RPC_E_CHANGED_MODE`: the thread already chose the other apartment model.
 pub(crate) const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+/// `E_OUTOFMEMORY`: the cancellation enable count cannot grow further.
+pub(crate) const E_OUTOFMEMORY: i32 = 0x8007_000eu32 as i32;
+/// `E_NOINTERFACE`: no cancel object exists for the requested thread.
+pub(crate) const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+/// `CO_E_CANCEL_DISABLED`: cancellation is not enabled on the calling thread.
+pub(crate) const CO_E_CANCEL_DISABLED: i32 = 0x8001_0140u32 as i32;
 /// `CO_E_CLASSSTRING`: the text is not a CLSID string.
 pub(crate) const CO_E_CLASSSTRING: i32 = 0x8004_01F3u32 as i32;
 /// `REGDB_E_CLASSNOTREG`: no class is registered under the CLSID.
@@ -108,6 +114,8 @@ struct Apartment {
     membership: u64,
     // Borrowed context; discarded with the apartment.
     call_context206: u64,
+    /// Nested successful `CoEnableCallCancellation` calls on this membership.
+    cancellation199: u32,
     /// Outstanding successful initializations on the thread.
     references: u32,
 }
@@ -163,6 +171,34 @@ impl Com {
     pub(super) fn switch_context206(&mut self, teb: u64, new: u64) -> Option<u64> {
         let a = self.apartments.get_mut(&teb)?;
         Some(std::mem::replace(&mut a.call_context206, new))
+    }
+
+    pub(super) fn enable_cancellation199(&mut self, teb: u64) -> i32 {
+        let Some(apartment) = self.apartments.get_mut(&teb) else {
+            return CO_E_NOTINITIALIZED;
+        };
+        let Some(next) = apartment.cancellation199.checked_add(1) else {
+            return E_OUTOFMEMORY;
+        };
+        apartment.cancellation199 = next;
+        S_OK
+    }
+
+    pub(super) fn disable_cancellation199(&mut self, teb: u64) -> i32 {
+        let Some(apartment) = self.apartments.get_mut(&teb) else {
+            return CO_E_NOTINITIALIZED;
+        };
+        if apartment.cancellation199 == 0 {
+            return CO_E_CANCEL_DISABLED;
+        }
+        apartment.cancellation199 -= 1;
+        S_OK
+    }
+
+    pub(super) fn cancellation_enabled199(&self, teb: u64) -> bool {
+        self.apartments
+            .get(&teb)
+            .is_some_and(|apartment| apartment.cancellation199 != 0)
     }
 
     pub(super) fn active_identities(&self) -> BTreeSet<ApartmentIdentity> {
@@ -237,6 +273,7 @@ impl Com {
                 membership,
                 references: 1,
                 call_context206: 0,
+                cancellation199: 0,
             },
         );
         Ok(S_OK)
@@ -288,6 +325,52 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
         super::com_fixture::retire_inactive(context.state, context.memory)?;
     }
     Ok(())
+}
+
+/// `CoEnableCallCancellation`: nest cancellation enablement on this apartment
+/// membership. Xenora has no outbound DCOM transport; this is configuration
+/// state only and does not create a cancel object.
+pub(crate) fn co_enable_call_cancellation(
+    context: &mut ServiceContext<'_>,
+    reserved: u64,
+) -> Outcome<i32> {
+    if reserved != 0 {
+        return Ok(E_INVALIDARG);
+    }
+    Ok(context.state.com().enable_cancellation199(context.teb))
+}
+
+/// `CoDisableCallCancellation`: balance one successful enable call.
+pub(crate) fn co_disable_call_cancellation(
+    context: &mut ServiceContext<'_>,
+    reserved: u64,
+) -> Outcome<i32> {
+    if reserved != 0 {
+        return Ok(E_INVALIDARG);
+    }
+    Ok(context.state.com().disable_cancellation199(context.teb))
+}
+
+/// `CoCancelCall`: report the absence of a cancel object truthfully. Xenora
+/// has no outbound DCOM call or cancellation transport, so the documented
+/// timeout cannot affect the result.
+pub(crate) fn co_cancel_call(
+    context: &mut ServiceContext<'_>,
+    thread_id: u32,
+    timeout: u32,
+) -> Outcome<i32> {
+    let _ = timeout;
+    if thread_id != 0 && thread_id != context.state.thread_id_of(context.teb) {
+        return Ok(E_NOINTERFACE);
+    }
+    let com = context.state.com();
+    if com.membership(context.teb).is_none() {
+        return Ok(CO_E_NOTINITIALIZED);
+    }
+    if !com.cancellation_enabled199(context.teb) {
+        return Ok(CO_E_CANCEL_DISABLED);
+    }
+    Ok(E_NOINTERFACE)
 }
 
 /// `CoCreateGuid`: a version 4 (random) GUID.

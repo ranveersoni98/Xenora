@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1150 |
+| Services with a declared ABI | 1153 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1135 |
-| Unique handler implementations | 1057 |
+| Generated adapters | 1138 |
+| Unique handler implementations | 1062 |
 | Implemented | 295 |
-| Partial | 849 |
-| Stub | 6 |
-| Conformance-tested through guest dispatch | 1150 |
-| API-set aliases (not services) | 963 |
+| Partial | 853 |
+| Stub | 5 |
+| Conformance-tested through guest dispatch | 1153 |
+| API-set aliases (not services) | 972 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -310,6 +310,9 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CoInitialize` | `(reserved: ptr) -> i32` | partial | E_INVALIDARG for a non-null reserved pointer; RPC_E_CHANGED_MODE for an existing multithreaded apartment |
 | `combase.dll!CoInitializeEx` | `(reserved: ptr, model: u32) -> i32` | partial | E_INVALIDARG for a non-null reserved pointer or a COINIT bit outside the documented set; RPC_E_CHANGED_MODE when the thread already initialized the other apartment model |
 | `combase.dll!CoUninitialize` | `() -> void` | partial | never; a thread with no outstanding initialization is left unchanged |
+| `combase.dll!CoEnableCallCancellation` | `(reserved: ptr) -> i32` | partial | E_INVALIDARG for a non-null reserved pointer, CO_E_NOTINITIALIZED for an uninitialized thread under Xenora's apartment-scoped policy, and E_OUTOFMEMORY if the nested enable count cannot grow; Xenora stores configuration only and creates no cancel object |
+| `combase.dll!CoDisableCallCancellation` | `(reserved: ptr) -> i32` | partial | E_INVALIDARG for a non-null reserved pointer, CO_E_NOTINITIALIZED for an uninitialized thread under Xenora's apartment-scoped policy, and CO_E_CANCEL_DISABLED when there is no outstanding enable call on the apartment membership |
+| `combase.dll!CoCancelCall` | `(thread_id: u32, timeout: u32) -> i32` | partial | E_NOINTERFACE for a nonzero thread other than the caller or because Xenora has no outbound DCOM call and therefore no cancel object, CO_E_NOTINITIALIZED for an uninitialized thread under Xenora's apartment-scoped policy, and CO_E_CANCEL_DISABLED when cancellation is disabled; the timeout is unused without a pending outbound call |
 | `combase.dll!CoCreateGuid` | `(guid: out<16>) -> i32` | partial | E_UNEXPECTED when the host has no entropy; a guest fault for an address it cannot write |
 | `combase.dll!StringFromGUID2` | `(guid: ptr, text: ptr, capacity: i32) -> i32` | partial | 0 and no write when capacity is below 39 units; a guest fault for a GUID or buffer address it cannot access |
 | `combase.dll!CLSIDFromString` | `(text: ptr, clsid: out<16>) -> i32` | partial | CO_E_CLASSSTRING and no write for text that is not the braced or bare CLSID form; NULL produces GUID_NULL; a guest fault for an address it cannot read |
@@ -963,7 +966,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `kernel32.dll!CreateNamedPipeA` | `(name: ptr, open_mode: u64, pipe_mode: u64, instances: u64, out_buffer: u64, in_buffer: u64, timeout: u64, security: ptr) -> u64` | partial | with the invalid handle value and ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for unknown access, mode or instance counts, ERROR_ACCESS_DENIED for a duplicate first instance, and ERROR_NOT_SUPPORTED for duplex access or a second instance |
 | `kernel32.dll!WaitNamedPipeW` | `(name: ptr, timeout: u32) -> bool32` | partial | 0 with ERROR_INVALID_NAME for a name outside the local pipe namespace, ERROR_INVALID_PARAMETER for a null name and ERROR_FILE_NOT_FOUND when no server instance exists; a synchronous machine cannot wait for a future instance |
 | `kernel32.dll!SetNamedPipeHandleState` | `(handle: ptr, mode: ptr, max_collection: ptr, collect_timeout: ptr) -> bool32` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a pipe, ERROR_INVALID_PARAMETER for unknown mode bits, and ERROR_NOT_SUPPORTED for client-only collection parameters |
-| `kernel32.dll!UnhandledExceptionFilter` | `(exception_pointers: ptr) -> u64` | stub | never: the answer is the constant zero of a machine with no host unhandled-filter integration, the fail-safe answer documented for the filter that cannot act |
+| `kernel32.dll!UnhandledExceptionFilter` | `(exception_pointers: ptr) -> u64` | partial | invalid exception storage faults; registered application filters are explicitly unsupported here; the non-debugged headless path selects EXCEPTION_EXECUTE_HANDLER |
 | `kernel32.dll!CreateFileMappingW` | `(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_INVALID_HANDLE for invalid handles, ERROR_ACCESS_DENIED when file access is insufficient, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the anonymous backing budget or handle space |
 | `kernel32.dll!CreateFileMappingA` | `(file: ptr, attrs: ptr, protect: u64, size_high: u64, size_low: u64, name: ptr) -> u64` | partial | 0 with ERROR_INVALID_PARAMETER for unknown protection bits, ERROR_INVALID_HANDLE for invalid handles, ERROR_ACCESS_DENIED when file access is insufficient, ERROR_FILE_INVALID for a zero size, and ERROR_NOT_ENOUGH_MEMORY beyond the anonymous backing budget or handle space |
 | `kernel32.dll!MapViewOfFile` | `(object: ptr, access: u64, offset_high: u64, offset_low: u64, requested: u64) -> u64` | partial | 0 with ERROR_INVALID_HANDLE for a handle that is not a file mapping, ERROR_INVALID_PARAMETER for unaligned offsets or out-of-range sizes, ERROR_ACCESS_DENIED for incompatible access, and ERROR_NOT_ENOUGH_MEMORY when the view cannot be placed |

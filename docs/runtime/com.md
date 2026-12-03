@@ -43,6 +43,15 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoEnableCallCancellation` and `CoDisableCallCancellation` maintain a
+nested enable count on the caller's apartment membership. Requiring an
+initialized membership is Xenora's current bounded policy. `CoCancelCall`
+checks the same enable state but always ends at `E_NOINTERFACE` when it is
+enabled because Xenora has no outbound DCOM call, registered cancel object or
+cancellation transport; the documented timeout therefore has no effect. The
+related cancel-object interfaces and asynchronous-call cancellation remain
+unsupported.
+
 `CoCreateGuid` produces a random version-4 GUID. `StringFromGUID2`,
 `CLSIDFromString` and `IIDFromString` support GUID text and null input as
 specified in their service entries. Programmatic identifier (ProgID) lookup is

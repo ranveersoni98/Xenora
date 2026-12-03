@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Move `CoEnableCallCancellation`, `CoDisableCallCancellation` and `CoCancelCall` into the declarative runtime-service inventory with the documented two-parameter cancel signature. Cancellation remains apartment-membership-scoped configuration only; Xenora has no outbound DCOM call, registered cancel object or cancellation transport (#2776).
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

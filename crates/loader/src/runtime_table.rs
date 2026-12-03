@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1150] = [
+pub static SERVICES: [ServiceMetadata; 1153] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3213,6 +3213,39 @@ pub static SERVICES: [ServiceMetadata; 1150] = [
         failure: "never; a thread with no outstanding initialization is left unchanged",
         reference: "combaseapi.h CoUninitialize",
         tests: &["co_uninitialize_balances_each_initialization"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoEnableCallCancellation",
+        parameters: &[Parameter { name: "reserved", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll", "ole32.dll"],
+        failure: "E_INVALIDARG for a non-null reserved pointer, CO_E_NOTINITIALIZED for an uninitialized thread under Xenora's apartment-scoped policy, and E_OUTOFMEMORY if the nested enable count cannot grow; Xenora stores configuration only and creates no cancel object",
+        reference: "combaseapi.h CoEnableCallCancellation",
+        tests: &["runtime_win32_batch199::com_no_transport"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoDisableCallCancellation",
+        parameters: &[Parameter { name: "reserved", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll", "ole32.dll"],
+        failure: "E_INVALIDARG for a non-null reserved pointer, CO_E_NOTINITIALIZED for an uninitialized thread under Xenora's apartment-scoped policy, and CO_E_CANCEL_DISABLED when there is no outstanding enable call on the apartment membership",
+        reference: "combaseapi.h CoDisableCallCancellation",
+        tests: &["runtime_win32_batch199::com_no_transport"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoCancelCall",
+        parameters: &[Parameter { name: "thread_id", kind: "u32" }, Parameter { name: "timeout", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll", "ole32.dll"],
+        failure: "E_NOINTERFACE for a nonzero thread other than the caller or because Xenora has no outbound DCOM call and therefore no cancel object, CO_E_NOTINITIALIZED for an uninitialized thread under Xenora's apartment-scoped policy, and CO_E_CANCEL_DISABLED when cancellation is disabled; the timeout is unused without a pending outbound call",
+        reference: "combaseapi.h CoCancelCall",
+        tests: &["runtime_win32_batch199::com_no_transport"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -15237,6 +15270,31 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_uninitialize(&mut context)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoEnableCallCancellation", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_enable_call_cancellation(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoDisableCallCancellation", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_disable_call_cancellation(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoCancelCall", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u32(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_cancel_call(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("combase.dll", "CoCreateGuid", ServiceStatus::Partial, move |args, cpu, memory| {

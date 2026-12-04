@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1153 |
+| Services with a declared ABI | 1155 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1138 |
-| Unique handler implementations | 1062 |
+| Generated adapters | 1140 |
+| Unique handler implementations | 1064 |
 | Implemented | 295 |
-| Partial | 853 |
+| Partial | 855 |
 | Stub | 5 |
-| Conformance-tested through guest dispatch | 1153 |
-| API-set aliases (not services) | 971 |
+| Conformance-tested through guest dispatch | 1155 |
+| API-set aliases (not services) | 975 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -310,6 +310,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CoInitialize` | `(reserved: ptr) -> i32` | partial | E_INVALIDARG for a non-null reserved pointer; RPC_E_CHANGED_MODE for an existing multithreaded apartment |
 | `combase.dll!CoInitializeEx` | `(reserved: ptr, model: u32) -> i32` | partial | E_INVALIDARG for a non-null reserved pointer or a COINIT bit outside the documented set; RPC_E_CHANGED_MODE when the thread already initialized the other apartment model |
 | `combase.dll!CoUninitialize` | `() -> void` | partial | never; a thread with no outstanding initialization is left unchanged |
+| `combase.dll!CoSwitchCallContext` | `(new_context: ptr, old_context: ptr) -> i32` | partial | E_INVALIDARG for a null or unwritable old-context output, CO_E_NOTINITIALIZED for an uninitialized thread, and E_NOINTERFACE for a context object Xenora cannot validate as either a typed host object or executable guest IUnknown; no reference is added or removed by the switch |
+| `combase.dll!CoGetCallContext` | `(iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for a null or inaccessible IID or output and E_NOINTERFACE when there is no context or the requested interface is unsupported; the output is nulled first, host-backed objects use typed interface lookup, and guest-owned objects enter their real QueryInterface through the callback task machinery |
 | `combase.dll!CoCreateGuid` | `(guid: out<16>) -> i32` | partial | E_UNEXPECTED when the host has no entropy; a guest fault for an address it cannot write |
 | `combase.dll!StringFromGUID2` | `(guid: ptr, text: ptr, capacity: i32) -> i32` | partial | 0 and no write when capacity is below 39 units; a guest fault for a GUID or buffer address it cannot access |
 | `combase.dll!CLSIDFromString` | `(text: ptr, clsid: out<16>) -> i32` | partial | CO_E_CLASSSTRING and no write for text that is not the braced or bare CLSID form; NULL produces GUID_NULL; a guest fault for an address it cannot read |

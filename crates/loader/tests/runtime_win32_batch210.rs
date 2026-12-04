@@ -47,7 +47,8 @@ fn object(g:&mut Guest,p:u64,table:u64,iid:u32,method4:usize,method5:usize){
     g.on(THREAD_A);g.call("CoUninitialize",&[]);assert_eq!(g.call("CoInitializeEx",&[0,0]),0);assert_eq!(g.call("CoImpersonateClient",&[]),0x80004002);
     g.call("CoUninitialize",&[]);
 }
-#[test]fn call_context_returns_owned_interface(){
+#[test]
+fn call_context_returns_owned_interface() {
     let mut g=fixture();let p=SCRATCH;let server=p+256;object(&mut g,server,p+768,0x13e,3,4);
     assert_eq!(g.call("CoInitializeEx",&[0,0]),0);assert_eq!(g.call("CoSwitchCallContext",&[server,p+128]),0);
     g.memory.write_bytes(p,&[0x3e,1,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46]).unwrap();

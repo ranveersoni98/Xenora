@@ -32,6 +32,11 @@ unsafe extern "C" {
     fn xmlTextReaderNodeType(reader: *mut c_void) -> c_int;
     fn xmlTextReaderDepth(reader: *mut c_void) -> c_int;
     fn xmlTextReaderConstLocalName(reader: *mut c_void) -> *const c_char;
+    fn xmlTextReaderConstName(reader: *mut c_void) -> *const c_char;
+    fn xmlTextReaderMoveToFirstAttribute(reader: *mut c_void) -> c_int;
+    fn xmlTextReaderMoveToNextAttribute(reader: *mut c_void) -> c_int;
+    fn xmlTextReaderIsEmptyElement(reader: *mut c_void) -> c_int;
+    fn xmlTextReaderIsNamespaceDecl(reader: *mut c_void) -> c_int;
     fn xmlTextReaderConstNamespaceUri(reader: *mut c_void) -> *const c_char;
     fn xmlTextReaderConstValue(reader: *mut c_void) -> *const c_char;
     fn xmlTextReaderMoveToAttribute(reader: *mut c_void, name: *const u8) -> c_int;
@@ -247,53 +252,171 @@ mod tests {
     }
 }
 
-/// A bounded, read-only element tree. Text and attributes remain in the
-/// original XML source; this is not a mutable DOM or an MSXML interface.
+/// Owned, bounded XML tree for the original document fixture. No native
+/// pointers escape parsing and no external document resolution is enabled.
+#[derive(Debug, PartialEq, Eq)]
+pub struct XmlAttribute {
+    pub qualified_name: String,
+    pub local_name: String,
+    pub namespace: String,
+    pub value: String,
+    pub namespace_declaration: bool,
+}
 #[derive(Debug, PartialEq, Eq)]
 pub struct XmlElement {
     pub parent: Option<usize>,
     pub local_name: String,
     pub namespace: String,
+    pub qualified_name: String,
+    pub attributes: Vec<XmlAttribute>,
+    pub direct_text: String,
 }
+#[derive(Debug)]
+enum XmlEvent { Start(usize), Text(String), End(usize) }
+#[derive(Debug)]
 pub struct XmlDocument {
     source: String,
     elements: Vec<XmlElement>,
+    events: Vec<XmlEvent>,
+}
+fn charge(bytes: &mut usize, amount: usize) -> Result<(), SchemaError> {
+    *bytes = bytes.checked_add(amount).ok_or(SchemaError::Limit)?;
+    if *bytes > MAX_TOTAL { return Err(SchemaError::Limit); }
+    Ok(())
+}
+// Escape text/attribute data, preserving whitespace through XML normalization.
+fn escape_xml(out: &mut String, text: &str) -> Result<(), SchemaError> {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"), '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"), '\n' => out.push_str("&#10;"),
+            '\t' => out.push_str("&#9;"), _ => out.push(c),
+        }
+        if out.len() > MAX_BYTES { return Err(SchemaError::Limit); }
+    }
+    Ok(())
 }
 impl XmlDocument {
     pub fn source(&self) -> &str { &self.source }
     pub fn elements(&self) -> &[XmlElement] { &self.elements }
+    /// Expanded-name matching in document order; this is not XPath.
+    pub fn find_elements(&self, namespace: &str, local_name: &str) -> Vec<usize> {
+        self.elements.iter().enumerate().filter_map(|(i,e)|
+            (e.namespace == namespace && e.local_name == local_name).then_some(i)).collect()
+    }
+    pub fn children(&self, parent: usize) -> impl Iterator<Item=usize> + '_ {
+        self.elements.iter().enumerate().filter_map(move |(i,e)| (e.parent == Some(parent)).then_some(i))
+    }
+    pub fn attribute(&self, index: usize, namespace: &str, name: &str) -> Option<&str> {
+        self.elements.get(index)?.attributes.iter().find(|a| !a.namespace_declaration && a.namespace == namespace && a.local_name == name).map(|a| a.value.as_str())
+    }
+    /// Restricted mutation: replace one leaf's text. Reparse before publishing;
+    /// invalid text, non-leaf targets or size-limit failures leave self unchanged.
+    /// Lexical formatting may change, but element/attribute namespaces are kept.
+    pub fn replace_leaf_text(&mut self, index: usize, text: &str) -> Result<(), SchemaError> {
+        if index >= self.elements.len() || self.children(index).next().is_some() {
+            return Err(SchemaError::UnsupportedXml);
+        }
+        if text.len() > MAX_BYTES { return Err(SchemaError::Limit); }
+        let mut out = String::new();
+        let mut active = Vec::new();
+        for event in &self.events {
+            match event {
+                XmlEvent::Start(i) => {
+                    let e = &self.elements[*i];
+                    out.push('<'); out.push_str(&e.qualified_name);
+                    for a in &e.attributes {
+                        out.push(' '); out.push_str(&a.qualified_name); out.push_str("=\"");
+                        escape_xml(&mut out, &a.value)?; out.push('"');
+                    }
+                    out.push('>'); active.push(*i);
+                    if *i == index { escape_xml(&mut out,text)?; }
+                }
+                XmlEvent::Text(value) => {
+                    if active.last().copied() != Some(index) { escape_xml(&mut out,value)?; }
+                }
+                XmlEvent::End(i) => {
+                    if active.pop() != Some(*i) { return Err(SchemaError::Backend); }
+                    out.push_str("</"); out.push_str(&self.elements[*i].qualified_name); out.push('>');
+                }
+            }
+            if out.len() > MAX_BYTES { return Err(SchemaError::Limit); }
+        }
+        if !active.is_empty() { return Err(SchemaError::Backend); }
+        let next = Self::parse(&out)?;
+        *self = next;
+        Ok(())
+    }
     pub fn parse(xml: &str) -> Result<Self, SchemaError> {
         let _guard = native_guard()?;
         preflight_locked(xml,None)?;
-        let mut elements = Vec::new();
-        let mut ancestors = Vec::new();
+        let mut elements: Vec<XmlElement> = Vec::new();
+        let mut ancestors: Vec<usize> = Vec::new();
+        let mut events = Vec::new();
         let mut bytes = xml.len();
-        // Reader and all borrowed native strings remain scoped to the lock.
+        // Borrowed libxml2 strings are copied before the reader advances.
         unsafe {
             let reader = Owned::new(xmlReaderForMemory(xml.as_ptr().cast(),xml.len() as c_int,ptr::null(),c"UTF-8".as_ptr(),OPTIONS),xmlFreeTextReader,SchemaError::MalformedXml)?;
+            let p = reader.ptr();
+            let copy = |v: *const c_char| -> Result<String,SchemaError> {
+                if v.is_null() { return Ok(String::new()); }
+                CStr::from_ptr(v).to_str().map(str::to_owned).map_err(|_|SchemaError::MalformedXml)
+            };
             loop {
-                match xmlTextReaderRead(reader.ptr()) {
-                    0 => break, 1 => (), _ => return Err(SchemaError::MalformedXml),
+                match xmlTextReaderRead(p) { 0 => break, 1 => (), _ => return Err(SchemaError::MalformedXml) }
+                match xmlTextReaderNodeType(p) {
+                    1 => {
+                        let depth = usize::try_from(xmlTextReaderDepth(p)).map_err(|_|SchemaError::MalformedXml)?;
+                        if depth > MAX_DEPTH as usize || depth != ancestors.len() || elements.len() >= MAX_NODES { return Err(SchemaError::Limit); }
+                        let local_name = copy(xmlTextReaderConstLocalName(p))?;
+                        let namespace = copy(xmlTextReaderConstNamespaceUri(p))?;
+                        let qualified_name = copy(xmlTextReaderConstName(p))?;
+                        charge(&mut bytes,local_name.len()+namespace.len()+qualified_name.len())?;
+                        let empty = xmlTextReaderIsEmptyElement(p);
+                        if empty < 0 { return Err(SchemaError::MalformedXml); }
+                        let mut attributes = Vec::new();
+                        let mut attr = xmlTextReaderMoveToFirstAttribute(p);
+                        while attr == 1 {
+                            if attributes.len() >= 256 { return Err(SchemaError::Limit); }
+                            let a = XmlAttribute {
+                                qualified_name: copy(xmlTextReaderConstName(p))?,
+                                local_name: copy(xmlTextReaderConstLocalName(p))?,
+                                namespace: copy(xmlTextReaderConstNamespaceUri(p))?,
+                                value: copy(xmlTextReaderConstValue(p))?,
+                                namespace_declaration: xmlTextReaderIsNamespaceDecl(p) == 1,
+                            };
+                            charge(&mut bytes,a.qualified_name.len()+a.local_name.len()+a.namespace.len()+a.value.len()+64)?;
+                            attributes.push(a);
+                            attr = xmlTextReaderMoveToNextAttribute(p);
+                        }
+                        if attr < 0 { return Err(SchemaError::MalformedXml); }
+                        if !attributes.is_empty() && xmlTextReaderMoveToElement(p) != 1 { return Err(SchemaError::MalformedXml); }
+                        let i = elements.len();
+                        elements.push(XmlElement { parent:ancestors.last().copied(),local_name,namespace,qualified_name,attributes,direct_text:String::new() });
+                        events.push(XmlEvent::Start(i));
+                        if empty == 1 { events.push(XmlEvent::End(i)); } else { ancestors.push(i); }
+                    }
+                    3 | 13 | 14 => {
+                        let value = copy(xmlTextReaderConstValue(p))?;
+                        charge(&mut bytes,value.len().checked_mul(2).ok_or(SchemaError::Limit)?)?;
+                        if let Some(&i) = ancestors.last() {
+                            elements[i].direct_text.push_str(&value);
+                            events.push(XmlEvent::Text(value));
+                        }
+                    }
+                    15 => {
+                        let i = ancestors.pop().ok_or(SchemaError::MalformedXml)?;
+                        events.push(XmlEvent::End(i));
+                    }
+                    // The preflight subset excludes comments, DTDs, CDATA and PIs.
+                    _ => return Err(SchemaError::UnsupportedXml),
                 }
-                if xmlTextReaderNodeType(reader.ptr()) != 1 { continue; }
-                let depth = usize::try_from(xmlTextReaderDepth(reader.ptr())).map_err(|_|SchemaError::MalformedXml)?;
-                if depth > MAX_DEPTH as usize || depth > ancestors.len() || elements.len() >= MAX_NODES { return Err(SchemaError::Limit); }
-                ancestors.truncate(depth);
-                let copy = |p: *const c_char| -> Result<String,SchemaError> {
-                    if p.is_null() { return Ok(String::new()); }
-                    CStr::from_ptr(p).to_str().map(str::to_owned).map_err(|_|SchemaError::MalformedXml)
-                };
-                let local_name = copy(xmlTextReaderConstLocalName(reader.ptr()))?;
-                let namespace = copy(xmlTextReaderConstNamespaceUri(reader.ptr()))?;
-                bytes = bytes.checked_add(local_name.len()).and_then(|v|v.checked_add(namespace.len())).ok_or(SchemaError::Limit)?;
-                if bytes > MAX_TOTAL || local_name.is_empty() { return Err(SchemaError::Limit); }
-                let parent = ancestors.last().copied();
-                ancestors.push(elements.len());
-                elements.push(XmlElement { parent,local_name,namespace });
+                if events.len() > 2*MAX_NODES { return Err(SchemaError::Limit); }
             }
         }
-        if elements.is_empty() { return Err(SchemaError::MalformedXml); }
-        Ok(Self {source:xml.to_owned(),elements})
+        if elements.is_empty() || !ancestors.is_empty() { return Err(SchemaError::MalformedXml); }
+        Ok(Self {source:xml.to_owned(),elements,events})
     }
 }
 
@@ -307,5 +430,219 @@ mod document_tests {
         assert_eq!(doc.elements()[3].namespace,"urn:x");
         assert!(matches!(XmlDocument::parse("<r>"),Err(SchemaError::MalformedXml)));
         assert!(matches!(XmlDocument::parse("<!DOCTYPE r SYSTEM 'file:///tmp/no'><r/>"),Err(SchemaError::UnsupportedXml)));
+    }
+    #[test]
+    fn phoenix_xlvi_li_attributes_and_mixed_text() {
+        let d=XmlDocument::parse(r#"<r xmlns="urn:r" xmlns:p="urn:p" id="a&amp;b">before<p:c p:key="v"/>after<c>hello</c></r>"#).unwrap();
+        assert_eq!(d.find_elements("urn:p","c"),vec![1]);
+        assert_eq!(d.find_elements("urn:r","c"),vec![2]);
+        assert_eq!(d.children(0).collect::<Vec<_>>(),vec![1,2]);
+        assert_eq!(d.attribute(0,"","id"),Some("a&b"));
+        assert_eq!(d.attribute(1,"urn:p","key"),Some("v"));
+        assert_eq!(d.elements()[0].direct_text,"beforeafter");
+        assert_eq!(d.elements()[2].direct_text,"hello");
+    }
+    #[test]
+    fn phoenix_xlvi_li_atomic_mutation_and_namespace_preservation() {
+        let mut d=XmlDocument::parse(r#"<r xmlns="urn:r" xmlns:p="urn:p">a<p:c p:x="a&#9;b"/>z</r>"#).unwrap();
+        d.replace_leaf_text(1,"<&\r\n").unwrap();
+        assert_eq!(d.elements()[1].direct_text,"<&\r\n");
+        assert_eq!(d.elements()[1].namespace,"urn:p");
+        assert_eq!(d.attribute(1,"urn:p","x"),Some("a\tb"));
+        assert_eq!(d.elements()[0].direct_text,"az");
+        let snapshot=d.source().to_owned();
+        assert!(d.replace_leaf_text(0,"no").is_err());
+        assert!(d.replace_leaf_text(1,"\0").is_err());
+        assert!(d.replace_leaf_text(1,&"x".repeat(MAX_BYTES+1)).is_err());
+        assert_eq!(d.source(),snapshot);
+    }
+    #[test]
+    fn phoenix_xlvi_li_mutated_document_revalidates() {
+        let mut c=SchemaCache::default();
+        c.add("urn:t",r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t"><xs:element name="n" type="xs:int"/></xs:schema>"#).unwrap();
+        let mut d=XmlDocument::parse(r#"<n xmlns="urn:t">42</n>"#).unwrap();
+        assert_eq!(c.validate("urn:t",d.source()),Ok(()));
+        d.replace_leaf_text(0,"bad").unwrap();
+        assert_eq!(c.validate("urn:t",d.source()),Err(SchemaError::InvalidDocument));
+        d.replace_leaf_text(0,"7").unwrap();
+        assert_eq!(c.validate("urn:t",d.source()),Ok(()));
+    }
+}
+
+/// Scalar XPath 1.0 conversions for bounded, in-memory authored documents.
+/// No extension functions, variables, external documents, or native pointers
+/// are exposed. This is not the full MSXML XPath or DOM-node API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XPathKind { Boolean, Number, String }
+#[derive(Debug, PartialEq)]
+pub enum XPathValue { Boolean(bool), Number(f64), String(String) }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XPathError { Limit, Unsupported, InvalidExpression, InvalidNamespace, Backend }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XmlDiagnostic {
+    pub error: SchemaError,
+    /// Best-effort parser position, not necessarily the offending token.
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+}
+
+#[link(name = "xml2")]
+unsafe extern "C" {
+    fn xmlXPathNewContext(doc: *mut c_void) -> *mut c_void;
+    fn xmlXPathFreeContext(ctx: *mut c_void);
+    fn xmlXPathRegisterNs(ctx: *mut c_void, prefix: *const u8, uri: *const u8) -> c_int;
+    fn xmlXPathEvalExpression(expr: *const u8, ctx: *mut c_void) -> *mut c_void;
+    fn xmlXPathFreeObject(obj: *mut c_void);
+    fn xmlXPathCastToBoolean(obj: *mut c_void) -> c_int;
+    fn xmlXPathCastToNumber(obj: *mut c_void) -> f64;
+    fn xmlXPathCastToString(obj: *mut c_void) -> *mut c_void;
+    // libxml2 exposes xmlFree as an allocator function-pointer variable.
+    #[link_name = "xmlFree"]
+    static XPATH_XML_FREE: Option<unsafe extern "C" fn(*mut c_void)>;
+    fn xmlTextReaderGetParserLineNumber(reader: *mut c_void) -> c_int;
+    fn xmlTextReaderGetParserColumnNumber(reader: *mut c_void) -> c_int;
+}
+
+fn xpath_preflight(expr: &str) -> Result<(), XPathError> {
+    if expr.is_empty() || expr.len() > 512 { return Err(XPathError::Limit); }
+    // Deliberately conservative: reject variables, unions, explicit axes and
+    // non-core functions. Count path/predicate complexity outside literals.
+    let mut quote = None;
+    let mut path = 0;
+    let mut predicates = 0;
+    let mut calls = 0;
+    let mut token = String::new();
+    for ch in expr.chars() {
+        if let Some(q) = quote {
+            if ch == q { quote = None; }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => { quote = Some(ch); token.clear(); }
+            '\0' | '$' | '|' => return Err(XPathError::Unsupported),
+            '/' => { path += 1; token.clear(); }
+            '[' => { predicates += 1; token.clear(); }
+            '(' => {
+                calls += 1;
+                if !matches!(token.as_str(), "count" | "string" | "number" | "boolean" | "not" | "true" | "false" | "text" | "position" | "last" | "contains" | "starts-with" | "normalize-space" | "local-name" | "namespace-uri") {
+                    return Err(XPathError::Unsupported);
+                }
+                token.clear();
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.') => {
+                token.push(c);
+                if token.ends_with("::") { return Err(XPathError::Unsupported); }
+            }
+            c if c.is_ascii_whitespace() => {},
+            _ => token.clear(),
+        }
+    }
+    if quote.is_some() { return Err(XPathError::InvalidExpression); }
+    if path > 12 || predicates > 3 || calls > 6 { return Err(XPathError::Limit); }
+    // At most one descendant traversal. This check also rejects some harmless
+    // literals; the subset intentionally favors predictable workloads.
+    if expr.matches("//").count() > 1 { return Err(XPathError::Limit); }
+    Ok(())
+}
+
+impl XmlDocument {
+    pub fn xpath(&self, expr: &str, namespaces: &[(&str, &str)], kind: XPathKind) -> Result<XPathValue, XPathError> {
+        xpath_preflight(expr)?;
+        if self.source.len() > 128 * 1024 || self.elements.len() > 4096 || namespaces.len() > 16 {
+            return Err(XPathError::Limit);
+        }
+        let expr = std::ffi::CString::new(expr).map_err(|_| XPathError::InvalidExpression)?;
+        let _guard = native_guard().map_err(|_| XPathError::Backend)?;
+        let doc = document(&self.source).map_err(|_| XPathError::Backend)?;
+        // SAFETY: all native objects are local and released in reverse order;
+        // document and context outlive the result. No external callbacks added.
+        unsafe {
+            let ctx = Owned::new(xmlXPathNewContext(doc.ptr()), xmlXPathFreeContext, SchemaError::Backend).map_err(|_| XPathError::Backend)?;
+            let mut seen = std::collections::BTreeSet::new();
+            for &(prefix, uri) in namespaces {
+                let mut chars = prefix.chars();
+                if prefix.len() > 64 || uri.is_empty() || uri.len() > 4096 || !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) || prefix == "xmlns" || !seen.insert(prefix) {
+                    return Err(XPathError::InvalidNamespace);
+                }
+                let p = std::ffi::CString::new(prefix).map_err(|_| XPathError::InvalidNamespace)?;
+                let u = std::ffi::CString::new(uri).map_err(|_| XPathError::InvalidNamespace)?;
+                if xmlXPathRegisterNs(ctx.ptr(), p.as_ptr().cast(), u.as_ptr().cast()) != 0 { return Err(XPathError::InvalidNamespace); }
+            }
+            let obj = Owned::new(xmlXPathEvalExpression(expr.as_ptr().cast(), ctx.ptr()), xmlXPathFreeObject, SchemaError::Backend).map_err(|_| XPathError::InvalidExpression)?;
+            Ok(match kind {
+                XPathKind::Boolean => XPathValue::Boolean(xmlXPathCastToBoolean(obj.ptr()) != 0),
+                XPathKind::Number => XPathValue::Number(xmlXPathCastToNumber(obj.ptr())),
+                XPathKind::String => {
+                    let free = XPATH_XML_FREE.ok_or(XPathError::Backend)?;
+                    let value = Owned::new(xmlXPathCastToString(obj.ptr()), free, SchemaError::Backend).map_err(|_| XPathError::Backend)?;
+                    let s = CStr::from_ptr(value.ptr().cast()).to_str().map_err(|_| XPathError::Backend)?;
+                    if s.len() > MAX_BYTES { return Err(XPathError::Limit); }
+                    XPathValue::String(s.to_owned())
+                }
+            })
+        }
+    }
+
+    /// Parse with best-effort line and column diagnostics. Rejected policies
+    /// and size limits are not retried with a less restrictive parser.
+    pub fn parse_detailed(xml: &str) -> Result<Self, XmlDiagnostic> {
+        Self::parse(xml).map_err(|error| {
+            let mut diag = XmlDiagnostic { error, line: None, column: None };
+            if error != SchemaError::MalformedXml { return diag; }
+            let Ok(_guard) = native_guard() else { return diag; };
+            // SAFETY: only retry input that passed the lexical/size checks,
+            // using the same non-network reader options. No global handlers.
+            unsafe {
+                let Ok(reader) = Owned::new(xmlReaderForMemory(xml.as_ptr().cast(), xml.len() as c_int, ptr::null(), c"UTF-8".as_ptr(), OPTIONS), xmlFreeTextReader, SchemaError::MalformedXml) else { return diag; };
+                for _ in 0..=MAX_NODES {
+                    match xmlTextReaderRead(reader.ptr()) {
+                        1 => (),
+                        0 => break,
+                        _ => {
+                            diag.line = u32::try_from(xmlTextReaderGetParserLineNumber(reader.ptr())).ok().filter(|n| *n > 0);
+                            diag.column = u32::try_from(xmlTextReaderGetParserColumnNumber(reader.ptr())).ok().filter(|n| *n > 0);
+                            break;
+                        }
+                    }
+                }
+            }
+            diag
+        })
+    }
+}
+
+#[cfg(test)]
+mod xpath_tests {
+    use super::*;
+    #[test]
+    fn phoenix_lii_xpath_namespaces_predicates_and_scalar_conversions() {
+        let doc = XmlDocument::parse(r#"<r xmlns="urn:r"><n id="a">42</n><n id="b">7</n></r>"#).unwrap();
+        let ns = [("p", "urn:r")];
+        assert_eq!(doc.xpath("count(/p:r/p:n)", &ns, XPathKind::Number), Ok(XPathValue::Number(2.0)));
+        assert_eq!(doc.xpath("/p:r/p:n[@id='b']", &ns, XPathKind::String), Ok(XPathValue::String("7".into())));
+        assert_eq!(doc.xpath("/p:r/p:n[@id='a']", &ns, XPathKind::Boolean), Ok(XPathValue::Boolean(true)));
+        assert_eq!(doc.xpath("/p:r/p:n[@id='absent']", &ns, XPathKind::Boolean), Ok(XPathValue::Boolean(false)));
+        assert_eq!(doc.xpath("/r/n", &[], XPathKind::Boolean), Ok(XPathValue::Boolean(false)));
+        assert!(doc.xpath("/p:r/p:n", &[], XPathKind::String).is_err());
+        assert!(doc.xpath("/p:r", &[("", "urn:r")], XPathKind::String).is_err());
+        assert!(doc.xpath("/p:r", &[("p", "urn:r"), ("p", "urn:other")], XPathKind::String).is_err());
+    }
+    #[test]
+    fn phoenix_lii_xpath_refuses_unsupported_or_excessive_queries() {
+        let doc = XmlDocument::parse("<r><a/></r>").unwrap();
+        for expression in ["document('file:///tmp/no')", "$v", "/r|/a", "//a//b", "/r/child::a", "x:count(/r)", "count(/r["] {
+            assert!(doc.xpath(expression, &[], XPathKind::Number).is_err(), "{expression}");
+        }
+        assert!(doc.xpath(&"x".repeat(513), &[], XPathKind::String).is_err());
+        let big = XmlDocument::parse(&format!("<r>{}</r>", "x".repeat(128*1024))).unwrap();
+        assert_eq!(big.xpath("/r", &[], XPathKind::String), Err(XPathError::Limit));
+    }
+    #[test]
+    fn phoenix_lii_parse_diagnostics_and_policy() {
+        let err = XmlDocument::parse_detailed("<r>\n<a></r>").unwrap_err();
+        assert_eq!(err.error, SchemaError::MalformedXml);
+        let policy = XmlDocument::parse_detailed("<!DOCTYPE r SYSTEM 'file:///tmp/no'><r/>").unwrap_err();
+        assert_eq!(policy, XmlDiagnostic { error: SchemaError::UnsupportedXml, line: None, column: None });
+        assert!(XmlDocument::parse_detailed("<r/>").is_ok());
     }
 }

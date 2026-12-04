@@ -6,6 +6,7 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add native BC2, BC3, BC4 and BC5 texture bindings for translated sampled-render fixtures. Six original endpoint-exact fixtures now prove the translated `image_sample_lz` pixel stage reads those compressed formats on Apple Silicon, including positive-range signed-normalized BC4/BC5 cases and Metal's missing-channel fill behavior; no guest API or general signed-output contract is claimed.
 - Phoenix XCIII: report supervisor and worker module configuration
   counts, including empty stores, and verify CLI provisioning handoff.
 

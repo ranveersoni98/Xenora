@@ -18,7 +18,9 @@ use objc2_metal::{
     MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 
-use xenora_texture::{Bc1Subresource, Bc1Upload};
+use xenora_texture::{
+    Bc1Subresource, Bc1Upload, BcAlphaFormat, BcAlphaUpload, BcChannelFormat, BcChannelUpload,
+};
 
 use super::{
     ComputeInput, MetalError, NativeCompute, check_command_status, compile_options,
@@ -382,6 +384,93 @@ impl NativeCompute {
         .map(|(mut pixels, _)| pixels.remove(0))
     }
 
+    /// As [`Self::render_rgba8_sampled_bc1`], with level 0 of a validated
+    /// BC2 or BC3 upload bound in its corresponding native compressed format.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::render_rgba8_sampled_bc1`], and for unavailable BC
+    /// compression or an invalid BC2/BC3 level.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba8_sampled_bc_alpha(
+        &self,
+        source: &str,
+        entries: [&str; 2],
+        vertices: &[[f32; 4]; 3],
+        colors: &[[f32; 4]; 3],
+        extent: [usize; 2],
+        clear: [u8; 4],
+        texture: &BcAlphaUpload<'_>,
+        sampler: &crate::sampler::MetalSampler,
+    ) -> Result<Vec<u8>, MetalError> {
+        let (format, name) = match texture.format() {
+            BcAlphaFormat::Bc2 => (MTLPixelFormat::BC2_RGBA, "BC2"),
+            BcAlphaFormat::Bc3 => (MTLPixelFormat::BC3_RGBA, "BC3"),
+        };
+        let level = texture
+            .subresource(0, 0)
+            .map_err(|error| MetalError::new("texture subresource", format!("{error:?}")))?;
+        self.validate_bc_extent(level.width, level.height, name)?;
+        let compressed = self.new_bc_texture(format, &level)?;
+        self.render_rgba8_internal(
+            source,
+            entries,
+            vertices,
+            colors,
+            extent,
+            clear,
+            Some((&compressed, sampler)),
+            None,
+            1,
+        )
+        .map(|(mut pixels, _)| pixels.remove(0))
+    }
+
+    /// As [`Self::render_rgba8_sampled_bc1`], with level 0 of a validated
+    /// BC4 or BC5 upload bound in its corresponding native compressed format.
+    /// Metal fills the missing blue channel with zero and alpha with one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::render_rgba8_sampled_bc1`], and for unavailable BC
+    /// compression or an invalid BC4/BC5 level.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba8_sampled_bc_channel(
+        &self,
+        source: &str,
+        entries: [&str; 2],
+        vertices: &[[f32; 4]; 3],
+        colors: &[[f32; 4]; 3],
+        extent: [usize; 2],
+        clear: [u8; 4],
+        texture: &BcChannelUpload<'_>,
+        sampler: &crate::sampler::MetalSampler,
+    ) -> Result<Vec<u8>, MetalError> {
+        let (format, name) = match texture.format() {
+            BcChannelFormat::Bc4Unorm => (MTLPixelFormat::BC4_RUnorm, "BC4 UNORM"),
+            BcChannelFormat::Bc4Snorm => (MTLPixelFormat::BC4_RSnorm, "BC4 SNORM"),
+            BcChannelFormat::Bc5Unorm => (MTLPixelFormat::BC5_RGUnorm, "BC5 UNORM"),
+            BcChannelFormat::Bc5Snorm => (MTLPixelFormat::BC5_RGSnorm, "BC5 SNORM"),
+        };
+        let level = texture
+            .subresource(0, 0)
+            .map_err(|error| MetalError::new("texture subresource", format!("{error:?}")))?;
+        self.validate_bc_extent(level.width, level.height, name)?;
+        let compressed = self.new_bc_texture(format, &level)?;
+        self.render_rgba8_internal(
+            source,
+            entries,
+            vertices,
+            colors,
+            extent,
+            clear,
+            Some((&compressed, sampler)),
+            None,
+            1,
+        )
+        .map(|(mut pixels, _)| pixels.remove(0))
+    }
+
     /// Draw one triangle into one through four contiguous RGBA8 color
     /// attachments and return each tightly packed readback in attachment order.
     /// The shader and vertex-input contract is the same as
@@ -512,10 +601,7 @@ impl NativeCompute {
                     self.device
                         .newTextureWithDescriptor(&texture_descriptor)
                         .ok_or_else(|| {
-                            MetalError::new(
-                                "newTextureWithDescriptor",
-                                "render target allocation failed",
-                            )
+                            MetalError::new("newTextureWithDescriptor", "texture allocation failed")
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1079,8 +1165,9 @@ impl NativeCompute {
         storage: MTLStorageMode,
         usage: MTLTextureUsage,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
-        // SAFETY: The nonzero dimensions are bounded by MAX_PIXELS, and both
-        // RGBA8Unorm and Depth32Float are renderable on every Apple GPU family.
+        // SAFETY: The nonzero dimensions are bounded by MAX_PIXELS or the BC
+        // dispatch limit. Callers select formats valid for their usage;
+        // compressed formats additionally pass supportsBCTextureCompression.
         let descriptor = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 format, width, height, false,
@@ -1102,8 +1189,16 @@ impl NativeCompute {
         &self,
         level: &Bc1Subresource<'_>,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
+        self.new_bc_texture(MTLPixelFormat::BC1_RGBA, level)
+    }
+
+    fn new_bc_texture(
+        &self,
+        format: MTLPixelFormat,
+        level: &Bc1Subresource<'_>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
         let texture = self.new_target(
-            MTLPixelFormat::BC1_RGBA,
+            format,
             level.width,
             level.height,
             MTLStorageMode::Shared,

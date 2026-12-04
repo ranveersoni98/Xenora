@@ -68,6 +68,7 @@ pub(super) struct QueueHandles {
     terminations: BTreeMap<u64, QueueTermination>,
     pending: BTreeMap<u64, VecDeque<ScheduledCallback>>,
     pool_workers: Vec<PoolWorker>,
+    completed_run_results: Vec<(u64, u32)>,
     serialized_dispatches: BTreeSet<(u64, u32)>,
     monitors: BTreeMap<u64, Vec<MonitorRegistration>>,
     waiters: BTreeMap<u64, Vec<WaiterRegistration>>,
@@ -169,6 +170,7 @@ impl QueueHandles {
         self.terminations.clear();
         self.pending.clear();
         self.pool_workers.clear();
+        self.completed_run_results.clear();
         self.serialized_dispatches.clear();
         self.monitors.clear();
         self.waiters.clear();
@@ -300,10 +302,7 @@ impl QueueHandles {
             if let Some(list) = self.monitors.get(&live.id) {
                 for reg in list {
                     if seen.insert((live.id, reg.token)) {
-                        out.push((
-                            reg.entry,
-                            [reg.context, reg.handle, u64::from(port), 0],
-                        ));
+                        out.push((reg.entry, [reg.context, reg.handle, u64::from(port), 0]));
                     }
                 }
             }
@@ -454,12 +453,11 @@ impl QueueHandles {
         for (port_handle, callback) in to_push {
             let queue = self.pending.entry(port_handle).or_default();
             if queue.len() < MAX_CALLBACKS_PER_PORT {
-                let index = queue.partition_point(|item| {
-                    match (item.ready_ticks, callback.ready_ticks) {
+                let index =
+                    queue.partition_point(|item| match (item.ready_ticks, callback.ready_ticks) {
                         (Some(item), Some(callback)) => item <= callback,
                         _ => item.ready_at <= callback.ready_at,
-                    }
-                });
+                    });
                 queue.insert(index, callback);
             }
         }
@@ -623,11 +621,7 @@ impl QueueHandles {
     /// Collect ThreadPool workers that reached their thread return. Their
     /// thread is the callback itself, so thread exit is the exact point at
     /// which that callback returned.
-    fn refresh_pool_workers(
-        &mut self,
-        now: Instant,
-        now_ticks: Option<u64>,
-    ) -> (bool, Vec<(u64, u32)>) {
+    fn refresh_pool_workers(&mut self, now: Instant, now_ticks: Option<u64>) -> bool {
         let mut finished = Vec::new();
         let mut completed_runs = Vec::new();
         for worker in &mut self.pool_workers {
@@ -662,7 +656,9 @@ impl QueueHandles {
         for owner in owners {
             changed |= self.maybe_queue_termination_callback(owner, now, now_ticks);
         }
-        (changed, completed_runs)
+        // Keep results even when refresh is called from termination or manual dispatch.
+        self.completed_run_results.extend(completed_runs);
+        changed
     }
 
     /// Queue the termination callback once both ports have returned every
@@ -1371,9 +1367,10 @@ pub fn xtask_queue_create_composite(
         .lock()
         .expect("GDK queue handle table");
     let ports = [work_port, completion_port];
-    let (Some(work_mode), Some(completion_mode)) =
-        (queues.port_mode(work_port), queues.port_mode(completion_port))
-    else {
+    let (Some(work_mode), Some(completion_mode)) = (
+        queues.port_mode(work_port),
+        queues.port_mode(completion_port),
+    ) else {
         return Ok(guest_hresult(Err(ERROR_INVALID_HANDLE)) as u32);
     };
     Ok(guest_hresult(queues.open(
@@ -1705,7 +1702,8 @@ pub(crate) fn pump_serialized_callback(
         let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
         let now = Instant::now();
         let now_ticks = state.clock.performance_count();
-        let (worker_changed, completed_runs) = queues.refresh_pool_workers(now, Some(now_ticks));
+        let worker_changed = queues.refresh_pool_workers(now, Some(now_ticks));
+        let completed_runs = std::mem::take(&mut queues.completed_run_results);
         let waiter_changed = queues.poll_waiters(None, parent_teb, now, Some(now_ticks));
         if worker_changed || waiter_changed {
             state.gdk_queue_changed.notify_all();
@@ -1739,7 +1737,10 @@ pub(crate) fn pump_serialized_callback(
                 continue;
             };
             let Some(index) = pending.iter().position(|item| {
-                item.owner == queue.id && item.ready_ticks.is_none_or(|deadline| deadline <= now_ticks)
+                item.owner == queue.id
+                    && item
+                        .ready_ticks
+                        .is_none_or(|deadline| deadline <= now_ticks)
             }) else {
                 continue;
             };
@@ -1752,7 +1753,8 @@ pub(crate) fn pump_serialized_callback(
     for (block, exit_code) in completed_runs {
         let hr = u64::from(exit_code);
         if hr != 0x8000_000A
-            && let Some(outcome) = super::xasync::complete_from_run(state, parent_teb, memory, block, hr)?
+            && let Some(outcome) =
+                super::xasync::complete_from_run(state, parent_teb, memory, block, hr)?
             && let Some((entry, args, kind)) = outcome.immediate
         {
             let _ = spawn_pool_worker(state, parent_teb, memory, 0, 1, entry, args, kind)?;
@@ -1821,16 +1823,15 @@ pub(crate) fn serialized_deadline(state: &ServicesState) -> Option<u64> {
                 if !matches!(
                     queue.modes[port],
                     SERIALIZED_THREAD_POOL | THREAD_POOL | IMMEDIATE
-                )
-                    || (queue.modes[port] == SERIALIZED_THREAD_POOL
-                        && (queues
-                            .serialized_dispatches
-                            .contains(&(queue.id, port as u32))
-                            || queues.pool_workers.iter().any(|worker| {
-                                worker.owner == queue.id
-                                    && worker.port == port as u32
-                                    && !worker.finished
-                            })))
+                ) || (queue.modes[port] == SERIALIZED_THREAD_POOL
+                    && (queues
+                        .serialized_dispatches
+                        .contains(&(queue.id, port as u32))
+                        || queues.pool_workers.iter().any(|worker| {
+                            worker.owner == queue.id
+                                && worker.port == port as u32
+                                && !worker.finished
+                        })))
                 {
                     return None;
                 }
@@ -1900,11 +1901,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 .lock()
                 .expect("GDK queue handle table");
             Ok(guest_hresult(queues.register_monitor(
-                args.rcx,
-                args.rdx,
-                args.r8,
-                args.r9,
-                memory,
+                args.rcx, args.rdx, args.r8, args.r9, memory,
             )))
         },
     );
@@ -1941,10 +1938,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)));
             };
             let waitable = {
-                let objects = register_waiter
-                    .objects
-                    .lock()
-                    .expect("guest object state");
+                let objects = register_waiter.objects.lock().expect("guest object state");
                 match super::events::waitable_for_handle(
                     objects.handles.get(&wait_handle),
                     wait_handle,
@@ -2257,6 +2251,17 @@ mod wave80_lifecycle_tests {
 #[cfg(test)]
 mod phoenix_queue_completion_tests {
     use super::*;
+
+    #[test]
+    fn pending_worker_completion_results_survive_until_drain() {
+        let mut queues = QueueHandles::default();
+        queues.completed_run_results.push((0x1000, 0));
+        queues.completed_run_results.push((0x2000, 0x8000_4004));
+        let results = std::mem::take(&mut queues.completed_run_results);
+        assert_eq!(results, vec![(0x1000, 0), (0x2000, 0x8000_4004)]);
+        assert!(queues.completed_run_results.is_empty());
+    }
+
     use crate::cpu::CpuState;
     use crate::import_table::ImportName;
     use crate::memory::MemoryPermissions;
@@ -2272,8 +2277,16 @@ mod phoenix_queue_completion_tests {
             .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
             .unwrap();
         let mut cpu = CpuState::new(0x1000, 0x1800);
-        let create = registry.binding(MODULE, "XTaskQueueCreate").unwrap().handler.clone();
-        let get_port = registry.binding(MODULE, "XTaskQueueGetPort").unwrap().handler.clone();
+        let create = registry
+            .binding(MODULE, "XTaskQueueCreate")
+            .unwrap()
+            .handler
+            .clone();
+        let get_port = registry
+            .binding(MODULE, "XTaskQueueGetPort")
+            .unwrap()
+            .handler
+            .clone();
         let composite = registry
             .binding(MODULE, "XTaskQueueCreateComposite")
             .unwrap()
@@ -2464,7 +2477,11 @@ mod phoenix_queue_completion_tests {
         assert_eq!(assert_not_ts(&base_args, &mut cpu, &mut memory).unwrap(), 0);
 
         // Immediate mode + monitor registration
-        let create = registry.binding(MODULE, "XTaskQueueCreate").unwrap().handler.clone();
+        let create = registry
+            .binding(MODULE, "XTaskQueueCreate")
+            .unwrap()
+            .handler
+            .clone();
         assert_eq!(
             create(
                 &Win64Args {

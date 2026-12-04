@@ -144,19 +144,31 @@ impl Com {
         self.apartments.remove(&teb);
     }
 
+    // A thread without explicit COM initialization belongs to the implicit
+    // MTA only while a process MTA actually exists. This does not create
+    // explicit membership or a security/call context for that thread.
+    fn implicit_mta(&self) -> Option<ApartmentIdentity> {
+        self.held_mta216.or_else(|| {
+            self.apartments
+                .values()
+                .find(|apartment| !apartment.single_threaded)
+                .map(|apartment| apartment.identity)
+        })
+    }
+
     /// Public COM apartment type number: 0 for STA, 1 for MTA.
     pub(super) fn apartment_type(&self, teb: u64) -> Option<u8> {
         self.apartments
             .get(&teb)
             .map(|apartment| u8::from(!apartment.single_threaded))
-            .or_else(|| self.held_mta216.map(|_| 1))
+            .or_else(|| self.implicit_mta().map(|_| 1))
     }
 
     pub(super) fn identity(&self, teb: u64) -> Option<ApartmentIdentity> {
         self.apartments
             .get(&teb)
             .map(|apartment| apartment.identity)
-            .or(self.held_mta216)
+            .or_else(|| self.implicit_mta())
     }
 
     // Membership-specific call context remains explicit-only; the cookie
@@ -904,6 +916,46 @@ fn parse_guid(units: &[u16]) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phoenix_xxxviii_implicit_mta_requires_live_process_mta() {
+        let mut com = Com::default();
+        assert_eq!(com.identity(9), None);
+        assert_eq!(com.apartment_type(9), None);
+        assert_eq!(com.initialize(1, true), Ok(S_OK));
+        assert_eq!(com.identity(9), None);
+        assert_eq!(com.initialize(2, false), Ok(S_OK));
+        let mta = com.identity(2).unwrap();
+        assert_eq!(com.identity(9), Some(mta));
+        assert_eq!(com.apartment_type(9), Some(1));
+        assert_eq!(com.membership(9), None);
+        assert_eq!(com.call_context206(9), None);
+        assert_eq!(com.apartment_type(1), Some(0));
+        assert_ne!(com.identity(1), Some(mta));
+        assert_eq!(com.initialize(9, true), Ok(S_OK));
+        assert_eq!(com.apartment_type(9), Some(0));
+        assert_ne!(com.identity(9), Some(mta));
+        assert!(com.uninitialize(9));
+        assert_eq!(com.identity(9), Some(mta));
+        assert!(com.uninitialize(2));
+        assert_eq!(com.identity(9), None);
+        assert_eq!(com.apartment_type(9), None);
+        assert!(!com.active_identities().contains(&mta));
+    }
+
+    #[test]
+    fn phoenix_xxxviii_implicit_mta_does_not_outlive_last_explicit_owner() {
+        let mut com = Com::default();
+        assert_eq!(com.initialize(1, false), Ok(S_OK));
+        assert_eq!(com.initialize(2, false), Ok(S_OK));
+        let mta = com.identity(3).unwrap();
+        com.retire_thread(1);
+        assert_eq!(com.identity(3), Some(mta));
+        com.retire_thread(2);
+        assert_eq!(com.identity(3), None);
+        assert_eq!(com.initialize(4, false), Ok(S_OK));
+        assert_ne!(com.identity(3), Some(mta));
+    }
 
     #[test]
     fn mta_members_share_an_apartment_until_the_last_member_leaves() {

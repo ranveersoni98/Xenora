@@ -8885,6 +8885,15 @@ service combase.dll CoReleaseMarshalData(stream: ptr) -> i32
     ref combaseapi.h CoReleaseMarshalData
     test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
 
+service combase.dll CoDisconnectObject(object: ptr, reserved: u32) -> i32
+    handler co_disconnect_object
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_INVALIDARG for a null object, nonzero reserved value or foreign/unknown object and CO_E_NOTINITIALIZED before COM initialization; recognizes only Xenora-owned in-process objects and currently has zero remote-process connections to remove
+    ref combaseapi.h CoDisconnectObject
+    test runtime_com_extensions::co_disconnect_object_is_bounded_to_zero_remote_connections
+
 service combase.dll RoGetAgileReference(options: u32, iid: ptr, object: ptr, agile_reference: ptr) -> i32
     handler ro_get_agile_reference
     status partial

@@ -43,6 +43,18 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+The process-local object extension implements bounded normal in-process
+marshal records for Xenora-owned objects. Those records are not Microsoft
+OBJREF, ORPC or NDR data and do not create remote-process connections.
+`CoDisconnectObject` requires an initialized COM thread, a zero reserved value
+and a recognized Xenora-owned object. Because the current implementation has no
+remote-process connections at all, deleting that empty connection set is a
+vacuously successful no-op and returns `S_OK`; it does not invalidate in-process
+marshal records, invoke a custom or standard `IMarshal`, or claim that any
+remote client was disconnected. Foreign or provider-owned objects are rejected
+because Xenora cannot inspect their private IPC state. This service must be
+revisited when real remote object connections exist.
+
 `CoRegisterPSClsid` records an explicit IID-to-proxy/stub-CLSID mapping in the
 current guest process state. The table is bounded to 1,024 distinct IIDs and is
 independent of apartment initialization. Microsoft documentation does not
@@ -281,6 +293,7 @@ Public contracts: [COM apartments](https://learn.microsoft.com/en-us/windows/win
 [class activation](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance),
 [GUID parsing](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-clsidfromstring),
 [server locking](https://learn.microsoft.com/en-us/windows/win32/api/unknwn/nf-unknwn-iclassfactory-lockserver),
+[object disconnection](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-codisconnectobject),
 [unload eligibility](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow),
 and [variant clearing](https://learn.microsoft.com/en-us/windows/win32/api/propidl/nf-propidl-propvariantclear).
 See the [generated service table](services.md) for registered aliases and

@@ -366,6 +366,24 @@ fn formatted(
     format_with(memory, options, format, locale, &mut source, buffer_options)
 }
 
+// Opt-in diagnostics only. Do not log guest strings, arguments or pointers.
+fn lxxxv_narrow_format_limit(
+    reason: &str,
+    options: u64,
+    known: u64,
+    locale: u64,
+    buffer_options: bool,
+) -> ExitReason {
+    if std::env::var_os("XENORA_CRT_FORMAT_TRACE").is_some() {
+        eprintln!(
+            "[narrow-format] reason={reason} options={options:#x} unknown={:#x} locale_present={} buffer_form={buffer_options}",
+            options & !known,
+            locale != 0,
+        );
+    }
+    RUNTIME_LIMIT
+}
+
 /// [`formatted`] with the argument source the caller supplies: the legacy
 /// variadic forms read their arguments from the calling convention rather
 /// than a `va_list` in memory.
@@ -385,11 +403,28 @@ fn format_with(
         KNOWN_OPTIONS & !(LEGACY_VSPRINTF_NULL_TERMINATION | STANDARD_SNPRINTF_BEHAVIOR)
     };
     if options & !known != 0 || locale != 0 {
-        return Err(RUNTIME_LIMIT);
+        let reason = if options & !known != 0 {
+            "unsupported-options"
+        } else {
+            "unsupported-locale"
+        };
+        return Err(lxxxv_narrow_format_limit(
+            reason,
+            options,
+            known,
+            locale,
+            buffer_options,
+        ));
     }
     let template = c_string(memory, format, MAX_TRANSFER + 1).map_err(fault)?;
     if template.len() as u64 > MAX_TRANSFER {
-        return Err(RUNTIME_LIMIT);
+        return Err(lxxxv_narrow_format_limit(
+            "format-string-limit",
+            options,
+            known,
+            locale,
+            buffer_options,
+        ));
     }
     let floats = Floats {
         three_digit_exponents: options & LEGACY_THREE_DIGIT_EXPONENTS != 0,
@@ -398,7 +433,20 @@ fn format_with(
     match crt_format::format(&template, source, floats) {
         Ok(text) => Ok(Formatted::Text(text)),
         Err(FormatError::Invalid) => Ok(Formatted::Invalid),
-        Err(FormatError::Unsupported | FormatError::TooLong) => Err(RUNTIME_LIMIT),
+        Err(FormatError::Unsupported) => Err(lxxxv_narrow_format_limit(
+            "formatter-unsupported",
+            options,
+            known,
+            locale,
+            buffer_options,
+        )),
+        Err(FormatError::TooLong) => Err(lxxxv_narrow_format_limit(
+            "formatter-output-limit",
+            options,
+            known,
+            locale,
+            buffer_options,
+        )),
         Err(FormatError::Fault(error)) => Err(fault(error)),
     }
 }
@@ -491,16 +539,24 @@ pub(super) fn print_to_wide_buffer(
     let legacy_msvcrt = options & LEGACY_MSVCRT_COMPATIBILITY != 0;
     let diagnostic = std::env::var_os("XENORA_CRT_FORMAT_TRACE").is_some();
     let report = |reason: &str, memory: &GuestMemory| {
-        if !diagnostic { return; }
+        if !diagnostic {
+            return;
+        }
         let mut preview = Vec::new();
         for i in 0..256u64 {
-            let Some(addr) = format.checked_add(i * 2) else { break; };
+            let Some(addr) = format.checked_add(i * 2) else {
+                break;
+            };
             match memory.read_u16(addr) {
                 Ok(0) | Err(_) => break,
                 Ok(unit) => preview.push(unit),
             }
         }
-        eprintln!("[wide-format] reason={reason} options={options:#x} unknown={:#x} buffer={buffer:#x} count={count:#x} format={format:#x} locale={locale:#x} va={arguments:#x} template={:?}", options & !known, String::from_utf16_lossy(&preview));
+        eprintln!(
+            "[wide-format] reason={reason} options={options:#x} unknown={:#x} buffer={buffer:#x} count={count:#x} format={format:#x} locale={locale:#x} va={arguments:#x} template={:?}",
+            options & !known,
+            String::from_utf16_lossy(&preview)
+        );
     };
     let standard = options & STANDARD_SNPRINTF_BEHAVIOR != 0;
     let legacy = options & LEGACY_VSPRINTF_NULL_TERMINATION != 0;
@@ -516,8 +572,10 @@ pub(super) fn print_to_wide_buffer(
     }
     // The current wide parser models legacy wide character/string defaults.
     // Do not claim the other default-width policy in this compatibility mode.
-    if options & !known != 0 || locale != 0
-        || (legacy_msvcrt && options & LEGACY_WIDE_SPECIFIERS == 0) {
+    if options & !known != 0
+        || locale != 0
+        || (legacy_msvcrt && options & LEGACY_WIDE_SPECIFIERS == 0)
+    {
         report("unsupported-options-or-locale", memory);
         return Err(RUNTIME_LIMIT);
     }
@@ -533,7 +591,12 @@ pub(super) fn print_to_wide_buffer(
         three_digit_exponents: options & LEGACY_THREE_DIGIT_EXPONENTS != 0,
         standard_rounding: options & STANDARD_ROUNDING != 0,
     };
-    let mut units = match super::crt_wformat::wformat_with_legacy(&template, &mut source, floats, legacy_msvcrt) {
+    let mut units = match super::crt_wformat::wformat_with_legacy(
+        &template,
+        &mut source,
+        floats,
+        legacy_msvcrt,
+    ) {
         Ok(units) => units,
         Err(crt_format::FormatError::Invalid) => return Ok(Err(Failed(-1, EINVAL))),
         Err(crt_format::FormatError::Unsupported) => {
@@ -660,7 +723,13 @@ pub(super) fn print_to_buffer(
     let standard = options & STANDARD_SNPRINTF_BEHAVIOR != 0;
     let legacy = options & LEGACY_VSPRINTF_NULL_TERMINATION != 0;
     if standard && legacy {
-        return Err(RUNTIME_LIMIT);
+        return Err(lxxxv_narrow_format_limit(
+            "conflicting-termination-options",
+            options,
+            KNOWN_OPTIONS,
+            locale,
+            true,
+        ));
     }
     if format == 0 || buffer == 0 && count != 0 {
         return Ok(Err(Failed(-1, EINVAL)));
@@ -3353,6 +3422,71 @@ mod tests {
     use crate::memory::GuestMemory;
     use crate::services::ObjectState;
 
+    #[test]
+    fn lxxxv_narrow_rejections_preserve_output_buffer() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(
+                0x10000,
+                0x1000,
+                crate::memory::MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let format = 0x10000;
+        let output = 0x10100;
+        let sentinel = [0xa5; 16];
+        for (options, locale, template) in [
+            (1u64 << 63, 0u64, &b"ok\0"[..]),
+            (0, 0x10200, &b"ok\0"[..]),
+            (
+                LEGACY_VSPRINTF_NULL_TERMINATION | STANDARD_SNPRINTF_BEHAVIOR,
+                0,
+                &b"ok\0"[..],
+            ),
+            (0, 0, &b"%S\0"[..]),
+            (0, 0, &b"%999999999s\0"[..]),
+        ] {
+            memory.write_bytes(format, template).unwrap();
+            memory.write_bytes(output, &sentinel).unwrap();
+            assert!(matches!(
+                print_to_buffer(&mut memory, options, output, 16, format, locale, 0),
+                Err(ExitReason::IllegalInstruction(0xfe))
+            ));
+            let mut actual = [0; 16];
+            memory.read_bytes(output, &mut actual).unwrap();
+            assert_eq!(actual, sentinel);
+        }
+    }
+
+    #[test]
+    fn lxxxv_narrow_standard_output_remains_unchanged() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(
+                0x10000,
+                0x1000,
+                crate::memory::MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        memory.write_bytes(0x10000, b"ok\0").unwrap();
+        memory.write_bytes(0x10100, &[0xa5; 4]).unwrap();
+        assert!(matches!(
+            print_to_buffer(
+                &mut memory,
+                STANDARD_SNPRINTF_BEHAVIOR,
+                0x10100,
+                4,
+                0x10000,
+                0,
+                0
+            ),
+            Ok(Ok(2))
+        ));
+        let mut actual = [0; 4];
+        memory.read_bytes(0x10100, &mut actual).unwrap();
+        assert_eq!(actual, [b'o', b'k', 0, 0xa5]);
+    }
+
     fn fixture() -> (StandardStreams, GuestMemory, ObjectState) {
         let memory = GuestMemory::new();
         (StandardStreams::default(), memory, ObjectState::default())
@@ -3497,64 +3631,74 @@ mod tests {
 }
 
 fn phoenix_print_narrow_max(
-    memory: &mut GuestMemory, options:u64, buffer:u64, count:u64,
-    maximum:u64, format:u64, locale:u64, arguments:u64,
+    memory: &mut GuestMemory,
+    options: u64,
+    buffer: u64,
+    count: u64,
+    maximum: u64,
+    format: u64,
+    locale: u64,
+    arguments: u64,
 ) -> Outcome<i32> {
-    if maximum == 0 && buffer == 0 && count == 0 { return Ok(Ok(0)); }
-    if buffer == 0 || count == 0 { return Ok(Err(Failed(-1, EINVAL))); }
-    if format == 0 {
-        memory.write_u8(buffer,0).map_err(fault)?;
+    if maximum == 0 && buffer == 0 && count == 0 {
+        return Ok(Ok(0));
+    }
+    if buffer == 0 || count == 0 {
         return Ok(Err(Failed(-1, EINVAL)));
     }
-    let mut text = match formatted(memory,options,format,locale,arguments,true)? {
+    if format == 0 {
+        memory.write_u8(buffer, 0).map_err(fault)?;
+        return Ok(Err(Failed(-1, EINVAL)));
+    }
+    let mut text = match formatted(memory, options, format, locale, arguments, true)? {
         Formatted::Invalid => {
-            memory.write_u8(buffer,0).map_err(fault)?;
+            memory.write_u8(buffer, 0).map_err(fault)?;
             return Ok(Err(Failed(-1, EINVAL)));
         }
         Formatted::Text(text) => text,
     };
     let len = text.len() as u64;
     if len >= count && maximum != u64::MAX && maximum >= count {
-        memory.write_u8(buffer,0).map_err(fault)?;
+        memory.write_u8(buffer, 0).map_err(fault)?;
         return Ok(Err(Failed(-1, ERANGE)));
     }
-    let capacity = maximum.min(count-1);
+    let capacity = maximum.min(count - 1);
     text.truncate(len.min(capacity) as usize);
     text.push(0);
-    memory.write_bytes(buffer,&text).map_err(fault)?;
-    Ok(Ok(if len > capacity {-1} else {len as i32}))
+    memory.write_bytes(buffer, &text).map_err(fault)?;
+    Ok(Ok(if len > capacity { -1 } else { len as i32 }))
 }
 
-pub(super) fn register_phoenix_private_format(registry:&mut ImportRegistry) {
+pub(super) fn register_phoenix_private_format(registry: &mut ImportRegistry) {
     use crate::imports::ServiceStatus;
-    const P:&str="api-ms-win-crt-private-l1-1-0.dll";
+    const P: &str = "api-ms-win-crt-private-l1-1-0.dll";
     for (name, kind) in [
-        ("_o___stdio_common_vswprintf_s",0),
-        ("_o___stdio_common_vswprintf",1),
-        ("_o___stdio_common_vsprintf_s",2),
-        ("_o___stdio_common_vsprintf",3),
-        ("_o___stdio_common_vsnprintf_s",4),
+        ("_o___stdio_common_vswprintf_s", 0),
+        ("_o___stdio_common_vswprintf", 1),
+        ("_o___stdio_common_vsprintf_s", 2),
+        ("_o___stdio_common_vsprintf", 3),
+        ("_o___stdio_common_vsnprintf_s", 4),
     ] {
-        registry.register_with_status(P,name,ServiceStatus::Partial,move |a,c,m| {
+        registry.register_with_status(P, name, ServiceStatus::Partial, move |a, c, m| {
             let result = if kind == 4 {
-                let f=a.get(4,m).map_err(fault)?;
-                let l=a.get(5,m).map_err(fault)?;
-                let v=a.get(6,m).map_err(fault)?;
-                phoenix_print_narrow_max(m,a.rcx,a.rdx,a.r8,a.r9,f,l,v)
+                let f = a.get(4, m).map_err(fault)?;
+                let l = a.get(5, m).map_err(fault)?;
+                let v = a.get(6, m).map_err(fault)?;
+                phoenix_print_narrow_max(m, a.rcx, a.rdx, a.r8, a.r9, f, l, v)
             } else {
-                let l=a.get(4,m).map_err(fault)?;
-                let v=a.get(5,m).map_err(fault)?;
+                let l = a.get(4, m).map_err(fault)?;
+                let v = a.get(5, m).map_err(fault)?;
                 match kind {
-                    0=>print_to_wide_secure(m,a.rcx,a.rdx,a.r8,None,a.r9,l,v),
-                    1=>print_to_wide_buffer(m,a.rcx,a.rdx,a.r8,a.r9,l,v),
-                    2=>print_to_buffer_secure(m,a.rcx,a.rdx,a.r8,a.r9,l,v),
-                    _=>print_to_buffer(m,a.rcx,a.rdx,a.r8,a.r9,l,v),
+                    0 => print_to_wide_secure(m, a.rcx, a.rdx, a.r8, None, a.r9, l, v),
+                    1 => print_to_wide_buffer(m, a.rcx, a.rdx, a.r8, a.r9, l, v),
+                    2 => print_to_buffer_secure(m, a.rcx, a.rdx, a.r8, a.r9, l, v),
+                    _ => print_to_buffer(m, a.rcx, a.rdx, a.r8, a.r9, l, v),
                 }
             }?;
-            let value=match result {
-                Ok(value)=>value,
-                Err(Failed(value,error))=>{
-                    super::phoenix_private_crt::set_errno(m,c.gs_base,error)?;
+            let value = match result {
+                Ok(value) => value,
+                Err(Failed(value, error)) => {
+                    super::phoenix_private_crt::set_errno(m, c.gs_base, error)?;
                     value
                 }
             };
@@ -3564,12 +3708,28 @@ pub(super) fn register_phoenix_private_format(registry:&mut ImportRegistry) {
 }
 
 // PHOENIX 199: reuse the formatter, but use the public UCRT errno domain.
-pub(super) fn register_batch199(r:&mut ImportRegistry){
+pub(super) fn register_batch199(r: &mut ImportRegistry) {
     use crate::imports::ServiceStatus;
-    const M:&str="api-ms-win-crt-stdio-l1-1-0.dll";
-    if r.binding(M,"__stdio_common_vsnprintf_s").is_none(){r.register_with_status(M,"__stdio_common_vsnprintf_s",ServiceStatus::Partial,|a,c,m|{
-        let f=a.get(4,m).map_err(fault)?;let l=a.get(5,m).map_err(fault)?;let v=a.get(6,m).map_err(fault)?;
-        let result=phoenix_print_narrow_max(m,a.rcx,a.rdx,a.r8,a.r9,f,l,v)?;
-        let value=match result{Ok(value)=>value,Err(Failed(value,error))=>{super::crt::set_errno(m,c.gs_base,error)?;value}};Ok(value as u32 as u64)
-    });}
+    const M: &str = "api-ms-win-crt-stdio-l1-1-0.dll";
+    if r.binding(M, "__stdio_common_vsnprintf_s").is_none() {
+        r.register_with_status(
+            M,
+            "__stdio_common_vsnprintf_s",
+            ServiceStatus::Partial,
+            |a, c, m| {
+                let f = a.get(4, m).map_err(fault)?;
+                let l = a.get(5, m).map_err(fault)?;
+                let v = a.get(6, m).map_err(fault)?;
+                let result = phoenix_print_narrow_max(m, a.rcx, a.rdx, a.r8, a.r9, f, l, v)?;
+                let value = match result {
+                    Ok(value) => value,
+                    Err(Failed(value, error)) => {
+                        super::crt::set_errno(m, c.gs_base, error)?;
+                        value
+                    }
+                };
+                Ok(value as u32 as u64)
+            },
+        );
+    }
 }

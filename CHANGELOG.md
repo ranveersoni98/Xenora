@@ -6,6 +6,9 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add the seven user-supplied Gaming Runtime PE export names and ordinals to the opt-in authored fixture registry, with named and ordinal resolution sharing each handler. `DllCanUnloadNow` reports whether this synthetic provider has initialization references, outstanding objects or server locks. Reject truncated version and mode arguments; repeated initialization checks configuration consistency and complete shutdown permits reinitialization. Focused local loader tests cover these boundaries; export metadata does not validate private function signatures.
+- Add local regression assertions for the supplied Windows auto-reset event, manual-reset event and two-permit semaphore transitions. These pin the existing synthetic synchronization behavior; they do not verify execution on Xbox hardware.
+
 - Add explicit bounded synthetic-root data snapshots for original authored fixtures, through `--fixture-data name=path`. No host filesystem mount, image-mode provisioning, package identity, or private runtime emulation is introduced. Distinguish absent, suspended, context-mismatched and selected explicit COM providers under the existing module trace flag, without changing dispatch semantics. Added focused source tests; native verification must be recorded separately.
 
 - Fix `GetFileAttributesA/W` on the synthetic `C:\` root so it returns directory attributes, matching `GetFileAttributesExA/W`. An authored local regression covers both path widths and keeps an empty input invalid. The supplied runtime trace reached this lookup before its breakpoint; its effect on later initialization awaits a manual rerun (#2541).

@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1152 |
+| Services with a declared ABI | 1153 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1137 |
-| Unique handler implementations | 1061 |
+| Generated adapters | 1138 |
+| Unique handler implementations | 1062 |
 | Implemented | 295 |
-| Partial | 852 |
+| Partial | 853 |
 | Stub | 5 |
-| Conformance-tested through guest dispatch | 1152 |
-| API-set aliases (not services) | 969 |
+| Conformance-tested through guest dispatch | 1153 |
+| API-set aliases (not services) | 971 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -1077,6 +1077,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CoUnmarshalInterface` | `(stream: ptr, iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for malformed, consumed or foreign in-process marshal records and E_NOINTERFACE when the target lacks the requested interface; cross-apartment/wire unmarshaling is unsupported |
 | `combase.dll!CoGetInterfaceAndReleaseStream` | `(stream: ptr, iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for malformed data and releases the stream even on failure; only Xenora in-proc marshal records are supported |
 | `combase.dll!CoReleaseMarshalData` | `(stream: ptr) -> i32` | partial | E_INVALIDARG for malformed or foreign marshal data; only Xenora in-proc marshal records are supported |
+| `combase.dll!CoDisconnectObject` | `(object: ptr, reserved: u32) -> i32` | partial | E_INVALIDARG for a null object, nonzero reserved value or foreign/unknown object and CO_E_NOTINITIALIZED before COM initialization; recognizes only Xenora-owned in-process objects and currently has zero remote-process connections to remove |
 | `combase.dll!RoGetAgileReference` | `(options: u32, iid: ptr, object: ptr, agile_reference: ptr) -> i32` | partial | E_POINTER for a null output, E_INVALIDARG for bad options or foreign objects, E_NOINTERFACE for an unsupported interface; INoMarshal and platform proxy behavior are not modelled |
 | `combase.dll!RoInitialize` | `(model: u32) -> i32` | implemented | E_INVALIDARG for an unknown RO_INIT_TYPE or RPC_E_CHANGED_MODE for the opposite model |
 | `combase.dll!RoUninitialize` | `() -> void` | implemented | never; unmatched calls are ignored as documented for balanced-use infrastructure |

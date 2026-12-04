@@ -1157,6 +1157,27 @@ pub(crate) fn co_release_marshal_data(
     Ok(S_OK)
 }
 
+/// CoDisconnectObject has no remote-process connections to remove in Xenora's
+/// current process-local COM implementation. Success is therefore limited to
+/// objects this implementation owns and can identify. Foreign/provider objects
+/// are rejected because their private IPC state cannot be inspected truthfully.
+pub(crate) fn co_disconnect_object(
+    context: &mut ServiceContext<'_>,
+    object: u64,
+    reserved: u32,
+) -> Outcome<i32> {
+    if object == 0 || reserved != 0 {
+        return Ok(E_INVALIDARG);
+    }
+    if context.state.com().apartment_type(context.teb).is_none() {
+        return Ok(CO_E_NOTINITIALIZED);
+    }
+    if !ext(context.state).objects.contains_key(&object) {
+        return Ok(E_INVALIDARG);
+    }
+    Ok(S_OK)
+}
+
 /// RoGetAgileReference captures a host object in an agile-reference object.
 pub(crate) fn ro_get_agile_reference(
     context: &mut ServiceContext<'_>,

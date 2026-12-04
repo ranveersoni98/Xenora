@@ -2429,6 +2429,14 @@ blit-only or zero-copy upload pipeline. This interface is a synthetic host
 resource bridge. It does not define or interpret a console texture resource
 format.
 
+`MetalRgba8Texture::generate_mipmaps` is a narrow synchronous RGBA8 fixture
+operation. It validates a multi-level texture and a matching-device command
+queue, encodes Metal's blit mipmap generation, waits for completion and
+preserves the texture's level zero. Native readback verifies exact output for
+uniform 2×2 quadrant fixtures whose expected values do not depend on a
+portable arbitrary-image filtering algorithm. Metal's precise mip filter for
+arbitrary input remains implementation-defined and is not claimed.
+
 ## Persistent guest graphics resources (X9)
 
 A separate fixed-base PE32+ test profile exposes `xenora_resource`. RCX

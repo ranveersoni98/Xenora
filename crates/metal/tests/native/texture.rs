@@ -187,6 +187,63 @@ fn mip_views(levels: &[(usize, usize, Vec<u8>)], pad: usize) -> Vec<Rgba8MipLeve
 }
 
 #[test]
+fn generates_rgba8_mip_chain_and_preserves_base_level() {
+    let gpu = context();
+    let desc = Rgba8TextureDesc::new(4, 4, 3).unwrap();
+    let red = [252, 0, 0, 255];
+    let green = [0, 252, 0, 255];
+    let blue = [0, 0, 252, 255];
+    let white = [252, 252, 252, 255];
+    let mut base = Vec::new();
+    for y in 0..4 {
+        for x in 0..4 {
+            let texel = match (x < 2, y < 2) {
+                (true, true) => red,
+                (false, true) => green,
+                (true, false) => blue,
+                (false, false) => white,
+            };
+            base.extend(texel);
+        }
+    }
+    let mip0 = Rgba8MipLevel::new_packed(0, 4, 4, &base);
+    let texture = MetalRgba8Texture::upload(gpu.device(), desc, &[mip0]).unwrap();
+    texture.generate_mipmaps(gpu.queue()).unwrap();
+
+    assert_eq!(
+        texture.read_back(gpu.device(), gpu.queue(), 0).unwrap(),
+        base,
+        "generation must not alter level zero"
+    );
+    let mut level1 = Vec::new();
+    for texel in [red, green, blue, white] {
+        level1.extend(texel);
+    }
+    assert_eq!(
+        texture.read_back(gpu.device(), gpu.queue(), 1).unwrap(),
+        level1,
+        "each uniform 2x2 quadrant has an implementation-independent color"
+    );
+    // In every color channel exactly two mip-1 texels are 252, so the exact average is 126.
+    assert_eq!(
+        texture.read_back(gpu.device(), gpu.queue(), 2).unwrap(),
+        [126, 126, 126, 255]
+    );
+}
+
+#[test]
+fn mipmap_generation_rejects_a_single_level_texture_before_encoding() {
+    let gpu = context();
+    let desc = Rgba8TextureDesc::new(1, 1, 1).unwrap();
+    let texel = [1, 2, 3, 4];
+    let mip0 = Rgba8MipLevel::new_packed(0, 1, 1, &texel);
+    let texture = MetalRgba8Texture::upload(gpu.device(), desc, &[mip0]).unwrap();
+    let error = texture.generate_mipmaps(gpu.queue()).unwrap_err();
+    assert_eq!(error.operation, "mipmap generation");
+    assert!(!error.is_capability_unavailable());
+}
+
+#[test]
 fn staged_upload_matches_the_source_under_every_budget() {
     let gpu = context();
     // 37×19 has six levels, down to 1×1, and odd sizes at every level.

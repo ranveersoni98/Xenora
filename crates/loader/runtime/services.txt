@@ -2702,6 +2702,30 @@ service combase.dll CoCreateInstanceEx(clsid: ptr, outer: ptr, class_context: u3
     ref https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstanceex
     test co_create_instance_ex_checks_the_bounded_interface_array
 
+service combase.dll CoRegisterPSClsid(iid: ptr, clsid: ptr) -> i32
+    handler co_register_ps_clsid
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    alias ole32.dll
+    fails E_INVALIDARG for a null IID or CLSID pointer or E_OUTOFMEMORY beyond 1024 process-local registrations; unmapped input memory faults the guest
+    ref https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coregisterpsclsid
+    test co_ps_clsid_round_trips_process_local_registration
+    test co_ps_clsid_registration_is_process_local
+    note repeating one IID replaces its prior mapping as a deterministic Xenora policy; Microsoft documentation does not establish duplicate behavior and there is no revocation entry point
+
+service combase.dll CoGetPSClsid(iid: ptr, clsid: out<16>) -> i32
+    handler co_get_ps_clsid
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    alias ole32.dll
+    fails E_INVALIDARG for a null IID or output pointer and REGDB_E_IIDNOTREG when no process-local registration exists; host registry and type-library lookup are unsupported
+    ref https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cogetpsclsid
+    test co_ps_clsid_round_trips_process_local_registration
+    test co_ps_clsid_validates_null_pointers
+    note a failed lookup writes a zero CLSID as a deterministic Xenora output policy
+
 service combase.dll PropVariantClear(variant: ptr) -> i32
     handler prop_variant_clear
     status partial
@@ -8879,6 +8903,15 @@ service combase.dll CoReleaseMarshalData(stream: ptr) -> i32
     fails E_INVALIDARG for malformed or foreign marshal data; only Xenora in-proc marshal records are supported
     ref combaseapi.h CoReleaseMarshalData
     test runtime_com_extensions::inproc_marshaling_round_trips_host_objects_and_releases_streams
+
+service combase.dll CoDisconnectObject(object: ptr, reserved: u32) -> i32
+    handler co_disconnect_object
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    fails E_INVALIDARG for a null object, nonzero reserved value or foreign/unknown object and CO_E_NOTINITIALIZED before COM initialization; recognizes only Xenora-owned in-process objects and currently has zero remote-process connections to remove
+    ref combaseapi.h CoDisconnectObject
+    test runtime_com_extensions::co_disconnect_object_is_bounded_to_zero_remote_connections
 
 service combase.dll RoGetAgileReference(options: u32, iid: ptr, object: ptr, agile_reference: ptr) -> i32
     handler ro_get_agile_reference

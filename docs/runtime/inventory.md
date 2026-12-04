@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2453 |
-| Typed registry services | 1152 |
+| Canonical services | 2456 |
+| Typed registry services | 1155 |
 | Manual code registrations | 1301 |
 | Canonical libraries | 119 |
 | Implemented | 435 |
-| Partial | 1940 |
+| Partial | 1943 |
 | Stub | 78 |
 | Data-import services | 25 |
-| Aliases of every kind | 1333 |
-| API-set aliases | 1045 |
+| Aliases of every kind | 1341 |
+| API-set aliases | 1051 |
 | Ordinal aliases | 47 |
 | Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
@@ -77,7 +77,7 @@ independent acceptance or compatibility claims.
 | <code>bcrypt.dll</code> | <code>other</code> | 16 | 10 | 6 | 0 | 4 | 12 | 0 | 0 |
 | <code>bink2scarlett.dll</code> | <code>other</code> | 27 | 0 | 27 | 0 | 0 | 27 | 0 | 0 |
 | <code>chad.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
-| <code>combase.dll</code> | <code>other</code> | 59 | 59 | 0 | 0 | 24 | 35 | 0 | 0 |
+| <code>combase.dll</code> | <code>other</code> | 62 | 62 | 0 | 0 | 24 | 38 | 0 | 0 |
 | <code>crypt32.dll</code> | <code>other</code> | 15 | 0 | 15 | 0 | 0 | 15 | 0 | 0 |
 | <code>d3d12.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
@@ -158,9 +158,9 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 1045 |
+| API-set | 1051 |
 | Ordinal | 47 |
-| Other module | 241 |
+| Other module | 243 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 

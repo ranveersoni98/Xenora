@@ -6,6 +6,11 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Phoenix XCIII: report supervisor and worker module configuration
+  counts, including empty stores, and verify CLI provisioning handoff.
+
+- Phoenix XCII: admit ordinary narrow `%c` in the measured legacy CRT subset and require all 950 recorded formatting option cases to match.
+
 - Run an XAsync provider's `Cleanup` callback after a failed `GetResult` response, remove the completed operation, and preserve the original failing HRESULT.
 
 - Require explicit thread apartment membership for the authored COM fixture's `QueryInterface` check, preserving its uninitialized-worker HRESULT without changing other fixture methods or general implicit-MTA discovery.

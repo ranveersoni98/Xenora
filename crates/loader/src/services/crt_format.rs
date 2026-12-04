@@ -91,38 +91,50 @@ fn encode_wide(units: &[u16], encoding: GuestEncoding) -> Result<Vec<u8>, Format
     let mut bytes = Vec::new();
     for ch in text.chars() {
         match encoding {
-        GuestEncoding::CSingleByte => match u8::try_from(ch as u32) {
-            Ok(byte) => bytes.push(byte),
-            Err(_) => return Err(if bytes.is_empty() { FormatError::Encoding } else { FormatError::EncodingPartial(bytes) }),
-        },
-        GuestEncoding::Windows1252 | GuestEncoding::Utf8 => {
-            let page = if encoding == GuestEncoding::Utf8 {
-                65001
-            } else {
-                1252
-            };
-            let page = codepages::resolve(page).expect("served guest code page");
-            let mut pair = [0; 2];
-            let units = ch.encode_utf16(&mut pair);
-            let (encoded, unmapped) = codepages::encode(page, units, b'?');
-            if !unmapped.is_empty() {
-                return Err(if bytes.is_empty() { FormatError::Encoding } else { FormatError::EncodingPartial(bytes) });
-            }
-            bytes.extend_from_slice(&encoded);
-        }
-        GuestEncoding::Cp932Measured => {
-                match ch {
-                    '\u{0000}'..='\u{007f}' => bytes.push(ch as u8),
-                    '\u{00e9}' => bytes.push(b'e'),
-                    '\u{65e5}' => bytes.extend_from_slice(&[0x93, 0xfa]),
-                    '\u{672c}' => bytes.extend_from_slice(&[0x96, 0x7b]),
-                    '\u{20ac}' | '\u{1f600}' | '\u{0928}' | '\u{092e}'
-                    | '\u{0938}' | '\u{094d}' | '\u{0924}' | '\u{0947}' => {
-                        return Err(if bytes.is_empty() { FormatError::Encoding } else { FormatError::EncodingPartial(bytes) });
-                    }
-                    _ => return Err(FormatError::Unsupported),
+            GuestEncoding::CSingleByte => match u8::try_from(ch as u32) {
+                Ok(byte) => bytes.push(byte),
+                Err(_) => {
+                    return Err(if bytes.is_empty() {
+                        FormatError::Encoding
+                    } else {
+                        FormatError::EncodingPartial(bytes)
+                    });
                 }
-        }
+            },
+            GuestEncoding::Windows1252 | GuestEncoding::Utf8 => {
+                let page = if encoding == GuestEncoding::Utf8 {
+                    65001
+                } else {
+                    1252
+                };
+                let page = codepages::resolve(page).expect("served guest code page");
+                let mut pair = [0; 2];
+                let units = ch.encode_utf16(&mut pair);
+                let (encoded, unmapped) = codepages::encode(page, units, b'?');
+                if !unmapped.is_empty() {
+                    return Err(if bytes.is_empty() {
+                        FormatError::Encoding
+                    } else {
+                        FormatError::EncodingPartial(bytes)
+                    });
+                }
+                bytes.extend_from_slice(&encoded);
+            }
+            GuestEncoding::Cp932Measured => match ch {
+                '\u{0000}'..='\u{007f}' => bytes.push(ch as u8),
+                '\u{00e9}' => bytes.push(b'e'),
+                '\u{65e5}' => bytes.extend_from_slice(&[0x93, 0xfa]),
+                '\u{672c}' => bytes.extend_from_slice(&[0x96, 0x7b]),
+                '\u{20ac}' | '\u{1f600}' | '\u{0928}' | '\u{092e}' | '\u{0938}' | '\u{094d}'
+                | '\u{0924}' | '\u{0947}' => {
+                    return Err(if bytes.is_empty() {
+                        FormatError::Encoding
+                    } else {
+                        FormatError::EncodingPartial(bytes)
+                    });
+                }
+                _ => return Err(FormatError::Unsupported),
+            },
         }
     }
     Ok(bytes)
@@ -721,8 +733,14 @@ pub(super) fn float(
 /// Windows matrix. Other combinations remain unsupported rather than being
 /// inferred from these five format strings.
 fn measured_legacy_special(spec: &Spec, kind: u8, bits: u64) -> Result<Vec<u8>, FormatError> {
-    if spec.size != Size::None || spec.width != 0 || spec.flags.left || spec.flags.plus
-        || spec.flags.space || spec.flags.alternate || spec.flags.zero {
+    if spec.size != Size::None
+        || spec.width != 0
+        || spec.flags.left
+        || spec.flags.plus
+        || spec.flags.space
+        || spec.flags.alternate
+        || spec.flags.zero
+    {
         return Err(FormatError::Unsupported);
     }
     let value = f64::from_bits(bits);
@@ -747,7 +765,9 @@ fn measured_legacy_special(spec: &Spec, kind: u8, bits: u64) -> Result<Vec<u8>, 
         _ => return Err(FormatError::Unsupported),
     };
     let mut out = Vec::with_capacity(body.len() + usize::from(negative));
-    if negative { out.push(b'-'); }
+    if negative {
+        out.push(b'-');
+    }
     out.extend_from_slice(body);
     Ok(out)
 }
@@ -784,7 +804,10 @@ pub(super) fn format_legacy_subset(
 }
 
 pub(super) fn format_legacy_subset_with_encoding(
-    format: &[u8], source: &mut dyn Source, floats: Floats, encoding: GuestEncoding,
+    format: &[u8],
+    source: &mut dyn Source,
+    floats: Floats,
+    encoding: GuestEncoding,
 ) -> Result<Vec<u8>, FormatError> {
     format_impl(format, source, floats, true, encoding)
 }
@@ -866,7 +889,7 @@ fn format_impl(
                 }
                 b's' => matches!(spec.size, Size::None | Size::Long),
                 b'S' | b'C' => spec.size == Size::None,
-                b'c' => spec.size == Size::Long,
+                b'c' => matches!(spec.size, Size::None | Size::Long),
                 _ => false,
             };
             if !admitted {
@@ -889,7 +912,11 @@ fn format_impl(
                 let slot = source.argument().map_err(FormatError::Fault)?;
                 let text = if wide {
                     encode_wide(&[slot as u16], encoding).map_err(|error| {
-                        if error == FormatError::Encoding { FormatError::EncodingCharacter } else { error }
+                        if error == FormatError::Encoding {
+                            FormatError::EncodingCharacter
+                        } else {
+                            error
+                        }
                     })?
                 } else {
                     vec![slot as u8]
@@ -924,12 +951,17 @@ fn format_impl(
                         bounded(units.len())?;
                     }
                     let encoded = encode_wide(&units, encoding).map_err(|error| match error {
-                        FormatError::EncodingPartial(prefix) => FormatError::EncodingPartial([out.as_slice(), prefix.as_slice()].concat()),
+                        FormatError::EncodingPartial(prefix) => FormatError::EncodingPartial(
+                            [out.as_slice(), prefix.as_slice()].concat(),
+                        ),
                         other => other,
                     })?;
                     (encoded, Some(units.len()))
                 } else {
-                    (source.string(address, limit).map_err(FormatError::Fault)?, None)
+                    (
+                        source.string(address, limit).map_err(FormatError::Fault)?,
+                        None,
+                    )
                 };
                 if let Some(units) = wide_units {
                     let fill = spec.width.saturating_sub(units);
@@ -1091,8 +1123,16 @@ mod tests {
         for (encoding, units, expected) in [
             (GuestEncoding::Utf8, vec![0xd83d, 0], FormatError::Encoding),
             (GuestEncoding::Utf8, vec![0xde00, 0], FormatError::Encoding),
-            (GuestEncoding::Windows1252, vec![0x65e5, 0], FormatError::Encoding),
-            (GuestEncoding::Cp932Measured, vec![0x20ac, 0], FormatError::Encoding),
+            (
+                GuestEncoding::Windows1252,
+                vec![0x65e5, 0],
+                FormatError::Encoding,
+            ),
+            (
+                GuestEncoding::Cp932Measured,
+                vec![0x20ac, 0],
+                FormatError::Encoding,
+            ),
         ] {
             let mut source = WideCall {
                 slot: STRINGS,
@@ -1154,8 +1194,16 @@ mod tests {
             (f64::NAN.to_bits(), "%.5g", "1.#QNB"),
             (f64::NAN.to_bits(), "%a", "0x1.#QNAN00000000p+0"),
         ] {
-            let mut call = Call { slots: vec![bits], strings: Vec::new(), next: 0 };
-            assert_eq!(format_legacy_subset(template.as_bytes(), &mut call, legacy), Ok(expected.as_bytes().to_vec()), "{template} {bits:#x}");
+            let mut call = Call {
+                slots: vec![bits],
+                strings: Vec::new(),
+                next: 0,
+            };
+            assert_eq!(
+                format_legacy_subset(template.as_bytes(), &mut call, legacy),
+                Ok(expected.as_bytes().to_vec()),
+                "{template} {bits:#x}"
+            );
         }
         let mut call = Call {
             slots: vec![f64::INFINITY.to_bits()],

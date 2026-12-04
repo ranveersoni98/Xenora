@@ -799,6 +799,11 @@ fn launch_worker(
             .arg("--max-executable-bytes")
             .arg(options.executable_budget.to_string());
         if options.trace {
+            eprintln!(
+                "trace session-config supervisor modules={} packages={}",
+                options.modules.len(),
+                options.package.len()
+            );
             command.arg("--trace");
         }
         if let Some(digest) = options.digest {
@@ -1423,7 +1428,13 @@ fn run_program_inner(
             eprintln!("trace com-inproc-configured={}", options.com_inproc.len());
         }
     }
-    if options.trace && !provisioned.is_empty() {
+    if options.trace {
+        eprintln!(
+            "trace session-config worker modules={} packages={} admitted={}",
+            options.modules.len(),
+            options.package.len(),
+            provisioned.len()
+        );
         eprintln!(
             "trace provisioned-modules={} store-bytes={}",
             provisioned.len(),

@@ -4064,7 +4064,12 @@ mod tests {
             "LXXXIX Windows reference: {matches} matches, {} mismatches, {unsupported} explicitly unsupported out of 950 option cases",
             mismatches.len()
         );
-        assert!(matches > 0);
+        assert_eq!(matches + unsupported + mismatches.len(), 950);
+        assert_eq!(
+            unsupported, 0,
+            "reference cases must not be silently skipped"
+        );
+        assert_eq!(matches, 950, "all measured option cases must match");
         assert!(
             mismatches.is_empty(),
             "{}",

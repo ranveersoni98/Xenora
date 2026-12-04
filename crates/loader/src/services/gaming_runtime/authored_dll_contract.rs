@@ -36,6 +36,11 @@ pub const EXPORTS: [(&str, u16); 7] = [
 /// This interface must not be used to supply fabricated platform identity,
 /// account, purchase, authentication or entitlement information.
 pub trait AuthoredDllProvider: Send + Sync + 'static {
+    /// Version representation is part of the authored fixture contract.
+    /// Existing providers keep their original checked 32-bit ABI.
+    fn version_encoding(&self) -> FixtureVersionEncoding {
+        FixtureVersionEncoding::CheckedU32
+    }
     fn accepts(&self, init: &InitRequest) -> bool;
     /// Acquire exactly one real guest COM reference. No host pointers.
     /// None means unsupported; providers own their actual interface lifetimes.
@@ -54,11 +59,47 @@ pub trait AuthoredDllProvider: Send + Sync + 'static {
     }
 }
 
+/// Explicitly selected by an independently authored fixture provider.
+/// Packed64 is not an assertion about the retail DLL's private ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixtureVersionEncoding {
+    CheckedU32,
+    Packed64,
+}
+
+/// Public GDK XVersion layout: four little-endian 16-bit components.
+/// Representation only; no version admission or platform identity implied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PackedVersion {
+    pub major: u16,
+    pub minor: u16,
+    pub build: u16,
+    pub revision: u16,
+}
+
+impl PackedVersion {
+    pub const fn from_raw(raw: u64) -> Self {
+        Self {
+            major: raw as u16,
+            minor: (raw >> 16) as u16,
+            build: (raw >> 32) as u16,
+            revision: (raw >> 48) as u16,
+        }
+    }
+
+    pub const fn to_raw(self) -> u64 {
+        (self.major as u64)
+            | ((self.minor as u64) << 16)
+            | ((self.build as u64) << 32)
+            | ((self.revision as u64) << 48)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InitRequest {
     pub generation: u8,
-    pub gdk_version: u32,
-    pub services_version: u32,
+    pub gdk_version: u64,
+    pub services_version: u64,
     pub mode: Option<u8>,
 }
 
@@ -130,9 +171,14 @@ impl AuthoredDllContract {
     }
 }
 
-fn request(generation: u8, args: &Win64Args, memory: &GuestMemory) -> Option<InitRequest> {
-    if args.rcx > u32::MAX as u64
-        || args.rdx > u32::MAX as u64
+fn request(
+    generation: u8,
+    args: &Win64Args,
+    memory: &GuestMemory,
+    encoding: FixtureVersionEncoding,
+) -> Option<InitRequest> {
+    if (encoding == FixtureVersionEncoding::CheckedU32
+        && (args.rcx > u32::MAX as u64 || args.rdx > u32::MAX as u64))
         || (generation != 0 && args.r8 > u8::MAX as u64)
     {
         return None;
@@ -150,8 +196,8 @@ fn request(generation: u8, args: &Win64Args, memory: &GuestMemory) -> Option<Ini
     }
     Some(InitRequest {
         generation,
-        gdk_version: args.rcx as u32,
-        services_version: args.rdx as u32,
+        gdk_version: args.rcx,
+        services_version: args.rdx,
         mode: (generation != 0).then_some(args.r8 as u8),
     })
 }
@@ -196,7 +242,7 @@ pub fn register_authored_dll_contract(
         let provider = Arc::clone(&provider);
         let traced = *name;
         registry.register_with_status(DLL, name, ServiceStatus::Partial, move |a, _, m| {
-            let Some(req) = request(generation as u8, a, m) else {
+            let Some(req) = request(generation as u8, a, m, provider.version_encoding()) else {
                 if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
                     eprintln!("[runtime-contract] api={traced} result=invalid-arguments");
                 }
@@ -366,6 +412,110 @@ mod tests {
         )
         .unwrap()
     }
+    // Arbitrary authored fixture versions, not values from any retail title.
+    const PACKED_GDK: u64 = 0x0004_0003_0002_0001;
+    const PACKED_SERVICES: u64 = 0x0008_0007_0006_0005;
+
+    struct PackedFixture;
+    impl AuthoredDllProvider for PackedFixture {
+        fn version_encoding(&self) -> FixtureVersionEncoding {
+            FixtureVersionEncoding::Packed64
+        }
+        fn accepts(&self, r: &InitRequest) -> bool {
+            r.gdk_version == PACKED_GDK
+                && r.services_version == PACKED_SERVICES
+                && r.mode.is_none_or(|m| m == 2)
+        }
+        fn acquire(
+            &self,
+            _: [u8; 16],
+            _: [u8; 16],
+            _: u64,
+            _: &mut GuestMemory,
+        ) -> Result<Option<u64>, ExitReason> {
+            Ok(None)
+        }
+        fn active_objects(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn lxxviii_packed_version_roundtrip() {
+        let v = PackedVersion::from_raw(PACKED_GDK);
+        assert_eq!((v.major, v.minor, v.build, v.revision), (1, 2, 3, 4));
+        assert_eq!(v.to_raw(), PACKED_GDK);
+        for raw in [0, u64::MAX, 1 << 32, 1 << 48, PACKED_SERVICES] {
+            assert_eq!(PackedVersion::from_raw(raw).to_raw(), raw);
+        }
+    }
+
+    #[test]
+    fn lxxviii_packed_fixture_requires_exact_full_versions() {
+        let mut registry = ImportRegistry::new();
+        let contract =
+            register_authored_dll_contract(&mut registry, Arc::new(PackedFixture)).unwrap();
+        let mut memory = GuestMemory::new();
+        for (gdk, services) in [
+            (PACKED_GDK ^ (1 << 32), PACKED_SERVICES),
+            (PACKED_GDK, PACKED_SERVICES ^ (1 << 48)),
+            (PACKED_GDK & 0xffff_ffff, PACKED_SERVICES),
+        ] {
+            assert_eq!(
+                call(
+                    &registry,
+                    &mut memory,
+                    "InitializeApiImplEx2",
+                    [gdk, services, 2, 0]
+                ),
+                VERSION_MISMATCH
+            );
+            assert_eq!(contract.references(), 0);
+        }
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [PACKED_GDK, PACKED_SERVICES, 2, 0]
+            ),
+            0
+        );
+        assert_eq!(contract.references(), 1);
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [PACKED_GDK, PACKED_SERVICES, 3, 0]
+            ),
+            VERSION_MISMATCH
+        );
+        assert_eq!(contract.references(), 1);
+        assert_eq!(
+            call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]),
+            0
+        );
+        assert_eq!(contract.references(), 0);
+    }
+
+    #[test]
+    fn lxxviii_legacy_fixture_still_rejects_wide_arguments() {
+        let mut registry = ImportRegistry::new();
+        let contract = register_authored_dll_contract(&mut registry, Arc::new(Fixture)).unwrap();
+        let mut memory = GuestMemory::new();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImpl",
+                [(1 << 32) | 123, 456, 0, 0]
+            ),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(contract.references(), 0);
+    }
+
     #[test]
     fn phoenix_vii_dll_reference_count_and_refusals() {
         let mut registry = ImportRegistry::new();

@@ -9,6 +9,8 @@ pub mod arm64;
 pub(crate) mod bvh_reference;
 pub mod com_wire;
 pub mod com_rpc;
+#[cfg(feature = "native-xsd")]
+pub mod xml_schema;
 pub mod compat_report;
 pub mod cpu;
 pub mod dbt;

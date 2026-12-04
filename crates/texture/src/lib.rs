@@ -17,6 +17,10 @@ mod footprint;
 
 pub mod sampler;
 
+pub mod compare;
+
+pub use compare::sample_depth_comparison;
+
 mod tiled_bc;
 
 pub mod tiling;
@@ -38,7 +42,8 @@ pub use footprint::{
 };
 
 pub use sampler::{
-    AddressMode, BorderColor, FilterMode, SamplerDesc, SamplerError, TextureMetadata,
+    AddressMode, BorderColor, FilterMode, SamplerCompareFunction, SamplerDesc, SamplerError,
+    TextureMetadata,
 };
 
 pub use tiled_bc::{

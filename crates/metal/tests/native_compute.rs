@@ -34,6 +34,8 @@ mod texture_bc_alpha;
 mod texture_bc_channel;
 #[path = "native/texture_bptc.rs"]
 mod texture_bptc;
+#[path = "native/texture_depth.rs"]
+mod texture_depth;
 #[path = "native/texture_detile.rs"]
 mod texture_detile;
 #[path = "native/texture_sampling.rs"]

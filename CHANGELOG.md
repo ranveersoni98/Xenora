@@ -6,6 +6,12 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add host-authored native comparison-sampler depth fixtures: typed
+  reference-against-texel compare state, independent single-level software
+  comparison semantics, bounded shared `Depth32Float` textures, and an original
+  Metal `sample_compare` probe validated locally on Apple Silicon. Guest
+  comparison-sample translation and shadow-map compatibility remain unsupported.
+
 - Phoenix XCIII: report supervisor and worker module configuration
   counts, including empty stores, and verify CLI provisioning handoff.
 

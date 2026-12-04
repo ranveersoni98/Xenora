@@ -3051,6 +3051,32 @@ that every backend performs every check in the same place.
   uploads keep their declared pitches and reject lengths that do not satisfy
   the pitched layout.
 
+### Native comparison-sampler depth fixtures
+
+`SamplerDesc::compare` carries an optional typed comparison function. Following
+Apple's [Metal Shading Language Specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf),
+the comparison operation is defined as reference value against depth texel: for
+example `Less` passes when `reference < texel`. Each fetched texel is compared
+independently to produce 0 or 1, and ordinary nearest or linear filtering then
+blends those comparison results. `xenora_texture::compare::sample_depth_comparison`
+implements this contract independently in software for one normalized,
+single-level 2D depth texture. That narrow reference requires matching
+minification and magnification filters, rejects a nonzero explicit mip, and
+rejects border addressing because border comparison behavior has not been
+independently verified in this fixture contract.
+
+`MetalDepth32Texture` is a bounded shared-storage single-level `Depth32Float`
+texture with dimensions up to 2048 texels per axis and tightly packed upload
+values in `0.0..=1.0`. `NativeCompute::probe_depth32_compare` binds it to an
+original MSL compute kernel calling `sample_compare` at level zero and returns
+up to 64 coverage values. The probe enforces the same comparison, filtering and
+border restrictions before encoding. Native tests compare every programmed
+compare function, nearest filtering and linear filtering against the software
+reference under Metal API and GPU validation. This is host-authored fixture
+infrastructure only: translated guest comparison instructions, depth/stencil
+rendering integration, cube or array depth textures, shadow-map compatibility,
+Xbox hardware behavior and game execution are not implemented or claimed.
+
 ### Compatibility and future work
 
 The original fixtures described in the linked contracts stay within these

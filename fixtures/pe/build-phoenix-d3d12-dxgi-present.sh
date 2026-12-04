@@ -68,9 +68,16 @@ EXPORTS
     D3D12CreateDevice
     D3D12SerializeVersionedRootSignature
 DEF
+cat > xgameruntime.def <<'DEF'
+LIBRARY xgameruntime.dll
+EXPORTS
+    XGameRuntimeInitialize
+    XGameRuntimeUninitialize
+DEF
 for module in kernel32 user32 dxgi d3d12; do
     link /lib "/def:$module.def" /machine:x64 "/out:$module.lib"
 done
+link /lib /def:xgameruntime.def /machine:x64 /out:xgameruntime.lib
 
 arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
     -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
@@ -78,8 +85,18 @@ arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
 link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
     /out:phoenix-d3d12-dxgi-present.exe guest.obj kernel32.lib user32.lib dxgi.lib d3d12.lib
 
+arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -O1 -Wall -Wextra -Werror \
+    -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
+    -DSYNTHETIC_RUNTIME_LIFECYCLE \
+    -c "$here/phoenix-d3d12-dxgi-present.c" -o runtime-guest.obj
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    /out:phoenix-runtime-d3d12-dxgi-present.exe runtime-guest.obj \
+    kernel32.lib user32.lib dxgi.lib d3d12.lib xgameruntime.lib
+
 if "$check"; then
     cmp phoenix-d3d12-dxgi-present.exe "$here/phoenix-d3d12-dxgi-present.exe"
+    cmp phoenix-runtime-d3d12-dxgi-present.exe "$here/phoenix-runtime-d3d12-dxgi-present.exe"
 else
     install -m 0644 phoenix-d3d12-dxgi-present.exe "$here/phoenix-d3d12-dxgi-present.exe"
+    install -m 0644 phoenix-runtime-d3d12-dxgi-present.exe "$here/phoenix-runtime-d3d12-dxgi-present.exe"
 fi

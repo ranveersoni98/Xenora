@@ -10,6 +10,10 @@ mod schema_fixture;
 #[cfg(feature = "native-xsd")]
 mod schema_dispatch;
 #[cfg(feature = "native-xsd")]
+mod document_fixture;
+#[cfg(feature = "native-xsd")]
+pub use document_fixture::{register_document_fixture, DOCUMENT_CLASS_ID, IID_DOCUMENT_FIXTURE};
+#[cfg(feature = "native-xsd")]
 pub use schema_dispatch::{register_schema_dispatch_fixture, SCHEMA_DISPATCH_CLASS_ID, IID_DISPATCH};
 #[cfg(feature = "native-xsd")]
 pub use schema_fixture::{register_schema_fixture, SCHEMA_CLASS_ID, IID_SCHEMA_FIXTURE};
@@ -59,6 +63,8 @@ enum Class {
     Schema,
     #[cfg(feature = "native-xsd")]
     SchemaDispatch,
+    #[cfg(feature = "native-xsd")]
+    Document,
 }
 struct Object {
     kind: Kind,
@@ -67,6 +73,8 @@ struct Object {
     apartment: ApartmentIdentity,
     #[cfg(feature = "native-xsd")]
     schema: Option<crate::xml_schema::SchemaCache>,
+    #[cfg(feature = "native-xsd")]
+    document: Option<crate::xml_schema::XmlDocument>,
 }
 #[derive(Default)]
 pub(super) struct Fixture {
@@ -75,6 +83,8 @@ pub(super) struct Fixture {
     schema_methods: Option<[u64; 4]>,
     #[cfg(feature = "native-xsd")]
     schema_dispatch_methods: Option<[u64; 4]>,
+    #[cfg(feature = "native-xsd")]
+    document_methods: Option<[u64; 4]>,
     classes: BTreeMap<[u8; 16], Class>,
     heap: Option<u64>,
     objects: BTreeMap<u64, Object>,
@@ -216,7 +226,7 @@ fn supports(kind: Kind, class: Class, iid: &[u8; 16]) -> bool {
         || (kind == Kind::Object && class == Class::Value && *iid == IID_VALUE)
         || {
             #[cfg(feature = "native-xsd")]
-            { kind == Kind::Object && ((class == Class::Schema && *iid == IID_SCHEMA_FIXTURE) || (class == Class::SchemaDispatch && *iid == IID_DISPATCH)) }
+            { kind == Kind::Object && ((class == Class::Schema && *iid == IID_SCHEMA_FIXTURE) || (class == Class::SchemaDispatch && *iid == IID_DISPATCH) || (class == Class::Document && *iid == IID_DOCUMENT_FIXTURE)) }
             #[cfg(not(feature = "native-xsd"))]
             { false }
         }
@@ -248,6 +258,7 @@ impl Fixture {
         let schema_methods = match (kind, class) {
             (Kind::Object, Class::Schema) => Some(self.schema_methods.ok_or(UNSUPPORTED)?),
             (Kind::Object, Class::SchemaDispatch) => Some(self.schema_dispatch_methods.ok_or(UNSUPPORTED)?),
+            (Kind::Object, Class::Document) => Some(self.document_methods.ok_or(UNSUPPORTED)?),
             _ => None,
         };
         #[cfg(feature = "native-xsd")]
@@ -273,7 +284,7 @@ impl Fixture {
             }
             (Kind::Object, Class::Unknown) => {}
             #[cfg(feature = "native-xsd")]
-            (Kind::Object, Class::Schema | Class::SchemaDispatch) => {
+            (Kind::Object, Class::Schema | Class::SchemaDispatch | Class::Document) => {
                 for (i, method) in schema_methods.expect("schema methods preflighted").iter().enumerate() {
                     data[32 + i * 8..40 + i * 8].copy_from_slice(&method.to_le_bytes());
                 }
@@ -292,6 +303,8 @@ impl Fixture {
                 apartment,
                 #[cfg(feature = "native-xsd")]
                 schema: if kind == Kind::Object && matches!(class, Class::Schema | Class::SchemaDispatch) { Some(crate::xml_schema::SchemaCache::default()) } else { None },
+                #[cfg(feature = "native-xsd")]
+                document: None,
             },
         );
         Ok(address)

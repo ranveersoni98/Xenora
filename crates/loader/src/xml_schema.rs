@@ -246,3 +246,66 @@ mod tests {
         assert_eq!(c.add("urn:fixture", SCHEMA), Ok(()));
     }
 }
+
+/// A bounded, read-only element tree. Text and attributes remain in the
+/// original XML source; this is not a mutable DOM or an MSXML interface.
+#[derive(Debug, PartialEq, Eq)]
+pub struct XmlElement {
+    pub parent: Option<usize>,
+    pub local_name: String,
+    pub namespace: String,
+}
+pub struct XmlDocument {
+    source: String,
+    elements: Vec<XmlElement>,
+}
+impl XmlDocument {
+    pub fn source(&self) -> &str { &self.source }
+    pub fn elements(&self) -> &[XmlElement] { &self.elements }
+    pub fn parse(xml: &str) -> Result<Self, SchemaError> {
+        let _guard = native_guard()?;
+        preflight_locked(xml,None)?;
+        let mut elements = Vec::new();
+        let mut ancestors = Vec::new();
+        let mut bytes = xml.len();
+        // Reader and all borrowed native strings remain scoped to the lock.
+        unsafe {
+            let reader = Owned::new(xmlReaderForMemory(xml.as_ptr().cast(),xml.len() as c_int,ptr::null(),c"UTF-8".as_ptr(),OPTIONS),xmlFreeTextReader,SchemaError::MalformedXml)?;
+            loop {
+                match xmlTextReaderRead(reader.ptr()) {
+                    0 => break, 1 => (), _ => return Err(SchemaError::MalformedXml),
+                }
+                if xmlTextReaderNodeType(reader.ptr()) != 1 { continue; }
+                let depth = usize::try_from(xmlTextReaderDepth(reader.ptr())).map_err(|_|SchemaError::MalformedXml)?;
+                if depth > MAX_DEPTH as usize || depth > ancestors.len() || elements.len() >= MAX_NODES { return Err(SchemaError::Limit); }
+                ancestors.truncate(depth);
+                let copy = |p: *const c_char| -> Result<String,SchemaError> {
+                    if p.is_null() { return Ok(String::new()); }
+                    CStr::from_ptr(p).to_str().map(str::to_owned).map_err(|_|SchemaError::MalformedXml)
+                };
+                let local_name = copy(xmlTextReaderConstLocalName(reader.ptr()))?;
+                let namespace = copy(xmlTextReaderConstNamespaceUri(reader.ptr()))?;
+                bytes = bytes.checked_add(local_name.len()).and_then(|v|v.checked_add(namespace.len())).ok_or(SchemaError::Limit)?;
+                if bytes > MAX_TOTAL || local_name.is_empty() { return Err(SchemaError::Limit); }
+                let parent = ancestors.last().copied();
+                ancestors.push(elements.len());
+                elements.push(XmlElement { parent,local_name,namespace });
+            }
+        }
+        if elements.is_empty() { return Err(SchemaError::MalformedXml); }
+        Ok(Self {source:xml.to_owned(),elements})
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+    #[test]
+    fn phoenix_xliv_xlv_element_tree() {
+        let doc=XmlDocument::parse(r#"<r xmlns="urn:r"><a/><b><x:c xmlns:x="urn:x"/></b><d/></r>"#).unwrap();
+        assert_eq!(doc.elements().iter().map(|e|(e.local_name.as_str(),e.parent)).collect::<Vec<_>>(),vec![("r",None),("a",Some(0)),("b",Some(0)),("c",Some(2)),("d",Some(0))]);
+        assert_eq!(doc.elements()[3].namespace,"urn:x");
+        assert!(matches!(XmlDocument::parse("<r>"),Err(SchemaError::MalformedXml)));
+        assert!(matches!(XmlDocument::parse("<!DOCTYPE r SYSTEM 'file:///tmp/no'><r/>"),Err(SchemaError::UnsupportedXml)));
+    }
+}

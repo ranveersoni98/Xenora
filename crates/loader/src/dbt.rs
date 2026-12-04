@@ -363,26 +363,67 @@ struct LinkTarget {
     body_word: usize,
 }
 
-/// One static successor of a block: the guest address control reaches and the
-/// target installed for it, or 0.
+/// One successor of a block: the guest address control reaches and the
+/// target installed for it, or 0. Static successors have a fixed RIP.
 #[repr(C)]
 struct LinkSlot {
     target: u64,
     rip: u64,
     branch_site: Option<JitBranchSite>,
+    /// Dynamic successors are trained on the actual guest RIP.
+    dynamic: bool,
 }
 
 const TARGET_EPOCH_OFFSET: u32 = std::mem::offset_of!(LinkTarget, verified_epoch) as u32;
 const TARGET_START_OFFSET: u32 = std::mem::offset_of!(LinkTarget, start) as u32;
 const TARGET_BODY_OFFSET: u32 = std::mem::offset_of!(LinkTarget, body) as u32;
 const SLOT_TARGET_OFFSET: u32 = std::mem::offset_of!(LinkSlot, target) as u32;
+const SLOT_RIP_OFFSET: u32 = std::mem::offset_of!(LinkSlot, rip) as u32;
+
+/// Per-execution return-address stack. Entries name arena-owned continuation
+/// slots, never executable addresses. Clearing the depth makes all entries
+/// unreachable before the arena is recycled or the epoch is advanced.
+const RETURN_STACK_CAPACITY: usize = 32;
+#[derive(Default)]
+#[repr(C)]
+struct ReturnStack {
+    depth: u64,
+    slots: [u64; RETURN_STACK_CAPACITY],
+}
+
+const RETURN_STACK_DEPTH_OFFSET: u32 = std::mem::offset_of!(ReturnStack, depth) as u32;
+const RETURN_STACK_SLOTS_OFFSET: u16 = std::mem::offset_of!(ReturnStack, slots) as u16;
+
+/// Bounded, direct-mapped guest RIP lookup. Entries are populated only by
+/// dispatcher-selected full blocks and live exclusively within one execute.
+const RIP_HASH_SLOTS: usize = 64;
+const RIP_HASH_MASK: u64 = (RIP_HASH_SLOTS - 1) as u64;
+
+fn rip_hash_index(rip: u64) -> usize {
+    ((rip ^ (rip >> 4)) & RIP_HASH_MASK) as usize
+}
+
+/// Counters for the optional second prediction path after a dynamic-site or
+/// return-stack candidate fails. Probes may miss on key or epoch. The table
+/// is only probed when another full block is within the instruction budget.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RipHashMetrics {
+    pub probes: usize,
+    pub followed: usize,
+    pub insertions: usize,
+    pub evictions: usize,
+}
 
 /// The link records of one translated full block.
 struct BlockLinks {
     target: LinkTarget,
-    /// A block has at most two static successors, both sides of a `Jcc`.
+    /// A block has at most two static successors (both sides of a `Jcc`)
+    /// or one dynamic successor. A CALL can reserve slot 1 for its continuation.
     slots: [LinkSlot; 2],
     native_branch_publication: bool,
+    dynamic_link_prediction: bool,
+    return_stack_prediction: bool,
+    rip_hash_prediction: bool,
     branch_words: [Option<usize>; 2],
 }
 
@@ -400,7 +441,14 @@ struct LinkArena {
 const LINK_CHUNK: usize = 64;
 
 impl LinkArena {
-    fn allocate(&mut self, start: u64, native_branch_publication: bool) -> *mut BlockLinks {
+    fn allocate(
+        &mut self,
+        start: u64,
+        native_branch_publication: bool,
+        dynamic_link_prediction: bool,
+        return_stack_prediction: bool,
+        rip_hash_prediction: bool,
+    ) -> *mut BlockLinks {
         if self.chunks.is_empty() || self.used == LINK_CHUNK {
             let chunk: Box<[BlockLinks]> = (0..LINK_CHUNK)
                 .map(|_| BlockLinks {
@@ -416,14 +464,19 @@ impl LinkArena {
                             target: 0,
                             rip: 0,
                             branch_site: None,
+                            dynamic: false,
                         },
                         LinkSlot {
                             target: 0,
                             rip: 0,
                             branch_site: None,
+                            dynamic: false,
                         },
                     ],
                     native_branch_publication: false,
+                    dynamic_link_prediction: false,
+                    return_stack_prediction: false,
+                    rip_hash_prediction: false,
                     branch_words: [None; 2],
                 })
                 .collect();
@@ -437,6 +490,9 @@ impl LinkArena {
             let links = chunk.cast::<BlockLinks>().add(self.used);
             (*links).target.start = start;
             (*links).native_branch_publication = native_branch_publication;
+            (*links).dynamic_link_prediction = dynamic_link_prediction;
+            (*links).return_stack_prediction = return_stack_prediction;
+            (*links).rip_hash_prediction = rip_hash_prediction;
             self.used += 1;
             links
         }
@@ -550,6 +606,20 @@ impl CachedBlock {
 ///
 /// # Direct block linking
 ///
+/// An experimental constructor also allows a last-target prediction for
+/// native RET and indirect JMP/CALL. The checked guest stack or branch operand
+/// still determines the actual RIP before consulting a data-only slot.
+/// No prediction state participates in guest CPU state or crosses a run
+/// without the same verification epoch checks as static links. The optional
+/// return-address stack tracks checked CALL continuations in a 32-entry stack
+/// owned by one execution (one guest thread). RET consumes a prediction only
+/// when its checked guest stack target matches the recorded continuation.
+/// Every new run, epoch change or cache recycle discards outstanding entries.
+/// An optional second prediction path probes a slice-local direct-mapped RIP
+/// table after a dynamic candidate misses. It holds only full blocks already
+/// selected by the dispatcher, and tests the same exact target/epoch/budget
+/// conditions before branching.
+///
 /// A full block whose last instruction has static successors (the next
 /// instruction after a block that ends at the instruction quota, the target
 /// of a relative `JMP` or `CALL`, both sides of a `Jcc`) ends with an exit
@@ -608,12 +678,16 @@ pub struct DbtEngine {
     /// overrides it temporarily so every block reaches the dispatcher.
     linking: bool,
     native_branch_publication: bool,
+    dynamic_link_prediction: bool,
+    return_stack_prediction: bool,
+    rip_hash_prediction: bool,
     native_branch_publications: usize,
     hot_profiler: HotBlockProfiler,
     services: HashMap<u64, HostServiceFn>,
     pub import_registry: Option<crate::imports::ImportRegistry>,
     pub metrics: DbtMetrics,
     pub link_metrics: LinkMetrics,
+    pub rip_hash_metrics: RipHashMetrics,
     pub profile: DbtProfile,
     /// Whether the timing counters are collected. Disabled by default: the
     /// counters are diagnostic and must not tax normal guest execution.
@@ -646,12 +720,16 @@ impl DbtEngine {
             code_pages: CodePages::default(),
             linking: true,
             native_branch_publication: false,
+            dynamic_link_prediction: false,
+            return_stack_prediction: false,
+            rip_hash_prediction: false,
             native_branch_publications: 0,
             hot_profiler: HotBlockProfiler::default(),
             services: HashMap::new(),
             import_registry: None,
             metrics: DbtMetrics::default(),
             link_metrics: LinkMetrics::default(),
+            rip_hash_metrics: RipHashMetrics::default(),
             profile: DbtProfile::default(),
             profiling: false,
             exited: None,
@@ -717,6 +795,31 @@ impl DbtEngine {
     pub fn new_with_native_branch_publication(capacity: usize) -> Result<Self, JitError> {
         let mut engine = Self::new(capacity)?;
         engine.native_branch_publication = true;
+        Ok(engine)
+    }
+
+    /// Experimental last-target prediction for RET and indirect JMP/CALL exits.
+    /// Predictions use data-only link slots; the checked architectural
+    /// control transfer still executes before the native link guards.
+    pub fn new_with_dynamic_link_prediction(capacity: usize) -> Result<Self, JitError> {
+        let mut engine = Self::new(capacity)?;
+        engine.dynamic_link_prediction = true;
+        Ok(engine)
+    }
+
+    /// Experimental bounded return-address stack, with the indirect-site
+    /// cache as its fallback. Every run or slice starts with an empty stack.
+    pub fn new_with_return_stack_prediction(capacity: usize) -> Result<Self, JitError> {
+        let mut engine = Self::new_with_dynamic_link_prediction(capacity)?;
+        engine.return_stack_prediction = true;
+        Ok(engine)
+    }
+
+    /// Experimental direct-mapped RIP lookup after a dynamic-site or
+    /// return-stack prediction misses. Entries are local to each run/slice.
+    pub fn new_with_rip_hash_prediction(capacity: usize) -> Result<Self, JitError> {
+        let mut engine = Self::new_with_return_stack_prediction(capacity)?;
+        engine.rip_hash_prediction = true;
         Ok(engine)
     }
 
@@ -982,6 +1085,8 @@ impl DbtEngine {
         // The slot a block's exit stub could not follow, for the block the
         // dispatcher selects next.
         let mut missed_slot: *mut LinkSlot = std::ptr::null_mut();
+        let mut return_stack = ReturnStack::default();
+        let mut hash_targets = [0; RIP_HASH_SLOTS];
 
         while instructions_count < max_instructions {
             // Check if current RIP is an attached import registry trampoline
@@ -992,6 +1097,10 @@ impl DbtEngine {
                 let dispatched = registry.dispatch(cpu.rip, cpu, memory);
                 // A service may change guest memory, its mappings and the
                 // trampolines themselves.
+                return_stack.depth = 0;
+                if self.rip_hash_prediction {
+                    hash_targets.fill(0);
+                }
                 self.advance_epoch();
                 missed_slot = std::ptr::null_mut();
                 if let Err(reason) = dispatched {
@@ -1009,6 +1118,10 @@ impl DbtEngine {
             if let Some(service) = self.services.get(&cpu.rip) {
                 self.metrics.service_calls += 1;
                 let served = service(cpu, memory);
+                return_stack.depth = 0;
+                if self.rip_hash_prediction {
+                    hash_targets.fill(0);
+                }
                 self.advance_epoch();
                 missed_slot = std::ptr::null_mut();
                 if let Err(reason) = served {
@@ -1049,6 +1162,10 @@ impl DbtEngine {
                 && self.jit.used() != 0
             {
                 missed_slot = std::ptr::null_mut();
+                return_stack.depth = 0;
+                if self.rip_hash_prediction {
+                    hash_targets.fill(0);
+                }
                 self.recycle_jit();
                 block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
             }
@@ -1065,6 +1182,10 @@ impl DbtEngine {
                         );
                     }
                     let dispatched = crate::exceptions::dispatch_fault(reason, true, cpu, memory);
+                    return_stack.depth = 0;
+                    if self.rip_hash_prediction {
+                        hash_targets.fill(0);
+                    }
                     self.advance_epoch();
                     missed_slot = std::ptr::null_mut();
                     let exit = match dispatched {
@@ -1083,6 +1204,22 @@ impl DbtEngine {
             };
             let slot = std::mem::replace(&mut missed_slot, std::ptr::null_mut());
             self.install_link(slot, &selected, cpu.rip);
+            if self.rip_hash_prediction && self.links_enabled() && !selected.links.is_null() {
+                // SAFETY: the selected full block has just passed dispatcher
+                // verification, and every nonzero bucket names a live arena
+                // record. Buckets are cleared before the arena is recycled.
+                unsafe {
+                    let target = std::ptr::addr_of!((*selected.links).target) as u64;
+                    let old = &mut hash_targets[rip_hash_index(cpu.rip)];
+                    if *old != target {
+                        if *old != 0 && (*(*old as *const LinkTarget)).start != cpu.rip {
+                            self.rip_hash_metrics.evictions += 1;
+                        }
+                        *old = target;
+                        self.rip_hash_metrics.insertions += 1;
+                    }
+                }
+            }
 
             // Execute native ARM64 translated block!
             // Signature: extern "C" fn(cpu_state_ptr: *mut u64, guest_memory_ctx: *mut (GuestMemory, ExitReason)) -> u32
@@ -1117,6 +1254,10 @@ impl DbtEngine {
                 guest_memory_calls: 0,
                 profile_helpers: self.profiling,
                 vector_scratch: [0; 2],
+                return_stack: &mut return_stack,
+                hash_targets: hash_targets.as_ptr(),
+                hash_probes: 0,
+                hash_followed: 0,
             };
 
             self.metrics.dbt_dispatches += 1;
@@ -1132,6 +1273,10 @@ impl DbtEngine {
             self.metrics.interpreter_fallbacks += ctx.helper_instructions as usize;
             self.profile.guest_memory_helper_calls += ctx.guest_memory_calls;
             self.link_metrics.links_followed += ctx.links_followed as usize;
+            if self.rip_hash_prediction {
+                self.rip_hash_metrics.probes += ctx.hash_probes as usize;
+                self.rip_hash_metrics.followed += ctx.hash_followed as usize;
+            }
             if self.hot_profiler.enabled {
                 self.hot_profiler.record(
                     selected.key,
@@ -1143,6 +1288,10 @@ impl DbtEngine {
             if ctx.epoch != self.epoch || ctx.exit_reason.is_some() {
                 // Guest code may have changed, or a fault dispatch may write
                 // guest memory next.
+                return_stack.depth = 0;
+                if self.rip_hash_prediction {
+                    hash_targets.fill(0);
+                }
                 self.advance_epoch();
             }
 
@@ -1180,7 +1329,7 @@ impl DbtEngine {
 
     /// Point `slot`, which a block's exit stub could not follow, at the block
     /// the dispatcher then selected, when that is a full block for the
-    /// slot's own successor address.
+    /// actual successor address. Static slots also require their fixed RIP.
     fn install_link(&mut self, slot: *mut LinkSlot, selected: &SelectedBlock, rip: u64) {
         if slot.is_null() || selected.links.is_null() || !self.links_enabled() {
             return;
@@ -1188,7 +1337,7 @@ impl DbtEngine {
         // SAFETY: slots and targets are owned by `self.links` and outlive
         // this call; no translated code runs while the dispatcher holds them.
         unsafe {
-            if (*slot).rip != rip || (*selected.links).target.start != rip {
+            if (!(*slot).dynamic && (*slot).rip != rip) || (*selected.links).target.start != rip {
                 return;
             }
             let target = std::ptr::addr_of!((*selected.links).target) as u64;
@@ -1212,6 +1361,7 @@ impl DbtEngine {
                         return;
                     }
                 }
+                (*slot).rip = rip;
                 (*slot).target = target;
                 self.link_metrics.links_installed += 1;
             }
@@ -1407,8 +1557,13 @@ impl DbtEngine {
         // selected only when less than a full block of budget is left. Every
         // full block can be a target, whatever its own last instruction.
         let links = if block_limit == MAX_BLOCK_INSTRUCTIONS {
-            self.links
-                .allocate(start_rip, self.native_branch_publication)
+            self.links.allocate(
+                start_rip,
+                self.native_branch_publication,
+                self.dynamic_link_prediction,
+                self.return_stack_prediction,
+                self.rip_hash_prediction,
+            )
         } else {
             std::ptr::null_mut()
         };
@@ -1638,9 +1793,25 @@ fn emit_translation_words(
         && let Some(links) = links
     {
         let (successors, count) = static_successors(insns, rip);
-        if count > 0 {
+        let last = insns.last().expect("a translated block has instructions");
+        if links.return_stack_prediction && is_native(last) && last.op == Op::Call {
             portable = false;
-            emit_link_exit(asm, links, &successors[..count], insns.len() as u64);
+            // The CALL has already completed its checked guest stack write.
+            // Slot 0 is reserved for the callee (static or dynamic);
+            // slot 1 names the continuation.
+            links.slots[1].rip = last.next_rip();
+            emit_return_stack_push(asm, &mut links.slots[1]);
+        }
+        if count > 0 || (links.dynamic_link_prediction && dynamic_successor(insns)) {
+            portable = false;
+            let predict_return = links.return_stack_prediction && last.op == Op::Ret;
+            emit_link_exit(
+                asm,
+                links,
+                &successors[..count],
+                insns.len() as u64,
+                predict_return,
+            );
         }
     }
 
@@ -1678,8 +1849,7 @@ fn static_successors(insns: &[Insn], next: u64) -> ([u64; 2], usize) {
         return ([next, 0], 1);
     }
     if !is_native(last) || last.encoding != Encoding::Rel {
-        // RET, indirect branches and terminators run by the shared
-        // semantics go through the dispatcher.
+        // RET and indirect branches have no statically known successor.
         return ([0; 2], 0);
     }
     match last.op {
@@ -1690,17 +1860,92 @@ fn static_successors(insns: &[Insn], next: u64) -> ([u64; 2], usize) {
     }
 }
 
-/// Emit the exit stub of a full block with static successors. It follows the
-/// link of the successor that the guest RIP names when the conditions in the
+/// These native transfers compute and commit the actual (checked) guest RIP
+/// before a prediction is consulted. CALL also completes its stack write.
+fn dynamic_successor(insns: &[Insn]) -> bool {
+    insns.last().is_some_and(|last| {
+        is_native(last)
+            && (last.op == Op::Ret
+                || (matches!(last.op, Op::Jmp | Op::Call) && last.encoding != Encoding::Rel))
+    })
+}
+
+/// Record a CALL's continuation after its architectural effects complete.
+/// On overflow discard the older predictions and start a new bounded stack.
+fn emit_return_stack_push(asm: &mut Arm64Assembler, slot: &mut LinkSlot) {
+    asm.ldr_uoff_64(X9, X20, BLOCK_CTX_RETURN_STACK_OFFSET);
+    asm.ldr_uoff_64(X10, X9, RETURN_STACK_DEPTH_OFFSET);
+    asm.load_imm_64(X11, RETURN_STACK_CAPACITY as u64);
+    asm.cmp_reg_64(X10, X11);
+    asm.csel_64(X10, X10, XZR, Condition::Cc);
+    asm.add_imm_64(X11, X9, RETURN_STACK_SLOTS_OFFSET);
+    asm.load_imm_64(X12, 3);
+    asm.lslv_64(X12, X10, X12);
+    asm.load_imm_64(X13, std::ptr::from_mut(slot) as u64);
+    asm.str_reg_64(X13, X11, X12);
+    asm.add_imm_64(X10, X10, 1);
+    asm.str_uoff_64(X10, X9, RETURN_STACK_DEPTH_OFFSET);
+}
+
+/// Pop a CALL continuation only after RET has read and committed the actual
+/// guest stack target. The selected slot is still subjected to the ordinary
+/// target verification and budget guards before any native code is entered.
+/// Returns the branch to those guards, with X11 naming the predicted slot.
+fn emit_return_stack_pop(asm: &mut Arm64Assembler) -> usize {
+    // X9 is the actual guest RIP, and must survive the prediction.
+    asm.ldr_uoff_64(X10, X20, BLOCK_CTX_RETURN_STACK_OFFSET);
+    asm.ldr_uoff_64(X11, X10, RETURN_STACK_DEPTH_OFFSET);
+    let empty = asm.current_offset();
+    asm.cbz_64(X11, 0);
+    asm.sub_imm_64(X11, X11, 1);
+    asm.str_uoff_64(X11, X10, RETURN_STACK_DEPTH_OFFSET);
+    asm.add_imm_64(X12, X10, RETURN_STACK_SLOTS_OFFSET);
+    asm.load_imm_64(X13, 3);
+    asm.lslv_64(X11, X11, X13);
+    asm.ldr_reg_64(X11, X12, X11);
+    asm.ldr_uoff_64(X12, X11, SLOT_RIP_OFFSET);
+    asm.cmp_reg_64(X12, X9);
+    let mismatch = asm.current_offset();
+    asm.b_cond(Condition::Ne, 0);
+    let matched = asm.current_offset();
+    asm.b(0);
+    // A non-LIFO return may change the guest stack arbitrarily. Drop every
+    // outstanding prediction and let the ordinary indirect-site cache try.
+    let clear = asm.current_offset();
+    asm.patch_b_cond(mismatch, Condition::Ne, clear as i32 - mismatch as i32);
+    asm.str_uoff_64(XZR, X10, RETURN_STACK_DEPTH_OFFSET);
+    let absent = asm.current_offset();
+    asm.patch_cbz_64(empty, X11, absent as i32 - empty as i32);
+    matched
+}
+
+/// Emit the exit stub of a full block with static or predicted successors.
+/// It follows the link that the guest RIP names when the conditions in the
 /// [`DbtEngine`] documentation hold. Otherwise it records that slot for the
 /// dispatcher and falls through to the block's ordinary return of `len`.
-fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: &[u64], len: u64) {
+fn emit_link_exit(
+    asm: &mut Arm64Assembler,
+    links: &mut BlockLinks,
+    successors: &[u64],
+    len: u64,
+    predict_return: bool,
+) {
     let slots = &mut links.slots;
     asm.ldr_uoff_64(X9, X19, RIP_OFFSET);
     // With two successors, the first (a Jcc's target) is tested and the
     // second is taken otherwise. The start check below still requires the
     // target to begin at the guest RIP.
     let mut to_check = None;
+    if successors.is_empty() {
+        if predict_return {
+            to_check = Some(emit_return_stack_pop(asm));
+        }
+        // A dynamic site has one replaceable target. Only the dispatcher can
+        // update it, and the ordinary target-start check compares the actual
+        // RIP before entering native code. Never publish a direct branch here.
+        slots[0].dynamic = true;
+        asm.load_imm_64(X11, std::ptr::from_mut(&mut slots[0]) as u64);
+    }
     for (index, (&rip, slot)) in successors.iter().zip(slots.iter_mut()).enumerate() {
         slot.rip = rip;
         let address = std::ptr::from_mut(slot) as u64;
@@ -1743,6 +1988,7 @@ fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: 
     let over_budget = asm.current_offset();
     asm.b_cond(Condition::Cc, 0);
     // Follow the link: charge this block, then enter the target.
+    let follow = asm.current_offset();
     asm.str_uoff_64(X13, X20, BLOCK_CTX_HEADROOM_OFFSET);
     asm.ldr_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
     asm.add_imm_64(X13, X13, 1);
@@ -1777,16 +2023,67 @@ fn emit_link_exit(asm: &mut Arm64Assembler, links: &mut BlockLinks, successors: 
     }
     asm.ldr_uoff_64(X13, X12, TARGET_BODY_OFFSET);
     asm.br(X13);
-    let exit = asm.current_offset();
-    asm.patch_cbz_64(no_target, X12, exit as i32 - no_target as i32);
-    for (branch, condition) in [
-        (unverified, Condition::Ne),
-        (elsewhere, Condition::Ne),
-        (over_budget, Condition::Cc),
-    ] {
-        asm.patch_b_cond(branch, condition, exit as i32 - branch as i32);
+    // Only dynamic exits may use the second prediction path. Keep X11 (the
+    // original site or return slot) unchanged for dispatcher training if the
+    // hash misses. The site budget failure needs no second lookup.
+    let miss = asm.current_offset();
+    if successors.is_empty() && links.rip_hash_prediction {
+        emit_rip_hash_probe(asm, len, follow);
     }
+    let exit = asm.current_offset();
+    asm.patch_cbz_64(no_target, X12, miss as i32 - no_target as i32);
+    for branch in [unverified, elsewhere] {
+        asm.patch_b_cond(branch, Condition::Ne, miss as i32 - branch as i32);
+    }
+    asm.patch_b_cond(over_budget, Condition::Cc, exit as i32 - over_budget as i32);
     asm.str_uoff_64(X11, X20, BLOCK_CTX_MISSED_SLOT_OFFSET);
+}
+
+/// Inline second-level lookup for a checked dynamic transfer. Buckets contain
+/// only arena-owned LinkTarget pointers selected in this execute invocation.
+/// All key/epoch/budget failures fall through to the dispatcher; a hit jumps
+/// to the ordinary guarded link-follow path with X12 and X13 populated.
+fn emit_rip_hash_probe(asm: &mut Arm64Assembler, len: u64, follow: usize) {
+    // A second lookup cannot help if the dispatcher would stop or select a
+    // shortened block. Keep the charged headroom in a scratch register.
+    asm.ldr_uoff_64(X15, X20, BLOCK_CTX_HEADROOM_OFFSET);
+    asm.load_imm_64(X14, len);
+    asm.subs_reg_64(X15, X15, X14);
+    let over_budget = asm.current_offset();
+    asm.b_cond(Condition::Cc, 0);
+    asm.ldr_uoff_64(X10, X20, BLOCK_CTX_HASH_PROBES_OFFSET);
+    asm.add_imm_64(X10, X10, 1);
+    asm.str_uoff_64(X10, X20, BLOCK_CTX_HASH_PROBES_OFFSET);
+    // Same direct-map function as rip_hash_index: ((RIP ^ (RIP >> 4)) & 63).
+    asm.lsr_imm_64(X10, X9, 4);
+    asm.eor_reg_64(X10, X10, X9);
+    asm.load_imm_64(X13, RIP_HASH_MASK);
+    asm.and_reg_64(X10, X10, X13);
+    asm.ldr_uoff_64(X14, X20, BLOCK_CTX_HASH_TARGETS_OFFSET);
+    asm.add_reg_shifted_64(X14, X14, X10, 3);
+    asm.ldr_uoff_64(X12, X14, 0);
+    let absent = asm.current_offset();
+    asm.cbz_64(X12, 0);
+    asm.ldr_uoff_64(X13, X12, TARGET_EPOCH_OFFSET);
+    asm.ldr_uoff_64(X14, X20, BLOCK_CTX_EPOCH_OFFSET);
+    asm.cmp_reg_64(X13, X14);
+    let stale = asm.current_offset();
+    asm.b_cond(Condition::Ne, 0);
+    asm.ldr_uoff_64(X13, X12, TARGET_START_OFFSET);
+    asm.cmp_reg_64(X13, X9);
+    let collision = asm.current_offset();
+    asm.b_cond(Condition::Ne, 0);
+    asm.mov_reg_64(X13, X15);
+    asm.ldr_uoff_64(X10, X20, BLOCK_CTX_HASH_FOLLOWED_OFFSET);
+    asm.add_imm_64(X10, X10, 1);
+    asm.str_uoff_64(X10, X20, BLOCK_CTX_HASH_FOLLOWED_OFFSET);
+    asm.b(follow as i32 - asm.current_offset() as i32);
+    let exit = asm.current_offset();
+    asm.patch_cbz_64(absent, X12, exit as i32 - absent as i32);
+    for branch in [stale, collision] {
+        asm.patch_b_cond(branch, Condition::Ne, exit as i32 - branch as i32);
+    }
+    asm.patch_b_cond(over_budget, Condition::Cc, exit as i32 - over_budget as i32);
 }
 
 const RIP_OFFSET: u32 = std::mem::offset_of!(CpuState, rip) as u32;
@@ -3689,8 +3986,19 @@ struct BlockContext {
     /// code fills it before a store helper writes it. One helper call checks
     /// and transfers the whole operand, so a fault leaves no half written.
     vector_scratch: [u128; 2],
+    /// Dispatcher-owned prediction stack, valid only for this execute call.
+    return_stack: *mut ReturnStack,
+    /// Slice-local table, only the dispatcher mutates it between native calls.
+    hash_targets: *const u64,
+    hash_probes: u64,
+    hash_followed: u64,
 }
 
+const BLOCK_CTX_HASH_TARGETS_OFFSET: u32 = std::mem::offset_of!(BlockContext, hash_targets) as u32;
+const BLOCK_CTX_HASH_PROBES_OFFSET: u32 = std::mem::offset_of!(BlockContext, hash_probes) as u32;
+const BLOCK_CTX_HASH_FOLLOWED_OFFSET: u32 =
+    std::mem::offset_of!(BlockContext, hash_followed) as u32;
+const BLOCK_CTX_RETURN_STACK_OFFSET: u32 = std::mem::offset_of!(BlockContext, return_stack) as u32;
 const BLOCK_CTX_VECTOR_SCRATCH_OFFSET: u32 =
     std::mem::offset_of!(BlockContext, vector_scratch) as u32;
 // LDR/STR (SIMD, unsigned offset) scale a Q register's offset by 16.
@@ -6694,6 +7002,684 @@ mod tests {
         code.push(rel8(next, head));
         code.push(0xF4);
         code
+    }
+
+    #[test]
+    fn indirect_prediction_follows_checked_returns_and_obeys_budget() {
+        // mov ecx,100; L: call F; dec ecx; jnz L; hlt; F: inc eax; ret.
+        let code = [
+            0xB9, 100, 0, 0, 0, 0xE8, 5, 0, 0, 0, 0xFF, 0xC9, 0x75, 0xF7, 0xF4, 0xFF, 0xC0, 0xC3,
+        ];
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut engine = DbtEngine::new_with_dynamic_link_prediction(256 * 1024).unwrap();
+        for budget in [1000, 1, 2, 15, 16, 17, 19, 500, 501, 502] {
+            let mut memory = link_memory(&code, permissions);
+            let actual = engine.run(&mut link_cpu(), &mut memory, budget);
+            assert_eq!(
+                outcome(actual, &memory),
+                interpreted(&code, permissions, budget)
+            );
+        }
+        let baseline = agree_three_ways(&code, permissions, 1000);
+        let mut memory = link_memory(&code, permissions);
+        let before = engine.link_metrics.links_followed;
+        let actual = engine.run(&mut link_cpu(), &mut memory, 1000);
+        assert_eq!(actual.final_state.get(Register::Rax), 100);
+        assert_eq!(actual.final_state.get(Register::Rsp), LINK_STACK_TOP);
+        assert_eq!(actual.instructions_executed, 502);
+        assert!(engine.link_metrics.links_followed - before > baseline.link_metrics.links_followed);
+        // The RET site's cache holds its last continuation and has no patch site.
+        let cached = &engine.block_cache[&(ENTRY + 15)];
+        let slot = unsafe { &(*cached.links).slots[0] };
+        assert!(slot.dynamic);
+        assert_eq!(slot.rip, ENTRY + 10);
+        assert!(slot.branch_site.is_none());
+    }
+
+    #[test]
+    fn indirect_prediction_does_not_override_alternating_returns() {
+        // mov ecx,20; L: call F; add ebx,1; call F; add ebx,2;
+        // dec ecx; jnz L; hlt; F: inc eax; ret.
+        let code = [
+            0xB9, 20, 0, 0, 0, 0xE8, 16, 0, 0, 0, 0x83, 0xC3, 1, 0xE8, 8, 0, 0, 0, 0x83, 0xC3, 2,
+            0xFF, 0xC9, 0x75, 0xEC, 0xF4, 0xFF, 0xC0, 0xC3,
+        ];
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut memory = link_memory(&code, permissions);
+        let mut engine = DbtEngine::new_with_dynamic_link_prediction(256 * 1024).unwrap();
+        let actual = engine.run(&mut link_cpu(), &mut memory, 1000);
+        assert_eq!(actual.final_state.get(Register::Rax), 40);
+        assert_eq!(actual.final_state.get(Register::Rbx), 60);
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&code, permissions, 1000)
+        );
+        // At this return site the two callers must replace the single target.
+        let slot = unsafe { &(*engine.block_cache[&(ENTRY + 26)].links).slots[0] };
+        assert_eq!(slot.rip, ENTRY + 18);
+    }
+
+    #[test]
+    fn indirect_prediction_follows_repeated_jumps_only_when_linking_enabled() {
+        // jmp rax; RAX points at the jump itself. No static successor exists.
+        let code = [0xFF, 0xE0];
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut engine = DbtEngine::new_with_dynamic_link_prediction(256 * 1024).unwrap();
+        for (linking, profiling) in [(true, false), (false, false), (true, true), (true, false)] {
+            engine.set_block_linking(linking);
+            engine.set_hot_block_profiling(profiling);
+            let mut cpu = link_cpu();
+            cpu.set(Register::Rax, ENTRY);
+            let expected = interpreted_with_cpu(cpu.clone(), &code, permissions, 200);
+            let mut memory = link_memory(&code, permissions);
+            let before = engine.link_metrics.links_followed;
+            let actual = engine.run(&mut cpu, &mut memory, 200);
+            assert_eq!(outcome(actual, &memory), expected);
+            let followed = engine.link_metrics.links_followed - before;
+            if linking && !profiling {
+                assert!(followed > 100);
+            } else {
+                assert_eq!(followed, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn indirect_prediction_checks_alternating_jump_targets_and_mutation() {
+        // JMP RAX; A: add ebx,1; mov eax,B; jmp entry;
+        // B: add ebx,2; mov eax,A; jmp entry.
+        let mut code = vec![0xFF, 0xE0, 0x83, 0xC3, 1, 0xB8];
+        code.extend_from_slice(&((ENTRY + 12) as u32).to_le_bytes());
+        code.extend_from_slice(&[0xEB, 0xF4, 0x83, 0xC3, 2, 0xB8]);
+        code.extend_from_slice(&((ENTRY + 2) as u32).to_le_bytes());
+        code.extend_from_slice(&[0xEB, 0xEA]);
+        let permissions = MemoryPermissions::READ_WRITE_EXECUTE;
+        let mut memory = link_memory(&code, permissions);
+        let mut engine = DbtEngine::new_with_dynamic_link_prediction(256 * 1024).unwrap();
+        for increment in [1, 7, 3] {
+            code[4] = increment;
+            memory.write_u8(ENTRY + 4, increment).unwrap();
+            let mut cpu = link_cpu();
+            cpu.set(Register::Rax, ENTRY + 2);
+            let expected = interpreted_with_cpu(cpu.clone(), &code, permissions, 200);
+            let actual = engine.run(&mut cpu, &mut memory, 200);
+            assert_eq!(outcome(actual, &memory), expected);
+            assert_eq!(cpu.get(Register::Rbx), 25 * (increment as u64 + 2));
+        }
+        assert!(engine.link_metrics.targets_retired >= 2);
+        let slot = unsafe { &(*engine.block_cache[&ENTRY].links).slots[0] };
+        assert!(slot.dynamic);
+        assert!(slot.branch_site.is_none());
+    }
+
+    #[test]
+    fn indirect_prediction_preserves_precise_return_faults_after_recycling() {
+        // RET; HLT. First exercise a valid stack and train the return slot.
+        let code = [0xC3, 0xF4];
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut memory = link_memory(&code, permissions);
+        let mut engine = DbtEngine::new_with_dynamic_link_prediction(256 * 1024).unwrap();
+        for recycle in [false, true] {
+            if recycle {
+                engine.recycle_jit();
+                assert_eq!(engine.jit_recycles(), 1);
+            }
+            let mut cpu = link_cpu();
+            cpu.set(Register::Rsp, LINK_STACK_TOP - 8);
+            memory.write_u64(LINK_STACK_TOP - 8, ENTRY + 1).unwrap();
+            let result = engine.run(&mut cpu, &mut memory, 32);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(result.instructions_executed, 2);
+            assert_eq!(cpu.get(Register::Rsp), LINK_STACK_TOP);
+            let slot = unsafe { &(*engine.block_cache[&ENTRY].links).slots[0] };
+            assert_ne!(slot.target, 0);
+
+            // A stack read fault must occur before the dynamic exit stub.
+            let mut cpu = link_cpu();
+            let result = engine.run(&mut cpu, &mut memory, 32);
+            assert_eq!(
+                result.exit_reason,
+                ExitReason::MemoryFault(MemoryError::UnmappedAddress(LINK_STACK_TOP))
+            );
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(cpu.rip, ENTRY);
+            assert_eq!(cpu.get(Register::Rsp), LINK_STACK_TOP);
+
+            // A successful stack read with an invalid target commits RET and
+            // faults on the next instruction fetch, even after training.
+            cpu.set(Register::Rsp, LINK_STACK_TOP - 8);
+            memory.write_u64(LINK_STACK_TOP - 8, 0x9000).unwrap();
+            let result = engine.run(&mut cpu, &mut memory, 32);
+            assert_eq!(
+                result.exit_reason,
+                ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x9000))
+            );
+            assert_eq!(result.instructions_executed, 1);
+            assert_eq!(cpu.rip, 0x9000);
+            assert_eq!(cpu.get(Register::Rsp), LINK_STACK_TOP);
+        }
+    }
+
+    #[test]
+    fn indirect_call_prediction_uses_checked_target_and_separate_return_slot() {
+        // mov ecx,100; L: indirect call; dec ecx; jnz L; hlt;
+        // F: add eax,1; ret; G: add eax,2; ret.
+        for (call, memory_operand) in [(0xD3, false), (0x13, true)] {
+            let code = [
+                0xB9, 100, 0, 0, 0, 0xFF, call, 0xFF, 0xC9, 0x75, 0xFA, 0xF4, 0x83, 0xC0, 1, 0xC3,
+                0x83, 0xC0, 2, 0xC3,
+            ];
+            let permissions = MemoryPermissions::READ_EXECUTE;
+            let mut engine = DbtEngine::new_with_return_stack_prediction(256 * 1024).unwrap();
+            for target in [ENTRY + 12, ENTRY + 16, ENTRY + 12] {
+                let mut initial = link_cpu();
+                initial.set(
+                    Register::Rbx,
+                    if memory_operand { LINK_DATA } else { target },
+                );
+                for budget in [1, 2, 16, 17, 501, 502, 1000] {
+                    let mut reference = link_memory(&code, permissions);
+                    let mut actual = link_memory(&code, permissions);
+                    if memory_operand {
+                        reference.write_u64(LINK_DATA, target).unwrap();
+                        actual.write_u64(LINK_DATA, target).unwrap();
+                    }
+                    let expected =
+                        crate::cpu::Interpreter::new(initial.clone(), &mut reference, budget).run();
+                    let before = engine.link_metrics.links_followed;
+                    let mut cpu = initial.clone();
+                    let result = engine.run(&mut cpu, &mut actual, budget);
+                    if budget == 1000 {
+                        assert_eq!(result.instructions_executed, 502);
+                        assert_eq!(
+                            result.final_state.get(Register::Rax),
+                            if target == ENTRY + 12 { 100 } else { 200 }
+                        );
+                        assert_eq!(result.final_state.get(Register::Rsp), LINK_STACK_TOP);
+                        assert!(engine.link_metrics.links_followed - before > 200);
+                    }
+                    assert_eq!(outcome(result, &actual), outcome(expected, &reference));
+                }
+                let records = unsafe { &*engine.block_cache[&(ENTRY + 5)].links };
+                assert!(records.slots[0].dynamic);
+                assert_eq!(records.slots[0].rip, target);
+                assert_ne!(records.slots[0].target, 0);
+                assert!(!records.slots[1].dynamic);
+                assert_eq!(records.slots[1].rip, ENTRY + 7);
+                assert_ne!(records.slots[1].target, 0);
+                assert!(records.slots.iter().all(|slot| slot.branch_site.is_none()));
+            }
+
+            // The warmed CALL site still reads its target and writes the
+            // architectural stack before using either prediction slot.
+            let mut memory = link_memory(&code, permissions);
+            if memory_operand {
+                memory.write_u64(LINK_DATA, ENTRY + 12).unwrap();
+            }
+            let mut faulting = CpuState::new(ENTRY + 5, LINK_STACK_TOP - 0x1000);
+            faulting.set(
+                Register::Rbx,
+                if memory_operand {
+                    LINK_DATA
+                } else {
+                    ENTRY + 12
+                },
+            );
+            let mut reference = link_memory(&code, permissions);
+            if memory_operand {
+                reference.write_u64(LINK_DATA, ENTRY + 12).unwrap();
+            }
+            let expected =
+                crate::cpu::Interpreter::new(faulting.clone(), &mut reference, 100).run();
+            let before = engine.link_metrics.links_followed;
+            let result = engine.run(&mut faulting, &mut memory, 100);
+            assert_eq!(
+                result.exit_reason,
+                ExitReason::MemoryFault(MemoryError::UnmappedAddress(LINK_STACK_TOP - 0x1008))
+            );
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(faulting.rip, ENTRY + 5);
+            assert_eq!(faulting.get(Register::Rsp), LINK_STACK_TOP - 0x1000);
+            assert_eq!(outcome(result, &memory), outcome(expected, &reference));
+            assert_eq!(engine.link_metrics.links_followed, before);
+
+            if memory_operand {
+                let mut faulting = CpuState::new(ENTRY + 5, LINK_STACK_TOP);
+                faulting.set(Register::Rbx, 0x9000);
+                let result = engine.run(&mut faulting, &mut memory, 100);
+                assert_eq!(
+                    result.exit_reason,
+                    ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x9000))
+                );
+                assert_eq!(result.instructions_executed, 0);
+                assert_eq!(faulting.rip, ENTRY + 5);
+                assert_eq!(faulting.get(Register::Rsp), LINK_STACK_TOP);
+                assert_eq!(engine.link_metrics.links_followed, before);
+            }
+        }
+    }
+
+    #[test]
+    fn indirect_call_prediction_checks_mutable_memory_target_on_every_call() {
+        // mov ecx,20; L: call [rbx]; xor qword ptr [rbx],4; dec ecx;
+        // jnz L; hlt; F: add eax,1; ret; G: add eax,2; ret.
+        // F and G differ in address bit 2, so the guest alternates targets.
+        let code = [
+            0xB9, 20, 0, 0, 0, 0xFF, 0x13, 0x48, 0x83, 0x33, 4, 0xFF, 0xC9, 0x75, 0xF6, 0xF4, 0x83,
+            0xC0, 1, 0xC3, 0x83, 0xC0, 2, 0xC3,
+        ];
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut reference = link_memory(&code, permissions);
+        let mut memory = link_memory(&code, permissions);
+        reference.write_u64(LINK_DATA, ENTRY + 16).unwrap();
+        memory.write_u64(LINK_DATA, ENTRY + 16).unwrap();
+        let mut initial = link_cpu();
+        initial.set(Register::Rbx, LINK_DATA);
+        let expected = crate::cpu::Interpreter::new(initial.clone(), &mut reference, 1000).run();
+        let mut engine = DbtEngine::new_with_return_stack_prediction(256 * 1024).unwrap();
+        let result = engine.run(&mut initial, &mut memory, 1000);
+        assert_eq!(result.final_state.get(Register::Rax), 30);
+        assert_eq!(memory.read_u64(LINK_DATA).unwrap(), ENTRY + 16);
+        assert_eq!(outcome(result, &memory), outcome(expected, &reference));
+        let records = unsafe { &*engine.block_cache[&(ENTRY + 5)].links };
+        assert_eq!(records.slots[0].rip, ENTRY + 20);
+        assert_eq!(records.slots[1].rip, ENTRY + 7);
+        assert_ne!(records.slots[1].target, 0);
+    }
+
+    #[test]
+    fn return_stack_prediction_tracks_two_callers_of_a_shared_ret() {
+        // mov ecx,20; L: call F; add ebx,1; call F; add ebx,2;
+        // dec ecx; jnz L; hlt; F: inc eax; ret.
+        let code = [
+            0xB9, 20, 0, 0, 0, 0xE8, 16, 0, 0, 0, 0x83, 0xC3, 1, 0xE8, 8, 0, 0, 0, 0x83, 0xC3, 2,
+            0xFF, 0xC9, 0x75, 0xEC, 0xF4, 0xFF, 0xC0, 0xC3,
+        ];
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut engine = DbtEngine::new_with_return_stack_prediction(256 * 1024).unwrap();
+        let mut baseline = DbtEngine::new_with_dynamic_link_prediction(256 * 1024).unwrap();
+        let mut memory = link_memory(&code, permissions);
+        let actual = engine.run(&mut link_cpu(), &mut memory, 1000);
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&code, permissions, 1000)
+        );
+        let mut memory = link_memory(&code, permissions);
+        let reference = baseline.run(&mut link_cpu(), &mut memory, 1000);
+        assert_eq!(
+            outcome(reference, &memory),
+            interpreted(&code, permissions, 1000)
+        );
+        assert!(engine.link_metrics.links_followed > baseline.link_metrics.links_followed);
+        for (start, continuation) in [(ENTRY + 5, ENTRY + 10), (ENTRY + 10, ENTRY + 18)] {
+            let slot = unsafe { &(*engine.block_cache[&start].links).slots[1] };
+            assert_eq!(slot.rip, continuation);
+            assert_ne!(slot.target, 0);
+            assert!(slot.branch_site.is_none());
+        }
+    }
+
+    #[test]
+    fn return_stack_prediction_handles_overflow_and_exact_budgets() {
+        // mov ecx,40; call F; hlt; F: dec ecx; jz done; call F;
+        // done: inc eax; ret. Forty recursive frames exceed the 32 slots.
+        let code = [
+            0xB9, 40, 0, 0, 0, 0xE8, 1, 0, 0, 0, 0xF4, 0xFF, 0xC9, 0x74, 5, 0xE8, 0xF7, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xC0, 0xC3,
+        ];
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut engine = DbtEngine::new_with_return_stack_prediction(256 * 1024).unwrap();
+        for budget in [1, 2, 16, 39, 128, 200, 201, 202, 1000] {
+            let mut memory = link_memory(&code, permissions);
+            let actual = engine.run(&mut link_cpu(), &mut memory, budget);
+            assert_eq!(
+                outcome(actual, &memory),
+                interpreted(&code, permissions, budget)
+            );
+        }
+        let mut memory = link_memory(&code, permissions);
+        let actual = engine.run(&mut link_cpu(), &mut memory, 1000);
+        assert_eq!(actual.final_state.get(Register::Rax), 40);
+        assert_eq!(actual.final_state.get(Register::Rsp), LINK_STACK_TOP);
+        assert_eq!(actual.instructions_executed, 202);
+    }
+
+    #[test]
+    fn return_stack_prediction_respects_actual_rewritten_stack_target() {
+        // call F; mov eax,1; hlt; mov eax,2; hlt; F: mov qword ptr
+        // [rsp], continuation; ret. The guest changes the return address.
+        let code = [
+            0xE8, 12, 0, 0, 0, 0xB8, 1, 0, 0, 0, 0xF4, 0xB8, 2, 0, 0, 0, 0xF4, 0x48, 0xC7, 0x04,
+            0x24, 5, 0x10, 0, 0, 0xC3,
+        ];
+        let permissions = MemoryPermissions::READ_WRITE_EXECUTE;
+        let mut memory = link_memory(&code, permissions);
+        let mut engine = DbtEngine::new_with_return_stack_prediction(256 * 1024).unwrap();
+        let result = engine.run(&mut link_cpu(), &mut memory, 100);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.final_state.get(Register::Rax), 1);
+        let slot = unsafe { &(*engine.block_cache[&ENTRY].links).slots[1] };
+        assert_eq!(slot.rip, ENTRY + 5);
+        assert_ne!(slot.target, 0);
+
+        // Rewrite the callee so its checked RET disagrees with the trained
+        // continuation slot. Source verification must also retire that block.
+        let mut changed = code;
+        changed[21] = 11;
+        memory.write_u8(ENTRY + 21, 11).unwrap();
+        let result = engine.run(&mut link_cpu(), &mut memory, 100);
+        assert_eq!(result.final_state.get(Register::Rax), 2);
+        assert_eq!(
+            outcome(result, &memory),
+            interpreted(&changed, permissions, 100)
+        );
+        assert!(engine.link_metrics.targets_retired > 0);
+        let slot = unsafe { &(*engine.block_cache[&ENTRY].links).slots[1] };
+        assert_eq!(slot.rip, ENTRY + 5);
+    }
+
+    #[test]
+    fn return_stack_prediction_does_not_cross_execution_slices() {
+        // CALL to RET; HLT. The first guest slice executes only the CALL.
+        let code = [0xE8, 1, 0, 0, 0, 0xF4, 0xC3];
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut engine = DbtEngine::new_with_return_stack_prediction(256 * 1024).unwrap();
+        let mut first_memory = link_memory(&code, permissions);
+        let first = engine.run_slice(&mut link_cpu(), &mut first_memory, 1);
+        assert_eq!(first.instructions_executed, 1);
+        assert_eq!(first.final_state.rip, ENTRY + 6);
+        let slot = unsafe { &(*engine.block_cache[&ENTRY].links).slots[1] };
+        assert_eq!(slot.target, 0);
+
+        // A different guest CPU and address space starts at RET, with the
+        // same stack value. It must train its own indirect-site fallback.
+        let mut memory = link_memory(&code, permissions);
+        let mut cpu = CpuState::new(ENTRY + 6, LINK_STACK_TOP - 8);
+        memory.write_u64(LINK_STACK_TOP - 8, ENTRY + 5).unwrap();
+        let second = engine.run(&mut cpu, &mut memory, 32);
+        assert_eq!(second.exit_reason, ExitReason::Halt);
+        assert_eq!(second.instructions_executed, 2);
+        let call_slot = unsafe { &(*engine.block_cache[&ENTRY].links).slots[1] };
+        let ret_slot = unsafe { &(*engine.block_cache[&(ENTRY + 6)].links).slots[0] };
+        assert_eq!(call_slot.target, 0);
+        assert_ne!(ret_slot.target, 0);
+    }
+
+    #[test]
+    fn return_stack_prediction_discards_arena_pointers_during_recycle() {
+        // A chain of 128 distinct nested calls fills the small JIT cache
+        // while the architectural guest call stack is still in use.
+        const FUNCTIONS: usize = 128;
+        let mut code = vec![0xE8, 1, 0, 0, 0, 0xF4];
+        for _ in 1..FUNCTIONS {
+            code.extend_from_slice(&[0xE8, 4, 0, 0, 0, 0x83, 0xC0, 1, 0xC3]);
+        }
+        code.extend_from_slice(&[0x83, 0xC0, 1, 0xC3]);
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut engine = DbtEngine::new_with_return_stack_prediction(16 * 1024).unwrap();
+        engine.set_jit_recycling(true);
+        let mut memory = link_memory(&code, permissions);
+        let actual = engine.run(&mut link_cpu(), &mut memory, 1000);
+        assert_eq!(actual.final_state.get(Register::Rax), FUNCTIONS as u64);
+        assert_eq!(actual.final_state.get(Register::Rsp), LINK_STACK_TOP);
+        assert_eq!(
+            outcome(actual, &memory),
+            interpreted(&code, permissions, 1000)
+        );
+        assert!(engine.jit_recycles() > 0);
+    }
+
+    /// One indirect JMP site alternates two independently encoded target
+    /// blocks, with the target addresses controlling the hash collision case.
+    fn hash_jump_fixture(second: usize, first_increment: u8) -> Vec<u8> {
+        let first = 0x20;
+        let mut code = vec![0xFF, 0xE0]; // jmp rax
+        for (offset, increment, next) in [(first, first_increment, second), (second, 2, first)] {
+            code.resize(offset, 0x90);
+            code.extend_from_slice(&[0x83, 0xC3, increment, 0xB8]); // add ebx, K; mov eax, next
+            code.extend_from_slice(&((ENTRY + next as u64) as u32).to_le_bytes());
+            code.push(0xE9); // jmp entry
+            let relative = -((code.len() + 4) as i32);
+            code.extend_from_slice(&relative.to_le_bytes());
+        }
+        code
+    }
+
+    #[test]
+    fn rip_hash_predictions_follow_verified_noncolliding_targets_and_obey_budgets() {
+        let code = hash_jump_fixture(0x30, 1);
+        assert_ne!(rip_hash_index(ENTRY + 0x20), rip_hash_index(ENTRY + 0x30));
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut initial = link_cpu();
+        initial.set(Register::Rax, ENTRY + 0x20);
+        let mut engine = DbtEngine::new_with_rip_hash_prediction(256 * 1024).unwrap();
+        for budget in [1, 2, 15, 16, 17, 18, 32, 33, 200] {
+            let mut memory = link_memory(&code, permissions);
+            let expected = interpreted_with_cpu(initial.clone(), &code, permissions, budget);
+            let mut cpu = initial.clone();
+            let result = engine.run(&mut cpu, &mut memory, budget);
+            assert_eq!(outcome(result, &memory), expected);
+        }
+        let mut engine = DbtEngine::new_with_rip_hash_prediction(256 * 1024).unwrap();
+        let mut memory = link_memory(&code, permissions);
+        let mut cpu = initial.clone();
+        let result = engine.run(&mut cpu, &mut memory, 200);
+        assert_eq!(result.final_state.get(Register::Rbx), 75);
+        let metrics = engine.rip_hash_metrics;
+        assert!(metrics.followed > 10, "{metrics:?}");
+        assert!(metrics.probes > metrics.followed, "{metrics:?}");
+        assert_eq!(metrics.evictions, 0);
+        eprintln!("noncolliding jump targets: {metrics:?}");
+    }
+
+    #[test]
+    fn rip_hash_predictions_follow_alternating_checked_returns() {
+        // PUSH RAX; RET is an architecturally valid transfer without a CALL
+        // frame, so no return-stack candidate can account for these hits.
+        let mut code = hash_jump_fixture(0x30, 1);
+        code[..2].copy_from_slice(&[0x50, 0xC3]);
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut initial = link_cpu();
+        initial.set(Register::Rax, ENTRY + 0x20);
+        let mut memory = link_memory(&code, permissions);
+        let expected = interpreted_with_cpu(initial.clone(), &code, permissions, 250);
+        let mut engine = DbtEngine::new_with_rip_hash_prediction(256 * 1024).unwrap();
+        let result = engine.run(&mut initial, &mut memory, 250);
+        assert_eq!(result.final_state.get(Register::Rbx), 75);
+        assert_eq!(result.final_state.get(Register::Rsp), LINK_STACK_TOP);
+        assert_eq!(outcome(result, &memory), expected);
+        assert!(engine.rip_hash_metrics.followed > 10);
+        eprintln!("noncolliding return targets: {:?}", engine.rip_hash_metrics);
+    }
+
+    #[test]
+    fn rip_hash_predictions_follow_alternating_checked_indirect_calls() {
+        // mov ecx,20; L: call [rbx]; xor [rbx],16; dec ecx; jnz L; hlt.
+        // Targets discard the architectural return slot and jump directly to
+        // the continuation, so the only dynamic transfer is the checked CALL.
+        let mut code = vec![
+            0xB9, 20, 0, 0, 0, 0xFF, 0x13, 0x48, 0x83, 0x33, 16, 0xFF, 0xC9, 0x75, 0xF6, 0xF4,
+        ];
+        for (offset, increment) in [(0x20, 1), (0x30, 2)] {
+            code.resize(offset, 0x90);
+            code.extend_from_slice(&[0x83, 0xC0, increment, 0x48, 0x83, 0xC4, 8, 0xE9]);
+            let displacement = 7 - (code.len() + 4) as i32;
+            code.extend_from_slice(&displacement.to_le_bytes());
+        }
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut initial = link_cpu();
+        initial.set(Register::Rbx, LINK_DATA);
+        let mut memory = link_memory(&code, permissions);
+        let mut reference = link_memory(&code, permissions);
+        memory.write_u64(LINK_DATA, ENTRY + 0x20).unwrap();
+        reference.write_u64(LINK_DATA, ENTRY + 0x20).unwrap();
+        let expected = crate::cpu::Interpreter::new(initial.clone(), &mut reference, 1000).run();
+        let mut engine = DbtEngine::new_with_rip_hash_prediction(256 * 1024).unwrap();
+        let result = engine.run(&mut initial, &mut memory, 1000);
+        assert_eq!(result.final_state.get(Register::Rax), 30);
+        assert_eq!(result.final_state.get(Register::Rsp), LINK_STACK_TOP);
+        assert_eq!(outcome(result, &memory), outcome(expected, &reference));
+        assert!(engine.rip_hash_metrics.followed > 5);
+        eprintln!("noncolliding call targets: {:?}", engine.rip_hash_metrics);
+    }
+
+    #[test]
+    fn rip_hash_collision_checks_full_guest_rip_and_evicts_safely() {
+        let code = hash_jump_fixture(0x420, 1);
+        assert_eq!(rip_hash_index(ENTRY + 0x20), rip_hash_index(ENTRY + 0x420));
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut initial = link_cpu();
+        initial.set(Register::Rax, ENTRY + 0x20);
+        let mut engine = DbtEngine::new_with_rip_hash_prediction(256 * 1024).unwrap();
+        let mut memory = link_memory(&code, permissions);
+        let mut cpu = initial.clone();
+        let result = engine.run(&mut cpu, &mut memory, 200);
+        assert_eq!(result.final_state.get(Register::Rbx), 75);
+        assert_eq!(
+            outcome(result, &memory),
+            interpreted_with_cpu(initial, &code, permissions, 200)
+        );
+        let metrics = engine.rip_hash_metrics;
+        assert!(metrics.probes > 20 && metrics.evictions > 20, "{metrics:?}");
+        assert_eq!(metrics.followed, 0);
+        eprintln!("colliding jump targets: {metrics:?}");
+    }
+
+    #[test]
+    fn rip_hash_revalidates_changed_guest_code_and_new_address_spaces() {
+        let permissions = MemoryPermissions::READ_WRITE_EXECUTE;
+        let mut initial = link_cpu();
+        initial.set(Register::Rax, ENTRY + 0x20);
+        let mut engine = DbtEngine::new_with_rip_hash_prediction(256 * 1024).unwrap();
+        let mut memory = link_memory(&hash_jump_fixture(0x30, 1), permissions);
+        for (increment, fresh_space) in [(1, false), (7, false), (3, true)] {
+            let code = hash_jump_fixture(0x30, increment);
+            if fresh_space {
+                memory = link_memory(&code, permissions);
+            } else {
+                memory.write_u8(ENTRY + 0x22, increment).unwrap();
+            }
+            let mut cpu = initial.clone();
+            let result = engine.run(&mut cpu, &mut memory, 200);
+            assert_eq!(
+                result.final_state.get(Register::Rbx),
+                25 * (increment as u64 + 2)
+            );
+            assert_eq!(
+                outcome(result, &memory),
+                interpreted_with_cpu(initial.clone(), &code, permissions, 200)
+            );
+        }
+        assert!(engine.link_metrics.targets_retired >= 2);
+        assert!(engine.rip_hash_metrics.followed > 0);
+    }
+
+    #[test]
+    fn rip_hash_drops_verified_targets_after_in_slice_code_write() {
+        // Two alternating targets. B rewrites A's ADD immediate before
+        // jumping back, forcing a new epoch while hash records are live.
+        let mut code = vec![0xFF, 0xE0]; // jmp rax
+        code.resize(0x20, 0x90);
+        code.extend_from_slice(&[0x83, 0xC3, 1, 0xB8]);
+        code.extend_from_slice(&((ENTRY + 0x40) as u32).to_le_bytes());
+        code.push(0xE9);
+        code.extend_from_slice(&(-((code.len() + 4) as i32)).to_le_bytes());
+        code.resize(0x40, 0x90);
+        code.extend_from_slice(&[0xC6, 0x05]); // mov byte ptr [rip+disp],7
+        let displacement = 0x22_i32 - (code.len() as i32 + 5);
+        code.extend_from_slice(&displacement.to_le_bytes());
+        code.push(7);
+        code.push(0xB8);
+        code.extend_from_slice(&((ENTRY + 0x20) as u32).to_le_bytes());
+        code.push(0xE9);
+        code.extend_from_slice(&(-((code.len() + 4) as i32)).to_le_bytes());
+        let permissions = MemoryPermissions::READ_WRITE_EXECUTE;
+        let mut initial = link_cpu();
+        initial.set(Register::Rax, ENTRY + 0x20);
+        let mut engine = DbtEngine::new_with_rip_hash_prediction(256 * 1024).unwrap();
+        let mut memory = link_memory(&code, permissions);
+        let mut cpu = initial.clone();
+        let result = engine.run(&mut cpu, &mut memory, 200);
+        assert_eq!(result.final_state.get(Register::Rbx), 1 + 24 * 7);
+        assert_eq!(memory.read_u8(ENTRY + 0x22).unwrap(), 7);
+        assert_eq!(
+            outcome(result, &memory),
+            interpreted_with_cpu(initial, &code, permissions, 200)
+        );
+        assert!(engine.link_metrics.targets_retired > 0);
+        assert!(engine.link_metrics.epochs > 20);
+    }
+
+    #[test]
+    fn rip_hash_does_not_probe_before_indirect_call_or_return_faults() {
+        // CALL [RBX]; HLT; RET. Train verified targets and call/return slots.
+        let code = [0xFF, 0x13, 0xF4, 0xC3];
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut memory = link_memory(&code, permissions);
+        memory.write_u64(LINK_DATA, ENTRY + 3).unwrap();
+        let mut engine = DbtEngine::new_with_rip_hash_prediction(256 * 1024).unwrap();
+        let mut initial = link_cpu();
+        initial.set(Register::Rbx, LINK_DATA);
+        let mut cpu = initial.clone();
+        let result = engine.run(&mut cpu, &mut memory, 100);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        for (rip, rsp, rbx, fault) in [
+            (ENTRY, LINK_STACK_TOP, 0x9000, 0x9000),
+            (
+                ENTRY,
+                LINK_STACK_TOP - 0x1000,
+                LINK_DATA,
+                LINK_STACK_TOP - 0x1008,
+            ),
+            (ENTRY + 3, LINK_STACK_TOP, LINK_DATA, LINK_STACK_TOP),
+        ] {
+            let mut cpu = CpuState::new(rip, rsp);
+            cpu.set(Register::Rbx, rbx);
+            let before = engine.rip_hash_metrics;
+            let result = engine.run(&mut cpu, &mut memory, 100);
+            assert_eq!(
+                result.exit_reason,
+                ExitReason::MemoryFault(MemoryError::UnmappedAddress(fault))
+            );
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(cpu.rip, rip);
+            assert_eq!(cpu.get(Register::Rsp), rsp);
+            assert_eq!(engine.rip_hash_metrics.probes, before.probes);
+            assert_eq!(engine.rip_hash_metrics.followed, before.followed);
+        }
+    }
+
+    #[test]
+    fn rip_hash_table_clears_before_arena_recycle_and_respects_linking_mode() {
+        const FUNCTIONS: usize = 128;
+        let mut code = vec![0xE8, 1, 0, 0, 0, 0xF4];
+        for _ in 1..FUNCTIONS {
+            code.extend_from_slice(&[0xE8, 4, 0, 0, 0, 0x83, 0xC0, 1, 0xC3]);
+        }
+        code.extend_from_slice(&[0x83, 0xC0, 1, 0xC3]);
+        let permissions = MemoryPermissions::READ_EXECUTE;
+        let mut engine = DbtEngine::new_with_rip_hash_prediction(16 * 1024).unwrap();
+        engine.set_jit_recycling(true);
+        let mut memory = link_memory(&code, permissions);
+        let result = engine.run(&mut link_cpu(), &mut memory, 1000);
+        assert_eq!(result.final_state.get(Register::Rax), FUNCTIONS as u64);
+        assert_eq!(
+            outcome(result, &memory),
+            interpreted(&code, permissions, 1000)
+        );
+        assert!(engine.jit_recycles() > 0);
+        assert!(engine.rip_hash_metrics.insertions > 100);
+        for (linking, profiling) in [(false, false), (true, true)] {
+            engine.set_block_linking(linking);
+            engine.set_hot_block_profiling(profiling);
+            let before = engine.rip_hash_metrics;
+            let result = engine.run(&mut link_cpu(), &mut memory, 1000);
+            assert_eq!(
+                outcome(result, &memory),
+                interpreted(&code, permissions, 1000)
+            );
+            assert_eq!(engine.rip_hash_metrics, before);
+        }
     }
 
     #[test]

@@ -3472,6 +3472,124 @@ Sources: [Initialize](https://learn.microsoft.com/en-us/gaming/gdk/docs/referenc
 [Uninitialize](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeuninitialize),
 [InitializeWithOptions](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeinitializewithoptions).
 
+### Session-local authored runtime interfaces
+
+`--gdk-runtime synthetic` selects the public lifecycle. The additional
+`--runtime-fixture diagnostics` option installs Xenora's own authored DLL
+contract and one session-local interface provider before backend selection.
+This is a validated fixture path, not a Microsoft interface provider:
+
+- The seven observed export names and ordinals (`DllCanUnloadNow`,
+  `InitializeApiImpl`, `InitializeApiImplEx`, `InitializeApiImplEx2`,
+  `QueryApiImpl`, `UninitializeApiImpl`, `XErrorReport`) resolve by name and
+  ordinal to one handler each.
+- `QueryApiImpl` admits only the exact `(class, interface)` identities that
+  the session registered. An unknown identity returns
+  `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)` and writes a null output. It never
+  invents a Microsoft GUID, provider, account or entitlement.
+- An acquired object is a guest-backed COM view. Its vtable contains Xenora
+  service trampolines, its reference count lives in guest memory, and
+  `AddRef`/`Release`/`QueryInterface` update that same count. `Release` to
+  zero frees the private guest heap allocation.
+- `GetActiveResources` reports the process's live GDK queue and XAsync
+  resources. `GetLifecycleState` reports live provider objects and
+  `GetModuleIdentity` returns Xenora's stable synthetic module identity.
+- `DllCanUnloadNow` returns `S_FALSE` while the contract has initialization
+  references, live objects or server locks.
+
+The class and interface identities in
+`services::gaming_runtime::provider` are original to Xenora and exist only for
+independently authored fixtures. The provider does not implement the private
+GDK interface GUIDs or their method tables. Authentication, licensing,
+purchase, entitlement and user-identity results remain explicitly unsupported.
+`--runtime-fixture` and `--refuse-private-runtime-exports` are mutually
+exclusive because both own the same export names.
+
+Original fixtures exercise the path through the real CLI: a static-import
+guest acquires and releases the object, and a dynamic guest loads
+`xgameruntime.dll`, resolves named and ordinal exports, initializes, acquires
+the interface, uninitializes and frees the module. A third fixture covers the
+public lifecycle only, loading the module dynamically, calling
+`XGameRuntimeInitialize`, checking that `XSystemGetRuntimeInfo` reports no
+installed service version, and unloading. All three return exit status zero
+locally. These checks validate Xenora's own contract only.
+
+This provider is original Xenora code. The locally inspected GPL-3.0
+reference runtimes were used to compare documented behavior; no source code
+from them was copied or translated.
+
+### Measured private runtime exports
+
+`--gdk-runtime synthetic --private-runtime-exports` serves the six private
+names that the static `xgameruntime.lib` looks up with `GetProcAddress`:
+`InitializeApiImpl`, `InitializeApiImplEx`, `InitializeApiImplEx2`,
+`QueryApiImpl`, `UninitializeApiImpl` and `XErrorReport`. The same flag also
+answers `DllCanUnloadNow` and the seven observed ordinals. It is exclusive
+with `--refuse-private-runtime-exports` and with `--runtime-fixture`, because
+all three own the same export names.
+
+The call shapes are the ones an independently written compatible
+implementation measured from retail executable calls, plus the layout of the
+public GDK headers. They are not taken from a leaked SDK, are not Microsoft's
+private ABI documentation, and have not been verified on Xbox hardware:
+
+- `InitializeApiImpl(u32 gdk, u32 services)`,
+  `InitializeApiImplEx(u32 gdk, u32 services, u8 mode)` and
+  `InitializeApiImplEx2(u32 gdk, u32 services, u8 mode, const ApiImplOptions*)`
+  increment a session reference count and answer `S_OK`. The first call
+  records the version pair; a later different pair is recorded and traced but
+  is not turned into an error the measured implementation does not return.
+  A version word wider than 32 bits is refused rather than truncated.
+- `QueryApiImpl(const GUID* class_id, REFIID iid, void** out)` writes null to
+  `out`, then dispatches on the class id only. A null or unknown class, or a
+  null output pointer, answers `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`. For
+  a served class, a foreign interface id answers `E_NOINTERFACE`.
+- `UninitializeApiImpl()` decrements the reference count while it is positive
+  and answers `S_OK`, including when nothing was initialized.
+- `XErrorReport(HRESULT, const char*)` captures a bounded copy of the message
+  in local process memory. Nothing is sent anywhere. A non-null message that
+  cannot be read is refused with `E_INVALIDARG`; it is never replaced by an
+  empty string.
+- `DllCanUnloadNow` answers `S_OK` only when the reference count is zero and
+  no interface object is live.
+
+Only `XThreadingImpl` is served. Its object is a guest COM view whose vtable
+has 31 slots: `QueryInterface`, `AddRef`, `Release`, then the interface
+methods in declaration order. The reference count lives in guest memory and is
+authoritative. `QueryInterface` validates the interface id, `AddRef` and
+`Release` update the count, and `Release` to zero frees the private guest heap
+allocation.
+
+Eighteen slots reuse the named exports Xenora already registers, so a slot and
+its export run the same handler: `XAsyncGetStatus`, `XAsyncGetResultSize`,
+`XAsyncCancel`, `XAsyncBegin`, `XAsyncSchedule`, `XAsyncComplete`,
+`XAsyncGetResult`, `XTaskQueueCreate`, `XTaskQueueCreateComposite`,
+`XTaskQueueGetPort`, `XTaskQueueDuplicateHandle`, `XTaskQueueDispatch`,
+`XTaskQueueCloseHandle`, `XTaskQueueSubmitCallback`,
+`XTaskQueueSubmitDelayedCallback`, `XTaskQueueTerminate`,
+`XTaskQueueGetCurrentProcessTaskQueue` and
+`XTaskQueueSetCurrentProcessTaskQueue`. Before the shared handler runs, the
+interface slot validates that the object belongs to this service and forwards
+the declared number of arguments. A call that passes fewer arguments than the
+handler needs faults instead of reading a zero-filled argument.
+
+The remaining slots stay explicitly limited. `XAsyncRun`, `XAsyncBeginAlloc`,
+`XTaskQueueRegisterWaiter`, `XTaskQueueUnregisterWaiter`,
+`XTaskQueueRegisterMonitor` and `XTaskQueueUnregisterMonitor` answer
+`E_NOTIMPL`. `XThreadSetTimeSensitive`, `XThreadIsTimeSensitive`,
+`XThreadAssertNotTimeSensitive` and `XTaskQueueIsEmpty` are answered from a
+session table; an unknown queue handle or port is reported as not empty. No
+interface version, platform identity, account, entitlement, authentication or
+purchase result is invented. Every other class answers
+`HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
+
+An original PE32+ fixture exercises dynamic discovery of the six names, an
+ordinal alias, initialization, `QueryApiImpl`, task-queue creation, callback
+submission and dispatch, the refusal paths, release and unload through the
+real loader. Xenora's own regression tests also cover null and unreadable
+pointers, foreign interface ids, unknown classes, an unreadable required stack
+argument, an object from another service and reference-count teardown.
+
 ## XTRE application startup orchestration
 
 `xenora_xtre` adds a host-side orchestration API over the existing loader,

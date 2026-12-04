@@ -195,11 +195,29 @@ pub fn register_authored_dll_contract(
     for (generation, (name, _)) in EXPORTS[1..4].iter().enumerate() {
         let st = Arc::clone(&shared);
         let provider = Arc::clone(&provider);
+        let traced = *name;
         registry.register_with_status(DLL, name, ServiceStatus::Partial, move |a, _, m| {
             let Some(req) = request(generation as u8, a, m) else {
+                if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                    eprintln!("[runtime-contract] api={traced} result=invalid-arguments");
+                }
                 return Ok(INVALID_ARGUMENT);
             };
-            Ok(st.lock().unwrap().initialize(req, provider.accepts(&req)))
+            let result = st.lock().unwrap().initialize(req, provider.accepts(&req));
+            if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                let status = match result {
+                    0 => "initialized",
+                    VERSION_MISMATCH => "unsupported-interface-version",
+                    ACTIVE_OBJECTS => "terminal-active-objects",
+                    INVALID_ARGUMENT => "inconsistent-configuration",
+                    _ => "initialization-failed",
+                };
+                eprintln!(
+                    "[runtime-contract] api={traced} generation={} result={status} hresult={result:#x}",
+                    req.generation
+                );
+            }
+            Ok(result)
         });
     }
     let st = Arc::clone(&shared);
@@ -246,8 +264,15 @@ pub fn register_authored_dll_contract(
         "UninitializeApiImpl",
         ServiceStatus::Partial,
         move |_, _, _| {
+            let active = shutdown_provider.active_objects();
             let mut state = st.lock().unwrap();
-            Ok(state.uninitialize(shutdown_provider.active_objects()))
+            let result = state.uninitialize(active);
+            if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                eprintln!(
+                    "[runtime-contract] api=UninitializeApiImpl active-objects={active} result={result:#x}"
+                );
+            }
+            Ok(result)
         },
     );
     let st = Arc::clone(&shared);
@@ -630,11 +655,20 @@ mod tests {
             0
         );
         assert_eq!(call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]), 0);
-        assert_eq!(call(&registry, &mut memory, "InitializeApiImpl", [1, 1, 0, 0]), 0);
+        assert_eq!(
+            call(&registry, &mut memory, "InitializeApiImpl", [1, 1, 0, 0]),
+            0
+        );
         provider.objects.store(1, Ordering::SeqCst);
-        assert_eq!(call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]), ACTIVE_OBJECTS);
+        assert_eq!(
+            call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]),
+            ACTIVE_OBJECTS
+        );
         provider.objects.store(0, Ordering::SeqCst);
-        assert_eq!(call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]), S_FALSE);
+        assert_eq!(
+            call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]),
+            S_FALSE
+        );
     }
 
     #[test]
@@ -645,7 +679,7 @@ mod tests {
                 DLL,
                 ImportName::Ordinal(5),
                 ServiceStatus::Partial,
-                Box::new(|_, _, _| Ok(0)),
+                Arc::new(|_, _, _| Ok(0)),
             )
             .unwrap();
         assert!(register_authored_dll_contract(&mut registry, Arc::new(Fixture)).is_err());

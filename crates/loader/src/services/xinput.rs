@@ -606,7 +606,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 module,
                 ImportName::Ordinal(100),
                 ServiceStatus::Partial,
-                Box::new(move |args, _, memory| {
+                Arc::new(move |args, _, memory| {
                     Ok(u64::from(get_state(
                         &slots.xinput,
                         slots.xinput_input_enabled(),

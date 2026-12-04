@@ -307,23 +307,23 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // the scalar handlers because Xenora's guest heap has one allocator and
     // the ABI's array cookie, when one is needed, is emitted by the compiler.
     let handlers: [(&str, ServiceHandler); 9] = [
-        ("_Znwy", Box::new(cxx_operator_new)),
-        ("_Znay", Box::new(cxx_operator_new)),
-        ("_ZdlPvy", Box::new(cxx_operator_delete)),
-        ("_ZdaPv", Box::new(cxx_operator_delete)),
-        ("_ZnwySt11align_val_t", Box::new(cxx_operator_new_aligned)),
-        ("_ZnaySt11align_val_t", Box::new(cxx_operator_new_aligned)),
+        ("_Znwy", Arc::new(cxx_operator_new)),
+        ("_Znay", Arc::new(cxx_operator_new)),
+        ("_ZdlPvy", Arc::new(cxx_operator_delete)),
+        ("_ZdaPv", Arc::new(cxx_operator_delete)),
+        ("_ZnwySt11align_val_t", Arc::new(cxx_operator_new_aligned)),
+        ("_ZnaySt11align_val_t", Arc::new(cxx_operator_new_aligned)),
         (
             "_ZdlPvSt11align_val_t",
-            Box::new(cxx_operator_delete_aligned),
+            Arc::new(cxx_operator_delete_aligned),
         ),
         (
             "_ZdaPvSt11align_val_t",
-            Box::new(cxx_operator_delete_aligned),
+            Arc::new(cxx_operator_delete_aligned),
         ),
         (
             "_ZSt20__throw_length_errorPKc",
-            Box::new(cxx_throw_length_error),
+            Arc::new(cxx_throw_length_error),
         ),
     ];
     for (symbol, handler) in handlers {
@@ -347,24 +347,24 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     let extra: [(&str, ServiceHandler); 6] = [
         (
             "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_disposeEv",
-            Box::new(cxx_string_dispose),
+            Arc::new(cxx_string_dispose),
         ),
         (
             "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7_S_copyEPcPKcy",
-            Box::new(cxx_string_copy),
+            Arc::new(cxx_string_copy),
         ),
-        ("_ZSt17__throw_bad_allocv", Box::new(cxx_throw_bad_alloc)),
+        ("_ZSt17__throw_bad_allocv", Arc::new(cxx_throw_bad_alloc)),
         (
             "_ZSt19__throw_logic_errorPKc",
-            Box::new(cxx_throw_logic_error),
+            Arc::new(cxx_throw_logic_error),
         ),
         (
             "_ZSt28__throw_bad_array_new_lengthv",
-            Box::new(cxx_throw_bad_array_new_length),
+            Arc::new(cxx_throw_bad_array_new_length),
         ),
         (
             "_ZSt21__glibcxx_assert_failPKciS0_S0_",
-            Box::new(cxx_assert_fail),
+            Arc::new(cxx_assert_fail),
         ),
     ];
     for (symbol, handler) in extra {
@@ -387,7 +387,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     // block.
     let emutls_state = Arc::clone(state);
     let handler: ServiceHandler =
-        Box::new(move |args, cpu, memory| cxx_emutls_get_address(&emutls_state, args, cpu, memory));
+        Arc::new(move |args, cpu, memory| cxx_emutls_get_address(&emutls_state, args, cpu, memory));
     if registry
         .try_register(
             EMUTLS_MODULE,

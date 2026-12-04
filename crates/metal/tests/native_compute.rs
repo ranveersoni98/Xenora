@@ -18,6 +18,8 @@ mod indexed;
 mod indexed_cases;
 #[path = "native/llvm_xcheck.rs"]
 mod llvm_xcheck;
+#[path = "native/metalfx_spatial.rs"]
+mod metalfx_spatial;
 #[path = "native/offscreen.rs"]
 mod offscreen;
 #[path = "native/presentation.rs"]

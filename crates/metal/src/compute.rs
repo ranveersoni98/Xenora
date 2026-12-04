@@ -268,13 +268,16 @@ impl MetalError {
     /// `MTLResidencySet` support.
     pub const RESIDENCY_UNAVAILABLE: &'static str = "residencySetUnsupported";
 
+    /// Operation name when MetalFX spatial scaling is unavailable on this device/runtime.
+    pub const METALFX_SPATIAL_UNAVAILABLE: &'static str = "metalFxSpatialUnsupported";
+
     /// Whether the device lacks a required capability, as opposed to a failure
     /// in Xenora's validation or Metal execution.
     #[must_use]
     pub fn is_capability_unavailable(&self) -> bool {
         matches!(
             self.operation,
-            Self::BC_UNAVAILABLE | Self::RESIDENCY_UNAVAILABLE
+            Self::BC_UNAVAILABLE | Self::RESIDENCY_UNAVAILABLE | Self::METALFX_SPATIAL_UNAVAILABLE
         )
     }
 

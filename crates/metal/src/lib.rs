@@ -28,6 +28,7 @@ pub use compute::{
 };
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub use metalfx::{MetalFxColorProcessingMode, MetalFxSpatialConfig, MetalFxSpatialScaler};
 pub use presentation::{
     DEFAULT_PRESENT_HEIGHT, DEFAULT_PRESENT_WIDTH, HIGH_QUALITY_PRESENT_HEIGHT,
     HIGH_QUALITY_PRESENT_WIDTH, MAX_PRESENT_DIMENSION, MAX_PRESENT_FRAMES_IN_FLIGHT,
@@ -64,6 +65,8 @@ pub mod uma;
 pub use uma::{APPLE_VM_PAGE_SIZE, MAX_UMA_BUFFER_BYTES, UmaRunTiming, UmaSharedBuffer};
 
 pub mod archive;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+mod metalfx;
 
 pub mod resources;
 

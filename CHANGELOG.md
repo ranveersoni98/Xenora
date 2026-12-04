@@ -6,6 +6,7 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add a capability-gated native MetalFX spatial-scaler wrapper in `xenora-metal`. The Rust backend dynamically loads MetalFX without a new Cargo dependency, validates bounded enlargement dimensions and fixture-covered formats, owns a private output texture, checks required input usage before encoding, and reuses scaler resources for stable configurations. Native Apple Silicon tests cover a real 1920x1080 to 3840x2160 upscale and uniform-pixel correctness; the wrapper is infrastructure only and is not yet connected to CLI presentation.
 - Phoenix XCIII: report supervisor and worker module configuration
   counts, including empty stores, and verify CLI provisioning handoff.
 

@@ -2683,6 +2683,30 @@ service combase.dll CoCreateInstanceEx(clsid: ptr, outer: ptr, class_context: u3
     ref https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstanceex
     test co_create_instance_ex_checks_the_bounded_interface_array
 
+service combase.dll CoRegisterPSClsid(iid: ptr, clsid: ptr) -> i32
+    handler co_register_ps_clsid
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    alias ole32.dll
+    fails E_INVALIDARG for a null IID or CLSID pointer or E_OUTOFMEMORY beyond 1024 process-local registrations; unmapped input memory faults the guest
+    ref https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coregisterpsclsid
+    test co_ps_clsid_round_trips_process_local_registration
+    test co_ps_clsid_registration_is_process_local
+    note repeating one IID replaces its prior mapping as a deterministic Xenora policy; Microsoft documentation does not establish duplicate behavior and there is no revocation entry point
+
+service combase.dll CoGetPSClsid(iid: ptr, clsid: out<16>) -> i32
+    handler co_get_ps_clsid
+    status partial
+    alias api-ms-win-core-com-l1-1-0.dll
+    alias api-ms-win-core-com-l1-1-1.dll
+    alias ole32.dll
+    fails E_INVALIDARG for a null IID or output pointer and REGDB_E_IIDNOTREG when no process-local registration exists; host registry and type-library lookup are unsupported
+    ref https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cogetpsclsid
+    test co_ps_clsid_round_trips_process_local_registration
+    test co_ps_clsid_validates_null_pointers
+    note a failed lookup writes a zero CLSID as a deterministic Xenora output policy
+
 service combase.dll PropVariantClear(variant: ptr) -> i32
     handler prop_variant_clear
     status partial

@@ -114,6 +114,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetPSClsid",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoGetPSClsid"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoIncrementMTAUsage",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-0.dll",
@@ -139,6 +149,16 @@
       "library": "api-ms-win-core-com-l1-1-0.dll",
       "status": "partial",
       "symbol": "CoMarshalInterface"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoRegisterPSClsid",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "CoRegisterPSClsid"
     },
     {
       "api_set": true,
@@ -324,6 +344,16 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetPSClsid",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoGetPSClsid"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
       "canonical_symbol": "CoIncrementMTAUsage",
       "kind": "name",
       "library": "api-ms-win-core-com-l1-1-1.dll",
@@ -349,6 +379,16 @@
       "library": "api-ms-win-core-com-l1-1-1.dll",
       "status": "partial",
       "symbol": "CoMarshalInterface"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoRegisterPSClsid",
+      "kind": "name",
+      "library": "api-ms-win-core-com-l1-1-1.dll",
+      "status": "partial",
+      "symbol": "CoRegisterPSClsid"
     },
     {
       "api_set": true,
@@ -12643,6 +12683,16 @@
     {
       "api_set": false,
       "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoGetPSClsid",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoGetPSClsid"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
       "canonical_library": "api-ms-win-core-com-l1-1-0.dll",
       "canonical_symbol": "CoImpersonateClient",
       "kind": "name",
@@ -12669,6 +12719,16 @@
       "library": "ole32.dll",
       "status": "partial",
       "symbol": "CoInitializeEx"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "combase.dll",
+      "canonical_symbol": "CoRegisterPSClsid",
+      "kind": "name",
+      "library": "ole32.dll",
+      "status": "partial",
+      "symbol": "CoRegisterPSClsid"
     },
     {
       "api_set": false,
@@ -17153,6 +17213,16 @@
       "source": "typed",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "CoGetPSClsid"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CoIncrementMTAUsage"
     },
     {
@@ -17194,6 +17264,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CoMarshalInterface"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "combase.dll",
+      "source": "typed",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CoRegisterPSClsid"
     },
     {
       "data_import": false,
@@ -39067,9 +39147,9 @@
     }
   ],
   "summary": {
-    "aliases": 1331,
-    "api_set_aliases": 1045,
-    "canonical_services": 2454,
+    "aliases": 1337,
+    "api_set_aliases": 1049,
+    "canonical_services": 2456,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 435,
@@ -39077,11 +39157,11 @@
     "libraries": 119,
     "manual_services": 1303,
     "ordinal_aliases": 47,
-    "partial": 1941,
+    "partial": 1943,
     "structural_consistency_findings": 152,
     "stub": 78,
-    "typed_registry_entries": 1151,
-    "typed_services": 1151,
+    "typed_registry_entries": 1153,
+    "typed_services": 1153,
     "wanted_imports": null,
     "wanted_missing": null
   },

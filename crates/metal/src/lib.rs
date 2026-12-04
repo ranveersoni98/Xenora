@@ -29,8 +29,11 @@ pub use compute::{
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub use presentation::{
-    MAX_PRESENT_DIMENSION, MAX_PRESENT_FRAMES_IN_FLIGHT, MetalPresenter, PresentFrame,
-    PresentedFrame,
+    DEFAULT_PRESENT_HEIGHT, DEFAULT_PRESENT_WIDTH, HIGH_QUALITY_PRESENT_HEIGHT,
+    HIGH_QUALITY_PRESENT_WIDTH, MAX_PRESENT_DIMENSION, MAX_PRESENT_FRAMES_IN_FLIGHT,
+    MetalPresenter, PresentFrame, PresentationPostProcessor, PresentationPreset,
+    PresentationResolution, PresentationStageDesc, PresentationStats, PresentedFrame,
+    UpscaleFilter, fit_aspect_rect, is_16_by_9, retina_drawable_extent,
 };
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

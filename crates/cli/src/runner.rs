@@ -58,7 +58,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --runtime-fixture diagnostics installs Xenora's own authored runtime interface provider for a validated fixture; it is not a Microsoft interface
        --refuse-private-runtime-exports exposes the seven observed DLL names and ordinals but returns unsupported for private calls
        --private-runtime-exports serves the six private names with the measured compatible ABI; it is not a Microsoft interface
@@ -262,6 +262,11 @@ struct Options {
     report_fd: Option<RawFd>,
     export: Option<GuestExport>,
     graphics_backend: Option<graphics::Backend>,
+    present_window: bool,
+    resolution: Option<xenora_metal::PresentationPreset>,
+    width: Option<usize>,
+    height: Option<usize>,
+    fullscreen: bool,
     gdk_runtime: xenora_loader::services::gaming_runtime::RuntimeBackend,
     runtime_fixture: xenora_loader::services::gaming_runtime::RuntimeFixture,
     refuse_private_runtime_exports: bool,
@@ -310,6 +315,11 @@ impl Options {
         let mut report_fd = None;
         let mut export = None;
         let mut graphics_backend = None;
+        let mut present_window = false;
+        let mut resolution = None;
+        let mut width = None;
+        let mut height = None;
+        let mut fullscreen = false;
         let mut gdk_runtime = None;
         let mut runtime_fixture = None;
         let mut refuse_private_runtime_exports = false;
@@ -413,6 +423,29 @@ impl Options {
                             .ok_or("--graphics-backend needs reference or metal")?,
                     );
                 }
+                Some("--resolution") if resolution.is_none() => {
+                    resolution = Some(
+                        args.next()
+                            .and_then(|arg| xenora_metal::PresentationPreset::parse(arg.to_str()?))
+                            .ok_or("--resolution needs 1080p or 1440p")?,
+                    );
+                }
+                Some("--width") if width.is_none() => {
+                    let parsed = args
+                        .next()
+                        .and_then(|arg| arg.to_str()?.parse::<usize>().ok())
+                        .filter(|&w| (1..=xenora_metal::MAX_PRESENT_DIMENSION).contains(&w))
+                        .ok_or("--width needs an integer in 1..=4096")?;
+                    width = Some(parsed);
+                }
+                Some("--height") if height.is_none() => {
+                    let parsed = args
+                        .next()
+                        .and_then(|arg| arg.to_str()?.parse::<usize>().ok())
+                        .filter(|&h| (1..=xenora_metal::MAX_PRESENT_DIMENSION).contains(&h))
+                        .ok_or("--height needs an integer in 1..=4096")?;
+                    height = Some(parsed);
+                }
                 Some("--gdk-runtime") if gdk_runtime.is_none() => {
                     gdk_runtime = Some(
                         args.next()
@@ -471,6 +504,8 @@ impl Options {
                     );
                 }
                 Some("--metal-hud") if !hud => hud = true,
+                Some("--present-window") if !present_window => present_window = true,
+                Some("--fullscreen") if !fullscreen => fullscreen = true,
                 Some("--worker") if !worker => worker = true,
                 Some("--program") if !program => program = true,
                 _ => return Err(format!("unknown or repeated run argument {arg:?}")),
@@ -556,6 +591,12 @@ impl Options {
             }
             _ => {}
         }
+        if resolution.is_some() && (width.is_some() || height.is_some()) {
+            return Err("--resolution cannot be combined with --width or --height".into());
+        }
+        if width.is_some() != height.is_some() {
+            return Err("--width and --height must be specified together".into());
+        }
         Ok(Self {
             path: path.ok_or("missing --pe path")?,
             package,
@@ -576,6 +617,11 @@ impl Options {
             report_fd,
             export,
             graphics_backend,
+            present_window,
+            resolution,
+            width,
+            height,
+            fullscreen,
             gdk_runtime: gdk_runtime.unwrap_or_default(),
             runtime_fixture,
             refuse_private_runtime_exports,
@@ -613,7 +659,30 @@ impl Options {
             if self.graphics_backend.is_some() {
                 return Err("--graphics-backend applies to a hosted program".into());
             }
+            if self.present_window {
+                return Err("--present-window applies to a hosted program".into());
+            }
+            if self.resolution.is_some() || self.width.is_some() || self.fullscreen {
+                return Err(
+                    "--resolution, --width, --height and --fullscreen apply to a hosted program"
+                        .into(),
+                );
+            }
             return Ok((steps, WALL_LIMIT));
+        }
+        if self.present_window && !matches!(self.graphics_backend, Some(graphics::Backend::Metal)) {
+            return Err("--present-window requires --graphics-backend metal".into());
+        }
+        if (self.resolution.is_some() || self.width.is_some() || self.fullscreen)
+            && !matches!(self.graphics_backend, Some(graphics::Backend::Metal))
+        {
+            return Err(
+                "--resolution, --width, --height and --fullscreen require --graphics-backend metal"
+                    .into(),
+            );
+        }
+        if self.fullscreen && !self.present_window {
+            return Err("--fullscreen requires --present-window".into());
         }
         if self.max_steps == Some(0) {
             return Err("--max-steps must be at least 1".into());
@@ -689,7 +758,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Reporter::default()
     };
     let result = match (options.worker, program) {
-        (true, true) => run_program(&options, steps, wall, &reporter),
+        (true, true) => run_program(options, steps, wall, &reporter),
         (true, false) => run_worker(&options, steps, &reporter).map(|()| ExitCode::SUCCESS),
         (false, _) => launch_worker(&options, program, steps, wall),
     };
@@ -737,6 +806,21 @@ fn launch_worker(
         }
         if let Some(backend) = options.graphics_backend {
             command.arg("--graphics-backend").arg(backend.name());
+        }
+        if options.present_window {
+            command.arg("--present-window");
+        }
+        if let Some(resolution) = options.resolution {
+            command.arg("--resolution").arg(resolution.name());
+        }
+        if let Some(width) = options.width {
+            command.arg("--width").arg(width.to_string());
+        }
+        if let Some(height) = options.height {
+            command.arg("--height").arg(height.to_string());
+        }
+        if options.fullscreen {
+            command.arg("--fullscreen");
         }
         command.arg("--gdk-runtime").arg(options.gdk_runtime.name());
         command
@@ -1102,10 +1186,45 @@ pub(crate) const MAX_STANDARD_INPUT: usize = 1 << 20;
 /// Run a file as a program: no embedded snapshot, no fixture draw service
 /// and no expected result. Its arguments, output and exit status are its own.
 fn run_program(
+    options: Options,
+    steps: usize,
+    wall: Duration,
+    reporter: &Reporter,
+) -> Result<ExitCode, Box<dyn Error>> {
+    if options.present_window {
+        let reporter = reporter.clone();
+        let config = options.presentation_config();
+        return crate::present_window::run_with_window_config(config, move |observer, _stop| {
+            run_program_inner(&options, steps, wall, &reporter, Some(observer))
+                .map_err(|error| error.to_string())
+        });
+    }
+    run_program_inner(&options, steps, wall, reporter, None)
+}
+
+impl Options {
+    fn presentation_config(&self) -> graphics::PresentationConfig {
+        let resolution = if let Some(preset) = self.resolution {
+            xenora_metal::PresentationResolution::Preset(preset)
+        } else if let (Some(width), Some(height)) = (self.width, self.height) {
+            xenora_metal::PresentationResolution::Custom { width, height }
+        } else {
+            xenora_metal::PresentationResolution::default()
+        };
+        graphics::PresentationConfig {
+            resolution,
+            fullscreen: self.fullscreen,
+            explicit_output_resolution: self.resolution.is_some() || self.width.is_some(),
+        }
+    }
+}
+
+fn run_program_inner(
     options: &Options,
     steps: usize,
     wall: Duration,
     reporter: &Reporter,
+    window_observer: Option<graphics::WindowFrameObserver>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     check_module_counts(options)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
@@ -1367,9 +1486,17 @@ fn run_program(
         }
     };
 
+    let presentation_config = options.presentation_config();
+    let presentation_stats = Arc::new(Mutex::new(None));
     if let Some(graphics::Backend::Metal) = options.graphics_backend {
-        graphics::install_metal(&state)
-            .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
+        graphics::install_metal_with_config(
+            &state,
+            None,
+            window_observer,
+            presentation_config,
+            Some(Arc::clone(&presentation_stats)),
+        )
+        .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
         graphics::install_phoenix_fixture_dxil(&state, &bytes)
             .inspect_err(|error| reporter.failed(FailurePhase::Startup, error))?;
     }
@@ -1510,6 +1637,25 @@ fn run_program(
     }
     if options.trace && options.graphics_backend.is_some() {
         graphics::trace(&state);
+        if presentation_config.explicit_output_resolution
+            && !options.present_window
+            && let Ok(guard) = presentation_stats.lock()
+            && let Some(stats) = guard.as_ref()
+        {
+            let (out_w, out_h) = presentation_config.resolution.extent();
+            eprintln!(
+                "trace present output={}x{} source={}x{} frames={} tex_allocs={} tex_reuses={} staging_allocs={} avg_encode_us={:.1}",
+                out_w,
+                out_h,
+                stats.last_source_extent.0,
+                stats.last_source_extent.1,
+                stats.frames_submitted,
+                stats.source_texture_allocations,
+                stats.source_texture_reuses,
+                stats.staging_buffer_allocations,
+                stats.average_encode_ns() as f64 / 1000.0
+            );
+        }
     }
     let execution = execution?;
     if options.trace {

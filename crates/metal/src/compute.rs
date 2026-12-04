@@ -2590,7 +2590,7 @@ pub(crate) fn compile_options() -> Result<Retained<MTLCompileOptions>, MetalErro
     Ok(options)
 }
 
-fn find_function(
+pub(crate) fn find_function(
     library: &ProtocolObject<dyn MTLLibrary>,
     entry: &str,
 ) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, MetalError> {

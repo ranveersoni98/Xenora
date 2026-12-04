@@ -981,11 +981,43 @@ pub type TexturedBackendRenderer<'a> =
 pub type SharedTexturedBackendRenderer =
     Arc<dyn Fn(&TexturedDraw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
 
+/// Draw parameters passed to a guest-compiled RDNA2->MSL pipeline renderer.
+pub struct Rdna2Draw<'a> {
+    pub msl: &'a str,
+    pub positions: [[f32; 4]; 3],
+    pub texcoords: Option<[[f32; 4]; 3]>,
+    pub viewport: (usize, usize),
+    pub clear_color: [u8; 4],
+    pub texture: Option<TextureView<'a>>,
+    pub sampler: Option<SamplerDesc>,
+}
+
+/// Translated RDNA2 graphics pipeline metadata produced by `xenora-shader`.
+#[derive(Clone, Debug)]
+pub struct CompiledRdna2Pipeline {
+    pub msl: String,
+    pub uses_textures: bool,
+}
+
+pub type Rdna2PipelineCompiler =
+    Arc<dyn Fn(&[u8], &[u8]) -> Result<CompiledRdna2Pipeline, GraphicsError> + Send + Sync>;
+pub type Rdna2PipelineRenderer =
+    Arc<dyn Fn(&Rdna2Draw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
+
+#[derive(Clone, Debug)]
+struct Rdna2PipelineEntry {
+    device: GraphicsHandle,
+    compiled: Option<CompiledRdna2Pipeline>,
+}
+
 /// Primitive Draw Command recorded in a Command List.
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
     SetProvisionedDxilPipeline {
         id: u32,
+    },
+    SetRdna2Pipeline {
+        pipeline: GraphicsHandle,
     },
     SetProvisionedDxilRoot,
     SetProvisionedDxilTarget {
@@ -1448,6 +1480,9 @@ struct ProvisionedDxil {
 
 pub struct GraphicsContext {
     provisioned_dxil: Option<ProvisionedDxil>,
+    rdna2_pipelines: HashMap<GraphicsHandle, Rdna2PipelineEntry>,
+    rdna2_compiler: Option<Rdna2PipelineCompiler>,
+    rdna2_renderer: Option<Rdna2PipelineRenderer>,
     next_id: u32,
     devices: HashMap<GraphicsHandle, bool>,
     queues: HashMap<GraphicsHandle, GraphicsCommandQueue>,
@@ -1488,6 +1523,9 @@ impl GraphicsContext {
     pub fn new() -> Self {
         Self {
             provisioned_dxil: None,
+            rdna2_pipelines: HashMap::new(),
+            rdna2_compiler: None,
+            rdna2_renderer: None,
             next_id: 1,
             devices: HashMap::new(),
             queues: HashMap::new(),
@@ -1558,9 +1596,114 @@ impl GraphicsContext {
     /// Useful for verifying that missing/unsupported Metal devices correctly fail execution.
     pub fn set_require_metal_without_backend(&mut self) {
         self.provisioned_dxil = None;
+        self.rdna2_compiler = None;
+        self.rdna2_renderer = None;
         self.backend = None;
         self.textured_backend = None;
         self.backend_id = GraphicsBackendId::MetalNative;
+    }
+
+    /// Install the RDNA2->MSL shader compiler and Metal pipeline executor.
+    pub fn set_rdna2_pipeline_backend<C, R>(&mut self, compiler: C, renderer: R)
+    where
+        C: Fn(&[u8], &[u8]) -> Result<CompiledRdna2Pipeline, GraphicsError> + Send + Sync + 'static,
+        R: Fn(&Rdna2Draw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync + 'static,
+    {
+        self.rdna2_compiler = Some(Arc::new(compiler));
+        self.rdna2_renderer = Some(Arc::new(renderer));
+        self.backend_id = GraphicsBackendId::MetalNative;
+    }
+
+    /// Parse `XR2S` (version 1) shader containers and compile them when a
+    /// translator backend is attached.
+    pub(crate) fn create_rdna2_pipeline(
+        &mut self,
+        device: GraphicsHandle,
+        vs_container: &[u8],
+        ps_container: &[u8],
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let vs_code = Self::parse_xr2s_container(vs_container, 0)?;
+        let ps_code = Self::parse_xr2s_container(ps_container, 1)?;
+        let compiled = if let Some(compiler) = &self.rdna2_compiler {
+            Some(compiler(vs_code, ps_code)?)
+        } else if self.backend_id == GraphicsBackendId::MetalNative {
+            return Err(GraphicsError::NativeMetalRequired);
+        } else {
+            None
+        };
+        let handle = self.allocate_handle();
+        self.rdna2_pipelines.insert(
+            handle,
+            Rdna2PipelineEntry { device, compiled },
+        );
+        Ok(handle)
+    }
+
+    fn parse_xr2s_container(bytes: &[u8], expected_stage: u32) -> Result<&[u8], GraphicsError> {
+        if bytes.len() < 20 || &bytes[0..4] != b"XR2S" {
+            return Err(GraphicsError::Unsupported("invalid XR2S shader header"));
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let stage = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let code_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        if version != 1
+            || stage != expected_stage
+            || code_len == 0
+            || !code_len.is_multiple_of(4)
+            || code_len > 1024 * 1024
+            || bytes.len() != 16 + code_len
+        {
+            return Err(GraphicsError::Unsupported("malformed XR2S shader payload"));
+        }
+        Ok(&bytes[16..])
+    }
+
+    pub(crate) fn cmd_set_pipeline_state(
+        &mut self,
+        list: GraphicsHandle,
+        pipeline: GraphicsHandle,
+    ) -> Result<(), GraphicsError> {
+        let entry = self
+            .rdna2_pipelines
+            .get(&pipeline)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        let list_device = self
+            .command_lists
+            .get(&list)
+            .ok_or(GraphicsError::InvalidCommandListHandle)?
+            .device;
+        if entry.device != list_device {
+            return Err(GraphicsError::Unsupported(
+                "pipeline belongs to another device",
+            ));
+        }
+        let cl = self.recording_list(list)?;
+        if cl.list_type != CommandListType::Direct {
+            return Err(GraphicsError::Unsupported(
+                "graphics pipeline requires direct list",
+            ));
+        }
+        cl.commands.push(GraphicsCommand::SetRdna2Pipeline { pipeline });
+        Ok(())
+    }
+
+    pub fn destroy_rdna2_pipeline(&mut self, pipeline: GraphicsHandle) -> Result<(), GraphicsError> {
+        if !self.rdna2_pipelines.contains_key(&pipeline) {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let bound = self.command_lists.values().any(|list| {
+            list.commands.iter().any(|cmd| {
+                matches!(cmd, GraphicsCommand::SetRdna2Pipeline { pipeline: p } if *p == pipeline)
+            })
+        });
+        if bound {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        self.rdna2_pipelines.remove(&pipeline);
+        Ok(())
     }
 
     /// Retrieve the currently configured backend ID.
@@ -3579,7 +3722,11 @@ impl GraphicsContext {
             || self
                 .root_signatures
                 .values()
-                .any(|signature| signature.device == device);
+                .any(|signature| signature.device == device)
+            || self
+                .rdna2_pipelines
+                .values()
+                .any(|pipeline| pipeline.device == device);
         if has_children || self.gpu_addresses.has_device(device) {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
@@ -4294,6 +4441,8 @@ impl GraphicsContext {
             Some(arc) => Some(arc.as_ref()),
             None => None,
         };
+        let rdna2_backend = self.rdna2_renderer.clone();
+        let rdna2_pipelines_snapshot = self.rdna2_pipelines.clone();
         self.preflight_command_submission(queue, list)?;
 
         self.apply_queue_waits(queue, backend_id)?;
@@ -4410,10 +4559,17 @@ impl GraphicsContext {
         let mut dxil_root = false;
         let mut dxil_target = None;
         let mut dxil_triangle = false;
+        let mut active_rdna2_pipeline: Option<GraphicsHandle> = None;
         for cmd in &cmd_list.commands {
             match cmd {
                 GraphicsCommand::SetProvisionedDxilPipeline { id } => {
                     dxil_id = Some(*id);
+                }
+                GraphicsCommand::SetRdna2Pipeline { pipeline } => {
+                    if !self.rdna2_pipelines.contains_key(pipeline) {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
+                    active_rdna2_pipeline = Some(*pipeline);
                 }
                 GraphicsCommand::SetProvisionedDxilRoot => {
                     dxil_root = true;
@@ -4913,7 +5069,12 @@ impl GraphicsContext {
                         let range = index_range(triangle)?;
                         let (pixels, coverage) = if let Some(root_signature) = textured {
                             let indices = Self::resolve_triangle_indices(memory, view, range)?;
-                            self.textured_draw(
+                            let custom_msl = active_rdna2_pipeline
+                                .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                                .and_then(|p| p.compiled.as_ref())
+                                .filter(|_| rdna2_backend.is_some())
+                                .map(|c| (c.msl.as_str(), rdna2_backend.as_ref().unwrap()));
+                            self.textured_draw_with_pipeline(
                                 memory,
                                 &bindings,
                                 root_signature,
@@ -4921,12 +5082,28 @@ impl GraphicsContext {
                                 indices,
                                 (viewport, clear_color),
                                 (textured_renderer, backend_id),
+                                custom_msl,
                             )?
                         } else {
                             let vertices =
                                 self.fetch_indexed_positions(memory, vertex_view, view, range)?;
                             let coverage = Self::triangle_coverage(&vertices, viewport)?;
-                            let mut pixels = if let Some(renderer) = backend_renderer {
+                            let custom_msl = active_rdna2_pipeline
+                                .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                                .and_then(|p| p.compiled.as_ref())
+                                .filter(|_| rdna2_backend.is_some())
+                                .map(|c| (c.msl.as_str(), rdna2_backend.as_ref().unwrap()));
+                            let mut pixels = if let Some((msl, r)) = custom_msl {
+                                r(&Rdna2Draw {
+                                    msl,
+                                    positions: vertices,
+                                    texcoords: None,
+                                    viewport,
+                                    clear_color,
+                                    texture: None,
+                                    sampler: None,
+                                })?
+                            } else if let Some(renderer) = backend_renderer {
                                 renderer(&vertices, viewport, clear_color)?
                             } else if backend_id == GraphicsBackendId::MetalNative {
                                 return Err(GraphicsError::NativeMetalRequired);
@@ -5023,7 +5200,12 @@ impl GraphicsContext {
                         }
                         draw_count += 1;
                         for triangle in 0..triangle_count {
-                            let (pixels, coverage) = self.textured_draw(
+                            let custom_msl = active_rdna2_pipeline
+                                .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                                .and_then(|p| p.compiled.as_ref())
+                                .filter(|_| rdna2_backend.is_some())
+                                .map(|c| (c.msl.as_str(), rdna2_backend.as_ref().unwrap()));
+                            let (pixels, coverage) = self.textured_draw_with_pipeline(
                                 memory,
                                 &bindings,
                                 root_signature,
@@ -5031,6 +5213,7 @@ impl GraphicsContext {
                                 indices_for(triangle),
                                 (viewport, clear_color),
                                 (textured_renderer, backend_id),
+                                custom_msl,
                             )?;
                             commit_draw!(pixels, coverage);
                         }
@@ -5070,10 +5253,18 @@ impl GraphicsContext {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
 
+                    let custom_msl = active_rdna2_pipeline
+                        .and_then(|h| rdna2_pipelines_snapshot.get(&h))
+                        .and_then(|p| p.compiled.as_ref())
+                        .filter(|_| rdna2_backend.is_some())
+                        .map(|c| (c.msl.as_str(), rdna2_backend.as_ref().unwrap()));
                     // The native backend needs its renderer. Without one the
                     // draw cannot run at all, so that error is reported
                     // before the vertices are read.
-                    if backend_renderer.is_none() && backend_id == GraphicsBackendId::MetalNative {
+                    if backend_renderer.is_none()
+                        && custom_msl.is_none()
+                        && backend_id == GraphicsBackendId::MetalNative
+                    {
                         return Err(GraphicsError::NativeMetalRequired);
                     }
 
@@ -5128,7 +5319,17 @@ impl GraphicsContext {
                         }
 
                         let coverage = Self::triangle_coverage(&vertices, viewport)?;
-                        let mut pixels = if let Some(renderer) = backend_renderer {
+                        let mut pixels = if let Some((msl, r)) = custom_msl {
+                            r(&Rdna2Draw {
+                                msl,
+                                positions: vertices,
+                                texcoords: None,
+                                viewport,
+                                clear_color,
+                                texture: None,
+                                sampler: None,
+                            })?
+                        } else if let Some(renderer) = backend_renderer {
                             renderer(&vertices, viewport, clear_color)?
                         } else {
                             Self::execute_software_reference_draw(&vertices, viewport, clear_color)?
@@ -5364,10 +5565,10 @@ impl GraphicsContext {
     }
 
     /// Resolve the SRV and sampler tables, fetch one textured triangle and
-    /// draw it on the textured backend, or on the software reference when no
-    /// native backend is required. Every check runs before any drawing.
+    /// draw it on the custom RDNA2->Metal pipeline, textured backend, or
+    /// software reference. Every check runs before any drawing.
     #[allow(clippy::too_many_arguments)]
-    fn textured_draw(
+    fn textured_draw_with_pipeline(
         &self,
         memory: &GuestMemory,
         bindings: &TableBindings,
@@ -5376,6 +5577,7 @@ impl GraphicsContext {
         vertex_indices: [usize; 3],
         (viewport, clear_color): ((usize, usize), [u8; 4]),
         (renderer, backend_id): (Option<&TexturedBackendRenderer<'_>>, GraphicsBackendId),
+        custom_msl: Option<(&str, &Rdna2PipelineRenderer)>,
     ) -> Result<(Vec<u8>, Vec<bool>), GraphicsError> {
         let srv_req = root_signature.srv.ok_or(GraphicsError::InvalidDescriptor)?;
         let sampler_req = root_signature
@@ -5418,20 +5620,36 @@ impl GraphicsContext {
             vertex_indices,
         )?;
         let coverage = Self::triangle_coverage(&positions, viewport)?;
+        let tex_view = TextureView {
+            format,
+            width,
+            height,
+            bytes: &bytes,
+        };
         let draw = TexturedDraw {
             positions,
             texcoords,
             viewport,
             clear_color,
-            texture: TextureView {
-                format,
-                width,
-                height,
-                bytes: &bytes,
-            },
+            texture: tex_view,
             sampler,
         };
-        let pixels = if let Some(renderer) = renderer {
+        let pixels = if let Some((msl, r)) = custom_msl {
+            r(&Rdna2Draw {
+                msl,
+                positions,
+                texcoords: Some(texcoords),
+                viewport,
+                clear_color,
+                texture: Some(TextureView {
+                    format,
+                    width,
+                    height,
+                    bytes: &bytes,
+                }),
+                sampler: Some(sampler),
+            })
+        } else if let Some(renderer) = renderer {
             renderer(&draw)
         } else if backend_id == GraphicsBackendId::MetalNative {
             return Err(GraphicsError::NativeMetalRequired);

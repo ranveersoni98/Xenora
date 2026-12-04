@@ -17889,6 +17889,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "D3D12GetDebugInterface"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "d3d12.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "D3D12SerializeVersionedRootSignature"
     },
     {
@@ -33579,6 +33589,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ChildGetDevice"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "CopyDescriptors"
     },
     {
@@ -33630,6 +33650,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateCommandQueue"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "CreateCommandQueueX"
     },
     {
       "data_import": false,
@@ -33730,6 +33760,56 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "CreateUav"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DeviceCheckFeatureSupport"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DeviceGetCopyableFootprints"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DeviceGetCustomHeapProperties"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DeviceGetDeviceRemovedReason"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DeviceGetResourceAllocationInfo"
     },
     {
       "data_import": false,
@@ -34029,6 +34109,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ObjectSetName"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "QueryInterface"
     },
     {
@@ -34040,6 +34130,36 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "QueueExecute"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueGetClockCalibration"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueGetDesc"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueGetTimestampFrequency"
     },
     {
       "data_import": false,
@@ -34070,6 +34190,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "Release"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "ResourceGetDesc"
     },
     {
       "data_import": false,
@@ -34129,7 +34259,37 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "ScheduleFrameEventX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "SetFrameIntervalX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "Unsupported"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "WaitFrameEventX"
     },
     {
       "data_import": false,
@@ -39185,15 +39345,15 @@
   "summary": {
     "aliases": 1341,
     "api_set_aliases": 1051,
-    "canonical_services": 2457,
+    "canonical_services": 2473,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 436,
     "implicit_status_services": 19,
     "libraries": 120,
-    "manual_services": 1301,
+    "manual_services": 1317,
     "ordinal_aliases": 47,
-    "partial": 1943,
+    "partial": 1959,
     "structural_consistency_findings": 150,
     "stub": 78,
     "typed_registry_entries": 1156,

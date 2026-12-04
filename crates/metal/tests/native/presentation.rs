@@ -285,3 +285,68 @@ fn wrong_readback_extent_is_refused_and_dropped_frame_reuses_sequence() {
     assert_eq!(result.unwrap_err().operation, "presentation readback");
     native(presenter.flush());
 }
+
+#[test]
+fn scaled_1080p_and_1440p_presenter_reuses_textures_and_preserves_16_by_9() {
+    use xenora_metal::{PresentationPreset, UpscaleFilter};
+
+    let metal = context();
+    for preset in [PresentationPreset::P1080, PresentationPreset::P1440] {
+        let (dst_w, dst_h) = preset.extent();
+        let mut presenter = native(metal.new_headless_presenter(dst_w, dst_h));
+        let mut source = vec![0u8; 64 * 64 * 4];
+        for seq in 1..=10u64 {
+            // Paint source corners and center with distinct sequence-dependent colors.
+            for chunk in source.as_chunks_mut::<4>().0 {
+                *chunk = [seq as u8 * 20, 180, 40, 255];
+            }
+            let mut frame = native(presenter.acquire_frame());
+            let stage = native(frame.encode_present_rgba8_scaled(
+                &source,
+                64,
+                64,
+                UpscaleFilter::Nearest,
+                Some((16, 9)),
+            ));
+            assert_eq!(stage.viewport, (0, 0, dst_w, dst_h));
+            let presented = native(frame.finish_and_wait());
+            if seq == 1 || seq == 10 {
+                let pixels =
+                    native(unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, dst_w, dst_h) });
+                assert_eq!(pixels.len(), dst_w * dst_h * 4);
+                assert_eq!(&pixels[0..4], &[seq as u8 * 20, 180, 40, 255]);
+            }
+        }
+        let stats = presenter.stats();
+        assert_eq!(stats.frames_submitted, 10);
+        assert_eq!(stats.source_texture_allocations, MAX_PRESENT_FRAMES_IN_FLIGHT as u64);
+        assert_eq!(stats.source_texture_reuses, 7);
+        assert_eq!(stats.staging_buffer_allocations, 0);
+    }
+}
+
+#[test]
+fn letterbox_16_by_9_fills_black_outside_fitted_viewport() {
+    use xenora_metal::UpscaleFilter;
+
+    let metal = context();
+    // 16:10 canvas (64x40) with 16:9 content -> viewport centered 64x36 at y=2..38, bars at y=0,1,38,39.
+    let mut presenter = native(metal.new_headless_presenter(64, 40));
+    let source = [220u8, 80, 40, 255].repeat(4 * 4);
+    let mut frame = native(presenter.acquire_frame());
+    let stage = native(frame.encode_present_rgba8_scaled(
+        &source,
+        4,
+        4,
+        UpscaleFilter::Nearest,
+        Some((16, 9)),
+    ));
+    assert_eq!(stage.viewport, (0, 2, 64, 36));
+    let presented = native(frame.finish_and_wait());
+    let pixels = native(unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, 64, 40) });
+    // Top bar pixel (y=0, x=0) is opaque black.
+    assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
+    // Inside fitted 16:9 viewport (y=20, x=32) is sampled source color.
+    let mid = (20 * 64 + 32) * 4;
+    assert_eq!(&pixels[mid..mid + 4], &[220, 80, 40, 255]);
+}

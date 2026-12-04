@@ -19,7 +19,9 @@
 //!   and `Cleanup` 4 in declaration order.
 
 use super::ServicesState;
-use super::gdk_queue::{CallbackKind, SubmissionOutcome, finish_submission, schedule_callback_plan};
+use super::gdk_queue::{
+    CallbackKind, SubmissionOutcome, finish_submission, schedule_callback_plan,
+};
 use crate::cpu::ExitReason;
 use crate::imports::{
     CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus, Win64Args,
@@ -681,13 +683,35 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 }
                 (op.provider, op.context, result, op.result_size)
             };
+            // A provider must never receive a result buffer smaller than
+            // the recorded payload. Keep the operation intact for a retry.
+            // ERROR_INSUFFICIENT_BUFFER is our bounded Win32-style error;
+            // this is not a measured private runtime error contract.
+            if buffer_size < result_size {
+                return Ok(CallbackStart::Return(guest_hresult_err(122)));
+            }
+            if buffer == 0 || provider == 0 {
+                return Ok(CallbackStart::Return(E_INVALIDARG));
+            }
+            let required = usize::try_from(result_size)
+                .map_err(|_| ExitReason::MemoryFault(MemoryError::Overflow))?;
+            memory
+                .check_write(buffer, required)
+                .map_err(ExitReason::MemoryFault)?;
+            // Preflight both writable ranges before changing provider data
+            // or publishing bufferUsed. No state changes on rejection.
+            if buffer_used != 0 {
+                memory
+                    .check_write(buffer_used, 8)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+            let _ = result;
+            let data = write_provider_data(memory, block, buffer_size, buffer, context)?;
             if buffer_used != 0 {
                 memory
                     .write_u64(buffer_used, result_size)
                     .map_err(ExitReason::MemoryFault)?;
             }
-            let _ = result;
-            let data = write_provider_data(memory, block, buffer_size, buffer, context)?;
             Ok(CallbackStart::Call {
                 task: Box::new(GetResultTask {
                     block,
@@ -727,6 +751,9 @@ impl CallbackTask for GetResultTask {
     ) -> Result<CallbackStep, ExitReason> {
         if self.step == 0 {
             self.answer = result & 0xffff_ffff;
+            if (self.answer as u32 as i32) < 0 {
+                return Ok(CallbackStep::Return(self.answer));
+            }
             // Cleanup is the operation's final provider invocation.
             let data = write_provider_data(memory, self.block, 0, 0, self.context)?;
             self.step = 1;
@@ -918,6 +945,105 @@ mod tests {
                 Ok(E_INVALIDARG)
             );
         }
+    }
+
+    #[test]
+    fn lxxix_result_buffer_rejection_preserves_operation() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1400;
+        let buffer = 0x1500;
+        let used = 0x1600;
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        state.xasync_ops.lock().unwrap().ops.insert(
+            block,
+            AsyncOp {
+                provider: 0x3000,
+                context: 0x55,
+                identity: 0,
+                result: Some(0),
+                result_size: 16,
+                queue,
+            },
+        );
+        memory.write_u64(args.rsp + 40, used).unwrap();
+        memory.write_u64(used, u64::MAX).unwrap();
+        let sentinel = [0xa5; 32];
+        memory
+            .write_bytes(block + BLOCK_INTERNAL, &sentinel)
+            .unwrap();
+        args.rcx = block;
+        args.rdx = 0;
+        args.r8 = 8;
+        args.r9 = buffer;
+        let invoke = |args: &Win64Args, memory: &mut GuestMemory| {
+            registry.start_callback_task(
+                MODULE,
+                &ImportName::Name("XAsyncGetResult".into()),
+                args,
+                0,
+                memory,
+                0,
+            )
+        };
+        assert!(matches!(
+            invoke(&args, &mut memory),
+            Ok(CallbackStart::Return(0x8007_007a))
+        ));
+        assert_eq!(memory.read_u64(used).unwrap(), u64::MAX);
+        let mut observed = [0; 32];
+        memory
+            .read_bytes(block + BLOCK_INTERNAL, &mut observed)
+            .unwrap();
+        assert_eq!(observed, sentinel);
+        assert_eq!(
+            state.xasync_ops.lock().unwrap().active_runtime_resources(),
+            1
+        );
+        args.r8 = 16;
+        args.r9 = 0;
+        assert!(matches!(
+            invoke(&args, &mut memory),
+            Ok(CallbackStart::Return(E_INVALIDARG))
+        ));
+        args.r9 = 0xdead0000;
+        assert!(matches!(
+            invoke(&args, &mut memory),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert_eq!(memory.read_u64(used).unwrap(), u64::MAX);
+        args.r9 = buffer;
+        let CallbackStart::Call {
+            mut task, args: cb, ..
+        } = invoke(&args, &mut memory).unwrap()
+        else {
+            panic!("valid retry must invoke provider")
+        };
+        assert_eq!(cb[0], OP_GET_RESULT);
+        assert_eq!(memory.read_u64(used).unwrap(), 16);
+        assert!(matches!(
+            task.resume(E_INVALIDARG, 0, &mut memory),
+            Ok(CallbackStep::Return(E_INVALIDARG))
+        ));
+        assert_eq!(
+            state.xasync_ops.lock().unwrap().active_runtime_resources(),
+            1
+        );
+        let CallbackStart::Call { mut task, .. } = invoke(&args, &mut memory).unwrap() else {
+            panic!("provider failure must permit retry")
+        };
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Ok(CallbackStep::Call {
+                args: [OP_CLEANUP, _, _, _],
+                ..
+            })
+        ));
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Ok(CallbackStep::Return(0))
+        ));
+        assert!(!state.xasync_ops.lock().unwrap().ops.contains_key(&block));
     }
 
     #[test]

@@ -521,6 +521,44 @@ fn phoenix_lookup(r:&GuestRegistry,m:&GuestMemory,key:u64,sub:u64,name:u64)->Reg
     r.keys.get(&path).and_then(|v|v.get(&name)).copied().ok_or(ERROR_FILE_NOT_FOUND.into())
 }
 
+// PHOENIX XXIV: documented RegGetValueW flags and lookup precedence.
+const RRF_ZEROONFAILURE: u32 = 0x2000_0000;
+const RRF_NOEXPAND: u32 = 0x1000_0000;
+const RRF_TYPE_MASK: u32 = 0x0000_ffff;
+const RRF_RT_REG_DWORD: u32 = 0x10;
+const ERROR_UNSUPPORTED_TYPE: u32 = 1630;
+
+fn phoenix_get_flags(flags: u32, data: u64, size: u64) -> RegistryResult<()> {
+    // Separate registry views remain outside the isolated HKCU model.
+    if flags & !(RRF_TYPE_MASK | RRF_NOEXPAND | RRF_ZEROONFAILURE) != 0
+        || (data != 0 && size == 0) {
+        return Err(ERROR_INVALID_PARAMETER.into());
+    }
+    Ok(())
+}
+
+fn phoenix_get_dword(r: &GuestRegistry, m: &GuestMemory, key: u64, sub: u64,
+    name: u64, flags: u32) -> RegistryResult<u32> {
+    // A type restriction applies to a value that actually exists.
+    let value = phoenix_lookup(r, m, key, sub, name)?;
+    let mask = flags & RRF_TYPE_MASK;
+    if mask != 0 && mask & RRF_RT_REG_DWORD == 0 {
+        return Err(ERROR_UNSUPPORTED_TYPE.into());
+    }
+    Ok(value)
+}
+
+fn phoenix_get_zero_on_failure(m: &mut GuestMemory, flags: u32, data: u64,
+    capacity: u32, result: &RegistryResult<()>) -> Result<(), ExitReason> {
+    if matches!(result, Err(RegistryError::Status(_))) && flags & RRF_ZEROONFAILURE != 0
+        && data != 0 && capacity != 0 {
+        if capacity > 1_048_576 { return Err(ExitReason::IllegalInstruction(0xfe)); }
+        m.check_write(data, capacity as usize).map_err(ExitReason::MemoryFault)?;
+        m.write_bytes(data, &vec![0; capacity as usize]).map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(())
+}
+
 pub(super) fn register_phoenix_registry(registry:&mut crate::imports::ImportRegistry,state:&std::sync::Arc<ServicesState>){
     use crate::imports::ServiceStatus;
     const GET:&str="api-ms-win-core-registry-l1-1-0.dll";
@@ -534,12 +572,8 @@ pub(super) fn register_phoenix_registry(registry:&mut crate::imports::ImportRegi
         let flags=a.r9 as u32;
         let capacity=if data!=0 && size!=0 {m.read_u32(size).map_err(ExitReason::MemoryFault)?} else {0};
         let result=(||->RegistryResult<()> {
-            // RRF_RT_ANY / individual type mask, RRF_NOEXPAND,
-            // and RRF_ZEROONFAILURE; alternate registry views not modeled.
-            if flags & !0x9000ffff!=0 || (data!=0 && size==0) {return Err(ERROR_INVALID_PARAMETER.into());}
-            let mask=flags & 0xffff;
-            if mask!=0 && mask & 0x10==0 {return Err(1630u32.into());}
-            let value=phoenix_lookup(&st.guest_registry().lock().expect("guest registry"),m,a.rcx,a.rdx,a.r8)?;
+            phoenix_get_flags(flags, data, size)?;
+            let value=phoenix_get_dword(&st.guest_registry().lock().expect("guest registry"),m,a.rcx,a.rdx,a.r8,flags)?;
             if ty!=0 {m.check_write(ty,4)?;}
             if size!=0 {m.check_write(size,4)?;}
             if data!=0 && capacity>=4 {m.check_write(data,4)?;}
@@ -551,10 +585,7 @@ pub(super) fn register_phoenix_registry(registry:&mut crate::imports::ImportRegi
             }
             Ok(())
         })();
-        if matches!(&result,Err(RegistryError::Status(_))) && flags&0x80000000!=0 && data!=0 && capacity!=0 {
-            if capacity>1_048_576 {return Err(ExitReason::IllegalInstruction(0xfe));}
-            m.write_bytes(data,&vec![0;capacity as usize]).map_err(ExitReason::MemoryFault)?;
-        }
+        phoenix_get_zero_on_failure(m, flags, data, capacity, &result)?;
         status(&st,c.gs_base,result)
     });
     let st=std::sync::Arc::clone(state);
@@ -665,4 +696,45 @@ pub(super) fn register_batch197(registry:&mut crate::imports::ImportRegistry,sta
             for key in missing{r.keys.insert(key,BTreeMap::new());}r.keys.get_mut(&path).expect("registry path").insert(name,value);if new{r.value_count+=1;}Ok(())
         })();status(&st,c.gs_base,result)
     });}
+}
+
+
+#[cfg(test)]
+mod phoenix_xxiv_registry_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    #[test]
+    fn missing_value_precedes_type_restriction() {
+        let mut r = GuestRegistry::new();
+        let m = GuestMemory::new();
+        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,2),
+            Err(RegistryError::Status(ERROR_FILE_NOT_FOUND))));
+        r.keys.get_mut("").unwrap().insert(String::new(), 42);
+        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,2),
+            Err(RegistryError::Status(ERROR_UNSUPPORTED_TYPE))));
+        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,0x10), Ok(42)));
+        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,0x18), Ok(42)));
+        assert!(matches!(phoenix_get_dword(&r,&m,HKCU as u64,0,0,0xffff), Ok(42)));
+    }
+
+    #[test]
+    fn documented_flags_and_zero_on_failure() {
+        assert!(phoenix_get_flags(0x2000_0002,1,2).is_ok());
+        assert!(phoenix_get_flags(0x3000_0010,1,2).is_ok());
+        assert!(matches!(phoenix_get_flags(0x8000_0010,1,2),
+            Err(RegistryError::Status(ERROR_INVALID_PARAMETER))));
+        assert!(phoenix_get_flags(0,1,0).is_err());
+        let mut m = GuestMemory::new();
+        m.map_region(0x10000,4096,MemoryPermissions::READ_WRITE).unwrap();
+        m.write_u64(0x10000, u64::MAX).unwrap();
+        let error = Err(RegistryError::Status(ERROR_MORE_DATA));
+        phoenix_get_zero_on_failure(&mut m,0x8000_0000,0x10000,4,&error).unwrap();
+        assert_eq!(m.read_u64(0x10000),Ok(u64::MAX));
+        phoenix_get_zero_on_failure(&mut m,RRF_ZEROONFAILURE,0x10000,4,&error).unwrap();
+        assert_eq!(m.read_u64(0x10000),Ok(0xffff_ffff_0000_0000));
+        m.write_u64(0x10000,u64::MAX).unwrap();
+        phoenix_get_zero_on_failure(&mut m,RRF_ZEROONFAILURE,0x10000,4,&Ok(())).unwrap();
+        assert_eq!(m.read_u64(0x10000),Ok(u64::MAX));
+    }
 }

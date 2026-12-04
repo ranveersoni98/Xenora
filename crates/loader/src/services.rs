@@ -20,6 +20,7 @@ mod bvh_fixture_bridge;
 mod chad_dsp;
 mod codepages;
 mod com;
+pub mod com_local_server;
 mod com_ext;
 pub mod com_provider;
 pub mod com_fixture;

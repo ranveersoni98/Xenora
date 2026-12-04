@@ -270,7 +270,7 @@ impl Com {
         self.task_heap.filter(|heap| memory.has_heap(*heap))
     }
 
-    fn register_proxy_stub_clsid(&mut self, iid: [u8; 16], clsid: [u8; 16]) -> bool {
+    pub(super) fn register_proxy_stub_clsid(&mut self, iid: [u8; 16], clsid: [u8; 16]) -> bool {
         if self.proxy_stub_clsids.len() >= MAX_PROXY_STUB_REGISTRATIONS
             && !self.proxy_stub_clsids.contains_key(&iid)
         {
@@ -283,7 +283,7 @@ impl Com {
         true
     }
 
-    fn proxy_stub_clsid(&self, iid: &[u8; 16]) -> Option<[u8; 16]> {
+    pub(super) fn proxy_stub_clsid(&self, iid: &[u8; 16]) -> Option<[u8; 16]> {
         self.proxy_stub_clsids.get(iid).copied()
     }
 }
@@ -314,6 +314,7 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
         // member leaves their owning apartment. Do not hold the COM lock
         // while visiting the separately locked fixture and guest heap.
         super::com_fixture::retire_inactive(context.state, context.memory)?;
+        super::com_provider::retire_inactive(context.state, context.memory)?;
     }
     Ok(())
 }

@@ -6,6 +6,12 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add opt-in checked guest register and four-word stack context to fault diagnostics without changing INT3 or structured exception behavior. An original breakpoint test confirms the snapshot and unchanged exit reason; the manually supplied Phoenix XXVII trace reproduced 186,305,565 instructions and does not establish that unresolved COM activation caused its breakpoint (#2816).
+
+- Report synthetic absolute paths for dynamically loaded application and System32 modules, and apply documented `RegGetValueW` type and zero-on-failure flags after checking whether a value exists. Focused local tests cover both changes; no host path or registry view is exposed.
+
+- Add explicitly registered local COM value servers that connect `CoCreateInstance`, `CoGetClassObject`, `CoCreateInstanceEx`, guest-callable `IUnknown`/`IClassFactory` vtables and an original scalar method to Xenora's bounded Unix RPC transport and wire codec. The authored guest witness passes through Win64 vtable dispatch; proxy identity, reference lifetime, apartment and MTA-cookie cleanup, disconnects and server HRESULT propagation have focused local tests. This does not implement Microsoft ORPC/NDR, arbitrary interfaces or private Gaming Services classes (#2815).
+
 - Implement `CoGetCurrentProcess` as Xenora's stable, never-reused guest thread identity. The service does not require COM initialization and does not model RPCSS, DCOM or cross-machine identity.
 
 - Move `CoSwitchCallContext` and `CoGetCallContext` into the declarative runtime-service inventory while preserving real guest `QueryInterface` callbacks. Xenora validates replacement context objects as a safety policy but still provides no COM+ security context, DCOM authentication token or outbound remote call context (#2768).

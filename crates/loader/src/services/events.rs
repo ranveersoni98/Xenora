@@ -744,6 +744,9 @@ fn create_semaphore_inner(
             Err(error) => return state.fail(teb, error, 0),
         },
     };
+    if std::env::var_os("XENORA_SEMAPHORE_TRACE").is_some() {
+        eprintln!("[semaphore-create] normalized={name:?} count={count} maximum={maximum}");
+    }
     let mut objects = state.objects.lock().expect("guest object state");
     if let Some(text) = &name
         && (find_named_mutex(&objects, state, text).is_some() || find_named_event200(&objects,state,text).is_some() || super::file_mapping::named_mapping203(&objects,state,text).is_some())
@@ -756,6 +759,9 @@ fn create_semaphore_inner(
         let handle = insert_waitable_handle(&mut objects, state, teb, object, access)?;
         if handle != 0 {
             state.set_last_error(teb, ERROR_ALREADY_EXISTS);
+            if std::env::var_os("XENORA_SEMAPHORE_TRACE").is_some() {
+                eprintln!("[semaphore-create] reused handle={handle:#x} last-error={ERROR_ALREADY_EXISTS}");
+            }
         }
         return Ok(handle);
     }
@@ -774,6 +780,9 @@ fn create_semaphore_inner(
     let handle = insert_waitable_handle(&mut objects, state, teb, object, access)?;
     if named && handle != 0 {
         state.set_last_error(teb, 0);
+        if std::env::var_os("XENORA_SEMAPHORE_TRACE").is_some() {
+            eprintln!("[semaphore-create] new handle={handle:#x}");
+        }
     }
     Ok(handle)
 }

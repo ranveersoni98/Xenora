@@ -6,11 +6,14 @@
 use std::sync::Arc;
 
 use xenora_loader::graphics::GraphicsBackendId;
+use xenora_loader::services::gaming_runtime::register_synthetic_lifecycle;
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
 use xenora_loader::startup::{StartupLayout, run_synthetic_startup};
 use xenora_loader::{ExitReason, ImportRegistry};
 
 const GUEST: &[u8] = include_bytes!("../../../fixtures/pe/phoenix-d3d12-dxgi-present.exe");
+const RUNTIME_GUEST: &[u8] =
+    include_bytes!("../../../fixtures/pe/phoenix-runtime-d3d12-dxgi-present.exe");
 const IMAGE_BASE: u64 = 0x1_4000_0000;
 
 #[test]
@@ -73,4 +76,33 @@ fn phoenix_d3d12_dxgi_acceptance_presents_three_ordered_frames_and_shuts_down_cl
     }
 
     assert_eq!(gfx.total_allocated_resource_bytes(), 0);
+}
+
+#[test]
+fn synthetic_runtime_guest_presents_pixels_and_releases_resources() {
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    let mut registry = ImportRegistry::new();
+    register_standard_services(&mut registry, Arc::clone(&state));
+    register_synthetic_lifecycle(&mut registry, Arc::clone(&state));
+    let outcome = run_synthetic_startup(
+        RUNTIME_GUEST,
+        StartupLayout {
+            image_base: IMAGE_BASE,
+            stack_top: 0x2_0001_0000,
+            tls_base: 0x3_0000_0000,
+        },
+        registry,
+        100_000,
+    )
+    .expect("execute synthetic runtime and D3D12 guest");
+    assert_eq!(outcome.execution.exit_reason, ExitReason::ProcessExit(0));
+    assert_eq!(state.exit_status(), Some(0));
+    let graphics = state.graphics.lock().unwrap();
+    let frames = graphics.presented_frames_snapshot();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].pixels, [240, 20, 40, 255].repeat(16));
+    assert_eq!(frames[1].pixels, [20, 230, 60, 255].repeat(16));
+    assert_eq!(frames[2].pixels, [64, 128, 255, 255].repeat(64));
+    assert!(frames.iter().all(|frame| frame.draw_count == 1));
+    assert_eq!(graphics.total_allocated_resource_bytes(), 0);
 }

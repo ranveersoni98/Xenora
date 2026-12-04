@@ -64,6 +64,10 @@ IMPORT u64 DefWindowProcA(u64 hwnd, u32 msg, u64 wp, u64 lp);
 IMPORT int CreateDXGIFactory2(u32 flags, const u8 *riid, void **factory);
 IMPORT int D3D12CreateDevice(void *adapter, u32 min_feature_level, const u8 *riid, void **device);
 IMPORT int D3D12SerializeVersionedRootSignature(const void *desc, void **blob, void **error_blob);
+#ifdef SYNTHETIC_RUNTIME_LIFECYCLE
+IMPORT u64 XGameRuntimeInitialize(void);
+IMPORT void XGameRuntimeUninitialize(void);
+#endif
 
 static const u8 IID_IDXGIFactory4[16] = {
     0x02, 0xea, 0xc6, 0x1b, 0x36, 0xef, 0x4f, 0x46, 0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a,
@@ -249,6 +253,9 @@ static void wait_gpu(void *queue, void *fence, u64 event, u64 value, u32 err_bas
 }
 
 void entry(void) {
+#ifdef SYNTHETIC_RUNTIME_LIFECYCLE
+    require(XGameRuntimeInitialize() == 0, 74);
+#endif
     const char class_name[] = "PhoenixDxgiClass";
     const char title[] = "Phoenix";
 
@@ -687,5 +694,8 @@ void entry(void) {
     require(CloseHandle(event) != 0, 71);
     require(DestroyWindow(hwnd) != 0, 72);
     require(UnregisterClassA(class_name, 0) != 0, 73);
+#ifdef SYNTHETIC_RUNTIME_LIFECYCLE
+    XGameRuntimeUninitialize();
+#endif
     ExitProcess(0);
 }

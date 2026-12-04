@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add a separate original PE32+ fixture that initializes the opt-in synthetic public runtime, performs guest-driven D3D12/DXGI draw and presentation, releases graphics resources and uninitializes the runtime. The local reference-backend test verifies three pixel buffers and zero allocated graphics resource bytes. Native Metal CLI execution currently stops at a guest fence wait, also seen with the pre-existing graphics fixture; the combined native path is not accepted.
+
 - Add an original PE32+ guest fixture that calls the seven opt-in authored Gaming Runtime exports through nine import slots, including two ordinal imports. The guest checks initialization, unsupported interface acquisition, bounded error capture, shutdown and unload state. Local loader execution exits successfully; private export signatures remain unverified.
 
 - Add the seven user-supplied Gaming Runtime PE export names and ordinals to the opt-in authored fixture registry, with named and ordinal resolution sharing each handler. `DllCanUnloadNow` reports whether this synthetic provider has initialization references, outstanding objects or server locks. Reject truncated version and mode arguments; repeated initialization checks configuration consistency and complete shutdown permits reinitialization. Focused local loader tests cover these boundaries; export metadata does not validate private function signatures.

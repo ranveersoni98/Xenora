@@ -17,6 +17,8 @@ pub mod frame;
 
 pub mod texture_detile;
 
+pub mod texture_array;
+
 pub mod texture_pipeline;
 
 pub use compute::{
@@ -45,6 +47,11 @@ pub use frame::MetalFrameBackend;
 pub use texture_detile::{
     MAX_DETILE_BLOCKS, MAX_DETILE_BYTES, MAX_DETILE_DIMENSION, MAX_DETILE_SUBRESOURCES,
     MetalBcDetileReport, MetalBcTexture,
+};
+
+pub use texture_array::{
+    ArrayTextureProbe, MAX_ARRAY_TEXTURE_DIMENSION, MAX_ARRAY_TEXTURE_LAYERS,
+    MAX_ARRAY_TEXTURE_PROBES, MetalRgba8TextureArray, Rgba8ArrayLayer,
 };
 
 pub use texture_pipeline::{

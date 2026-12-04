@@ -3051,6 +3051,20 @@ that every backend performs every check in the same place.
   uploads keep their declared pitches and reject lengths that do not satisfy
   the pitched layout.
 
+### Native 2D texture-array fixtures
+
+`MetalRgba8TextureArray` is a bounded shared-storage single-level
+`Type2DArray` texture with dimensions up to 2048 texels per axis and at most
+64 layers. Complete uploads require exactly one distinct tightly pitched RGBA8
+descriptor per layer; duplicate or out-of-range layer indices, short row
+pitches and incorrect byte lengths are rejected before encoding.
+`NativeCompute::probe_rgba8_texture_array` binds the array to an original MSL
+compute kernel that samples level zero with a nearest/clamp sampler and returns
+up to 64 exact quantized RGBA8 values. Native validation selects distinct
+layers and texels under Metal API and GPU validation. This host-authored
+fixture does not implement translated guest array instructions, mipmapped or
+compressed arrays, cube arrays, render-target arrays or game execution.
+
 ### Compatibility and future work
 
 The original fixtures described in the linked contracts stay within these

@@ -6,6 +6,12 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add host-authored native RGBA8 2D texture-array fixtures with bounded
+  single-level allocation, exact per-layer uploads and Metal-validated layer
+  selection through an original sampling probe. Guest array-instruction
+  translation and mipmapped, compressed, cube or render-target arrays remain
+  unsupported.
+
 - Phoenix XCIII: report supervisor and worker module configuration
   counts, including empty stores, and verify CLI provisioning handoff.
 

@@ -1280,7 +1280,11 @@ pub(crate) fn filter_resume(
             .expect("the pending filter"),
         _ => return Err(ExitReason::InvalidUnwind),
     };
-    match cpu.get(Register::Rax) as u32 as i32 {
+    let phoenix_lv_filter_result = cpu.get(Register::Rax) as u32 as i32;
+    if std::env::var_os("XENORA_CONFIG_TRACE").is_some() {
+        eprintln!("[phoenix-lv-filter] result={phoenix_lv_filter_result} origin={:#x}", dispatch.origin.rip);
+    }
+    match phoenix_lv_filter_result {
         // "Continue execution from the point of the exception", with the
         // filter's changes to the exception information.
         FILTER_CONTINUE_EXECUTION => continue_execution(dispatch, cpu, memory),

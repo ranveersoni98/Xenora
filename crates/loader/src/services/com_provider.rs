@@ -66,7 +66,16 @@ pub(super) fn retire_inactive(
         .values()
         .map(|entry| Arc::clone(&entry.provider))
         .collect();
+    // A provider may serve several independently registered classes. Retire
+    // its apartment-owned objects once per sweep, not once per registration.
+    // Preserve the first-seen order and retain the Arc snapshot outside the lock.
+    let mut unique: Vec<Arc<dyn ComProvider>> = Vec::with_capacity(providers.len());
     for provider in providers {
+        if !unique.iter().any(|previous| Arc::ptr_eq(previous, &provider)) {
+            unique.push(provider);
+        }
+    }
+    for provider in unique {
         provider.retire_inactive(memory)?;
     }
     Ok(())
@@ -183,12 +192,22 @@ const IID_ISEQUENTIALSTREAM: [u8; 16] = [
 const IID_ISTREAM: [u8; 16] = [0x0c, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 
-fn validate_interface(memory: &GuestMemory, pointer: u64, iid: &[u8; 16]) -> bool {
-    let slots = match *iid {
-        IID_ICLASSFACTORY | IID_ISEQUENTIALSTREAM => 5u64,
+// PHOENIX LIII public Automation vtable coverage.
+// Standard interface identities only; no class registration or activation override.
+const IID_IDISPATCH: [u8; 16] = [0, 4, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+const IID_IENUMVARIANT: [u8; 16] = [4, 4, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+
+fn required_interface_slots(iid: &[u8; 16]) -> u64 {
+    match *iid {
+        IID_ICLASSFACTORY | IID_ISEQUENTIALSTREAM => 5,
+        IID_IDISPATCH | IID_IENUMVARIANT => 7,
         IID_ISTREAM => 14,
         _ => 3,
-    };
+    }
+}
+
+fn validate_interface(memory: &GuestMemory, pointer: u64, iid: &[u8; 16]) -> bool {
+    let slots = required_interface_slots(iid);
     pointer != 0
         && memory
             .read_u64(pointer)
@@ -280,6 +299,10 @@ pub(super) fn activate(
             // host pointer, NULL success or an unreadable/unexecutable vtable.
             let valid = validate_interface(context.memory, pointer, &request.iid);
             if !valid {
+                if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                    eprintln!("[com-provider] reason=invalid-interface iid-bytes={:02x?} required-slots={}",
+                        request.iid, required_interface_slots(&request.iid));
+                }
                 context
                     .memory
                     .write_u64(output, 0)
@@ -776,6 +799,50 @@ mod phoenix_xix_validation_tests {
             m.write_u64(0x10200 + i * 8, 0x20000).unwrap();
         }
     }
+    #[test]
+    fn phoenix_liii_automation_requires_complete_vtable() {
+        for iid in [IID_IDISPATCH, IID_IENUMVARIANT] {
+            let mut m = memory();
+            slots(&mut m, 3);
+            assert!(!validate_interface(&m, 0x10100, &iid));
+            slots(&mut m, 6);
+            assert!(!validate_interface(&m, 0x10100, &iid));
+            slots(&mut m, 7);
+            assert!(validate_interface(&m, 0x10100, &iid));
+            for i in 0..7 {
+                m.write_u64(0x10200 + i * 8, 0x10000).unwrap();
+                assert!(!validate_interface(&m, 0x10100, &iid));
+                m.write_u64(0x10200 + i * 8, 0x20000).unwrap();
+            }
+        }
+    }
+
+    struct AutomationTestProvider;
+    impl ComProvider for AutomationTestProvider {
+        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory)
+            -> Result<ActivationResult, ExitReason> {
+            Ok(ActivationResult::Interface(0x10100))
+        }
+    }
+
+    #[test]
+    fn phoenix_liii_activation_rejects_incomplete_automation_output() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        assert!(state.install_com_provider([0x76; 16], 1, Arc::new(AutomationTestProvider)));
+        let mut m = memory();
+        slots(&mut m, 6);
+        m.write_u64(0x10300, 0xfeedface).unwrap();
+        let req = ActivationRequest { clsid: [0x76; 16], iid: IID_IDISPATCH,
+            class_context: 1, outer: 0, teb: 1, factory: false };
+        let mut ctx = ServiceContext { state: &state, teb: 1, memory: &mut m };
+        assert_eq!(activate(&mut ctx, req, 0x10300), Ok(Some(E_UNEXPECTED)));
+        assert_eq!(ctx.memory.read_u64(0x10300), Ok(0));
+        // Structural test only: executable placeholders are not an actual COM implementation.
+        slots(ctx.memory, 7);
+        assert_eq!(activate(&mut ctx, req, 0x10300), Ok(Some(0)));
+        assert_eq!(ctx.memory.read_u64(0x10300), Ok(0x10100));
+    }
+
     #[test]
     fn public_vtables_require_all_inherited_slots() {
         let mut m = memory();
@@ -1365,5 +1432,48 @@ mod phoenix_xx_inproc_tests {
             matches!(begin_inproc(&state,&entries,true,&args,1,&mut m,SCRATCH).unwrap(),CallbackStart::Return(hr) if hr==super::super::com::REGDB_E_CLASSNOTREG as u32 as u64)
         );
         assert_eq!(m.read_u64(OUT), Ok(0));
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_lxii_provider_lifecycle_tests {
+    use super::*;
+    use crate::services::MockClock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct RetirementProbe(AtomicUsize);
+    impl ComProvider for RetirementProbe {
+        fn activate(&self, _: ActivationRequest, _: &mut GuestMemory)
+            -> Result<ActivationResult, ExitReason> {
+            Ok(ActivationResult::Failed(E_NOINTERFACE))
+        }
+        fn retire_inactive(&self, _: &mut GuestMemory) -> Result<(), ExitReason> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn phoenix_lxii_shared_provider_retired_once_per_sweep() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let shared = Arc::new(RetirementProbe::default());
+        let distinct = Arc::new(RetirementProbe::default());
+        assert!(state.install_com_provider([0xa1; 16], 1, shared.clone()));
+        assert!(state.install_com_provider([0xa2; 16], 4, shared.clone()));
+        assert!(state.install_com_provider([0xa3; 16], 1, distinct.clone()));
+        retire_inactive(&state, &mut memory).unwrap();
+        assert_eq!(shared.0.load(Ordering::SeqCst), 1);
+        assert_eq!(distinct.0.load(Ordering::SeqCst), 1);
+        assert!(state.revoke_com_provider([0xa1; 16]));
+        retire_inactive(&state, &mut memory).unwrap();
+        assert_eq!(shared.0.load(Ordering::SeqCst), 2);
+        assert_eq!(distinct.0.load(Ordering::SeqCst), 2);
+        assert!(state.revoke_com_provider([0xa2; 16]));
+        retire_inactive(&state, &mut memory).unwrap();
+        assert_eq!(shared.0.load(Ordering::SeqCst), 2);
+        assert_eq!(distinct.0.load(Ordering::SeqCst), 3);
     }
 }

@@ -45,31 +45,4 @@ pub(super) fn register(r:&mut ImportRegistry,state:&Arc<ServicesState>){
         let Some((_,id))=st.com.lock().expect("COM").membership(c.gs_base)else{return Ok(0x800401f0);};
         if !t.lock().expect("cancellation").contains_key(&(c.gs_base,id)){return Ok(0x80010140);}Ok(0x80004002)
     });
-    // PHOENIX 206: no AddRef on switch; the caller owns the context lifetime.
-    let st=Arc::clone(state);bind!(COM,"CoSwitchCallContext",move |a,c,m|{
-        if a.rdx==0||!m.can_write(a.rdx,8){return Ok(0x80070057);}
-        let teb=c.gs_base;
-        if st.com().call_context206(teb).is_none(){return Ok(0x800401f0);}
-        // Admit existing typed objects or executable guest-owned IUnknown methods.
-        // A context pointer alone does not establish authentication or a token.
-        if a.rcx!=0&&super::com_ext::object_data(&st,a.rcx).is_none()&&!super::win32_compat_batch210::guest_unknown(m,a.rcx){return Ok(0x80004002);}
-        let mut t=st.com();
-        let Some(old)=t.call_context206(teb)else{return Ok(0x800401f0);};
-        m.write_u64(a.rdx,old).map_err(fault)?;
-        t.switch_context206(teb,a.rcx).ok_or(ExitReason::IllegalInstruction(0xfe))?;
-        Ok(0)
-    });
-    let st=Arc::clone(state);bind!(COM,"CoGetCallContext",move |a,c,m|{
-        if a.rcx==0||a.rdx==0||!m.can_read(a.rcx,16)||!m.can_write(a.rdx,8){return Ok(0x80070057);}
-        let mut iid=[0u8;16];m.read_bytes(a.rcx,&mut iid).map_err(fault)?;
-        m.write_u64(a.rdx,0).map_err(fault)?;
-        let current=st.com().call_context206(c.gs_base).unwrap_or(0);
-        if current==0||super::com_ext::object_data(&st,current).is_none(){return Ok(0x80004002);}
-        match super::com_ext::interface_pointer(&st,m,current,&iid)?{
-            None=>Ok(0x80004002),Some(0)=>Ok(0x8007000e),Some(ptr)=>{
-                if !super::com_ext::addref_object(&st,ptr)?{return Ok(0x80004002);}
-                m.write_u64(a.rdx,ptr).map_err(fault)?;Ok(0)
-            }
-        }
-    });
 }

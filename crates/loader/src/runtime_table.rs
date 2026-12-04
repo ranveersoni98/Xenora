@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1151] = [
+pub static SERVICES: [ServiceMetadata; 1156] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3227,6 +3227,28 @@ pub static SERVICES: [ServiceMetadata; 1151] = [
     },
     ServiceMetadata {
         library: "combase.dll",
+        symbol: "CoSwitchCallContext",
+        parameters: &[Parameter { name: "new_context", kind: "ptr" }, Parameter { name: "old_context", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "ole32.dll"],
+        failure: "E_INVALIDARG for a null or unwritable old-context output, CO_E_NOTINITIALIZED for an uninitialized thread, and E_NOINTERFACE for a context object Xenora cannot validate as either a typed host object or executable guest IUnknown; no reference is added or removed by the switch",
+        reference: "combaseapi.h CoSwitchCallContext",
+        tests: &["runtime_win32_batch206::context_switch_and_apartment_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoGetCallContext",
+        parameters: &[Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "ole32.dll"],
+        failure: "E_INVALIDARG for a null or inaccessible IID or output and E_NOINTERFACE when there is no context or the requested interface is unsupported; the output is nulled first, host-backed objects use typed interface lookup, and guest-owned objects enter their real QueryInterface through the callback task machinery",
+        reference: "combaseapi.h CoGetCallContext",
+        tests: &["runtime_win32_batch210::call_context_returns_owned_interface", "runtime_win32_batch206::context_switch_and_apartment_lifetime"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
         symbol: "CoCreateGuid",
         parameters: &[Parameter { name: "guid", kind: "out<16>" }],
         result: "i32",
@@ -3334,6 +3356,30 @@ pub static SERVICES: [ServiceMetadata; 1151] = [
         failure: "validates up to 64 MULTI_QI records; refuses remote or larger requests; ordinary runtime has no registered classes and output records remain unchanged on class lookup failure",
         reference: "https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstanceex",
         tests: &["co_create_instance_ex_checks_the_bounded_interface_array"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoRegisterPSClsid",
+        parameters: &[Parameter { name: "iid", kind: "ptr" }, Parameter { name: "clsid", kind: "ptr" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        // repeating one IID replaces its prior mapping as a deterministic Xenora policy; Microsoft documentation does not establish duplicate behavior and there is no revocation entry point
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll", "ole32.dll"],
+        failure: "E_INVALIDARG for a null IID or CLSID pointer or E_OUTOFMEMORY beyond 1024 process-local registrations; unmapped input memory faults the guest",
+        reference: "https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coregisterpsclsid",
+        tests: &["co_ps_clsid_round_trips_process_local_registration", "co_ps_clsid_registration_is_process_local"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
+        symbol: "CoGetPSClsid",
+        parameters: &[Parameter { name: "iid", kind: "ptr" }, Parameter { name: "clsid", kind: "out<16>" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        // a failed lookup writes a zero CLSID as a deterministic Xenora output policy
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll", "ole32.dll"],
+        failure: "E_INVALIDARG for a null IID or output pointer and REGDB_E_IIDNOTREG when no process-local registration exists; host registry and type-library lookup are unsupported",
+        reference: "https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cogetpsclsid",
+        tests: &["co_ps_clsid_round_trips_process_local_registration", "co_ps_clsid_validates_null_pointers"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -11648,6 +11694,17 @@ pub static SERVICES: [ServiceMetadata; 1151] = [
     },
     ServiceMetadata {
         library: "combase.dll",
+        symbol: "CoDisconnectObject",
+        parameters: &[Parameter { name: "object", kind: "ptr" }, Parameter { name: "reserved", kind: "u32" }],
+        result: "i32",
+        status: ServiceStatus::Partial,
+        aliases: &["api-ms-win-core-com-l1-1-0.dll", "api-ms-win-core-com-l1-1-1.dll"],
+        failure: "E_INVALIDARG for a null object, nonzero reserved value or foreign/unknown object and CO_E_NOTINITIALIZED before COM initialization; recognizes only Xenora-owned in-process objects and currently has zero remote-process connections to remove",
+        reference: "combaseapi.h CoDisconnectObject",
+        tests: &["runtime_com_extensions::co_disconnect_object_is_bounded_to_zero_remote_connections"],
+    },
+    ServiceMetadata {
+        library: "combase.dll",
         symbol: "RoGetAgileReference",
         parameters: &[Parameter { name: "options", kind: "u32" }, Parameter { name: "iid", kind: "ptr" }, Parameter { name: "object", kind: "ptr" }, Parameter { name: "agile_reference", kind: "ptr" }],
         result: "i32",
@@ -15257,6 +15314,21 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         Ok(result.place(cpu))
     });
     let s = state.clone();
+    registry.register_with_status("combase.dll", "CoSwitchCallContext", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_switch_call_context(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_callback_task("combase.dll", "CoGetCallContext", ServiceStatus::Partial, move |args, teb, memory, scratch| {
+        let a0 = args.get(0, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        let a1 = args.get(1, memory).map_err(crate::cpu::ExitReason::MemoryFault)?;
+        handlers::co_get_call_context(&s, memory, teb, scratch, a0, a1)
+    });
+    let s = state.clone();
     registry.register_with_status("combase.dll", "CoCreateGuid", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);
         let a0 = call.out::<16>(0)?;
@@ -15352,6 +15424,24 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a5 = call.u64(5)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_create_instance_ex(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoRegisterPSClsid", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_register_ps_clsid(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoGetPSClsid", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.out::<16>(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_get_ps_clsid(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();
@@ -22217,6 +22307,15 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: i32 = handlers::co_release_marshal_data(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("combase.dll", "CoDisconnectObject", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: i32 = handlers::co_disconnect_object(&mut context, a0, a1)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

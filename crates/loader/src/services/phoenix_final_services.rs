@@ -17,8 +17,31 @@ impl ServicesState {
         if name==0 || data.len()>4096 {return false;}
         let mut states=self.phoenix_wnf.lock().expect("guest WNF");
         if !states.contains_key(&name)&&states.len()>=128{return false;}
-        states.insert(name,(stamp,data.to_vec()));true
+        // A change stamp identifies a publication. Reusing it for a different
+        // payload would leave cooperative subscribers unaware of the change.
+        if let Some((old_stamp, old_data)) = states.get(&name) {
+            if *old_stamp == stamp {
+                return old_data.as_slice() == data;
+            }
+        }
+        states.insert(name, (stamp, data.to_vec()));
+        true
     }
+    /// Publish an authored, untyped guest-local state with an automatically
+    /// advanced stamp. Publication and stamp selection share one lock.
+    /// No host notification state, private COM class, or telemetry is exposed.
+    pub fn publish_guest_wnf_next(&self, name: u64, data: &[u8]) -> Option<u32> {
+        if name == 0 || data.len() > 4096 { return None; }
+        let mut states = self.phoenix_wnf.lock().expect("guest WNF");
+        let stamp = match states.get(&name) {
+            Some((stamp, _)) => stamp.wrapping_add(1),
+            None if states.len() < 128 => 1,
+            None => return None,
+        };
+        states.insert(name, (stamp, data.to_vec()));
+        Some(stamp)
+    }
+
     /// The embedding host must explicitly supply an interactive dialog backend.
     /// No guest response is invented by a headless runtime.
     pub fn set_guest_dialog_handler(&self,handler:impl Fn(&str,&str,u32)->Option<u32>+Send+Sync+'static){
@@ -153,4 +176,49 @@ pub(super) fn register(registry:&mut ImportRegistry,state:&Arc<ServicesState>){
         ServiceStatus::Partial,
         |_, _, _| Ok(0x8007_3d54),
     );
+}
+
+#[cfg(test)]
+mod phoenix_lxiii_wnf_publication_tests {
+    use super::*;
+    use super::super::MockClock;
+
+    #[test]
+    fn same_stamp_is_idempotent_but_cannot_replace_payload() {
+        let s = ServicesState::new(Arc::new(MockClock::new(0)));
+        assert!(s.publish_guest_wnf_state(1, 7, b"one"));
+        assert!(s.publish_guest_wnf_state(1, 7, b"one"));
+        assert!(!s.publish_guest_wnf_state(1, 7, b"two"));
+        assert_eq!(s.phoenix_wnf.lock().unwrap().get(&1).cloned(), Some((7, b"one".to_vec())));
+        assert!(s.publish_guest_wnf_state(1, 8, b"two"));
+        assert_eq!(s.phoenix_wnf.lock().unwrap().get(&1).cloned(), Some((8, b"two".to_vec())));
+    }
+
+    #[test]
+    fn automatic_stamps_are_atomic_and_wrap() {
+        let s = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        assert!(s.publish_guest_wnf_state(9, u32::MAX, b"old"));
+        assert_eq!(s.publish_guest_wnf_next(9, b"new"), Some(0));
+        let mut workers = Vec::new();
+        for i in 0..8u8 {
+            let s = Arc::clone(&s);
+            workers.push(std::thread::spawn(move || s.publish_guest_wnf_next(9, &[i]).unwrap()));
+        }
+        let mut stamps: Vec<_> = workers.into_iter().map(|t| t.join().unwrap()).collect();
+        stamps.sort_unstable();
+        assert_eq!(stamps, (1u32..=8).collect::<Vec<_>>());
+        assert_eq!(s.phoenix_wnf.lock().unwrap().get(&9).unwrap().0, 8);
+    }
+
+    #[test]
+    fn budgets_and_session_isolation() {
+        let a = ServicesState::new(Arc::new(MockClock::new(0)));
+        let b = ServicesState::new(Arc::new(MockClock::new(0)));
+        assert_eq!(a.publish_guest_wnf_next(0, b"x"), None);
+        assert_eq!(a.publish_guest_wnf_next(1, &vec![0; 4097]), None);
+        for n in 1..=128 { assert_eq!(a.publish_guest_wnf_next(n, b"x"), Some(1)); }
+        assert_eq!(a.publish_guest_wnf_next(129, b"x"), None);
+        assert_eq!(a.publish_guest_wnf_next(1, b"y"), Some(2));
+        assert_eq!(b.publish_guest_wnf_next(1, b"z"), Some(1));
+    }
 }

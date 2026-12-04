@@ -53,9 +53,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use xenora_loader::cpu::{CpuState, ExitReason, Interpreter, Mxcsr, RFlags, X87State};
-use xenora_loader::dbt::{DbtEngine, is_native};
+use xenora_loader::dbt::{DbtEngine, is_guarded_native, is_native};
 use xenora_loader::memory::{GuestMemory, MemoryError, MemoryPermissions};
-use xenora_loader::x86_decode::decode;
+use xenora_loader::x86_decode::{Insn, RmOperand, Segment, decode};
 
 const CODE: u64 = 0x40_0000;
 const DATA: u64 = 0x50_0000;
@@ -3943,10 +3943,109 @@ fn unsupported_forms_are_refused_without_changing_state() {
     }
 }
 
+// The native domain is specified in terms of IEEE bit classes and exception
+// masks, rather than the ARM64 emitter's instruction sequence. The existing
+// independently derived `float` oracle computes the newly raised exceptions.
+fn guarded_fp_uses_helper(insn: &Insn, cpu: &CpuState, memory: &GuestMemory) -> bool {
+    if cpu.mxcsr.0 & !0x3f != Mxcsr::RESET {
+        return true;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let fpcr: u64;
+        // SAFETY: Reading the current thread's FP control register has no side effect.
+        unsafe {
+            std::arch::asm!("mrs {fpcr}, fpcr", fpcr = out(reg) fpcr, options(nomem, nostack, preserves_flags))
+        };
+        if fpcr != 0 {
+            return true;
+        }
+    }
+    let name = insn.op.name();
+    // All signed 32/64-bit integers are finite in either destination format.
+    // With masked round-to-nearest the only possible FP exception is precision.
+    if matches!(name, "cvtsi2ss" | "cvtsi2sd" | "cvtdq2ps" | "cvtdq2pd") {
+        return false;
+    }
+    let (stem, suffix) = name.split_at(name.len() - 2);
+    let conversion = match name {
+        "cvtss2sd" => Some((SINGLE, DOUBLE, 1)),
+        "cvtsd2ss" => Some((DOUBLE, SINGLE, 1)),
+        "cvtps2pd" => Some((SINGLE, DOUBLE, 2)),
+        "cvtpd2ps" => Some((DOUBLE, SINGLE, 2)),
+        _ => None,
+    };
+    let (format, result_format, count) = conversion.unwrap_or_else(|| {
+        let format = if suffix.ends_with('s') {
+            SINGLE
+        } else {
+            DOUBLE
+        };
+        let count = if suffix.starts_with('s') {
+            1
+        } else {
+            128 / format.bits
+        };
+        (format, format, count)
+    });
+    let source = match insn.rm.unwrap() {
+        RmOperand::Reg(reg) => cpu.xmm[usize::from(reg.index)],
+        RmOperand::Mem(mem) => {
+            let base = mem.base.map_or(0, |reg| cpu.gpr[usize::from(reg)]);
+            let index = mem
+                .index
+                .map_or(0, |(reg, scale)| cpu.gpr[usize::from(reg)] << scale);
+            let offset = base.wrapping_add(index).wrapping_add_signed(mem.disp);
+            let offset = if mem.addr32 {
+                u64::from(offset as u32)
+            } else {
+                offset
+            };
+            let segment = match mem.segment {
+                Some(Segment::Fs) => cpu.fs_base,
+                Some(Segment::Gs) => cpu.gs_base,
+                None => 0,
+            };
+            let mut bytes = [0; 16];
+            memory
+                .read_bytes(
+                    segment.wrapping_add(offset),
+                    &mut bytes[..usize::from(insn.rm_size)],
+                )
+                .unwrap();
+            u128::from_le_bytes(bytes)
+        }
+    };
+    let regular =
+        |value| !format.is_nan(value) && !format.is_infinite(value) && !format.is_denormal(value);
+    let dest = cpu.xmm[usize::from(insn.reg.index)];
+    let mut exceptions = 0;
+    let mut boundary = false;
+    for lane in 0..count {
+        let value = |x| ((x >> (lane * format.bits)) as u64) & mask(format.bits);
+        let (a, b) = (value(dest), value(source));
+        if !regular(b) || conversion.is_none() && stem != "sqrt" && !regular(a) {
+            return true;
+        }
+        let outcome = if conversion.is_some() {
+            Some(convert_format(format, result_format, b, cpu.mxcsr.0))
+        } else if matches!(stem, "add" | "sub" | "mul" | "div" | "sqrt") {
+            Some(float(stem, format, a, b, cpu.mxcsr.0))
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
+            exceptions |= outcome.flags;
+            let magnitude = result_format.magnitude(outcome.result);
+            boundary |= magnitude != 0 && magnitude <= 1 << result_format.fraction_bits();
+        }
+    }
+    exceptions & !PE != 0 || exceptions & PE != 0 && boundary
+}
+
 /// Which route each verified instruction takes in the DBT. The per-instruction
-/// answer of `is_native` must agree with the engine's own fallback counter for
-/// every straight-line case that does not fault; for the others the route is only
-/// what `is_native` predicts. Run with `--nocapture` for the list.
+/// answer of `is_native` and the independent guarded-domain model must agree
+/// with the engine's fallback counter for every non-faulting straight-line case. Run with `--nocapture` for the list.
 #[test]
 fn dbt_route_of_every_case_is_recorded() {
     let mut native: BTreeSet<&str> = BTreeSet::new();
@@ -3961,6 +4060,7 @@ fn dbt_route_of_every_case_is_recorded() {
         let memory = start.image.load(&case.code);
         let text: Vec<&str> = case.asm.split(';').map(str::trim).collect();
         let mut routes = Vec::new();
+        let mut decoded = Vec::new();
         let mut repeats = false;
         for (index, &offset) in case.offsets.iter().enumerate() {
             let Ok(insn) = decode(CODE + offset as u64, |at| memory.fetch_instruction_byte(at))
@@ -3969,6 +4069,7 @@ fn dbt_route_of_every_case_is_recorded() {
             };
             let name = text.get(index).copied().unwrap_or(case.asm);
             routes.push(is_native(&insn));
+            decoded.push(insn);
             repeats |= insn.rep;
             if is_native(&insn) {
                 native.insert(name);
@@ -3991,15 +4092,28 @@ fn dbt_route_of_every_case_is_recorded() {
                 .is_some_and(|(label, _)| label.parse::<u8>().is_ok())
         });
         if !labelled && !repeats && case.fault.is_empty() && routes.len() == case.offsets.len() {
+            let mut wanted = routes.iter().filter(|native| !**native).count();
+            if decoded.iter().any(is_guarded_native) {
+                let mut state = start.cpu.clone();
+                let mut reference_memory = memory.clone();
+                for insn in &decoded {
+                    assert_eq!(state.rip, insn.rip, "{}", case.name);
+                    if is_guarded_native(insn)
+                        && guarded_fp_uses_helper(insn, &state, &reference_memory)
+                    {
+                        wanted += 1;
+                    }
+                    let result = Interpreter::new(state, &mut reference_memory, 1).run();
+                    state = result.final_state;
+                }
+            }
             let mut dbt = new_dbt();
             let mut memory = memory.clone();
             run_dbt(&mut dbt, &start.cpu, &mut memory, BUDGET);
             assert_eq!(
-                dbt.metrics.interpreter_fallbacks,
-                routes.iter().filter(|native| !**native).count(),
+                dbt.metrics.interpreter_fallbacks, wanted,
                 "{}: {:?}",
-                case.name,
-                dbt.metrics
+                case.name, dbt.metrics
             );
             counted += 1;
         } else {

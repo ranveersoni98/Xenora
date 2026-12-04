@@ -355,6 +355,7 @@ pub fn setup_tls(
         thread_tls_base,
         None,
     )
+    .map(|_| ())
 }
 
 /// Set up the TLS array at its usual address, placing a block that intersects
@@ -366,7 +367,7 @@ pub(crate) fn setup_tls_avoiding(
     memory: &mut GuestMemory,
     thread_tls_base: u64,
     reserved: Option<Range<u64>>,
-) -> Result<(), TlsError> {
+) -> Result<crate::module_tls::StaticTlsTemplate, TlsError> {
     let alignment = tls_block_alignment(tls.characteristics)?;
     let delta = (loaded_base as i128) - (preferred_base as i128);
     let rebase = |va: u64| -> u64 {
@@ -464,7 +465,16 @@ pub(crate) fn setup_tls_avoiding(
     // even for an empty template or if the guest later writes its array.
     memory.reserve_initial_tls_index(0);
 
-    Ok(())
+    // Report the exact rebased source and unrounded size used for this
+    // initial TLS allocation. Future workers must copy the original image
+    // template, not the potentially mutated initial thread's TLS block.
+    Ok(crate::module_tls::StaticTlsTemplate {
+        tls_index: 0,
+        template_start: actual_start,
+        template_len: template_size,
+        total_size,
+        owner_base: 0,
+    })
 }
 
 /// Read every template byte, discarding the contents.

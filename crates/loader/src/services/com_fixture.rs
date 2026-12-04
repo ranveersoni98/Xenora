@@ -580,7 +580,11 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         "QueryInterface",
         ServiceStatus::Partial,
         move |args, cpu, memory| {
-            let apartment = caller_identity(&state_query, memory, cpu.gs_base)?;
+            retire_inactive(&state_query, memory)?;
+            // This fixture's QueryInterface contract requires an explicit
+            // apartment membership on the calling worker. Other fixture
+            // methods continue to use the process's implicit MTA identity.
+            let apartment = state_query.com().membership(cpu.gs_base).map(|(identity, _)| identity);
             if args.r8 == 0 {
                 return Ok(E_POINTER as u32 as u64);
             }

@@ -131,6 +131,7 @@ pub fn run_synthetic_startup_with_observer(
         imports,
         entry_budget,
         crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
+        None,
         observe,
         #[cfg(test)]
         |_| {},
@@ -187,10 +188,11 @@ pub fn run_synthetic_startup_scheduled_with_budget(
         imports,
         entry_budget,
         mapped_image_budget,
+        Some(state.as_ref()),
         observe,
         #[cfg(test)]
         |_| {},
-        move |engine, entry_cpu, memory, budget| match crate::scheduler::Scheduler::new(
+        |engine, entry_cpu, memory, budget| match crate::scheduler::Scheduler::new(
             std::sync::Arc::clone(&state),
             quantum,
         )
@@ -238,13 +240,14 @@ enum StartupStage {
 }
 
 /// The shared startup, with the entry point left to the caller to run.
-#[cfg_attr(test, allow(clippy::too_many_arguments))]
+#[allow(clippy::too_many_arguments)]
 fn run_startup_with(
     bytes: &[u8],
     layout: StartupLayout,
     mut imports: ImportRegistry,
     entry_budget: usize,
     mapped_image_budget: u64,
+    scheduler_state: Option<&crate::services::ServicesState>,
     mut observe: impl FnMut(StartupEvent),
     #[cfg(test)] mut stage_finished: impl FnMut(StartupStage),
     run_entry: impl FnOnce(
@@ -332,16 +335,18 @@ fn run_startup_with(
         MemoryPermissions::READ_WRITE,
     )?;
     let tls = parse_tls_directory(bytes, pe)?;
-    if let Some(tls) = &tls {
-        setup_tls_avoiding(
+    let static_template = if let Some(tls) = &tls {
+        Some(setup_tls_avoiding(
             tls,
             layout.image_base,
             pe.image_base,
             memory,
             layout.tls_base,
             Some(teb_base..teb_base + TEB_SIZE as u64),
-        )?;
-    }
+        )?)
+    } else {
+        None
+    };
     map_teb(
         memory,
         teb_base,
@@ -349,6 +354,12 @@ fn run_startup_with(
         layout.tls_base,
         stack_base,
     )?;
+    // Match explicit-package startup: publish the initial image's static TLS
+    // template before executing callbacks or guest entry. The worker setup
+    // path already allocates independent storage for every published slot.
+    if let Some(state) = scheduler_state {
+        state.set_static_tls_templates(static_template.into_iter().collect());
+    }
     #[cfg(test)]
     stage_finished(StartupStage::SetupTls);
     let bound_imports = imports.bind_imports(pe, bytes, layout.image_base, memory)?;
@@ -603,6 +614,96 @@ mod tests {
     }
 
     #[test]
+    fn lxxxiv_single_image_publishes_independent_worker_static_tls() {
+        use crate::services::{MockClock, ServicesState, register_standard_services};
+        use std::sync::Arc;
+
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut imports = ImportRegistry::new();
+        register_standard_services(&mut imports, Arc::clone(&state));
+        imports.register("xenora.dll", "fixture_draw", |_, _, _| Ok(0x42));
+        let initial_array = 0x3_0000_0000;
+        // The original runtime-services fixture has an empty raw TLS template.
+        // Give an in-memory copy initialized bytes and a zero-fill tail.
+        let mut fixture = include_bytes!("../../../fixtures/pe/runtime-services.exe").to_vec();
+        let payload = [0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        fixture[0x900..0x908].copy_from_slice(&payload);
+        fixture[0x6a0..0x6a8].copy_from_slice(&0x140003100u64.to_le_bytes());
+        fixture[0x6a8..0x6b0].copy_from_slice(&0x140003108u64.to_le_bytes());
+        fixture[0x6c0..0x6c4].copy_from_slice(&16u32.to_le_bytes());
+        let result = run_startup_with(
+            &fixture,
+            StartupLayout {
+                image_base: 0x1_4000_0000,
+                stack_top: 0x2_0001_0000,
+                tls_base: initial_array,
+            },
+            imports,
+            1_000,
+            crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
+            Some(state.as_ref()),
+            |_| {},
+            |_| {},
+            |engine, cpu, memory, budget| {
+                let templates = state.static_tls_templates();
+                assert_eq!(templates.len(), 1);
+                let template = templates[0];
+                assert_eq!(template.tls_index, 0);
+                assert_eq!(template.owner_base, 0);
+                assert_eq!(template.template_start, 0x140003100);
+                assert_eq!(template.template_len, 8);
+                assert_eq!(template.total_size, 24);
+                let initial = memory.read_u64(initial_array).unwrap();
+                assert_ne!(initial, 0);
+                let mut expected = vec![0; 24];
+                expected[..8].copy_from_slice(&payload);
+                let mut original = vec![0; template.total_size];
+                memory.read_bytes(initial, &mut original).unwrap();
+                assert_eq!(original, expected);
+                // Alter only the initial thread's private copy. The worker
+                // must still receive the original image's TLS template.
+                memory.write_bytes(initial, &[expected[0] ^ 0xff]).unwrap();
+                let mut allocations = Vec::new();
+                let mut worker_blocks = Vec::new();
+                for _ in 0..2 {
+                    let array = memory
+                        .map_thread_region(
+                            0,
+                            crate::tls::TLS_ARRAY_SIZE,
+                            MemoryPermissions::READ_WRITE,
+                        )
+                        .unwrap();
+                    allocations.push(array);
+                    crate::module_tls::initialize_worker_static_tls(
+                        memory,
+                        array,
+                        &templates,
+                        &mut allocations,
+                    )
+                    .unwrap();
+                    let block = memory.read_u64(array).unwrap();
+                    assert_ne!(block, 0);
+                    assert_ne!(block, initial);
+                    assert!(!worker_blocks.contains(&block));
+                    let mut actual = vec![0; template.total_size];
+                    memory.read_bytes(block, &mut actual).unwrap();
+                    assert_eq!(actual, expected);
+                    worker_blocks.push(block);
+                    memory.write_bytes(block, &[expected[0] ^ 0xff]).unwrap();
+                }
+                memory.write_bytes(initial, &original).unwrap();
+                for address in allocations.into_iter().rev() {
+                    memory.release_thread_region(address);
+                }
+                DbtEngine::run(engine, cpu, memory, budget)
+            },
+        )
+        .unwrap();
+        assert_eq!(result.tls_callbacks, 1);
+        assert_eq!(result.execution.exit_reason, ExitReason::Halt);
+    }
+
+    #[test]
     #[ignore = "manual CPU startup profile; run in release mode on an idle host"]
     fn synthetic_startup_profile() {
         const TICKET_ADDRESS: u64 = 0x1_5000_3000;
@@ -694,6 +795,7 @@ mod tests {
                     imports,
                     1_000,
                     crate::pe::DEFAULT_MAPPED_IMAGE_BUDGET,
+                    None,
                     |_| {},
                     |stage| {
                         let now = Instant::now();

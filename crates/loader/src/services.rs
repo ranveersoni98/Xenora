@@ -529,6 +529,8 @@ pub struct ServicesState {
     /// UTF-8 narrow paths in either mode.
     file_apis_ansi: AtomicBool,
     crt_arguments: Mutex<crt_arguments::CrtArguments>,
+    /// Live guest `_create_locale` handles and their bounded encoding choice.
+    pub(crate) crt_format_locales: Mutex<BTreeMap<u64, crt_format::GuestEncoding>>,
     console: Mutex<ConsoleState>,
     /// The COM apartment of each guest thread and the task allocator.
     com: Mutex<com::Com>,
@@ -826,6 +828,7 @@ impl ServicesState {
             error_mode: Mutex::new(0),
             file_apis_ansi: AtomicBool::new(true),
             crt_arguments: Mutex::default(),
+            crt_format_locales: Mutex::default(),
             startup: Mutex::default(),
             synch: Mutex::default(),
             crt_streams: Mutex::default(),
@@ -6826,15 +6829,38 @@ pub(crate) mod handlers {
         locale: u64,
         arguments: u64,
     ) -> Outcome<i32> {
-        let outcome = crt_streams::print_to_buffer(
-            context.memory,
-            options,
-            buffer,
-            count,
-            format,
-            locale,
-            arguments,
-        );
+        let encoding = if locale == 0 {
+            Some(crt_format::GuestEncoding::Windows1252)
+        } else {
+            context
+                .state
+                .crt_format_locales
+                .lock()
+                .expect("format locales")
+                .get(&locale)
+                .copied()
+        };
+        let outcome = match encoding {
+            Some(encoding) => crt_streams::print_to_buffer_with_encoding(
+                context.memory,
+                options,
+                buffer,
+                count,
+                format,
+                0, // The locale handle was validated against this process state.
+                arguments,
+                encoding,
+            ),
+            None => crt_streams::print_to_buffer(
+                context.memory,
+                options,
+                buffer,
+                count,
+                format,
+                locale,
+                arguments,
+            ),
+        };
         or_errno(context, outcome)
     }
 

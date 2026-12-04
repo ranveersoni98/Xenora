@@ -582,7 +582,11 @@ fn run_fixture_c(handler: xenora_loader::imports::ServiceHandler) {
     }
 
     let mut import_registry = ImportRegistry::new();
-    import_registry.register("xenora_fixture.dll", "RenderFrame", handler);
+    import_registry.register(
+        "xenora_fixture.dll",
+        "RenderFrame",
+        move |args, cpu, memory| handler(args, cpu, memory),
+    );
 
     let bound = import_registry
         .bind_imports(&pe, &pe_bytes, pref_base, &mut memory)

@@ -226,7 +226,7 @@ fn ordinary_registry() -> ImportRegistry {
                 ORDINARY[0].0,
                 name,
                 ServiceStatus::Implemented,
-                Box::new(|_, _, _| Ok(0)),
+                std::sync::Arc::new(|_, _, _| Ok(0)),
             )
             .unwrap();
     }

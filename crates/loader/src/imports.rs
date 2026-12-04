@@ -1281,7 +1281,30 @@ impl ImportRegistry {
                 "[service-enter] module={} symbol={:?} status={:?}",
                 descriptor.module, descriptor.symbol, descriptor.status,
             );
+            let phoenix_lv_trace = std::env::var_os("XENORA_CONFIG_TRACE").is_some();
+            let phoenix_lv_rsp = cpu.get(Register::Rsp);
+            let phoenix_lv_caller = if phoenix_lv_trace {
+                memory.read_u64(phoenix_lv_rsp).ok()
+            } else {
+                None
+            };
+            if phoenix_lv_trace {
+                eprintln!(
+                    "[phoenix-lv-call] module={} symbol={:?} teb={:#x} caller={:?} rsp={:#x}",
+                    descriptor.module, descriptor.symbol, cpu.gs_base,
+                    phoenix_lv_caller, phoenix_lv_rsp,
+                );
+            }
             let result = self.dispatch_service(service_idx, cpu, memory);
+            if phoenix_lv_trace {
+                let returned = phoenix_lv_caller == Some(cpu.rip)
+                    && phoenix_lv_rsp.checked_add(8) == Some(cpu.get(Register::Rsp));
+                eprintln!(
+                    "[phoenix-lv-return] module={} symbol={:?} teb={:#x} direct_return={} next_rip={:#x} raw_rax={:#x} result={result:?}",
+                    descriptor.module, descriptor.symbol, cpu.gs_base,
+                    returned, cpu.rip, cpu.get(Register::Rax),
+                );
+            }
             eprintln!(
                 "[service-leave] result={result:?} rax={:#x}",
                 cpu.get(Register::Rax),

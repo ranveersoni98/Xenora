@@ -789,7 +789,10 @@ mod tests {
         draw_only.extend([STAGE, 1, 0, Stage::NativeGuestDrawCompleted as u8]);
         draw_only.extend([GUEST_EXIT, 4, 0, 0, 0, 0, 0]);
         let draw_json = Report::decode(&draw_only, true).session_json();
-        assert!(draw_json.contains(r#""graphics_backend":"metal""#), "{draw_json}");
+        assert!(
+            draw_json.contains(r#""graphics_backend":"metal""#),
+            "{draw_json}"
+        );
         assert!(
             draw_json.contains(r#""category":"frame_presentation","state":"unsupported""#),
             "{draw_json}"
@@ -809,7 +812,10 @@ mod tests {
         let report = Report::decode(&presented, true);
         assert_eq!(report.protocol, "complete");
         let startup_json = report.json();
-        assert!(startup_json.contains(r#""native_guest_frame_presented""#), "{startup_json}");
+        assert!(
+            startup_json.contains(r#""native_guest_frame_presented""#),
+            "{startup_json}"
+        );
         let presented_json = report.session_json();
         assert!(
             presented_json.contains(r#""category":"frame_presentation","state":"observed_completed","detail":"native_guest_frame_presented""#),

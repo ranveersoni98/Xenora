@@ -2031,6 +2031,10 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.try_ordinal_alias("oleaut32.dll", "VariantClear", 9).expect("OLE ordinal 9");
     // PHOENIX: Wave 113 bounded scalar SAFEARRAY support.
     com_fixture::register_standard_arrays(registry);
+    #[cfg(feature = "native-xsd")]
+    if std::env::var("XENORA_PUBLIC_MSXML").as_deref() == Ok("1") {
+        com_fixture::register_public_msxml(registry, &state);
+    }
 
     for (ordinal, symbol) in [
         (19, "SafeArrayGetUBound"),

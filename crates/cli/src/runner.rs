@@ -58,7 +58,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
        --system-fixture admits an independently authored snapshot in the synthetic system location
@@ -109,18 +109,31 @@ fn parse_provisioned_module(argument: &OsString) -> Result<ProvisionedModuleArg,
     })
 }
 
-
 // Explicit logical-module mapping, not a host path or registry discovery.
-fn parse_com_inproc(argument: &OsString) -> Result<xenora_loader::services::com_provider::GuestInprocModule, String> {
-    let text = argument.to_str().ok_or("--com-inproc needs UTF-8 CLSID=module.dll")?;
-    let (guid, module) = text.split_once('=').ok_or("--com-inproc needs CLSID=module.dll")?;
-    let guid = if guid.starts_with('{') && guid.ends_with('}') { &guid[1..guid.len()-1] } else { guid };
+fn parse_com_inproc(
+    argument: &OsString,
+) -> Result<xenora_loader::services::com_provider::GuestInprocModule, String> {
+    let text = argument
+        .to_str()
+        .ok_or("--com-inproc needs UTF-8 CLSID=module.dll")?;
+    let (guid, module) = text
+        .split_once('=')
+        .ok_or("--com-inproc needs CLSID=module.dll")?;
+    let guid = if guid.starts_with('{') && guid.ends_with('}') {
+        &guid[1..guid.len() - 1]
+    } else {
+        guid
+    };
     let b = guid.as_bytes();
-    if b.len() != 36 || [8,13,18,23].iter().any(|&i| b[i] != b'-') ||
-        b.iter().enumerate().any(|(i,c)| ![8,13,18,23].contains(&i) && !c.is_ascii_hexdigit()) {
+    if b.len() != 36
+        || [8, 13, 18, 23].iter().any(|&i| b[i] != b'-')
+        || b.iter()
+            .enumerate()
+            .any(|(i, c)| ![8, 13, 18, 23].contains(&i) && !c.is_ascii_hexdigit())
+    {
         return Err("--com-inproc requires a canonical GUID".into());
     }
-    let mut clsid = [0u8;16];
+    let mut clsid = [0u8; 16];
     let hex: Vec<u8> = b.iter().copied().filter(|&c| c != b'-').collect();
     for (slot, pair) in clsid.iter_mut().zip(hex.chunks_exact(2)) {
         let hi = (pair[0] as char).to_digit(16).ok_or("invalid GUID")?;
@@ -128,10 +141,18 @@ fn parse_com_inproc(argument: &OsString) -> Result<xenora_loader::services::com_
         *slot = (hi * 16 + lo) as u8;
     }
     // Windows GUID in-memory representation, not network byte order.
-    clsid[0..4].reverse(); clsid[4..6].reverse(); clsid[6..8].reverse();
+    clsid[0..4].reverse();
+    clsid[4..6].reverse();
+    clsid[6..8].reverse();
     let module = module.to_ascii_lowercase();
-    if clsid == [0;16] || module.len() < 5 || module.len() > 128 || !module.ends_with(".dll") ||
-        !module.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'.'|b'_'|b'-')) {
+    if clsid == [0; 16]
+        || module.len() < 5
+        || module.len() > 128
+        || !module.ends_with(".dll")
+        || !module
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    {
         return Err("--com-inproc requires a nonzero CLSID and logical DLL basename".into());
     }
     Ok(xenora_loader::services::com_provider::GuestInprocModule { clsid, module })
@@ -139,10 +160,27 @@ fn parse_com_inproc(argument: &OsString) -> Result<xenora_loader::services::com_
 
 fn com_inproc_arg(server: &xenora_loader::services::com_provider::GuestInprocModule) -> String {
     let b = &server.clsid;
-    format!("{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}={}",
-        u32::from_le_bytes([b[0],b[1],b[2],b[3]]), u16::from_le_bytes([b[4],b[5]]),
-        u16::from_le_bytes([b[6],b[7]]), b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15],server.module)
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}={}",
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15],
+        server.module
+    )
 }
+
+// Phoenix XXXI: a bounded, explicit config launch path. The XML is supplied
+// by the caller; its declarative metadata confers no package authenticity.
+#[path = "microsoft_game_config.rs"]
+mod microsoft_game_config;
 
 const MAX_FIXTURE_DATA_FILES: usize = 16;
 const MAX_FIXTURE_DATA_BYTES: u64 = 4 * 1024 * 1024;
@@ -154,17 +192,30 @@ struct FixtureDataArg {
 }
 
 fn parse_fixture_data(argument: &OsString) -> Result<FixtureDataArg, String> {
-    let (name, path) = argument.to_str()
+    let (name, path) = argument
+        .to_str()
         .and_then(|text| text.split_once('='))
         .ok_or("--fixture-data needs UTF-8 name=path")?;
     let lower = name.to_ascii_lowercase();
-    if name.is_empty() || name.len() > 128 || name.starts_with('.') || path.is_empty()
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        || ![".txt", ".xml", ".json", ".config"].iter().any(|suffix| lower.ends_with(*suffix))
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || path.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || ![".txt", ".xml", ".json", ".config"]
+            .iter()
+            .any(|suffix| lower.ends_with(*suffix))
     {
-        return Err("--fixture-data requires an ordinary root data basename and a host path".into());
+        return Err(
+            "--fixture-data requires an ordinary root data basename and a host path".into(),
+        );
     }
-    Ok(FixtureDataArg { name: lower, path: PathBuf::from(path) })
+    Ok(FixtureDataArg {
+        name: lower,
+        path: PathBuf::from(path),
+    })
 }
 
 fn install_fixture_data(options: &Options, state: &ServicesState) -> Result<(), Box<dyn Error>> {
@@ -175,7 +226,11 @@ fn install_fixture_data(options: &Options, state: &ServicesState) -> Result<(), 
         remaining -= bytes.len() as u64;
         state.provision_fixture_data(&data.name, &bytes)?;
         if options.trace {
-            eprintln!("trace fixture-data name={} bytes={}", data.name, bytes.len());
+            eprintln!(
+                "trace fixture-data name={} bytes={}",
+                data.name,
+                bytes.len()
+            );
         }
     }
     Ok(())
@@ -189,6 +244,7 @@ struct Options {
     modules: Vec<ProvisionedModuleArg>,
     com_inproc: Vec<xenora_loader::services::com_provider::GuestInprocModule>,
     fixture_data: Vec<FixtureDataArg>,
+    microsoft_game_config: Option<PathBuf>,
     environment: EnvironmentOptions,
     max_steps: Option<usize>,
     wall_seconds: Option<u64>,
@@ -237,6 +293,7 @@ impl Options {
         let mut modules = Vec::new();
         let mut com_inproc = Vec::<xenora_loader::services::com_provider::GuestInprocModule>::new();
         let mut fixture_data = Vec::<FixtureDataArg>::new();
+        let mut microsoft_game_config = None;
         let mut environment = EnvironmentOptions::default();
         let mut max_steps = None;
         let mut digest = None;
@@ -271,17 +328,28 @@ impl Options {
                     module.runtime_image = arg.to_str() == Some("--runtime-image");
                     modules.push(module);
                 }
+                Some("--microsoft-game-config") if microsoft_game_config.is_none() => {
+                    microsoft_game_config = Some(PathBuf::from(
+                        args.next().ok_or("missing --microsoft-game-config path")?,
+                    ));
+                }
                 Some("--fixture-data") => {
-                    let data = parse_fixture_data(&args.next().ok_or("missing --fixture-data name=path")?)?;
+                    let data = parse_fixture_data(
+                        &args.next().ok_or("missing --fixture-data name=path")?,
+                    )?;
                     if fixture_data.len() >= MAX_FIXTURE_DATA_FILES
-                        || fixture_data.iter().any(|prior| prior.name == data.name) {
+                        || fixture_data.iter().any(|prior| prior.name == data.name)
+                    {
                         return Err("--fixture-data allows at most 16 distinct root files".into());
                     }
                     fixture_data.push(data);
                 }
                 Some("--com-inproc") => {
-                    let server = parse_com_inproc(&args.next().ok_or("missing --com-inproc CLSID=module.dll")?)?;
-                    if com_inproc.len() >= 64 || com_inproc.iter().any(|v| v.clsid == server.clsid) {
+                    let server = parse_com_inproc(
+                        &args.next().ok_or("missing --com-inproc CLSID=module.dll")?,
+                    )?;
+                    if com_inproc.len() >= 64 || com_inproc.iter().any(|v| v.clsid == server.clsid)
+                    {
                         return Err("--com-inproc allows at most 64 distinct CLSIDs".into());
                     }
                     com_inproc.push(server);
@@ -397,11 +465,16 @@ impl Options {
         if worker && !program && !com_inproc.is_empty() {
             return Err("--com-inproc applies to a hosted program".into());
         }
+        if microsoft_game_config.is_some() && worker && !program {
+            return Err("--microsoft-game-config applies to a hosted authored program".into());
+        }
         if !fixture_data.is_empty() {
             if worker && !program {
                 return Err("--fixture-data applies to a hosted authored program".into());
             }
-            if gdk_runtime == Some(xenora_loader::services::gaming_runtime::RuntimeBackend::ProvisionedImage) {
+            if gdk_runtime
+                == Some(xenora_loader::services::gaming_runtime::RuntimeBackend::ProvisionedImage)
+            {
                 return Err("--fixture-data is limited to authored fixture runtime modes".into());
             }
         }
@@ -426,6 +499,7 @@ impl Options {
             modules,
             com_inproc,
             fixture_data,
+            microsoft_game_config,
             environment,
             max_steps,
             wall_seconds,
@@ -451,8 +525,15 @@ impl Options {
     /// given: its wall deadline is what bounds it.
     fn limits(&self, program: bool) -> Result<(usize, Duration), String> {
         if !program {
-            if !self.fixture_data.is_empty() { return Err("--fixture-data applies to a hosted authored program".into()); }
-            if !self.com_inproc.is_empty() { return Err("--com-inproc applies to a hosted program".into()); }
+            if !self.fixture_data.is_empty() {
+                return Err("--fixture-data applies to a hosted authored program".into());
+            }
+            if self.microsoft_game_config.is_some() {
+                return Err("--microsoft-game-config applies to a hosted authored program".into());
+            }
+            if !self.com_inproc.is_empty() {
+                return Err("--com-inproc applies to a hosted program".into());
+            }
             let steps = self.max_steps.unwrap_or(DEFAULT_STEPS);
             if !(1..=MAX_STEPS).contains(&steps) {
                 return Err(format!("--max-steps must be in 1..={MAX_STEPS}"));
@@ -505,6 +586,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             || !options.modules.is_empty()
             || !options.com_inproc.is_empty()
             || !options.fixture_data.is_empty()
+            || options.microsoft_game_config.is_some()
             || !options.environment.is_empty()
             || verify_fixture(&options.path).is_err()
     };
@@ -639,6 +721,9 @@ fn launch_worker(
         }
         for server in &options.com_inproc {
             command.arg("--com-inproc").arg(com_inproc_arg(server));
+        }
+        if let Some(config) = &options.microsoft_game_config {
+            command.arg("--microsoft-game-config").arg(config);
         }
         for data in &options.fixture_data {
             let mut argument = OsString::from(&data.name);
@@ -1005,6 +1090,28 @@ fn run_program(
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     install_fixture_data(options, &state)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    if let Some(config) = &options.microsoft_game_config {
+        let mut file = open_regular(config, None, "MicrosoftGame.config must be a regular file")?;
+        let bytes = read_program_snapshot(&mut file, microsoft_game_config::MAX_BYTES as u64)?;
+        let manifest = microsoft_game_config::validate(&bytes, name)?;
+        // Do not overwrite a separately supplied fixture-data snapshot.
+        if options
+            .fixture_data
+            .iter()
+            .any(|entry| entry.name == "microsoftgame.config")
+        {
+            return Err("MicrosoftGame.config supplied twice".into());
+        }
+        state.provision_fixture_data("microsoftgame.config", &bytes)?;
+        if options.trace {
+            eprintln!(
+                "[microsoft-game-config] validated executable={} target={} bytes={} identity=unverified",
+                manifest.executable,
+                manifest.target.as_deref().unwrap_or("unspecified"),
+                bytes.len()
+            );
+        }
+    }
     // The image stays available to the guest itself: a `_spawnve` of the
     // program's own path loads the child from these bytes, not the host disk.
     state.set_spawn_image(name, &bytes);
@@ -1068,17 +1175,28 @@ fn run_program(
     // Each configured class must name an explicitly admitted image, never an
     // implicit host DLL. Provisioned modules must still be loaded by the guest.
     for server in &options.com_inproc {
-        let admitted = companions.iter().any(|(name, _)| name.eq_ignore_ascii_case(&server.module))
-            || options.modules.iter().any(|m| m.name.eq_ignore_ascii_case(&server.module));
+        let admitted = companions
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(&server.module))
+            || options
+                .modules
+                .iter()
+                .any(|m| m.name.eq_ignore_ascii_case(&server.module));
         if !admitted {
-            let error = format!("--com-inproc module {:?} must be admitted via --package or --module", server.module);
+            let error = format!(
+                "--com-inproc module {:?} must be admitted via --package or --module",
+                server.module
+            );
             reporter.failed(FailurePhase::Admission, &error);
             return Err(error.into());
         }
     }
     if !options.com_inproc.is_empty() {
         if !xenora_loader::services::com_provider::register_guest_inproc_modules(
-            &mut imports, &state, &options.com_inproc) {
+            &mut imports,
+            &state,
+            &options.com_inproc,
+        ) {
             return Err("could not register explicit in-process COM mappings".into());
         }
         if options.trace {
@@ -1093,6 +1211,42 @@ fn run_program(
         );
     }
     state.set_provisioned_modules(provisioned);
+
+    // Phoenix XXXV: explicitly opt-in replay of a reference COM observation.
+    // This is a diagnostic experiment, not a verified service policy, and
+    // never enabled by default. The two method meanings remain unknown.
+    let _phoenix_reference_owner = match std::env::var("XENORA_EXPERIMENTAL_TELEMETRY_REFERENCE") {
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(format!("invalid reference configuration: {error}").into()),
+        Ok(raw) => {
+            if options.gdk_runtime != xenora_loader::services::gaming_runtime::RuntimeBackend::ProvisionedImage {
+                return Err("COM reference experiment requires --gdk-runtime image".into());
+            }
+            let (a, b) = raw.split_once(',').ok_or("expected two signed bytes: SLOT3,SLOT4")?;
+            let a: i8 = a.parse()?;
+            let b: i8 = b.parse()?;
+            // Windows GUID byte order. Only the observed class/interface is admitted.
+            let clsid = [0xda,0x66,0x43,0x83,0x43,0x2d,0xe3,0x4f,0x8d,0xcd,0x42,0xff,0x22,0x74,0xbd,0x0d];
+            let iid = [0xb3,0xee,0xad,0xd8,0x06,0x9e,0x68,0x45,0xa6,0x34,0xd5,0xe8,0xdd,0x18,0x43,0xee];
+            let proxy = [0x5c,0x35,0x7f,0xe5,0x15,0x77,0xa6,0x4b,0x8d,0x4a,0x43,0xf4,0x91,0x25,0x5a,0xdf];
+            let owner = xenora_loader::services::com_local_server::install_byte_pair_server(
+                &mut imports, &state, clsid, iid, proxy,
+                xenora_loader::com_rpc::RpcTransportConfig::default(),
+                move |slot| {
+                    let value = match slot {
+                        3 => a,
+                        4 => b,
+                        _ => return Err(0x8000_4001u32 as i32),
+                    };
+                    eprintln!("[phoenix-com-reference] slot={slot} replayed-byte={value}");
+                    Ok(value)
+                },
+            )?;
+            eprintln!("[phoenix-com-reference] enabled observation replay; slot3={a} slot4={b}; local IPC only; semantics unverified");
+            Some(owner)
+        }
+    };
+
 
     if let Some(graphics::Backend::Metal) = options.graphics_backend {
         graphics::install_metal(&state)
@@ -1519,38 +1673,68 @@ mod tests {
     };
     use std::ffi::OsString;
 
-
     #[test]
     fn phoenix_xxii_com_cli_roundtrip_and_refusals() {
-        use super::{parse_com_inproc, com_inproc_arg};
-        let parse = |extra: &[&str]| Options::parse(
-            ["--pe", "authored.exe", "--experimental"].into_iter().chain(extra.iter().copied()).map(OsString::from));
+        use super::{com_inproc_arg, parse_com_inproc};
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                ["--pe", "authored.exe", "--experimental"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(OsString::from),
+            )
+        };
         let good = "12345678-1234-5678-90ab-cdef12345678=Authored.dll";
         let parsed = parse_com_inproc(&OsString::from(good)).unwrap();
-        assert_eq!(parsed.clsid,[0x78,0x56,0x34,0x12,0x34,0x12,0x78,0x56,0x90,0xab,0xcd,0xef,0x12,0x34,0x56,0x78]);
-        assert_eq!(com_inproc_arg(&parsed),"12345678-1234-5678-90ab-cdef12345678=authored.dll");
+        assert_eq!(
+            parsed.clsid,
+            [
+                0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x78, 0x56, 0x90, 0xab, 0xcd, 0xef, 0x12, 0x34,
+                0x56, 0x78
+            ]
+        );
+        assert_eq!(
+            com_inproc_arg(&parsed),
+            "12345678-1234-5678-90ab-cdef12345678=authored.dll"
+        );
         let forwarded = com_inproc_arg(&parsed);
         let opts = parse(&["--com-inproc", &forwarded, "--package", "Authored.dll"]).unwrap();
-        assert_eq!(opts.com_inproc.len(),1);
-        assert_eq!(opts.com_inproc[0].clsid,parsed.clsid);
-        assert!(parse(&["--com-inproc",good,"--com-inproc",good]).is_err());
-        for bad in ["bad=Authored.dll", "00000000-0000-0000-0000-000000000000=a.dll",
+        assert_eq!(opts.com_inproc.len(), 1);
+        assert_eq!(opts.com_inproc[0].clsid, parsed.clsid);
+        assert!(parse(&["--com-inproc", good, "--com-inproc", good]).is_err());
+        for bad in [
+            "bad=Authored.dll",
+            "00000000-0000-0000-0000-000000000000=a.dll",
             "12345678-1234-5678-90ab-cdef12345678=/tmp/a.dll",
-            "12345678-1234-5678-90ab-cdef12345678=a.exe"] {
-            assert!(parse(&["--com-inproc",bad]).is_err());
+            "12345678-1234-5678-90ab-cdef12345678=a.exe",
+        ] {
+            assert!(parse(&["--com-inproc", bad]).is_err());
         }
-        assert!(parse(&["--worker","--com-inproc",good]).is_err());
-        assert!(parse(&["--com-inproc",good]).unwrap().limits(false).is_err());
+        assert!(parse(&["--worker", "--com-inproc", good]).is_err());
+        assert!(
+            parse(&["--com-inproc", good])
+                .unwrap()
+                .limits(false)
+                .is_err()
+        );
     }
 
     #[test]
     fn phoenix_xxx_fixture_data_cli() {
-        let parse = |extra: &[&str]| Options::parse(
-            ["--pe", "authored.exe", "--experimental"].into_iter()
-                .chain(extra.iter().copied()).map(OsString::from));
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                ["--pe", "authored.exe", "--experimental"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(OsString::from),
+            )
+        };
         let opts = parse(&["--fixture-data", "Authored.xml=/tmp/authored.xml"]).unwrap();
         assert_eq!(opts.fixture_data[0].name, "authored.xml");
-        assert_eq!(opts.fixture_data[0].path, std::path::PathBuf::from("/tmp/authored.xml"));
+        assert_eq!(
+            opts.fixture_data[0].path,
+            std::path::PathBuf::from("/tmp/authored.xml")
+        );
         assert!(opts.limits(false).is_err());
         for bad in ["../a.xml=x", "a.exe=x", "a.xml=", "a/b.xml=x"] {
             assert!(parse(&["--fixture-data", bad]).is_err());
@@ -1559,8 +1743,13 @@ mod tests {
         assert!(parse(&["--worker", "--fixture-data", "a.xml=x"]).is_err());
         assert!(parse(&["--gdk-runtime", "image", "--fixture-data", "a.xml=x"]).is_err());
         let mut many = Vec::new();
-        for i in 0..17 { many.push(format!("f{i}.txt=x")); }
-        let args: Vec<&str> = many.iter().flat_map(|s| ["--fixture-data", s.as_str()]).collect();
+        for i in 0..17 {
+            many.push(format!("f{i}.txt=x"));
+        }
+        let args: Vec<&str> = many
+            .iter()
+            .flat_map(|s| ["--fixture-data", s.as_str()])
+            .collect();
         assert!(parse(&args).is_err());
     }
 
@@ -1757,15 +1946,20 @@ mod tests {
     }
 }
 
-
 // PHOENIX_PE_WINDOW_V1: opt-in host-only, bounded latest-draw transport.
 mod phoenix_window_capture {
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
-    use xenora_loader::{ServicesState, graphics::{FramePresentation, GraphicsBackendId}};
+    use xenora_loader::{
+        ServicesState,
+        graphics::{FramePresentation, GraphicsBackendId},
+    };
 
     pub(super) struct Capture {
         stop: Arc<AtomicBool>,
@@ -1775,40 +1969,67 @@ mod phoenix_window_capture {
     impl Capture {
         pub(super) fn start(state: &ServicesState) -> Option<Self> {
             let directory = PathBuf::from(std::env::var_os("XENORA_HOST_FRAME_CAPTURE_DIR")?);
-            if !directory.is_absolute() || !directory.is_dir() { return None; }
+            if !directory.is_absolute() || !directory.is_dir() {
+                return None;
+            }
             let presentation = Arc::clone(&state.graphics.lock().ok()?.last_presentation);
             let stop = Arc::new(AtomicBool::new(false));
             let signal = Arc::clone(&stop);
-            let thread = thread::Builder::new().name("xenora-frame-capture".into()).spawn(move || {
-                let mut last = 0;
-                loop {
-                    if let Err(error) = capture(&presentation, &directory, &mut last) {
-                        eprintln!("[phoenix-window] capture stopped: {error}");
-                        break;
+            let thread = thread::Builder::new()
+                .name("xenora-frame-capture".into())
+                .spawn(move || {
+                    let mut last = 0;
+                    loop {
+                        if let Err(error) = capture(&presentation, &directory, &mut last) {
+                            eprintln!("[phoenix-window] capture stopped: {error}");
+                            break;
+                        }
+                        if signal.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(33));
                     }
-                    if signal.load(Ordering::Acquire) { break; }
-                    thread::sleep(Duration::from_millis(33));
-                }
-            }).ok()?;
-            Some(Self { stop, thread: Some(thread) })
+                })
+                .ok()?;
+            Some(Self {
+                stop,
+                thread: Some(thread),
+            })
         }
     }
 
     impl Drop for Capture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
-            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 
-    fn capture(source: &Mutex<FramePresentation>, dir: &Path, last: &mut u64) -> std::io::Result<()> {
+    fn capture(
+        source: &Mutex<FramePresentation>,
+        dir: &Path,
+        last: &mut u64,
+    ) -> std::io::Result<()> {
         let frame = {
-            let Ok(frame) = source.lock() else { return Ok(()); };
-            if frame.frame_index <= *last || frame.draw_count == 0
+            let Ok(frame) = source.lock() else {
+                return Ok(());
+            };
+            if frame.frame_index <= *last
+                || frame.draw_count == 0
                 || frame.backend != Some(GraphicsBackendId::MetalNative)
-                || frame.width == 0 || frame.height == 0
-                || frame.width > 4096 || frame.height > 4096 { return Ok(()); }
-            let size = frame.width.checked_mul(frame.height).and_then(|n| n.checked_mul(4));
+                || frame.width == 0
+                || frame.height == 0
+                || frame.width > 4096
+                || frame.height > 4096
+            {
+                return Ok(());
+            }
+            let size = frame
+                .width
+                .checked_mul(frame.height)
+                .and_then(|n| n.checked_mul(4));
             if size != Some(frame.pixels.len()) || frame.pixels.len() > 16 * 1024 * 1024 {
                 return Ok(());
             }
@@ -1816,7 +2037,10 @@ mod phoenix_window_capture {
         };
         let temp = dir.join("frame.pending");
         let final_path = dir.join("frame.rgba");
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         let result = (|| -> std::io::Result<()> {
             file.write_all(b"XFW1")?;
             file.write_all(&frame.frame_index.to_le_bytes())?;
@@ -1827,7 +2051,9 @@ mod phoenix_window_capture {
             std::fs::rename(&temp, &final_path)?;
             Ok(())
         })();
-        if result.is_err() { let _ = std::fs::remove_file(&temp); }
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
         result?;
         *last = frame.frame_index;
         Ok(())

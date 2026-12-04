@@ -12,6 +12,10 @@ mod schema_dispatch;
 #[cfg(feature = "native-xsd")]
 mod document_fixture;
 #[cfg(feature = "native-xsd")]
+mod public_msxml;
+#[cfg(feature = "native-xsd")]
+pub(super) use public_msxml::register_public as register_public_msxml;
+#[cfg(feature = "native-xsd")]
 pub use document_fixture::{register_document_fixture, DOCUMENT_CLASS_ID, IID_DOCUMENT_FIXTURE};
 #[cfg(feature = "native-xsd")]
 pub use schema_dispatch::{register_schema_dispatch_fixture, SCHEMA_DISPATCH_CLASS_ID, IID_DISPATCH};
@@ -65,6 +69,20 @@ enum Class {
     SchemaDispatch,
     #[cfg(feature = "native-xsd")]
     Document,
+    #[cfg(feature = "native-xsd")]
+    PublicSchema,
+    #[cfg(feature = "native-xsd")]
+    PublicDocument,
+    #[cfg(feature = "native-xsd")]
+    PublicLxElement,
+    #[cfg(feature = "native-xsd")]
+    PublicLxAttribute,
+    #[cfg(feature = "native-xsd")]
+    PublicLxText,
+    #[cfg(feature = "native-xsd")]
+    PublicLxList,
+    #[cfg(feature = "native-xsd")]
+    PublicLxMap,
 }
 struct Object {
     kind: Kind,
@@ -75,6 +93,10 @@ struct Object {
     schema: Option<crate::xml_schema::SchemaCache>,
     #[cfg(feature = "native-xsd")]
     document: Option<crate::xml_schema::XmlDocument>,
+    #[cfg(feature = "native-xsd")]
+    public_document: Option<public_msxml::DocumentOptions>,
+    #[cfg(feature = "native-xsd")]
+    lx_view: Option<public_msxml::LxView>,
 }
 #[derive(Default)]
 pub(super) struct Fixture {
@@ -85,6 +107,20 @@ pub(super) struct Fixture {
     schema_dispatch_methods: Option<[u64; 4]>,
     #[cfg(feature = "native-xsd")]
     document_methods: Option<[u64; 4]>,
+    #[cfg(feature = "native-xsd")]
+    public_schema_methods: Option<Vec<u64>>,
+    #[cfg(feature = "native-xsd")]
+    public_document_methods: Option<Vec<u64>>,
+    #[cfg(feature = "native-xsd")]
+    lx_element_methods: Option<Vec<u64>>,
+    #[cfg(feature = "native-xsd")]
+    lx_attribute_methods: Option<Vec<u64>>,
+    #[cfg(feature = "native-xsd")]
+    lx_text_methods: Option<Vec<u64>>,
+    #[cfg(feature = "native-xsd")]
+    lx_list_methods: Option<Vec<u64>>,
+    #[cfg(feature = "native-xsd")]
+    lx_map_methods: Option<Vec<u64>>,
     classes: BTreeMap<[u8; 16], Class>,
     heap: Option<u64>,
     objects: BTreeMap<u64, Object>,
@@ -226,7 +262,7 @@ fn supports(kind: Kind, class: Class, iid: &[u8; 16]) -> bool {
         || (kind == Kind::Object && class == Class::Value && *iid == IID_VALUE)
         || {
             #[cfg(feature = "native-xsd")]
-            { kind == Kind::Object && ((class == Class::Schema && *iid == IID_SCHEMA_FIXTURE) || (class == Class::SchemaDispatch && *iid == IID_DISPATCH) || (class == Class::Document && *iid == IID_DOCUMENT_FIXTURE)) }
+            { kind == Kind::Object && ((class == Class::Schema && *iid == IID_SCHEMA_FIXTURE) || (class == Class::SchemaDispatch && *iid == IID_DISPATCH) || (class == Class::Document && *iid == IID_DOCUMENT_FIXTURE) || public_msxml::supports_public(class, iid)) }
             #[cfg(not(feature = "native-xsd"))]
             { false }
         }
@@ -255,17 +291,24 @@ impl Fixture {
         };
         // Object pointer followed by an immutable-by-contract guest vtable.
         #[cfg(feature = "native-xsd")]
-        let schema_methods = match (kind, class) {
-            (Kind::Object, Class::Schema) => Some(self.schema_methods.ok_or(UNSUPPORTED)?),
-            (Kind::Object, Class::SchemaDispatch) => Some(self.schema_dispatch_methods.ok_or(UNSUPPORTED)?),
-            (Kind::Object, Class::Document) => Some(self.document_methods.ok_or(UNSUPPORTED)?),
+        let schema_methods: Option<Vec<u64>> = match (kind, class) {
+            (Kind::Object, Class::Schema) => Some(self.schema_methods.ok_or(UNSUPPORTED)?.to_vec()),
+            (Kind::Object, Class::SchemaDispatch) => Some(self.schema_dispatch_methods.ok_or(UNSUPPORTED)?.to_vec()),
+            (Kind::Object, Class::Document) => Some(self.document_methods.ok_or(UNSUPPORTED)?.to_vec()),
+            (Kind::Object, Class::PublicSchema) => Some(self.public_schema_methods.clone().ok_or(UNSUPPORTED)?),
+            (Kind::Object, Class::PublicDocument) => Some(self.public_document_methods.clone().ok_or(UNSUPPORTED)?),
+            (Kind::Object, Class::PublicLxElement) => Some(self.lx_element_methods.clone().ok_or(UNSUPPORTED)?),
+            (Kind::Object, Class::PublicLxAttribute) => Some(self.lx_attribute_methods.clone().ok_or(UNSUPPORTED)?),
+            (Kind::Object, Class::PublicLxText) => Some(self.lx_text_methods.clone().ok_or(UNSUPPORTED)?),
+            (Kind::Object, Class::PublicLxList) => Some(self.lx_list_methods.clone().ok_or(UNSUPPORTED)?),
+            (Kind::Object, Class::PublicLxMap) => Some(self.lx_map_methods.clone().ok_or(UNSUPPORTED)?),
             _ => None,
         };
         #[cfg(feature = "native-xsd")]
-        let allocation_size = if schema_methods.is_some() { 64 } else { 48 };
+        let allocation_size = schema_methods.as_ref().map_or(48, |methods| 32 + 8 * methods.len() as u64);
         #[cfg(not(feature = "native-xsd"))]
         let allocation_size = 48;
-        let address = match memory.map_heap_allocation(heap, allocation_size) {
+        let address = match memory.map_heap_allocation(heap, allocation_size as usize) {
             Ok(address) => address,
             Err(_) => return Ok(0),
         };
@@ -284,7 +327,7 @@ impl Fixture {
             }
             (Kind::Object, Class::Unknown) => {}
             #[cfg(feature = "native-xsd")]
-            (Kind::Object, Class::Schema | Class::SchemaDispatch | Class::Document) => {
+            (Kind::Object, Class::Schema | Class::SchemaDispatch | Class::Document | Class::PublicSchema | Class::PublicDocument | Class::PublicLxElement | Class::PublicLxAttribute | Class::PublicLxText | Class::PublicLxList | Class::PublicLxMap) => {
                 for (i, method) in schema_methods.expect("schema methods preflighted").iter().enumerate() {
                     data[32 + i * 8..40 + i * 8].copy_from_slice(&method.to_le_bytes());
                 }
@@ -302,9 +345,13 @@ impl Fixture {
                 references: 1,
                 apartment,
                 #[cfg(feature = "native-xsd")]
-                schema: if kind == Kind::Object && matches!(class, Class::Schema | Class::SchemaDispatch) { Some(crate::xml_schema::SchemaCache::default()) } else { None },
+                schema: if kind == Kind::Object && matches!(class, Class::Schema | Class::SchemaDispatch | Class::PublicSchema) { Some(crate::xml_schema::SchemaCache::default()) } else { None },
                 #[cfg(feature = "native-xsd")]
                 document: None,
+                #[cfg(feature = "native-xsd")]
+                public_document: (kind == Kind::Object && class == Class::PublicDocument).then(public_msxml::DocumentOptions::default),
+                #[cfg(feature = "native-xsd")]
+                lx_view: None,
             },
         );
         Ok(address)
@@ -315,7 +362,17 @@ impl Fixture {
         if !memory.release_heap_allocation(heap, address) {
             return Err(UNSUPPORTED);
         }
-        self.objects.remove(&address);
+        let removed = self.objects.remove(&address);
+        #[cfg(feature = "native-xsd")]
+        if let Some(owner) = removed.as_ref().and_then(|o|o.lx_view.as_ref()).map(|v|v.owner()) {
+            public_msxml::lx_release_owner(self,memory,owner)?;
+        }
+        #[cfg(feature = "native-xsd")]
+        if let Some(cache) = removed.and_then(|o| o.public_document).and_then(|d| d.cache) {
+            public_msxml::drop_cache_ref(self, memory, cache)?;
+        }
+        #[cfg(not(feature = "native-xsd"))]
+        let _ = removed;
         Ok(())
     }
 
@@ -369,7 +426,7 @@ pub(super) fn retire_inactive(
         .map(|(&address, _)| address)
         .collect();
     for address in retired {
-        fixture.destroy(memory, address)?;
+        if fixture.objects.contains_key(&address) { fixture.destroy(memory, address)?; }
     }
     Ok(())
 }

@@ -646,3 +646,98 @@ mod xpath_tests {
         assert!(XmlDocument::parse_detailed("<r/>").is_ok());
     }
 }
+
+
+/// Normalize already-decoded public DOM input into the strict in-memory subset.
+/// Validate the original text first so removing comments cannot repair malformed XML.
+pub(crate) fn public_xml_source(xml: &str) -> Result<String, SchemaError> {
+    if xml.len() > MAX_BYTES { return Err(SchemaError::Limit); }
+    if xml.contains('\0') || xml.contains("<!DOCTYPE") || xml.contains("<!ENTITY") {
+        return Err(SchemaError::UnsupportedXml);
+    }
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    {
+        let _guard = native_guard()?;
+        // No DTD loading, entity substitution, XInclude or network resolution.
+        let reader = unsafe { Owned::new(xmlReaderForMemory(xml.as_ptr().cast(),
+            xml.len() as c_int, ptr::null(), c"UTF-8".as_ptr(), OPTIONS),
+            xmlFreeTextReader, SchemaError::MalformedXml)? };
+        let p = reader.ptr();
+        let mut count = 0usize;
+        loop {
+            match unsafe { xmlTextReaderRead(p) } {
+                0 => break,
+                1 => (),
+                _ => return Err(SchemaError::MalformedXml),
+            }
+            count += 1;
+            if count > MAX_NODES || unsafe { xmlTextReaderDepth(p) } > MAX_DEPTH {
+                return Err(SchemaError::Limit);
+            }
+            // CDATA, entity references, PIs and DTDs remain outside this subset.
+            if matches!(unsafe { xmlTextReaderNodeType(p) }, 4 | 5 | 6 | 7 | 10 | 16) {
+                return Err(SchemaError::UnsupportedXml);
+            }
+        }
+    }
+    let mut rest = xml;
+    if rest.strip_prefix("<?xml").is_some_and(|s| s.starts_with(|c: char| c.is_ascii_whitespace())) {
+        let end = rest.find("?>").ok_or(SchemaError::MalformedXml)?;
+        rest = &rest[end + 2..];
+    }
+    let mut out = String::with_capacity(rest.len());
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + 4..];
+        let end = tail.find("-->").ok_or(SchemaError::MalformedXml)?;
+        rest = &tail[end + 3..];
+    }
+    out.push_str(rest);
+    // Preserve all of the existing security and resource-limit checks.
+    let _guard = native_guard()?;
+    preflight_locked(&out, None)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod public_xml_lvii_tests {
+    use super::*;
+    #[test]
+    fn declaration_bom_comments_and_real_schema() {
+        let raw = concat!("\u{feff}", r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<!-- header --><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><!-- body --><xs:element name="n" type="xs:int"/></xs:schema>"#);
+        let source = public_xml_source(raw).unwrap();
+        let doc = XmlDocument::parse(&source).unwrap();
+        let mut cache = SchemaCache::default();
+        cache.add("", doc.source()).unwrap();
+        assert!(cache.validate("", "<n>12</n>").is_ok());
+        assert!(cache.validate("", "<n>bad</n>").is_err());
+    }
+    #[test]
+    fn normalization_does_not_repair_invalid_or_external_xml() {
+        for source in ["<r a<!--x-->='b'/>", "<r><!-- bad--comment --></r>",
+            "<!DOCTYPE r SYSTEM 'file:///tmp/no'><r/>",
+            "<r>\0</r>", "<r><![CDATA[x]]></r>", "<?other x?><r/>",
+            "<r schemaLocation='file:///tmp/no'/>" ] {
+            assert!(public_xml_source(source).is_err(), "{source:?}");
+        }
+    }
+    #[test]
+    fn original_fixture_policy_is_unchanged() {
+        assert!(XmlDocument::parse("<?xml version='1.0'?><r/>").is_err());
+        assert!(XmlDocument::parse("<!-- x --><r/>").is_err());
+    }
+}
+
+
+
+// Read-only events for the bounded public DOM snapshot. No native handles.
+impl XmlDocument {
+    pub(crate) fn lx_events(&self) -> impl Iterator<Item=(u8,usize,&str)> + '_ {
+        self.events.iter().map(|event| match event {
+            XmlEvent::Start(i) => (0,*i,""),
+            XmlEvent::Text(s) => (1,0,s.as_str()),
+            XmlEvent::End(i) => (2,*i,""),
+        })
+    }
+}

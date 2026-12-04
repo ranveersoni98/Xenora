@@ -592,6 +592,32 @@ fn stream_write_bytes(
     0
 }
 
+
+/// Consume the remaining bytes of a registered process-local IStream.
+/// No guest callbacks, host I/O, ownership transfer or unbounded allocation.
+#[cfg(feature = "native-xsd")]
+pub(crate) fn read_xml_stream_lix(
+    state: &ServicesState, memory: &GuestMemory, address: u64,
+) -> Result<Vec<u8>, u64> {
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let mut table = ext(state);
+    let canonical = canonical_address(&table, address).map_err(|_| 0x80004002u64)?;
+    let object = table.objects.get_mut(&canonical).ok_or(0x80004002u64)?;
+    if object.kind != Kind::Stream { return Err(0x80004002); }
+    let Data::Stream { base, capacity, size, position, .. } = &mut object.data else {
+        return Err(0x80004002);
+    };
+    if *size > *capacity as u64 { return Err(0x8003001e); }
+    let remaining = size.saturating_sub(*position);
+    if remaining > LIMIT { return Err(0x8007000e); }
+    if remaining == 0 { return Ok(Vec::new()); }
+    let start = base.checked_add(*position).ok_or(0x8003001eu64)?;
+    let mut data = vec![0u8; remaining as usize];
+    memory.read_bytes(start, &mut data).map_err(|_| 0x8003001eu64)?;
+    *position = *size;
+    Ok(data)
+}
+
 fn stream_read_bytes(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -772,7 +798,7 @@ fn unmarshal_record(bytes: &[u8]) -> Option<(u64, [u8; 16])> {
     Some((object, iid))
 }
 
-/// Report explicit apartments and the bounded cookie-backed implicit MTA.
+/// Report explicit apartments and an implicit MTA while a process MTA exists.
 pub(crate) fn co_get_apartment_type(
     context: &mut ServiceContext<'_>,
     apt_type: u64,

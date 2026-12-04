@@ -176,6 +176,23 @@ fn fail_multi(memory: &mut GuestMemory, output: u64, count: usize, hr: i32)
     Ok(Some(hr))
 }
 
+// Opt-in diagnostic distinguishes unavailable class, suspended class and
+// incompatible context. It does not change activation or load a provider.
+fn lookup_provider(state: &ServicesState, request: ActivationRequest) -> Option<Arc<dyn ComProvider>> {
+    let entries = state.com_providers.lock().expect("COM providers");
+    let (provider, reason) = match entries.get(&request.clsid) {
+        None => (None, "not-registered"),
+        Some(entry) if !entry.enabled => (None, "suspended"),
+        Some(entry) if entry.contexts & request.class_context == 0 => (None, "context-mismatch"),
+        Some(entry) => (Some(Arc::clone(&entry.provider)), "selected"),
+    };
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        eprintln!("[com-provider] reason={reason} clsid-bytes={:02x?} iid-bytes={:02x?} context={:#x} factory={}",
+            request.clsid, request.iid, request.class_context, request.factory);
+    }
+    provider
+}
+
 pub(super) fn activate(
     context: &mut ServiceContext<'_>,
     request: ActivationRequest,
@@ -184,15 +201,8 @@ pub(super) fn activate(
     if request.class_context & REMOTE_SERVER != 0 {
         return Ok(None);
     }
-    let provider = {
-        let entries = context.state.com_providers.lock().expect("COM providers");
-        let Some(entry) = entries.get(&request.clsid) else {
-            return Ok(None);
-        };
-        if !entry.enabled || entry.contexts & request.class_context == 0 {
-            return Ok(None);
-        }
-        Arc::clone(&entry.provider)
+    let Some(provider) = lookup_provider(context.state, request) else {
+        return Ok(None);
     };
     context
         .memory
@@ -243,11 +253,8 @@ pub(super) fn activate_multiple(
         return Ok(Some(super::com::E_INVALIDARG));
     }
     context.memory.check_write(output, iids.len() * 24).map_err(ExitReason::MemoryFault)?;
-    let provider = {
-        let entries = context.state.com_providers.lock().expect("COM providers");
-        let Some(entry) = entries.get(&request.clsid) else { return Ok(None) };
-        if !entry.enabled || entry.contexts & request.class_context == 0 { return Ok(None) }
-        Arc::clone(&entry.provider)
+    let Some(provider) = lookup_provider(context.state, request) else {
+        return Ok(None);
     };
     let Some(views) = provider.activate_multiple(request, iids, context.memory)? else {
         return fail_multi(context.memory, output, iids.len(), E_NOINTERFACE);
@@ -296,6 +303,29 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(ActivationResult::Failed(E_NOINTERFACE))
         }
+    }
+
+    #[test]
+    fn phoenix_xxx_provider_lookup_context_and_visibility() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let provider = Arc::new(RefusingProvider(AtomicUsize::new(0)));
+        let mut request = ActivationRequest { clsid: CLASS, iid: IID,
+            class_context: 4, outer: 0, teb: 0x30000, factory: false };
+        assert!(super::lookup_provider(&state, request).is_none());
+        assert!(state.install_com_provider(CLASS, 4, provider.clone()));
+        assert!(super::lookup_provider(&state, request).is_some());
+        request.class_context = 5;
+        assert!(super::lookup_provider(&state, request).is_some());
+        request.class_context = 1;
+        assert!(super::lookup_provider(&state, request).is_none());
+        request.class_context = 4;
+        assert!(state.set_com_providers_enabled(&[CLASS], false));
+        assert!(super::lookup_provider(&state, request).is_none());
+        assert!(state.set_com_providers_enabled(&[CLASS], true));
+        assert!(super::lookup_provider(&state, request).is_some());
+        assert!(state.revoke_com_provider(CLASS));
+        assert!(super::lookup_provider(&state, request).is_none());
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -2287,6 +2287,35 @@ pub(super) enum DriveEntry {
     },
 }
 
+
+impl ServicesState {
+    /// Copy one explicitly supplied authored data snapshot to the synthetic
+    /// drive root. No host path or package identity is attached to the bytes.
+    /// Intended for original fixture programs; the caller owns admission.
+    pub fn provision_fixture_data(&self, name: &str, bytes: &[u8]) -> Result<(), &'static str> {
+        if name.is_empty() || name.len() > 128 || name.starts_with('.')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || ![".txt", ".xml", ".json", ".config"].iter().any(|suffix| name.to_ascii_lowercase().ends_with(*suffix))
+            || bytes.len() > 1024 * 1024
+        {
+            return Err("invalid fixture data name or size");
+        }
+        let key = name.to_ascii_lowercase();
+        let mut objects = self.objects.lock().expect("guest object state");
+        if !matches!(objects.drive_entry(&key), DriveEntry::Missing { parent: true }) {
+            return Err("fixture data name already exists");
+        }
+        if !objects.drive_create(&key) {
+            return Err("fixture data file count exceeded");
+        }
+        if objects.drive_write(&key, 0, bytes) != Some(true) {
+            objects.drive_remove(&key);
+            return Err("fixture data drive capacity exceeded");
+        }
+        Ok(())
+    }
+}
+
 /// The drive as the C runtime's file streams (`crt_files.rs`) use it. They read
 /// and write the same files as the handle services above. A stream is not a
 /// handle: it takes no part in sharing, and a file it has open can be deleted
@@ -3630,6 +3659,28 @@ mod tests {
     use crate::memory::GuestMemory;
     use crate::services::{Clock, MockClock, ServicesState};
     use std::sync::Arc;
+
+    #[test]
+    fn phoenix_xxx_fixture_data_snapshot() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        let mut memory = mapped_memory();
+        let bytes = b"<Fixture><Value>42</Value></Fixture>";
+        assert!(state.provision_fixture_data("Authored.xml", bytes).is_ok());
+        assert_eq!(state.file_contents("C:\\AUTHORED.XML").as_deref(), Some(bytes.as_slice()));
+        assert!(state.provision_fixture_data("authored.XML", b"overwrite").is_err());
+        for bad in ["", "..\\outside.xml", "C:\\outside.xml", "a/b.xml", "a.dll", "a.exe"] {
+            assert!(state.provision_fixture_data(bad, b"x").is_err());
+        }
+        assert!(state.provision_fixture_data("big.txt", &vec![0u8; 1024 * 1024 + 1]).is_err());
+        narrow_at(&mut memory, 0x1000, "C:\\Authored.xml");
+        assert_eq!(get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true), Ok(0x80));
+        let wide: Vec<u8> = "C:\\Authored.xml\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        memory.write_bytes(0x1100, &wide).unwrap();
+        assert_eq!(get_file_attributes_typed(&state, &mut memory, 0, 0x1100, false), Ok(0x80));
+        assert_eq!(state.file_contents("authored.xml").as_deref(), Some(bytes.as_slice()));
+        let other = ServicesState::new(Arc::new(MockClock::new(0)));
+        assert!(other.file_contents("authored.xml").is_none());
+    }
 
     #[test]
     fn drive_root_has_directory_attributes_in_both_path_widths() {

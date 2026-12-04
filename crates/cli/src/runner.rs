@@ -58,12 +58,13 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--gdk-runtime <none|synthetic|image>] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
        --system-fixture admits an independently authored snapshot in the synthetic system location
        --runtime-image admits an identity-checked DLL in that location; its dynamic exports may share a name with synthetic services while already-bound static service imports stay intact
        --gdk-runtime selects no Gaming Runtime, opt-in synthetic fixture services, or an explicitly provisioned xgameruntime.dll image; the default is none
+       --fixture-data admits explicit authored root data snapshots (not image runtime mode)
        --env supplies one variable to the isolated guest environment and may be repeated
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
@@ -143,6 +144,43 @@ fn com_inproc_arg(server: &xenora_loader::services::com_provider::GuestInprocMod
         u16::from_le_bytes([b[6],b[7]]), b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15],server.module)
 }
 
+const MAX_FIXTURE_DATA_FILES: usize = 16;
+const MAX_FIXTURE_DATA_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+struct FixtureDataArg {
+    name: String,
+    path: PathBuf,
+}
+
+fn parse_fixture_data(argument: &OsString) -> Result<FixtureDataArg, String> {
+    let (name, path) = argument.to_str()
+        .and_then(|text| text.split_once('='))
+        .ok_or("--fixture-data needs UTF-8 name=path")?;
+    let lower = name.to_ascii_lowercase();
+    if name.is_empty() || name.len() > 128 || name.starts_with('.') || path.is_empty()
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || ![".txt", ".xml", ".json", ".config"].iter().any(|suffix| lower.ends_with(*suffix))
+    {
+        return Err("--fixture-data requires an ordinary root data basename and a host path".into());
+    }
+    Ok(FixtureDataArg { name: lower, path: PathBuf::from(path) })
+}
+
+fn install_fixture_data(options: &Options, state: &ServicesState) -> Result<(), Box<dyn Error>> {
+    let mut remaining = MAX_FIXTURE_DATA_BYTES;
+    for data in &options.fixture_data {
+        let mut file = open_regular(&data.path, None, "fixture data must be a regular file")?;
+        let bytes = read_program_snapshot(&mut file, remaining.min(1024 * 1024))?;
+        remaining -= bytes.len() as u64;
+        state.provision_fixture_data(&data.name, &bytes)?;
+        if options.trace {
+            eprintln!("trace fixture-data name={} bytes={}", data.name, bytes.len());
+        }
+    }
+    Ok(())
+}
+
 struct Options {
     path: PathBuf,
     /// Explicit package modules loaded beside the entry executable.
@@ -150,6 +188,7 @@ struct Options {
     /// Authorized module snapshots admitted to the closed-world store.
     modules: Vec<ProvisionedModuleArg>,
     com_inproc: Vec<xenora_loader::services::com_provider::GuestInprocModule>,
+    fixture_data: Vec<FixtureDataArg>,
     environment: EnvironmentOptions,
     max_steps: Option<usize>,
     wall_seconds: Option<u64>,
@@ -197,6 +236,7 @@ impl Options {
         let mut package = Vec::new();
         let mut modules = Vec::new();
         let mut com_inproc = Vec::<xenora_loader::services::com_provider::GuestInprocModule>::new();
+        let mut fixture_data = Vec::<FixtureDataArg>::new();
         let mut environment = EnvironmentOptions::default();
         let mut max_steps = None;
         let mut digest = None;
@@ -230,6 +270,14 @@ impl Options {
                     module.system_fixture = arg.to_str() == Some("--system-fixture");
                     module.runtime_image = arg.to_str() == Some("--runtime-image");
                     modules.push(module);
+                }
+                Some("--fixture-data") => {
+                    let data = parse_fixture_data(&args.next().ok_or("missing --fixture-data name=path")?)?;
+                    if fixture_data.len() >= MAX_FIXTURE_DATA_FILES
+                        || fixture_data.iter().any(|prior| prior.name == data.name) {
+                        return Err("--fixture-data allows at most 16 distinct root files".into());
+                    }
+                    fixture_data.push(data);
                 }
                 Some("--com-inproc") => {
                     let server = parse_com_inproc(&args.next().ok_or("missing --com-inproc CLSID=module.dll")?)?;
@@ -349,6 +397,14 @@ impl Options {
         if worker && !program && !com_inproc.is_empty() {
             return Err("--com-inproc applies to a hosted program".into());
         }
+        if !fixture_data.is_empty() {
+            if worker && !program {
+                return Err("--fixture-data applies to a hosted authored program".into());
+            }
+            if gdk_runtime == Some(xenora_loader::services::gaming_runtime::RuntimeBackend::ProvisionedImage) {
+                return Err("--fixture-data is limited to authored fixture runtime modes".into());
+            }
+        }
         environment.validate()?;
         if (worker && startup_report) || (!worker && report_fd.is_some()) {
             return Err("invalid startup report option for this runner".into());
@@ -369,6 +425,7 @@ impl Options {
             package,
             modules,
             com_inproc,
+            fixture_data,
             environment,
             max_steps,
             wall_seconds,
@@ -394,6 +451,7 @@ impl Options {
     /// given: its wall deadline is what bounds it.
     fn limits(&self, program: bool) -> Result<(usize, Duration), String> {
         if !program {
+            if !self.fixture_data.is_empty() { return Err("--fixture-data applies to a hosted authored program".into()); }
             if !self.com_inproc.is_empty() { return Err("--com-inproc applies to a hosted program".into()); }
             let steps = self.max_steps.unwrap_or(DEFAULT_STEPS);
             if !(1..=MAX_STEPS).contains(&steps) {
@@ -446,6 +504,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             || !options.package.is_empty()
             || !options.modules.is_empty()
             || !options.com_inproc.is_empty()
+            || !options.fixture_data.is_empty()
             || !options.environment.is_empty()
             || verify_fixture(&options.path).is_err()
     };
@@ -580,6 +639,12 @@ fn launch_worker(
         }
         for server in &options.com_inproc {
             command.arg("--com-inproc").arg(com_inproc_arg(server));
+        }
+        for data in &options.fixture_data {
+            let mut argument = OsString::from(&data.name);
+            argument.push("=");
+            argument.push(&data.path);
+            command.arg("--fixture-data").arg(argument);
         }
         options.environment.forward(&mut command);
         command.arg("--").args(&options.arguments);
@@ -937,6 +1002,8 @@ fn run_program(
     options
         .environment
         .install(&state)
+        .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
+    install_fixture_data(options, &state)
         .inspect_err(|error| reporter.failed(FailurePhase::Admission, error))?;
     // The image stays available to the guest itself: a `_spawnve` of the
     // program's own path loads the child from these bytes, not the host disk.
@@ -1474,6 +1541,27 @@ mod tests {
         }
         assert!(parse(&["--worker","--com-inproc",good]).is_err());
         assert!(parse(&["--com-inproc",good]).unwrap().limits(false).is_err());
+    }
+
+    #[test]
+    fn phoenix_xxx_fixture_data_cli() {
+        let parse = |extra: &[&str]| Options::parse(
+            ["--pe", "authored.exe", "--experimental"].into_iter()
+                .chain(extra.iter().copied()).map(OsString::from));
+        let opts = parse(&["--fixture-data", "Authored.xml=/tmp/authored.xml"]).unwrap();
+        assert_eq!(opts.fixture_data[0].name, "authored.xml");
+        assert_eq!(opts.fixture_data[0].path, std::path::PathBuf::from("/tmp/authored.xml"));
+        assert!(opts.limits(false).is_err());
+        for bad in ["../a.xml=x", "a.exe=x", "a.xml=", "a/b.xml=x"] {
+            assert!(parse(&["--fixture-data", bad]).is_err());
+        }
+        assert!(parse(&["--fixture-data", "a.xml=x", "--fixture-data", "A.XML=y"]).is_err());
+        assert!(parse(&["--worker", "--fixture-data", "a.xml=x"]).is_err());
+        assert!(parse(&["--gdk-runtime", "image", "--fixture-data", "a.xml=x"]).is_err());
+        let mut many = Vec::new();
+        for i in 0..17 { many.push(format!("f{i}.txt=x")); }
+        let args: Vec<&str> = many.iter().flat_map(|s| ["--fixture-data", s.as_str()]).collect();
+        assert!(parse(&args).is_err());
     }
 
     #[test]

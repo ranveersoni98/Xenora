@@ -916,6 +916,20 @@ impl GuestMemory {
             })
     }
 
+    /// Exact image base and admitted span for resource lookup. Null selects the main image.
+    pub(crate) fn phoenix_xxxvi_resource_image_span(&self, handle: u64) -> Option<(u64, u64)> {
+        if let Some(image) = self.main_image {
+            if handle == 0 || handle == image.base {
+                return Some((image.base, u64::from(image.size)));
+            }
+        }
+        if handle == 0 { return None; }
+        self.module_reservations.iter().find_map(|&(base, end)| {
+            if base == handle { end.checked_sub(base).map(|size| (base, size)) }
+            else { None }
+        })
+    }
+
     /// Retain a complete explicit-module image span without committing its
     /// holes. Module batch mapping calls this only after the image's own
     /// headers and sections have been inserted, so those committed regions are

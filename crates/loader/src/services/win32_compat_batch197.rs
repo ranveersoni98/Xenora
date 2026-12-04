@@ -51,11 +51,10 @@ fn nls_out(st:&ServicesState,teb:u64,m:&mut GuestMemory,p:u64,n:i32,v:&[u16])->R
 }
 #[derive(Clone,Copy)] struct Resource { module:u64, data:u64, size:u32 }
 #[derive(Default)] struct Cache { resources:BTreeMap<u64,Resource>, loaded:BTreeSet<u64>, c_name:u64, c_names:u64, ctype:u64 }
-// Only the already mapped main image is accepted. PE32/PE32+ resource directory,
+// Only exact, admitted image bases are accepted. PE32/PE32+ resource directory,
 // offsets relative to its root, integer and UTF-16 names, bounded language fallback.
 fn find_resource(m:&GuestMemory,base:u64,name:u64,kind:u64)->R<Option<(u64,Resource)>>{
-    let Some(img)=m.main_image else{return Ok(None)}; if base!=0&&base!=img.base{return Ok(None);}
-    let base=img.base;let size=u64::from(img.size);
+    let Some((base,size))=m.phoenix_xxxvi_resource_image_span(base) else{return Ok(None)};
     let rd16=|o:u64|->Option<u16>{if o.checked_add(2)?>size{return None;}m.read_u16(base.checked_add(o)?).ok()};
     let rd32=|o:u64|->Option<u32>{if o.checked_add(4)?>size{return None;}m.read_u32(base.checked_add(o)?).ok()};
     let parse=||->Option<(u64,Resource)>{
@@ -82,6 +81,18 @@ fn find_resource(m:&GuestMemory,base:u64,name:u64,kind:u64)->R<Option<(u64,Resou
         let data=base.checked_add(rva)?;if n>0{m.validate_access(data,n as usize,"read").ok()?;}
         Some((base.checked_add(root+entry)?,Resource{module:base,data,size:n}))
     };Ok(parse())
+}
+// A cached descriptor is valid only while its original module and data
+// extent are still mapped. Resource handles are invalid after module unload.
+fn phoenix_xxxvi_resource_current(m:&GuestMemory,h:u64,v:Resource)->bool {
+    let Some((base,span))=m.phoenix_xxxvi_resource_image_span(v.module) else{return false};
+    let Some(off)=h.checked_sub(base) else{return false};
+    if off.checked_add(16).is_none_or(|end|end>span){return false;}
+    let Ok(rva)=m.read_u32(h) else{return false};
+    let Ok(size)=m.read_u32(h+4) else{return false};
+    if size!=v.size || base.checked_add(u64::from(rva))!=Some(v.data) {return false;}
+    if u64::from(rva).checked_add(u64::from(size)).is_none_or(|end|end>span){return false;}
+    size==0 || m.validate_access(v.data,size as usize,"read").is_ok()
 }
 fn cell(m:&mut GuestMemory,slot:&mut u64,v:&[u8])->R<u64>{
     if *slot!=0 {let mut old=vec![0;v.len()];if m.read_bytes(*slot,&mut old).is_ok()&&old==v{return Ok(*slot);}}
@@ -136,14 +147,17 @@ pub(super) fn register(r:&mut ImportRegistry,state:&Arc<ServicesState>){
     });
     let st=Arc::clone(state);let ca=Arc::clone(&cache);bind!(RES,"SizeofResource",move |a,c,m|{
         let ca=ca.lock().expect("resources");let base=if a.rcx==0{m.main_image.map(|i|i.base).unwrap_or(0)}else{a.rcx};
-        match ca.resources.get(&a.rdx){Some(v) if v.module==base=>Ok(u64::from(v.size)),_=>st.fail(c.gs_base,6,0)}
+        match ca.resources.get(&a.rdx){Some(v) if v.module==base && phoenix_xxxvi_resource_current(m,a.rdx,*v)=>Ok(u64::from(v.size)),_=>st.fail(c.gs_base,6,0)}
     });
     let st=Arc::clone(state);let ca=Arc::clone(&cache);bind!(RES,"LoadResource",move |a,c,m|{
         let mut ca=ca.lock().expect("resources");let base=if a.rcx==0{m.main_image.map(|i|i.base).unwrap_or(0)}else{a.rcx};
-        let Some(v)=ca.resources.get(&a.rdx).copied().filter(|v|v.module==base) else{return st.fail(c.gs_base,6,0)};
+        let Some(v)=ca.resources.get(&a.rdx).copied().filter(|v|v.module==base && phoenix_xxxvi_resource_current(m,a.rdx,*v)) else{return st.fail(c.gs_base,6,0)};
         ca.loaded.insert(v.data);Ok(v.data)
     });
-    let ca=Arc::clone(&cache);bind!(RES,"LockResource",move |a,_,_|Ok(if ca.lock().expect("resources").loaded.contains(&a.rcx){a.rcx}else{0}));
+    let ca=Arc::clone(&cache);bind!(RES,"LockResource",move |a,_,m|{
+        let ca=ca.lock().expect("resources");
+        Ok(if ca.loaded.contains(&a.rcx) && ca.resources.iter().any(|(&h,v)|v.data==a.rcx && phoenix_xxxvi_resource_current(m,h,*v)){a.rcx}else{0})
+    });
     // C-only locale: reject every requested change to a different locale.
     let ca=Arc::clone(&cache);bind!(LOC,"setlocale",move |a,c,m|{
         if a.rcx as u32>5 {super::crt::set_errno(m,c.gs_base,22)?;return Ok(0);}
@@ -155,4 +169,61 @@ pub(super) fn register(r:&mut ImportRegistry,state:&Arc<ServicesState>){
         let mut tab=vec![0u16;384];for b in 0..128{let u=b as u8;let mut f=super::compare::ctype1(u16::from(u));if u==b'\t'{f&=!0x40;}tab[128+b]=f;}
         let p=cell(m,&mut ca.lock().expect("locale").ctype,&bytes(&tab))?;add(p,256)
     });
+}
+
+
+#[cfg(test)]
+mod phoenix_xxxvi_tests {
+    use super::*;
+    use crate::memory::{MainImage, MemoryPermissions};
+
+    fn w16(b:&mut [u8],at:usize,v:u16){b[at..at+2].copy_from_slice(&v.to_le_bytes());}
+    fn w32(b:&mut [u8],at:usize,v:u32){b[at..at+4].copy_from_slice(&v.to_le_bytes());}
+    fn authored_image()->Vec<u8>{
+        let mut b=vec![0u8;0x2000];
+        w16(&mut b,0,0x5a4d);w32(&mut b,0x3c,0x80);
+        w32(&mut b,0x80,0x4550);w16(&mut b,0x94,0xf0);
+        let opt=0x98;
+        w16(&mut b,opt,0x20b);w32(&mut b,opt+108,16);
+        w32(&mut b,opt+128,0x1000);w32(&mut b,opt+132,0x100);
+        let root=0x1000;
+        w16(&mut b,root+14,1);w32(&mut b,root+16,10);w32(&mut b,root+20,0x80000020);
+        w16(&mut b,root+0x20+14,1);w32(&mut b,root+0x30,101);w32(&mut b,root+0x34,0x80000040);
+        w16(&mut b,root+0x40+14,1);w32(&mut b,root+0x50,1033);w32(&mut b,root+0x54,0x60);
+        w32(&mut b,root+0x60,0x1800);w32(&mut b,root+0x64,4);
+        b[0x1800..0x1804].copy_from_slice(b"TEST");b
+    }
+
+    #[test]
+    fn phoenix_xxxvi_dll_resource_lookup(){
+        let mut m=GuestMemory::new();let base=0x180000000u64;
+        let image=authored_image();
+        m.map_region_with_data(base,image.len(),MemoryPermissions::READ_WRITE,&image).unwrap();
+        // A PE-looking allocation that has not been admitted is not a module.
+        assert!(find_resource(&m,base,101,10).unwrap().is_none());
+        m.reserve_module_image_span(base,base+image.len() as u64).unwrap();
+        let (h,v)=find_resource(&m,base,101,10).unwrap().expect("authored DLL resource");
+        assert_eq!(h,base+0x1060);assert_eq!(v.data,base+0x1800);assert_eq!(v.size,4);
+        assert!(phoenix_xxxvi_resource_current(&m,h,v));
+        assert!(find_resource(&m,base+1,101,10).unwrap().is_none());
+        assert!(find_resource(&m,0,101,10).unwrap().is_none());
+        assert!(find_resource(&m,base,102,10).unwrap().is_none());
+        assert!(m.release_module_image(base));
+        assert!(!phoenix_xxxvi_resource_current(&m,h,v));
+        assert!(find_resource(&m,base,101,10).unwrap().is_none());
+    }
+
+    #[test]
+    fn phoenix_xxxvi_null_handle_stays_main_only(){
+        let mut m=GuestMemory::new();let base=0x140000000u64;
+        let image=authored_image();
+        m.map_region_with_data(base,image.len(),MemoryPermissions::READ_WRITE,&image).unwrap();
+        m.main_image=Some(MainImage{base,size:image.len() as u32,entry_point:base+0x200});
+        let (h,v)=find_resource(&m,0,101,10).unwrap().unwrap();
+        assert_eq!(h,base+0x1060);assert!(phoenix_xxxvi_resource_current(&m,h,v));
+        assert!(find_resource(&m,base,102,10).unwrap().is_none());
+        m.write_u32(h+4,0x4000).unwrap();
+        assert!(!phoenix_xxxvi_resource_current(&m,h,v));
+        assert!(find_resource(&m,base,101,10).unwrap().is_none());
+    }
 }

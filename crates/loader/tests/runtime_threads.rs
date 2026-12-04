@@ -1600,12 +1600,12 @@ fn synchronous_termination_covers_a_not_yet_started_threadpool_worker() {
 }
 
 #[test]
-fn unsupported_task_queue_modes_fail_explicitly() {
+fn task_queue_modes_and_delayed_threadpool_match_contract() {
     for quantum in [64, 1024, 1_000_000] {
         let run = run_with("main_tq_threadpool_unsupported_modes", quantum, BUDGET).halted();
         assert_eq!(
             run.outs(5),
-            [0, 0x8007_0032, 0x8007_0057, 0, 0x8007_0032],
+            [0, 0, 0x8007_0057, 0, 0],
             "quantum {quantum}"
         );
     }

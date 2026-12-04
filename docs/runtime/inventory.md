@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2473 |
+| Canonical services | 2482 |
 | Typed registry services | 1156 |
-| Manual code registrations | 1317 |
+| Manual code registrations | 1326 |
 | Canonical libraries | 120 |
 | Implemented | 436 |
-| Partial | 1959 |
+| Partial | 1968 |
 | Stub | 78 |
 | Data-import services | 25 |
 | Aliases of every kind | 1341 |
@@ -145,7 +145,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 44 | 0 | 44 | 0 | 0 | 44 | 0 | 0 |
 | <code>xenora_xg_linear_computer.dll</code> | <code>xenora-fixture</code> | 12 | 0 | 12 | 0 | 0 | 12 | 0 | 0 |
 | <code>xg_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
-| <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 22 | 11 | 11 | 0 | 7 | 15 | 0 | 0 |
+| <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 31 | 11 | 20 | 0 | 7 | 24 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput1_4.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput9_1_0.dll</code> | <code>other</code> | 4 | 4 | 0 | 0 | 0 | 4 | 0 | 0 |

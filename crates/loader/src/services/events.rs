@@ -70,7 +70,7 @@ pub(super) struct SemaphoreName {
 }
 
 impl Waitable {
-    fn is_ready(&self, teb: u64) -> bool {
+    pub(super) fn is_ready(&self, teb: u64) -> bool {
         match self {
             Self::Event { signaled, .. } => *signaled,
             Self::Semaphore { count, .. } => *count > 0,
@@ -80,7 +80,7 @@ impl Waitable {
     }
 
     /// Take the signal; true if it was an abandoned mutex.
-    fn consume(&mut self, teb: u64) -> bool {
+    pub(super) fn consume(&mut self, teb: u64) -> bool {
         match self {
             Self::Event {
                 manual_reset,
@@ -380,7 +380,7 @@ pub(super) fn wait_for_multiple(
     wait_for_objects(state, teb, handles, all != 0, timeout).map(|value| value as u32)
 }
 
-fn waitable_for_handle(
+pub(super) fn waitable_for_handle(
     object: Option<&GuestObject>,
     handle: u64,
 ) -> Result<&Arc<Mutex<Waitable>>, u32> {

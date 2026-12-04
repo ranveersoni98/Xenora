@@ -38799,6 +38799,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "XAsyncRun"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "XAsyncSchedule"
     },
     {
@@ -38916,6 +38926,36 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XTaskQueueIsEmpty"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XTaskQueueRegisterMonitor"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XTaskQueueRegisterWaiter"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
@@ -38950,6 +38990,56 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "XTaskQueueTerminate"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XTaskQueueUnregisterMonitor"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XTaskQueueUnregisterWaiter"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XThreadAssertNotTimeSensitive"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XThreadIsTimeSensitive"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XThreadSetTimeSensitive"
     },
     {
       "data_import": false,
@@ -39345,15 +39435,15 @@
   "summary": {
     "aliases": 1341,
     "api_set_aliases": 1051,
-    "canonical_services": 2473,
+    "canonical_services": 2482,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 436,
     "implicit_status_services": 19,
     "libraries": 120,
-    "manual_services": 1317,
+    "manual_services": 1326,
     "ordinal_aliases": 47,
-    "partial": 1959,
+    "partial": 1968,
     "structural_consistency_findings": 150,
     "stub": 78,
     "typed_registry_entries": 1156,

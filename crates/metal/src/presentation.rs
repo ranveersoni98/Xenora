@@ -265,10 +265,9 @@ pub struct PresentationStats {
 
 impl PresentationStats {
     pub const fn average_encode_ns(&self) -> u64 {
-        if self.frames_submitted == 0 {
-            0
-        } else {
-            self.total_encode_ns / self.frames_submitted
+        match self.total_encode_ns.checked_div(self.frames_submitted) {
+            Some(value) => value,
+            None => 0,
         }
     }
 }

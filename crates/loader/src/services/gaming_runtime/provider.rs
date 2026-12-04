@@ -374,19 +374,20 @@ pub fn install_runtime_diagnostics_provider(
     }));
 
     let methods = {
+        type MethodHandler = Box<
+            dyn Fn(
+                    &crate::imports::Win64Args,
+                    &mut crate::cpu::CpuState,
+                    &mut GuestMemory,
+                ) -> Result<u64, ExitReason>
+                + Send
+                + Sync,
+        >;
         let mut bindings = Vec::with_capacity(METHODS.len());
         for name in METHODS {
             let inner = Arc::clone(&inner);
             let weak = Arc::downgrade(state);
-            let handler: Box<
-                dyn Fn(
-                        &crate::imports::Win64Args,
-                        &mut crate::cpu::CpuState,
-                        &mut GuestMemory,
-                    ) -> Result<u64, ExitReason>
-                    + Send
-                    + Sync,
-            > = match name {
+            let handler: MethodHandler = match name {
                 "QueryInterface" => {
                     Box::new(move |args, _, memory| query_interface(&inner, *args, memory))
                 }

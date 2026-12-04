@@ -3560,28 +3560,26 @@ authoritative. `QueryInterface` validates the interface id, `AddRef` and
 `Release` update the count, and `Release` to zero frees the private guest heap
 allocation.
 
-Eighteen slots reuse the named exports Xenora already registers, so a slot and
-its export run the same handler: `XAsyncGetStatus`, `XAsyncGetResultSize`,
-`XAsyncCancel`, `XAsyncBegin`, `XAsyncSchedule`, `XAsyncComplete`,
+Twenty-seven slots reuse the named exports Xenora already registers, so a slot
+and its export run the same handler: `XAsyncGetStatus`, `XAsyncGetResultSize`,
+`XAsyncCancel`, `XAsyncRun`, `XAsyncBegin`, `XAsyncSchedule`, `XAsyncComplete`,
 `XAsyncGetResult`, `XTaskQueueCreate`, `XTaskQueueCreateComposite`,
 `XTaskQueueGetPort`, `XTaskQueueDuplicateHandle`, `XTaskQueueDispatch`,
 `XTaskQueueCloseHandle`, `XTaskQueueSubmitCallback`,
-`XTaskQueueSubmitDelayedCallback`, `XTaskQueueTerminate`,
-`XTaskQueueGetCurrentProcessTaskQueue` and
-`XTaskQueueSetCurrentProcessTaskQueue`. Before the shared handler runs, the
-interface slot validates that the object belongs to this service and forwards
-the declared number of arguments. A call that passes fewer arguments than the
-handler needs faults instead of reading a zero-filled argument.
+`XTaskQueueSubmitDelayedCallback`, `XTaskQueueRegisterWaiter`,
+`XTaskQueueUnregisterWaiter`, `XTaskQueueTerminate`,
+`XTaskQueueRegisterMonitor`, `XTaskQueueUnregisterMonitor`,
+`XTaskQueueGetCurrentProcessTaskQueue`, `XTaskQueueSetCurrentProcessTaskQueue`,
+`XThreadSetTimeSensitive`, `XTaskQueueIsEmpty`, `XThreadAssertNotTimeSensitive`
+and `XThreadIsTimeSensitive`. Before the shared handler runs, the interface slot
+validates that the object belongs to this service and forwards the declared
+number of arguments. A call that passes fewer arguments than the handler needs
+faults instead of reading a zero-filled argument.
 
-The remaining slots stay explicitly limited. `XAsyncRun`, `XAsyncBeginAlloc`,
-`XTaskQueueRegisterWaiter`, `XTaskQueueUnregisterWaiter`,
-`XTaskQueueRegisterMonitor` and `XTaskQueueUnregisterMonitor` answer
-`E_NOTIMPL`. `XThreadSetTimeSensitive`, `XThreadIsTimeSensitive`,
-`XThreadAssertNotTimeSensitive` and `XTaskQueueIsEmpty` are answered from a
-session table; an unknown queue handle or port is reported as not empty. No
-interface version, platform identity, account, entitlement, authentication or
-purchase result is invented. Every other class answers
-`HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
+Only `XAsyncBeginAlloc` remains `E_NOTIMPL` because it has no public Microsoft
+documentation or verified signature. No interface version, platform identity,
+account, entitlement, authentication or purchase result is invented. Every other
+class answers `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
 
 An original PE32+ fixture exercises dynamic discovery of the six names, an
 ordinal alias, initialization, `QueryApiImpl`, task-queue creation, callback

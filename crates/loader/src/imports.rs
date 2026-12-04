@@ -402,6 +402,11 @@ type TaskStart = Box<
 const TASK_FRAME: u64 = 120;
 const TASK_SCRATCH: u64 = 80;
 
+/// Resolve the first Win64 callback stack argument from the service scratch address.
+pub(crate) fn callback_first_stack_argument(scratch: u64) -> Result<u64, MemoryError> {
+    scratch.checked_sub(TASK_SCRATCH - 40).ok_or(MemoryError::Overflow)
+}
+
 #[derive(Clone)]
 pub(crate) struct CallbackFrame {
     resume: u64,

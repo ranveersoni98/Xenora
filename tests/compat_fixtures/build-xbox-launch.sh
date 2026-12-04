@@ -70,3 +70,24 @@ DEF
 "$linker" "$@" /timestamp:0 /machine:x64 /entry:launch_entry /subsystem:console \
     /nodefaultlib /out:authored-runtime-value.exe authored-runtime-value.obj \
     authored-runtime.lib authored-runtime-ordinal.lib authored-ole32.lib
+"$clang" -target x86_64-pc-windows-msvc -ffreestanding -O2 \
+    -c "$src/authored-runtime-diagnostics.c" -o authored-runtime-diagnostics.obj
+"$linker" "$@" /timestamp:0 /machine:x64 /entry:launch_entry /subsystem:console \
+    /nodefaultlib /out:authored-runtime-diagnostics.exe authored-runtime-diagnostics.obj \
+    authored-runtime.lib authored-runtime-ordinal.lib
+"$linker" "$@" /lib /machine:x64 "/def:$src/authored-kernel32.def" /out:authored-kernel32.lib
+"$clang" -target x86_64-pc-windows-msvc -ffreestanding -O2 \
+    -c "$src/authored-runtime-dynamic.c" -o authored-runtime-dynamic.obj
+"$linker" "$@" /timestamp:0 /machine:x64 /entry:launch_entry /subsystem:console \
+    /nodefaultlib /out:authored-runtime-dynamic.exe authored-runtime-dynamic.obj \
+    authored-kernel32.lib
+"$clang" -target x86_64-pc-windows-msvc -ffreestanding -O2 \
+    -c "$src/authored-runtime-public.c" -o authored-runtime-public.obj
+"$linker" "$@" /timestamp:0 /machine:x64 /entry:launch_entry /subsystem:console \
+    /nodefaultlib /out:authored-runtime-public.exe authored-runtime-public.obj \
+    authored-kernel32.lib
+"$clang" -target x86_64-pc-windows-msvc -ffreestanding -O2 \
+    -c "$src/authored-runtime-private.c" -o authored-runtime-private.obj
+"$linker" "$@" /timestamp:0 /machine:x64 /entry:launch_entry /subsystem:console \
+    /nodefaultlib /out:authored-runtime-private.exe authored-runtime-private.obj \
+    authored-kernel32.lib

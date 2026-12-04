@@ -137,11 +137,60 @@ impl Win64Args {
     }
 }
 
+/// Drop the leading interface object (`this`) from a method call.
+///
+/// The four register arguments shift left by one; the stack pointer advances
+/// by one slot so later stack arguments stay aligned with the shared handler.
+/// `arity` is the number of arguments the shared handler consumes, so the
+/// first stack argument is read only when the handler actually takes a fifth
+/// argument. A call that passes fewer arguments than the handler requires is
+/// never zero-filled: the read faults and the fault reaches the caller.
+fn method_arguments(
+    args: &Win64Args,
+    memory: &GuestMemory,
+    arity: u8,
+) -> Result<Win64Args, ExitReason> {
+    let r9 = if arity >= 4 {
+        args.get(4, memory).map_err(ExitReason::MemoryFault)?
+    } else {
+        // No handler argument lives here. Clear it so an object pointer from
+        // the method frame never reaches a shared handler by accident.
+        0
+    };
+    Ok(Win64Args {
+        rcx: args.rdx,
+        rdx: args.r8,
+        r8: args.r9,
+        r9,
+        rsp: args
+            .rsp
+            .checked_add(8)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?,
+    })
+}
+
 /// Handler for a typed guest service.
 /// Returns Ok(ret_val) to be placed into RAX, or Err(reason) to halt/fault execution.
-pub type ServiceHandler = Box<
+///
+/// Handlers are shared so an interface-slot entry can reuse the exact same
+/// implementation as its named export without duplicating the closure.
+pub type ServiceHandler = Arc<
     dyn Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<u64, ExitReason> + Send + Sync,
 >;
+
+/// Checks the interface object a slot was called on before dispatch.
+///
+/// `Ok(())` admits the call. `Err(value)` is placed in RAX and returned to the
+/// caller without running the shared handler, so an interface object this
+/// service does not own can never reach a named-export implementation.
+pub(crate) type MethodGuard = Arc<dyn Fn(u64, &GuestMemory) -> Result<(), u64> + Send + Sync>;
+
+/// One interface-slot binding: how many arguments follow `this`, and the check
+/// that the object belongs to this service.
+pub(crate) struct MethodEntry {
+    pub(crate) arity: u8,
+    pub(crate) guard: MethodGuard,
+}
 
 /// The guest-visible value written for one import slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,7 +438,7 @@ pub(crate) enum CallbackStart {
 
 /// Starts a callback service. The last argument is the address of 16 bytes of
 /// guest stack the service owns until it returns.
-type TaskStart = Box<
+type TaskStart = Arc<
     dyn Fn(&Win64Args, u64, &mut GuestMemory, u64) -> Result<CallbackStart, ExitReason>
         + Send
         + Sync,
@@ -425,6 +474,11 @@ pub struct ImportRegistry {
     services: HashMap<(String, ImportName), usize>,
     handlers: Vec<ServiceDescriptor>,
     callback_tasks: HashMap<usize, TaskStart>,
+    /// Interface-slot services: their first guest argument is an interface
+    /// object (`this`). Dispatch validates that object, removes the argument,
+    /// then runs the shared named-export handler, so one implementation backs
+    /// both entry points without a second copy.
+    method_services: HashMap<usize, MethodEntry>,
     /// Services that set the whole CPU state themselves, such as exception
     /// dispatch entering a guest handler or installing an unwind target.
     context_services: std::collections::HashSet<usize>,
@@ -458,6 +512,7 @@ impl ImportRegistry {
             services: HashMap::new(),
             handlers: Vec::new(),
             callback_tasks: HashMap::new(),
+            method_services: Default::default(),
             context_services: Default::default(),
             data_providers: HashMap::new(),
             runtime_data_providers: HashMap::new(),
@@ -695,7 +750,7 @@ impl ImportRegistry {
     {
         let name = ImportName::Name(symbol.to_owned());
         if let Err(error) =
-            self.try_register_inner(module, name, status, status_explicit, Box::new(handler))
+            self.try_register_inner(module, name, status, status_explicit, Arc::new(handler))
         {
             panic!("{error}");
         }
@@ -816,9 +871,71 @@ impl ImportRegistry {
             + 'static,
     {
         let name = ImportName::Name(symbol.to_owned());
-        if let Err(error) = self.try_register(module, name, status, Box::new(handler)) {
+        if let Err(error) = self.try_register(module, name, status, Arc::new(handler)) {
             panic!("{error}");
         }
+    }
+
+    /// Register a guest interface-slot entry that reuses the handler and
+    /// callback task of an existing named export.
+    ///
+    /// The guest passes the interface object as the first argument. Dispatch
+    /// validates that object with `guard`, removes the argument, then runs the
+    /// shared handler, so the named export and the interface slot execute
+    /// exactly the same implementation. `arity` is how many arguments the
+    /// shared handler consumes after `this`. Returns the new service index.
+    pub(crate) fn register_method_alias(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        target_module: &str,
+        target_symbol: &str,
+        arity: u8,
+        guard: MethodGuard,
+    ) -> Result<usize, RegistryError> {
+        let target = self
+            .service_index(target_module, target_symbol)
+            .ok_or_else(|| RegistryError::UnknownTarget {
+                module: target_module.to_owned(),
+                symbol: target_symbol.to_owned(),
+            })?;
+        let name = ImportName::Name(symbol.to_owned());
+        Self::check_key(module, &name)?;
+        self.check_provider(module, &name)?;
+        let key = (module.to_ascii_lowercase(), name);
+        if self.services.contains_key(&key) {
+            return Err(RegistryError::Duplicate {
+                module: key.0,
+                symbol: key.1.to_string(),
+            });
+        }
+        let descriptor = &self.handlers[target];
+        let handler = Arc::clone(&descriptor.handler);
+        let status = descriptor.status;
+        let status_explicit = descriptor.status_explicit;
+        let context_service = descriptor.context_service;
+        let index = self.handlers.len();
+        self.handlers.push(ServiceDescriptor {
+            module: key.0.clone(),
+            symbol: key.1.to_string(),
+            kind: ImportKind::Name,
+            handler,
+            status,
+            status_explicit,
+            data_import: false,
+            context_service,
+        });
+        self.services.insert(key, index);
+        if let Some(start) = self.callback_tasks.get(&target) {
+            let start = Arc::clone(start);
+            self.callback_tasks.insert(index, start);
+        }
+        if context_service {
+            self.context_services.insert(index);
+        }
+        self.method_services
+            .insert(index, MethodEntry { arity, guard });
+        Ok(index)
     }
 
     /// Make `module` resolve `symbol` to the service registered as
@@ -1057,7 +1174,7 @@ impl ImportRegistry {
     ) {
         let index = self.service_index(module, symbol).expect("existing service");
         assert!(!self.callback_tasks.contains_key(&index), "callback already installed");
-        self.callback_tasks.insert(index, Box::new(start));
+        self.callback_tasks.insert(index, Arc::new(start));
     }
 
     /// A callback task with a direct host handler for invocations that need
@@ -1080,7 +1197,7 @@ impl ImportRegistry {
         let index = self
             .service_index(module, symbol)
             .expect("registered callback task");
-        self.callback_tasks.insert(index, Box::new(start));
+        self.callback_tasks.insert(index, Arc::new(start));
     }
 
     /// Register a service that leaves the CPU in the state it chooses: the
@@ -1342,7 +1459,16 @@ impl ImportRegistry {
             .checked_add(8)
             .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
 
-        let args = Win64Args::new(cpu);
+        let mut args = Win64Args::new(cpu);
+        if let Some(entry) = self.method_services.get(&service_idx) {
+            if let Err(value) = (entry.guard)(args.rcx, memory) {
+                cpu.set(Register::Rax, value);
+                cpu.set(Register::Rsp, after);
+                cpu.rip = ret_addr;
+                return self.end_call();
+            }
+            args = method_arguments(&args, memory, entry.arity)?;
+        }
         if self.context_services.contains(&service_idx) {
             return (descriptor.handler)(&args, cpu, memory).map(|_| ());
         }
@@ -1510,7 +1636,7 @@ mod tests {
                 "xenora.dll",
                 ImportName::Name("Direct".to_owned()),
                 ServiceStatus::Partial,
-                Box::new(|_, _, _| Ok(0)),
+                Arc::new(|_, _, _| Ok(0)),
             )
             .expect("direct registration");
         assert!(
@@ -1582,7 +1708,7 @@ mod tests {
                 "collision.dll",
                 ImportName::Ordinal(7),
                 ServiceStatus::Partial,
-                Box::new(|_, _, _| Ok(2)),
+                Arc::new(|_, _, _| Ok(2)),
             )
             .expect("ordinal registration");
 
@@ -1779,7 +1905,7 @@ mod wave78_provider_tests {
             "XENORA_PROVIDER_TEST.DLL",
             ImportName::Name("Probe".to_owned()),
             ServiceStatus::Implemented,
-            Box::new(|_, _, _| Ok(78)),
+            Arc::new(|_, _, _| Ok(78)),
         );
 
         assert!(matches!(

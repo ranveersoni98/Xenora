@@ -196,6 +196,20 @@ impl QueueHandles {
         self.queues.contains_key(&handle)
     }
 
+    /// Whether the given port of a live queue has no queued callbacks.
+    /// `None` for a handle this process never opened or a port index outside
+    /// the documented pair. A terminated queue's remaining callbacks still
+    /// count as pending work, exactly as dispatch would find them.
+    pub(super) fn port_is_empty(&self, handle: u64, port: u32) -> Option<bool> {
+        let queue = self.queues.get(&handle)?;
+        let port_handle = *queue.ports.get(port as usize)?;
+        Some(
+            self.pending
+                .get(&port_handle)
+                .is_none_or(|pending| pending.is_empty()),
+        )
+    }
+
     pub(super) fn ensure_process_queue(&mut self) -> u64 {
         if self.process_queue_configured {
             return self.process_queue;

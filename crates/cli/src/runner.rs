@@ -58,7 +58,10 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+       --runtime-fixture diagnostics installs Xenora's own authored runtime interface provider for a validated fixture; it is not a Microsoft interface
+       --refuse-private-runtime-exports exposes the seven observed DLL names and ordinals but returns unsupported for private calls
+       --private-runtime-exports serves the six private names with the measured compatible ABI; it is not a Microsoft interface
        --package names another explicit image to load beside the entry executable; it may be repeated and is never searched for on the host
        --module admits a bounded logical name for a regular-file image held in the closed-world provisioned store; it is not loaded until a later runtime-load step
        --system-fixture admits an independently authored snapshot in the synthetic system location
@@ -260,6 +263,9 @@ struct Options {
     export: Option<GuestExport>,
     graphics_backend: Option<graphics::Backend>,
     gdk_runtime: xenora_loader::services::gaming_runtime::RuntimeBackend,
+    runtime_fixture: xenora_loader::services::gaming_runtime::RuntimeFixture,
+    refuse_private_runtime_exports: bool,
+    private_runtime_exports: bool,
     hud: bool,
     /// If given, the file runs only when its SHA-256 is this.
     digest: Option<[u8; 32]>,
@@ -305,6 +311,9 @@ impl Options {
         let mut export = None;
         let mut graphics_backend = None;
         let mut gdk_runtime = None;
+        let mut runtime_fixture = None;
+        let mut refuse_private_runtime_exports = false;
+        let mut private_runtime_exports = false;
         let mut wall_seconds = None;
         let mut executable_budget = None;
         let mut mapped_image_budget = None;
@@ -415,6 +424,23 @@ impl Options {
                             .ok_or("--gdk-runtime needs none, synthetic or image")?,
                     );
                 }
+                Some("--runtime-fixture") if runtime_fixture.is_none() => {
+                    runtime_fixture = Some(
+                        args.next()
+                            .and_then(|arg| {
+                                xenora_loader::services::gaming_runtime::RuntimeFixture::parse(
+                                    arg.to_str()?,
+                                )
+                            })
+                            .ok_or("--runtime-fixture needs none or diagnostics")?,
+                    );
+                }
+                Some("--refuse-private-runtime-exports") if !refuse_private_runtime_exports => {
+                    refuse_private_runtime_exports = true;
+                }
+                Some("--private-runtime-exports") if !private_runtime_exports => {
+                    private_runtime_exports = true;
+                }
                 Some("--guest-file-export-worker") if export.is_none() => {
                     export = Some(GuestExport::Worker {
                         guest_path: export_guest_path(args.next())?,
@@ -452,6 +478,43 @@ impl Options {
         }
         if !experimental {
             return Err("run requires --experimental".into());
+        }
+        let runtime_fixture = runtime_fixture.unwrap_or_default();
+        if refuse_private_runtime_exports
+            && gdk_runtime
+                != Some(xenora_loader::services::gaming_runtime::RuntimeBackend::Synthetic)
+        {
+            return Err("--refuse-private-runtime-exports requires --gdk-runtime synthetic".into());
+        }
+        if runtime_fixture != xenora_loader::services::gaming_runtime::RuntimeFixture::None
+            && gdk_runtime
+                != Some(xenora_loader::services::gaming_runtime::RuntimeBackend::Synthetic)
+        {
+            return Err("--runtime-fixture requires --gdk-runtime synthetic".into());
+        }
+        if runtime_fixture != xenora_loader::services::gaming_runtime::RuntimeFixture::None
+            && refuse_private_runtime_exports
+        {
+            return Err(
+                "--runtime-fixture and --refuse-private-runtime-exports are exclusive".into(),
+            );
+        }
+        if private_runtime_exports
+            && gdk_runtime
+                != Some(xenora_loader::services::gaming_runtime::RuntimeBackend::Synthetic)
+        {
+            return Err("--private-runtime-exports requires --gdk-runtime synthetic".into());
+        }
+        if private_runtime_exports && refuse_private_runtime_exports {
+            return Err(
+                "--private-runtime-exports and --refuse-private-runtime-exports are exclusive"
+                    .into(),
+            );
+        }
+        if private_runtime_exports
+            && runtime_fixture != xenora_loader::services::gaming_runtime::RuntimeFixture::None
+        {
+            return Err("--private-runtime-exports and --runtime-fixture are exclusive".into());
         }
         if program && !worker {
             return Err("unknown or repeated run argument \"--program\"".into());
@@ -514,6 +577,9 @@ impl Options {
             export,
             graphics_backend,
             gdk_runtime: gdk_runtime.unwrap_or_default(),
+            runtime_fixture,
+            refuse_private_runtime_exports,
+            private_runtime_exports,
             hud,
             digest,
             arguments,
@@ -673,6 +739,15 @@ fn launch_worker(
             command.arg("--graphics-backend").arg(backend.name());
         }
         command.arg("--gdk-runtime").arg(options.gdk_runtime.name());
+        command
+            .arg("--runtime-fixture")
+            .arg(options.runtime_fixture.name());
+        if options.refuse_private_runtime_exports {
+            command.arg("--refuse-private-runtime-exports");
+        }
+        if options.private_runtime_exports {
+            command.arg("--private-runtime-exports");
+        }
     } else {
         command.args(["--trace", "--metal-hud"]);
     }
@@ -1135,15 +1210,41 @@ fn run_program(
     };
     state.set_standard_input(&input);
     let mut imports = ImportRegistry::new();
+    let mut private_runtime = None;
     if options.gdk_runtime == xenora_loader::services::gaming_runtime::RuntimeBackend::Synthetic {
+        if options.runtime_fixture
+            == xenora_loader::services::gaming_runtime::RuntimeFixture::Diagnostics
+        {
+            xenora_loader::services::gaming_runtime::provider::install_runtime_diagnostics_provider(
+                &mut imports,
+                &state,
+            )?;
+        }
         xenora_loader::services::gaming_runtime::select_runtime_backend(
             &mut imports,
             Arc::clone(&state),
             &ProvisionedModuleStore::new(),
             options.gdk_runtime,
         )?;
+        if options.refuse_private_runtime_exports {
+            xenora_loader::services::gaming_runtime::register_refusing_runtime_exports(
+                &mut imports,
+            )?;
+        }
+        if options.private_runtime_exports {
+            // The six names must exist before the standard services snapshot
+            // the synthetic runtime module's export table.
+            private_runtime = Some(
+                xenora_loader::services::gaming_runtime::private_api::
+                    register_private_runtime_exports(&mut imports, &state)?,
+            );
+        }
     }
     register_standard_services(&mut imports, Arc::clone(&state));
+    if let Some(private) = private_runtime {
+        // Interface slots forward to the named exports registered above.
+        private.bind_interface_slots(&mut imports)?;
+    }
 
     let ModuleSnapshots {
         companions,
@@ -1219,18 +1320,35 @@ fn run_program(
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => return Err(format!("invalid reference configuration: {error}").into()),
         Ok(raw) => {
-            if options.gdk_runtime != xenora_loader::services::gaming_runtime::RuntimeBackend::ProvisionedImage {
+            if options.gdk_runtime
+                != xenora_loader::services::gaming_runtime::RuntimeBackend::ProvisionedImage
+            {
                 return Err("COM reference experiment requires --gdk-runtime image".into());
             }
-            let (a, b) = raw.split_once(',').ok_or("expected two signed bytes: SLOT3,SLOT4")?;
+            let (a, b) = raw
+                .split_once(',')
+                .ok_or("expected two signed bytes: SLOT3,SLOT4")?;
             let a: i8 = a.parse()?;
             let b: i8 = b.parse()?;
             // Windows GUID byte order. Only the observed class/interface is admitted.
-            let clsid = [0xda,0x66,0x43,0x83,0x43,0x2d,0xe3,0x4f,0x8d,0xcd,0x42,0xff,0x22,0x74,0xbd,0x0d];
-            let iid = [0xb3,0xee,0xad,0xd8,0x06,0x9e,0x68,0x45,0xa6,0x34,0xd5,0xe8,0xdd,0x18,0x43,0xee];
-            let proxy = [0x5c,0x35,0x7f,0xe5,0x15,0x77,0xa6,0x4b,0x8d,0x4a,0x43,0xf4,0x91,0x25,0x5a,0xdf];
+            let clsid = [
+                0xda, 0x66, 0x43, 0x83, 0x43, 0x2d, 0xe3, 0x4f, 0x8d, 0xcd, 0x42, 0xff, 0x22, 0x74,
+                0xbd, 0x0d,
+            ];
+            let iid = [
+                0xb3, 0xee, 0xad, 0xd8, 0x06, 0x9e, 0x68, 0x45, 0xa6, 0x34, 0xd5, 0xe8, 0xdd, 0x18,
+                0x43, 0xee,
+            ];
+            let proxy = [
+                0x5c, 0x35, 0x7f, 0xe5, 0x15, 0x77, 0xa6, 0x4b, 0x8d, 0x4a, 0x43, 0xf4, 0x91, 0x25,
+                0x5a, 0xdf,
+            ];
             let owner = xenora_loader::services::com_local_server::install_byte_pair_server(
-                &mut imports, &state, clsid, iid, proxy,
+                &mut imports,
+                &state,
+                clsid,
+                iid,
+                proxy,
                 xenora_loader::com_rpc::RpcTransportConfig::default(),
                 move |slot| {
                     let value = match slot {
@@ -1242,11 +1360,12 @@ fn run_program(
                     Ok(value)
                 },
             )?;
-            eprintln!("[phoenix-com-reference] enabled observation replay; slot3={a} slot4={b}; local IPC only; semantics unverified");
+            eprintln!(
+                "[phoenix-com-reference] enabled observation replay; slot3={a} slot4={b}; local IPC only; semantics unverified"
+            );
             Some(owner)
         }
     };
-
 
     if let Some(graphics::Backend::Metal) = options.graphics_backend {
         graphics::install_metal(&state)
@@ -1780,6 +1899,98 @@ mod tests {
         );
         assert!(parse(&["--gdk-runtime", "auto"]).is_err());
         assert!(parse(&["--gdk-runtime", "image", "--gdk-runtime", "synthetic"]).is_err());
+        assert!(parse(&["--refuse-private-runtime-exports"]).is_err());
+        assert!(parse(&["--gdk-runtime", "image", "--refuse-private-runtime-exports"]).is_err());
+        assert!(
+            parse(&[
+                "--gdk-runtime",
+                "synthetic",
+                "--refuse-private-runtime-exports"
+            ])
+            .unwrap()
+            .refuse_private_runtime_exports
+        );
+    }
+
+    #[test]
+    fn private_runtime_exports_requires_synthetic_backend_and_is_exclusive() {
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                ["--pe", "fixture.exe", "--experimental"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(OsString::from),
+            )
+        };
+        assert!(!parse(&[]).unwrap().private_runtime_exports);
+        assert!(parse(&["--private-runtime-exports"]).is_err());
+        assert!(parse(&["--gdk-runtime", "image", "--private-runtime-exports"]).is_err());
+        assert!(
+            parse(&["--gdk-runtime", "synthetic", "--private-runtime-exports"])
+                .unwrap()
+                .private_runtime_exports
+        );
+        assert!(
+            parse(&[
+                "--gdk-runtime",
+                "synthetic",
+                "--private-runtime-exports",
+                "--refuse-private-runtime-exports"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--gdk-runtime",
+                "synthetic",
+                "--private-runtime-exports",
+                "--runtime-fixture",
+                "diagnostics"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--private-runtime-exports", "--private-runtime-exports"]).is_err());
+    }
+
+    #[test]
+    fn runtime_fixture_requires_synthetic_backend_and_is_exclusive() {
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                ["--pe", "fixture.exe", "--experimental"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(OsString::from),
+            )
+        };
+        assert_eq!(
+            parse(&[]).unwrap().runtime_fixture,
+            xenora_loader::services::gaming_runtime::RuntimeFixture::None
+        );
+        assert_eq!(
+            parse(&[
+                "--gdk-runtime",
+                "synthetic",
+                "--runtime-fixture",
+                "diagnostics"
+            ])
+            .unwrap()
+            .runtime_fixture
+            .name(),
+            "diagnostics"
+        );
+        assert!(parse(&["--runtime-fixture", "diagnostics"]).is_err());
+        assert!(parse(&["--gdk-runtime", "image", "--runtime-fixture", "diagnostics"]).is_err());
+        assert!(parse(&["--runtime-fixture", "unknown"]).is_err());
+        assert!(
+            parse(&[
+                "--gdk-runtime",
+                "synthetic",
+                "--runtime-fixture",
+                "diagnostics",
+                "--refuse-private-runtime-exports"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

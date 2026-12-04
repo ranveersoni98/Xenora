@@ -38,6 +38,32 @@ pub enum RuntimeBackend {
     ProvisionedImage,
 }
 
+/// Explicitly validated synthetic interface fixtures. Each value installs
+/// Xenora's own authored contract; none represents a Microsoft interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuntimeFixture {
+    #[default]
+    None,
+    Diagnostics,
+}
+
+impl RuntimeFixture {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "diagnostics" => Some(Self::Diagnostics),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Diagnostics => "diagnostics",
+        }
+    }
+}
+
 impl RuntimeBackend {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
@@ -68,22 +94,48 @@ pub fn select_runtime_backend(
 ) -> Result<(), &'static str> {
     let image = store.is_runtime_image("xgameruntime.dll");
     let occupied = store.get("xgameruntime.dll").is_some();
-    if backend != RuntimeBackend::Synthetic && state.runtime_dll_provider.lock().map_err(|_| "runtime provider lock poisoned")?.provider.is_some() {
+    if backend != RuntimeBackend::Synthetic
+        && state
+            .runtime_dll_provider
+            .lock()
+            .map_err(|_| "runtime provider lock poisoned")?
+            .provider
+            .is_some()
+    {
         return Err("explicit runtime DLL provider requires synthetic backend");
     }
     match backend {
         RuntimeBackend::None if !occupied => Ok(()),
         RuntimeBackend::None => Err("a Gaming Runtime image requires --gdk-runtime image"),
         RuntimeBackend::Synthetic if !occupied => {
-            let mut slot = state.runtime_dll_provider.lock().map_err(|_| "runtime provider lock poisoned")?;
-            if slot.selected && slot.provider.is_some() {
-                // Never implicitly install a provider into a second registry.
-                return Err("explicit runtime provider already selected for this session");
+            let mut slot = state
+                .runtime_dll_provider
+                .lock()
+                .map_err(|_| "runtime provider lock poisoned")?;
+            if slot.selected {
+                // Selecting the synthetic backend twice against the same
+                // catalog is idempotent: the first call registered everything.
+                // The second call must find those bindings here, otherwise it
+                // is a different registry that was never configured. A provider
+                // without its contract means the first selection did not
+                // finish, so refuse instead of silently dropping it.
+                let configured = if slot.provider.is_some() {
+                    slot.contract.is_some()
+                        && registry.has_binding("xgameruntime.dll", "InitializeApiImpl")
+                } else {
+                    registry.has_binding("xgameruntime.dll", "XGameRuntimeInitialize")
+                };
+                return if configured {
+                    Ok(())
+                } else {
+                    Err("runtime backend already selected for a different catalog")
+                };
             }
             if let Some(provider) = slot.provider.clone() {
                 // All six names are checked before registration; on conflict
                 // leave the public lifecycle and slot unchanged.
-                let contract = authored_dll_contract::register_authored_dll_contract(registry, provider)?;
+                let contract =
+                    authored_dll_contract::register_authored_dll_contract(registry, provider)?;
                 slot.contract = Some(contract);
             }
             if !registry.has_binding("xgameruntime.dll", "XGameRuntimeInitialize") {
@@ -296,7 +348,10 @@ fn register_lifecycle(
             };
             Ok(trace_initialization(
                 "XGameRuntimeInitializeWithOptions",
-                init_with_options.lock().unwrap().initialize_with_options(source, config),
+                init_with_options
+                    .lock()
+                    .unwrap()
+                    .initialize_with_options(source, config),
             ))
         },
     );
@@ -330,6 +385,33 @@ fn register_lifecycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusing_export_surface_is_opt_in_atomic_and_distinct_from_image() {
+        use crate::import_table::ImportName;
+
+        let mut registry = ImportRegistry::new();
+        assert!(
+            registry
+                .binding("xgameruntime.dll", "QueryApiImpl")
+                .is_none()
+        );
+        register_refusing_runtime_exports(&mut registry).unwrap();
+        for (name, ordinal) in authored_dll_contract::EXPORTS {
+            let named = registry.binding("xgameruntime.dll", name).unwrap();
+            let numbered = registry
+                .binding_key("xgameruntime.dll", &ImportName::Ordinal(ordinal))
+                .unwrap();
+            assert!(std::ptr::eq(named, numbered));
+            assert_eq!(named.status, ServiceStatus::Stub);
+        }
+        assert!(register_refusing_runtime_exports(&mut registry).is_err());
+        assert!(
+            registry
+                .binding("xgameruntime.dll", "XGameRuntimeInitialize")
+                .is_none()
+        );
+    }
 
     #[test]
     fn runtime_backend_selection_does_not_invent_image_exports() {
@@ -511,7 +593,10 @@ mod tests {
         };
         memory.write_u32(args.rcx, 1).unwrap();
         memory.write_u64(args.rcx + 8, 0x10080).unwrap();
-        assert_eq!(handler(&args, &mut cpu, &mut memory).unwrap(), CONFIGURATION_UNAVAILABLE);
+        assert_eq!(
+            handler(&args, &mut cpu, &mut memory).unwrap(),
+            CONFIGURATION_UNAVAILABLE
+        );
         memory.write_u32(args.rcx, 0).unwrap();
         memory.write_u64(args.rcx + 8, 0).unwrap();
         assert_eq!(handler(&args, &mut cpu, &mut memory).unwrap(), 0);
@@ -522,7 +607,10 @@ mod tests {
             OPTIONS_MISMATCH
         );
         memory.write_u32(args.rcx, 3).unwrap();
-        assert_eq!(handler(&args, &mut cpu, &mut memory).unwrap(), INVALID_ARGUMENT);
+        assert_eq!(
+            handler(&args, &mut cpu, &mut memory).unwrap(),
+            INVALID_ARGUMENT
+        );
         memory.write_u32(args.rcx, 0).unwrap();
         memory.write_u64(args.rcx + 8, 0x11000).unwrap();
         assert_eq!(
@@ -605,7 +693,48 @@ mod tests {
 
 // Explicitly provisioned fixture DLL contract; never automatically selected.
 pub mod authored_dll_contract;
+/// Private `xgameruntime.dll` exports implementing the measured compatible ABI.
+pub mod private_api;
+/// Session-local synthetic interface provider used by authored fixtures.
+pub mod provider;
 
+/// Opt-in resolution surface for a guest that dynamically looks up the
+/// observed DLL exports. Export metadata establishes only names and ordinals;
+/// no private call signature or service success is implied. The handlers do
+/// not inspect arguments, so an unknown ABI cannot trigger guest reads here.
+pub fn register_refusing_runtime_exports(
+    registry: &mut ImportRegistry,
+) -> Result<(), &'static str> {
+    use crate::import_table::ImportName;
+
+    const DLL: &str = "xgameruntime.dll";
+    if registry.is_image_provider(DLL)
+        || authored_dll_contract::EXPORTS
+            .iter()
+            .any(|(name, ordinal)| {
+                registry.has_binding(DLL, name)
+                    || registry.has_binding_key(DLL, &ImportName::Ordinal(*ordinal))
+            })
+    {
+        return Err("runtime export ownership conflict");
+    }
+    for (name, _) in authored_dll_contract::EXPORTS {
+        // DllCanUnloadNow is conservatively S_FALSE: this resolution surface
+        // does not own the public lifecycle or prove the server can unload.
+        let result = if name == "DllCanUnloadNow" {
+            1
+        } else {
+            0x8007_0032
+        };
+        registry.register_with_status(DLL, name, ServiceStatus::Stub, move |_, _, _| Ok(result));
+    }
+    for (name, ordinal) in authored_dll_contract::EXPORTS {
+        registry
+            .try_ordinal_alias(DLL, name, ordinal)
+            .expect("preflighted runtime export alias");
+    }
+    Ok(())
+}
 
 // Host-owned provider selection. The default remains the documented public
 // lifecycle. No private export is installed without an implemented provider.
@@ -617,6 +746,14 @@ pub(super) struct RuntimeDllProviderSlot {
 }
 
 impl ServicesState {
+    /// Whether a provider may still be installed. Backend selection is final.
+    pub fn runtime_dll_provider_available(&self) -> bool {
+        self.runtime_dll_provider
+            .lock()
+            .map(|slot| !slot.selected && slot.provider.is_none())
+            .unwrap_or(false)
+    }
+
     /// Install one session-specific implementation before synthetic backend
     /// selection. The provider must own its objects and support exact versions.
     /// Providers holding service state should hold Weak, not a strong cycle.
@@ -624,7 +761,10 @@ impl ServicesState {
         &self,
         provider: Arc<dyn authored_dll_contract::AuthoredDllProvider>,
     ) -> Result<(), &'static str> {
-        let mut slot = self.runtime_dll_provider.lock().map_err(|_| "runtime provider lock poisoned")?;
+        let mut slot = self
+            .runtime_dll_provider
+            .lock()
+            .map_err(|_| "runtime provider lock poisoned")?;
         if slot.selected || slot.provider.is_some() {
             return Err("runtime provider already configured or backend selected");
         }
@@ -638,16 +778,15 @@ impl ServicesState {
     }
 }
 
-
 #[cfg(test)]
 mod provider_integration_tests {
-    use super::*;
     use super::authored_dll_contract::{AuthoredDllProvider, InitRequest};
+    use super::*;
     use crate::cpu::{CpuState, ExitReason};
     use crate::imports::Win64Args;
     use crate::memory::{GuestMemory, MemoryPermissions};
-    use std::sync::Weak;
     use crate::services::com_fixture;
+    use std::sync::Weak;
     const DLL: &str = "xgameruntime.dll";
     const COM: &str = "xenora_com_fixture.dll";
     const TEB: u64 = 0x70000;
@@ -657,111 +796,261 @@ mod provider_integration_tests {
             // Original test-only profile; never inferred from an executable.
             r.gdk_version == 123 && r.services_version == 456 && r.mode.is_none_or(|m| m == 2)
         }
-        fn acquire(&self, class: [u8;16], iid: [u8;16], teb: u64, memory: &mut GuestMemory)
-            -> Result<Option<u64>, ExitReason> {
-            let Some(state) = self.0.upgrade() else { return Ok(None); };
-            if class != com_fixture::VALUE_CLASS_ID { return Ok(None); }
+        fn acquire(
+            &self,
+            class: [u8; 16],
+            iid: [u8; 16],
+            teb: u64,
+            memory: &mut GuestMemory,
+        ) -> Result<Option<u64>, ExitReason> {
+            let Some(state) = self.0.upgrade() else {
+                return Ok(None);
+            };
+            if class != com_fixture::VALUE_CLASS_ID {
+                return Ok(None);
+            }
             com_fixture::runtime_test_acquire(&state, memory, teb, class, iid)
         }
         fn active_objects(&self) -> usize {
-            self.0.upgrade().map_or(0, |s| com_fixture::runtime_test_live(&s))
+            self.0
+                .upgrade()
+                .map_or(0, |s| com_fixture::runtime_test_live(&s))
         }
     }
-    fn call(registry: &ImportRegistry, memory: &mut GuestMemory, module: &str, name: &str, a: [u64;4]) -> u64 {
+    fn call(
+        registry: &ImportRegistry,
+        memory: &mut GuestMemory,
+        module: &str,
+        name: &str,
+        a: [u64; 4],
+    ) -> u64 {
         let mut cpu = CpuState::new(0x1000, 0x8000);
         cpu.gs_base = TEB;
-        (registry.binding(module, name).unwrap().handler)(&Win64Args {
-            rcx:a[0],rdx:a[1],r8:a[2],r9:a[3],rsp:0x8000
-        }, &mut cpu, memory).unwrap()
+        (registry.binding(module, name).unwrap().handler)(
+            &Win64Args {
+                rcx: a[0],
+                rdx: a[1],
+                r8: a[2],
+                r9: a[3],
+                rsp: 0x8000,
+            },
+            &mut cpu,
+            memory,
+        )
+        .unwrap()
     }
     fn setup() -> (Arc<ServicesState>, ImportRegistry, GuestMemory) {
-        let state = Arc::new(ServicesState::new(Arc::new(crate::services::MockClock::new(0))));
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::services::MockClock::new(0),
+        )));
         let mut registry = ImportRegistry::new();
         let mut memory = GuestMemory::new();
-        memory.map_region(0x10000,4096,MemoryPermissions::READ_WRITE).unwrap();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
         com_fixture::register_extensions(&mut registry, &state);
-        assert_eq!(state.com().increment_mta216(&mut memory, 0x10080).unwrap(),0);
+        assert_eq!(
+            state.com().increment_mta216(&mut memory, 0x10080).unwrap(),
+            0
+        );
         (state, registry, memory)
     }
     #[test]
     fn phoenix_vii_b_real_interface_provider() {
-        let (state,mut registry,mut memory) = setup();
+        let (state, mut registry, mut memory) = setup();
         let provider = Arc::new(ValueProvider(Arc::downgrade(&state)));
-        state.install_runtime_dll_provider(provider.clone()).unwrap();
-        assert!(state.install_runtime_dll_provider(provider.clone()).is_err());
+        state
+            .install_runtime_dll_provider(provider.clone())
+            .unwrap();
+        assert!(
+            state
+                .install_runtime_dll_provider(provider.clone())
+                .is_err()
+        );
         let store = ProvisionedModuleStore::new();
-        select_runtime_backend(&mut registry,Arc::clone(&state),&store,RuntimeBackend::Synthetic).unwrap();
+        select_runtime_backend(
+            &mut registry,
+            Arc::clone(&state),
+            &store,
+            RuntimeBackend::Synthetic,
+        )
+        .unwrap();
         assert!(state.install_runtime_dll_provider(provider).is_err());
         let contract = state.runtime_dll_contract().unwrap();
-        assert_eq!(call(&registry,&mut memory,DLL,"InitializeApiImpl",[123,999,0,0]),VERSION_MISMATCH);
-        assert_eq!(contract.references(),0);
-        assert_eq!(call(&registry,&mut memory,DLL,"InitializeApiImpl",[123,456,0,0]),0);
-        memory.write_bytes(0x10000,&com_fixture::VALUE_CLASS_ID).unwrap();
-        memory.write_bytes(0x10010,&[0xff;16]).unwrap();
-        memory.write_u64(0x10020,u64::MAX).unwrap();
-        assert_ne!(call(&registry,&mut memory,DLL,"QueryApiImpl",[0x10000,0x10010,0x10020,0]),0);
-        assert_eq!(memory.read_u64(0x10020).unwrap(),0);
-        memory.write_bytes(0x10010,&com_fixture::IID_VALUE).unwrap();
-        assert_eq!(call(&registry,&mut memory,DLL,"QueryApiImpl",[0x10000,0x10010,0x10020,0]),0);
-        let object=memory.read_u64(0x10020).unwrap();
-        assert_ne!(object,0);
-        let vtable=memory.read_u64(object).unwrap();
-        assert_ne!(memory.read_u64(vtable+24).unwrap(),0);
-        assert_eq!(call(&registry,&mut memory,COM,"GetValue",[object,0x10040,0,0]),0);
-        assert_eq!(memory.read_u32(0x10040).unwrap(),42);
-        assert_eq!(com_fixture::runtime_test_live(&state),1);
-        assert_eq!(call(&registry,&mut memory,COM,"Release",[object,0,0,0]),0);
-        assert_eq!(com_fixture::runtime_test_live(&state),0);
-        assert_eq!(call(&registry,&mut memory,DLL,"UninitializeApiImpl",[0;4]),0);
-        assert_eq!(contract.references(),0);
-        assert_eq!(call(&registry,&mut memory,COM,"DllCanUnloadNow",[0;4]),0);
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                DLL,
+                "InitializeApiImpl",
+                [123, 999, 0, 0]
+            ),
+            VERSION_MISMATCH
+        );
+        assert_eq!(contract.references(), 0);
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                DLL,
+                "InitializeApiImpl",
+                [123, 456, 0, 0]
+            ),
+            0
+        );
+        memory
+            .write_bytes(0x10000, &com_fixture::VALUE_CLASS_ID)
+            .unwrap();
+        memory.write_bytes(0x10010, &[0xff; 16]).unwrap();
+        memory.write_u64(0x10020, u64::MAX).unwrap();
+        assert_ne!(
+            call(
+                &registry,
+                &mut memory,
+                DLL,
+                "QueryApiImpl",
+                [0x10000, 0x10010, 0x10020, 0]
+            ),
+            0
+        );
+        assert_eq!(memory.read_u64(0x10020).unwrap(), 0);
+        memory
+            .write_bytes(0x10010, &com_fixture::IID_VALUE)
+            .unwrap();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                DLL,
+                "QueryApiImpl",
+                [0x10000, 0x10010, 0x10020, 0]
+            ),
+            0
+        );
+        let object = memory.read_u64(0x10020).unwrap();
+        assert_ne!(object, 0);
+        let vtable = memory.read_u64(object).unwrap();
+        assert_ne!(memory.read_u64(vtable + 24).unwrap(), 0);
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                COM,
+                "GetValue",
+                [object, 0x10040, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(memory.read_u32(0x10040).unwrap(), 42);
+        assert_eq!(com_fixture::runtime_test_live(&state), 1);
+        assert_eq!(
+            call(&registry, &mut memory, COM, "Release", [object, 0, 0, 0]),
+            0
+        );
+        assert_eq!(com_fixture::runtime_test_live(&state), 0);
+        assert_eq!(
+            call(&registry, &mut memory, DLL, "UninitializeApiImpl", [0; 4]),
+            0
+        );
+        assert_eq!(contract.references(), 0);
+        assert_eq!(
+            call(&registry, &mut memory, COM, "DllCanUnloadNow", [0; 4]),
+            0
+        );
     }
     #[test]
     fn authored_pe_acquires_and_releases_a_real_fixture_interface() {
         use crate::startup::{StartupLayout, run_synthetic_startup};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let out = root.join("artifacts/lxix-authored-value-test");
-        assert!(std::process::Command::new("sh")
-            .arg(root.join("tests/compat_fixtures/build-xbox-launch.sh"))
-            .arg(&out)
-            .status().unwrap().success());
+        assert!(
+            std::process::Command::new("sh")
+                .arg(root.join("tests/compat_fixtures/build-xbox-launch.sh"))
+                .arg(&out)
+                .status()
+                .unwrap()
+                .success()
+        );
         let image = std::fs::read(out.join("authored-runtime-value.exe")).unwrap();
-        let state = Arc::new(ServicesState::new(Arc::new(crate::services::MockClock::new(0))));
+        let state = Arc::new(ServicesState::new(Arc::new(
+            crate::services::MockClock::new(0),
+        )));
         let mut registry = ImportRegistry::new();
         crate::services::register_standard_services(&mut registry, Arc::clone(&state));
         com_fixture::register_extensions(&mut registry, &state);
-        state.install_runtime_dll_provider(Arc::new(ValueProvider(Arc::downgrade(&state)))).unwrap();
-        select_runtime_backend(&mut registry, Arc::clone(&state), &ProvisionedModuleStore::new(), RuntimeBackend::Synthetic).unwrap();
+        state
+            .install_runtime_dll_provider(Arc::new(ValueProvider(Arc::downgrade(&state))))
+            .unwrap();
+        select_runtime_backend(
+            &mut registry,
+            Arc::clone(&state),
+            &ProvisionedModuleStore::new(),
+            RuntimeBackend::Synthetic,
+        )
+        .unwrap();
         let contract = state.runtime_dll_contract().unwrap();
         let result = run_synthetic_startup(
             &image,
-            StartupLayout { image_base: 0x1_4000_0000, stack_top: 0x2_0001_0000, tls_base: 0x3_0000_0000 },
+            StartupLayout {
+                image_base: 0x1_4000_0000,
+                stack_top: 0x2_0001_0000,
+                tls_base: 0x3_0000_0000,
+            },
             registry,
             10_000,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
         assert_eq!(contract.references(), 0);
         assert_eq!(com_fixture::runtime_test_live(&state), 0);
     }
     #[test]
     fn phoenix_vii_b_default_remains_public_only() {
-        let (state,mut registry,_) = setup();
-        select_runtime_backend(&mut registry,Arc::clone(&state),&ProvisionedModuleStore::new(),RuntimeBackend::Synthetic).unwrap();
+        let (state, mut registry, _) = setup();
+        select_runtime_backend(
+            &mut registry,
+            Arc::clone(&state),
+            &ProvisionedModuleStore::new(),
+            RuntimeBackend::Synthetic,
+        )
+        .unwrap();
         assert!(state.runtime_dll_contract().is_none());
-        assert!(registry.has_binding(DLL,"XGameRuntimeInitialize"));
-        for n in ["QueryApiImpl","InitializeApiImpl","InitializeApiImplEx","InitializeApiImplEx2","XErrorReport","UninitializeApiImpl"] {
-            assert!(!registry.has_binding(DLL,n),"unexpected default export {n}");
+        assert!(registry.has_binding(DLL, "XGameRuntimeInitialize"));
+        for n in [
+            "QueryApiImpl",
+            "InitializeApiImpl",
+            "InitializeApiImplEx",
+            "InitializeApiImplEx2",
+            "XErrorReport",
+            "UninitializeApiImpl",
+        ] {
+            assert!(
+                !registry.has_binding(DLL, n),
+                "unexpected default export {n}"
+            );
         }
     }
     #[test]
     fn phoenix_vii_b_collision_is_nonmutating() {
-        let (state,mut registry,_) = setup();
-        state.install_runtime_dll_provider(Arc::new(ValueProvider(Arc::downgrade(&state)))).unwrap();
-        registry.register_with_status(DLL,"QueryApiImpl",ServiceStatus::Partial,|_,_,_|Ok(0x80004001));
-        assert!(select_runtime_backend(&mut registry,Arc::clone(&state),&ProvisionedModuleStore::new(),RuntimeBackend::Synthetic).is_err());
+        let (state, mut registry, _) = setup();
+        state
+            .install_runtime_dll_provider(Arc::new(ValueProvider(Arc::downgrade(&state))))
+            .unwrap();
+        registry.register_with_status(DLL, "QueryApiImpl", ServiceStatus::Partial, |_, _, _| {
+            Ok(0x80004001)
+        });
+        assert!(
+            select_runtime_backend(
+                &mut registry,
+                Arc::clone(&state),
+                &ProvisionedModuleStore::new(),
+                RuntimeBackend::Synthetic
+            )
+            .is_err()
+        );
         assert!(state.runtime_dll_contract().is_none());
-        assert!(!registry.has_binding(DLL,"InitializeApiImpl"));
-        assert!(!registry.has_binding(DLL,"XGameRuntimeInitialize"));
-        assert!(registry.has_binding(DLL,"QueryApiImpl"));
+        assert!(!registry.has_binding(DLL, "InitializeApiImpl"));
+        assert!(!registry.has_binding(DLL, "XGameRuntimeInitialize"));
+        assert!(registry.has_binding(DLL, "QueryApiImpl"));
     }
 }

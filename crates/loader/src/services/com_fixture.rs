@@ -5,6 +5,14 @@
 
 mod automation;
 mod winrt;
+#[cfg(feature = "native-xsd")]
+mod schema_fixture;
+#[cfg(feature = "native-xsd")]
+mod schema_dispatch;
+#[cfg(feature = "native-xsd")]
+pub use schema_dispatch::{register_schema_dispatch_fixture, SCHEMA_DISPATCH_CLASS_ID, IID_DISPATCH};
+#[cfg(feature = "native-xsd")]
+pub use schema_fixture::{register_schema_fixture, SCHEMA_CLASS_ID, IID_SCHEMA_FIXTURE};
 
 use super::ServicesState;
 use super::com::{ApartmentIdentity, CO_E_NOTINITIALIZED};
@@ -47,16 +55,26 @@ enum Kind {
 enum Class {
     Unknown,
     Value,
+    #[cfg(feature = "native-xsd")]
+    Schema,
+    #[cfg(feature = "native-xsd")]
+    SchemaDispatch,
 }
 struct Object {
     kind: Kind,
     class: Class,
     references: u32,
     apartment: ApartmentIdentity,
+    #[cfg(feature = "native-xsd")]
+    schema: Option<crate::xml_schema::SchemaCache>,
 }
 #[derive(Default)]
 pub(super) struct Fixture {
     methods: Option<[u64; 6]>,
+    #[cfg(feature = "native-xsd")]
+    schema_methods: Option<[u64; 4]>,
+    #[cfg(feature = "native-xsd")]
+    schema_dispatch_methods: Option<[u64; 4]>,
     classes: BTreeMap<[u8; 16], Class>,
     heap: Option<u64>,
     objects: BTreeMap<u64, Object>,
@@ -196,6 +214,12 @@ fn supports(kind: Kind, class: Class, iid: &[u8; 16]) -> bool {
     *iid == IID_UNKNOWN
         || (kind == Kind::Factory && *iid == IID_FACTORY)
         || (kind == Kind::Object && class == Class::Value && *iid == IID_VALUE)
+        || {
+            #[cfg(feature = "native-xsd")]
+            { kind == Kind::Object && ((class == Class::Schema && *iid == IID_SCHEMA_FIXTURE) || (class == Class::SchemaDispatch && *iid == IID_DISPATCH)) }
+            #[cfg(not(feature = "native-xsd"))]
+            { false }
+        }
 }
 impl Fixture {
     fn allocate(
@@ -220,11 +244,21 @@ impl Fixture {
             },
         };
         // Object pointer followed by an immutable-by-contract guest vtable.
-        let address = match memory.map_heap_allocation(heap, 48) {
+        #[cfg(feature = "native-xsd")]
+        let schema_methods = match (kind, class) {
+            (Kind::Object, Class::Schema) => Some(self.schema_methods.ok_or(UNSUPPORTED)?),
+            (Kind::Object, Class::SchemaDispatch) => Some(self.schema_dispatch_methods.ok_or(UNSUPPORTED)?),
+            _ => None,
+        };
+        #[cfg(feature = "native-xsd")]
+        let allocation_size = if schema_methods.is_some() { 64 } else { 48 };
+        #[cfg(not(feature = "native-xsd"))]
+        let allocation_size = 48;
+        let address = match memory.map_heap_allocation(heap, allocation_size) {
             Ok(address) => address,
             Err(_) => return Ok(0),
         };
-        let mut data = [0u8; 48];
+        let mut data = vec![0u8; allocation_size as usize];
         data[..8].copy_from_slice(&(address + 8).to_le_bytes());
         for (i, method) in methods[..3].iter().enumerate() {
             data[8 + i * 8..16 + i * 8].copy_from_slice(&method.to_le_bytes());
@@ -238,6 +272,12 @@ impl Fixture {
                 data[32..40].copy_from_slice(&methods[5].to_le_bytes());
             }
             (Kind::Object, Class::Unknown) => {}
+            #[cfg(feature = "native-xsd")]
+            (Kind::Object, Class::Schema | Class::SchemaDispatch) => {
+                for (i, method) in schema_methods.expect("schema methods preflighted").iter().enumerate() {
+                    data[32 + i * 8..40 + i * 8].copy_from_slice(&method.to_le_bytes());
+                }
+            }
         }
         if let Err(error) = memory.write_bytes(address, &data) {
             memory.release_heap_allocation(heap, address);
@@ -250,6 +290,8 @@ impl Fixture {
                 class,
                 references: 1,
                 apartment,
+                #[cfg(feature = "native-xsd")]
+                schema: if kind == Kind::Object && matches!(class, Class::Schema | Class::SchemaDispatch) { Some(crate::xml_schema::SchemaCache::default()) } else { None },
             },
         );
         Ok(address)

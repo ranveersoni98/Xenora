@@ -57,7 +57,10 @@ fn private_fixture_initializes_queries_and_dispatches_a_callback() {
         "{log}"
     );
     assert!(
-        log.contains("api=QueryApiImpl class=unknown result=not-supported"),
+        log.lines().any(|line| {
+            line.contains("api=QueryApiImpl class=[11, 22, 33, 44, 55, 66, 77, 88, 99, aa, bb, cc, dd, ee, ff, 00]")
+                && line.contains("result=not-supported")
+        }),
         "{log}"
     );
     assert!(

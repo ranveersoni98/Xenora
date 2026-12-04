@@ -24,6 +24,21 @@ pub(super) const UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 
 pub(super) const DEVICE: [u8; 16] = [
     0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7,
 ];
+/// Documented public `ID3D12Device1`..`ID3D12Device8` and `ID3D12Device11` IIDs (little-endian).
+const DEVICE_LEVEL_IIDS: [[u8; 16]; 9] = [
+    [0x80, 0xce, 0xac, 0x77, 0x8e, 0x63, 0x65, 0x4e, 0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e],
+    [0x1e, 0xa4, 0xba, 0x30, 0x5b, 0xb1, 0x5c, 0x47, 0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28],
+    [0x15, 0xdc, 0xda, 0x81, 0xad, 0x2b, 0x92, 0x43, 0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98],
+    [0x17, 0xdf, 0x65, 0xe8, 0xee, 0xa9, 0xf9, 0x46, 0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5],
+    [0x3b, 0x17, 0x4f, 0x8b, 0xea, 0x2f, 0x80, 0x4b, 0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d],
+    [0x1b, 0x22, 0x0b, 0xc7, 0xe4, 0x40, 0x17, 0x4a, 0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc],
+    [0x53, 0x4b, 0x01, 0x5c, 0xa1, 0x68, 0x9b, 0x4b, 0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b],
+    [0xa2, 0x1f, 0x8f, 0x72, 0x11, 0xea, 0x9f, 0x4a, 0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9],
+    [0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44, 0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39],
+];
+pub(super) fn is_device_iid(iid: &[u8; 16]) -> bool {
+    *iid == DEVICE || DEVICE_LEVEL_IIDS.contains(iid)
+}
 const QUEUE: [u8; 16] = [
     0xa6, 0x70, 0xc8, 0x0e, 0x7e, 0x5d, 0x22, 0x4c, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed,
 ];
@@ -49,6 +64,7 @@ pub(super) enum Kind {
     EmptyRoot,
     RootSignature,
     DxilPipeline,
+    Rdna2Pipeline,
     DxgiFactory,
     DxgiAdapter,
     DxgiSwapChain,
@@ -59,7 +75,7 @@ impl Kind {
             return true;
         }
         match self {
-            Self::Device => *iid == DEVICE,
+            Self::Device => is_device_iid(iid),
             Self::Queue => *iid == QUEUE,
             Self::Allocator => *iid == ALLOCATOR,
             Self::List => *iid == LIST,
@@ -67,7 +83,7 @@ impl Kind {
             Self::Resource => *iid == RESOURCE,
             Self::RtvHeap | Self::ViewHeap => *iid == RTV_HEAP,
             Self::EmptyRoot | Self::RootSignature => *iid == EMPTY_ROOT,
-            Self::DxilPipeline => *iid == DXIL_PIPELINE,
+            Self::DxilPipeline | Self::Rdna2Pipeline => *iid == DXIL_PIPELINE,
             Self::DxgiFactory => super::dxgi::is_factory_iid(iid),
             Self::DxgiAdapter => super::dxgi::is_adapter_iid(iid),
             Self::DxgiSwapChain => super::dxgi::is_swapchain_iid(iid),
@@ -84,7 +100,7 @@ impl Kind {
             Self::Resource => RESOURCE,
             Self::RtvHeap | Self::ViewHeap => RTV_HEAP,
             Self::EmptyRoot | Self::RootSignature => EMPTY_ROOT,
-            Self::DxilPipeline => DXIL_PIPELINE,
+            Self::DxilPipeline | Self::Rdna2Pipeline => DXIL_PIPELINE,
             Self::DxgiFactory => super::dxgi::IID_DXGI_FACTORY4,
             Self::DxgiAdapter => super::dxgi::IID_DXGI_ADAPTER3,
             Self::DxgiSwapChain => super::dxgi::IID_DXGI_SWAP_CHAIN3,
@@ -101,6 +117,10 @@ pub(super) struct ResourceInfo {
     pub(super) bytes: usize,
     pub(super) upload: Option<u64>,
     pub(super) dimension: ResourceDimension,
+    pub(super) width: u64,
+    pub(super) height: u32,
+    pub(super) mip_levels: u16,
+    pub(super) format: u32,
     pub(super) initial_state: u32,
     pub(super) flags: u32,
     pub(super) device_ptr: u64,
@@ -136,6 +156,7 @@ pub(super) struct Object {
 pub(super) struct Objects(
     pub(super) BTreeMap<u64, Object>,
     pub(super) u64,
+    pub(super) Vec<u64>,
     pub(super) Vec<u64>,
 );
 pub(super) fn read_iid(memory: &GuestMemory, at: u64) -> Result<Option<[u8; 16]>, ExitReason> {
@@ -283,6 +304,7 @@ pub(super) fn release(
                 Kind::Resource => graphics.destroy_resource(object.handle),
                 Kind::ViewHeap => graphics.destroy_descriptor_heap(object.handle),
                 Kind::RootSignature => graphics.destroy_root_signature(object.handle),
+                Kind::Rdna2Pipeline => graphics.destroy_rdna2_pipeline(object.handle),
                 Kind::RtvHeap | Kind::EmptyRoot | Kind::DxilPipeline | Kind::DxgiFactory | Kind::DxgiAdapter => {
                     Ok(())
                 }
@@ -340,7 +362,10 @@ fn create_device(
             .write_u64(args.r9, 0)
             .map_err(ExitReason::MemoryFault)?;
     }
-    let valid_level = matches!(args.rdx as u32, 0xb000 | 0xb100 | 0xc000 | 0xc100);
+    let valid_level = matches!(
+        args.rdx as u32,
+        0x9100 | 0x9200 | 0x9300 | 0xa000 | 0xa100 | 0xb000 | 0xb100 | 0xc000 | 0xc100 | 0xc200
+    );
     if !valid_level {
         return Ok(UNSUPPORTED);
     }
@@ -353,7 +378,7 @@ fn create_device(
     if !valid_adapter {
         return Ok(UNSUPPORTED);
     }
-    if iid != DEVICE {
+    if !is_device_iid(&iid) && iid != UNKNOWN {
         return Ok(NO_INTERFACE);
     }
     if args.r9 == 0 {
@@ -1091,6 +1116,10 @@ fn new_resource(
                 bytes,
                 upload: backing,
                 dimension,
+                width,
+                height,
+                mip_levels: actual_mips,
+                format,
                 initial_state: initial,
                 flags,
                 device_ptr: a.rcx,
@@ -2014,6 +2043,78 @@ fn new_dxil_pipeline(
     let mut raw = [0u8; 656];
     m.read_bytes(a.rdx, &mut raw)
         .map_err(ExitReason::MemoryFault)?;
+    let mut shaders = Vec::new();
+    for offset in [8usize, 24] {
+        let ptr = read64(&raw, offset);
+        let n = read64(&raw, offset + 8);
+        if ptr == 0 || !(20..=1024 * 1024).contains(&n) {
+            return Ok(INVALID);
+        }
+        let mut bytes = vec![0u8; n as usize];
+        m.read_bytes(ptr, &mut bytes)
+            .map_err(ExitReason::MemoryFault)?;
+        shaders.push(bytes);
+    }
+    let is_xr2s = shaders[0].starts_with(b"XR2S") && shaders[1].starts_with(b"XR2S");
+    if is_xr2s {
+        let input_ptr = read64(&raw, 552);
+        let input_count = read32(&raw, 560);
+        if input_count > 4 || (input_count > 0 && input_ptr == 0) {
+            return Ok(UNSUPPORTED);
+        }
+        if input_count > 0 {
+            let mut elem = vec![0u8; input_count as usize * 32];
+            m.read_bytes(input_ptr, &mut elem)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        if read32(&raw, 572) != 3
+            || read32(&raw, 576) != 1
+            || !matches!(read32(&raw, 580), 28 | 87)
+            || read32(&raw, 616) != 1
+        {
+            return Ok(UNSUPPORTED);
+        }
+        let mut o = objects.lock().unwrap();
+        let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
+            return Ok(INVALID);
+        };
+        if d.references == u32::MAX {
+            return Ok(OUT_OF_MEMORY);
+        }
+        let dev_handle = d.handle;
+        if !o.0.get(&read64(&raw, 0)).is_some_and(|x| {
+            matches!(x.kind, Kind::EmptyRoot | Kind::RootSignature) && x.parent == Some(a.rcx)
+        }) {
+            return Ok(INVALID);
+        }
+        let pso_handle = {
+            let mut g = state.graphics.lock().unwrap();
+            match g.create_rdna2_pipeline(dev_handle, &shaders[0], &shaders[1]) {
+                Ok(h) => h,
+                Err(_) => return Ok(UNSUPPORTED),
+            }
+        };
+        if a.r9 == 0 {
+            let _ = state.graphics.lock().unwrap().destroy_rdna2_pipeline(pso_handle);
+            return Ok(1);
+        }
+        match allocate(m, &mut o, Kind::Rdna2Pipeline, pso_handle, Some(a.rcx), vt) {
+            Ok(Some(ptr)) => {
+                m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
+                return Ok(0);
+            }
+            result => {
+                let _ = state.graphics.lock().unwrap().destroy_rdna2_pipeline(pso_handle);
+                return match result {
+                    Err(e) => Err(e),
+                    _ => Ok(OUT_OF_MEMORY),
+                };
+            }
+        }
+    }
+    if shaders.iter().any(|s| s.len() < 32) {
+        return Ok(INVALID);
+    }
     // Resource-free VS/PS, no stream output, no vertex inputs, one RGBA8
     // target, no blending/depth/stencil, solid no-cull, sample count one.
     if [40, 48, 56, 64, 72, 80, 88, 104, 552, 632, 640]
@@ -2039,18 +2140,6 @@ fn new_dxil_pipeline(
         || (584..612).step_by(4).any(|i| read32(&raw, i) != 0)
     {
         return Ok(UNSUPPORTED);
-    }
-    let mut shaders = Vec::new();
-    for offset in [8usize, 24] {
-        let ptr = read64(&raw, offset);
-        let n = read64(&raw, offset + 8);
-        if ptr == 0 || !(32..=1024 * 1024).contains(&n) {
-            return Ok(INVALID);
-        }
-        let mut bytes = vec![0u8; n as usize];
-        m.read_bytes(ptr, &mut bytes)
-            .map_err(ExitReason::MemoryFault)?;
-        shaders.push(bytes);
     }
     let mut o = objects.lock().unwrap();
     let Some(d) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device) else {
@@ -2110,10 +2199,25 @@ fn dxil_method(
     let device = list_device(&o, a.rcx).ok_or(FAULT)?;
     match name {
         "ListDxilPipeline" => {
-            let p =
-                o.0.get(&a.rdx)
-                    .filter(|x| x.kind == Kind::DxilPipeline && x.parent == Some(device))
-                    .ok_or(FAULT)?;
+            let p = o
+                .0
+                .get(&a.rdx)
+                .filter(|x| {
+                    matches!(x.kind, Kind::DxilPipeline | Kind::Rdna2Pipeline)
+                        && x.parent == Some(device)
+                })
+                .ok_or(FAULT)?;
+            if p.kind == Kind::Rdna2Pipeline {
+                let handle = p.handle;
+                o.0.get_mut(&a.rcx).unwrap().dxil_mode = false;
+                state
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .cmd_set_pipeline_state(list_handle, handle)
+                    .map_err(|_| FAULT)?;
+                return Ok(0);
+            }
             let id = p.dxil_pipeline.ok_or(FAULT)?;
             o.0.get_mut(&a.rcx).unwrap().dxil_mode = true;
             state
@@ -2458,11 +2562,553 @@ fn list_batch3_method(
     }
 }
 
+fn object_set_name(objects: &Mutex<Objects>, a: &Win64Args, m: &GuestMemory) -> Result<u64, ExitReason> {
+    if !objects.lock().unwrap().0.contains_key(&a.rcx) {
+        return Err(FAULT);
+    }
+    if a.rdx != 0 {
+        for i in 0..256u64 {
+            let ch = m.read_u16(a.rdx + i * 2).map_err(ExitReason::MemoryFault)?;
+            if ch == 0 {
+                break;
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn child_get_device(
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if a.r8 == 0 {
+        return Ok(INVALID);
+    }
+    m.check_write(a.r8, 8).map_err(ExitReason::MemoryFault)?;
+    m.write_u64(a.r8, 0).map_err(ExitReason::MemoryFault)?;
+    let Some(iid) = read_iid(m, a.rdx)? else {
+        return Ok(INVALID);
+    };
+    if !is_device_iid(&iid) && iid != UNKNOWN {
+        return Ok(NO_INTERFACE);
+    }
+    let mut o = objects.lock().unwrap();
+    let Some(obj) = o.0.get(&a.rcx) else {
+        return Err(FAULT);
+    };
+    let device_ptr = match obj.kind {
+        Kind::List => list_device(&o, a.rcx).ok_or(FAULT)?,
+        Kind::Device => return Ok(INVALID),
+        _ => obj.parent.ok_or(FAULT)?,
+    };
+    let dev = o.0.get_mut(&device_ptr).ok_or(FAULT)?;
+    if dev.kind != Kind::Device {
+        return Err(FAULT);
+    }
+    let Some(next) = dev.references.checked_add(1) else {
+        return Ok(OUT_OF_MEMORY);
+    };
+    dev.references = next;
+    m.write_u64(a.r8, device_ptr).map_err(ExitReason::MemoryFault)?;
+    Ok(0)
+}
+
+fn device_check_feature_support(
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !objects.lock().unwrap().0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+        return Err(FAULT);
+    }
+    if a.r8 == 0 {
+        return Ok(INVALID);
+    }
+    let feature = a.rdx as u32;
+    let size = a.r9 as u32;
+    match feature {
+        // D3D12_FEATURE_D3D12_OPTIONS (64 bytes)
+        0 => {
+            if size != 64 {
+                return Ok(INVALID);
+            }
+            m.check_write(a.r8, 64).map_err(ExitReason::MemoryFault)?;
+            let opts: [u32; 16] = [
+                1, 1, 2, 3, 3, 1, 1, 1, 3, 40, 0, 0, 0, 0, 1, 2,
+            ];
+            let mut buf = [0u8; 64];
+            for (i, w) in opts.iter().enumerate() {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            m.write_bytes(a.r8, &buf).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        // D3D12_FEATURE_ARCHITECTURE (16 bytes)
+        1 => {
+            if size != 16 {
+                return Ok(INVALID);
+            }
+            let mut buf = [0u8; 16];
+            m.read_bytes(a.r8, &mut buf).map_err(ExitReason::MemoryFault)?;
+            if read32(&buf, 0) != 0 {
+                return Ok(INVALID);
+            }
+            buf[4..8].copy_from_slice(&0u32.to_le_bytes()); // TileBasedRenderer = FALSE
+            buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // UMA = TRUE
+            buf[12..16].copy_from_slice(&1u32.to_le_bytes()); // CacheCoherentUMA = TRUE
+            m.write_bytes(a.r8, &buf).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        // D3D12_FEATURE_FEATURE_LEVELS (24 bytes)
+        2 => {
+            if size != 24 {
+                return Ok(INVALID);
+            }
+            let mut buf = [0u8; 24];
+            m.read_bytes(a.r8, &mut buf).map_err(ExitReason::MemoryFault)?;
+            let count = read32(&buf, 0) as usize;
+            let requested_ptr = read64(&buf, 8);
+            if count == 0 || count > 32 || requested_ptr == 0 {
+                return Ok(INVALID);
+            }
+            let mut best = None;
+            for i in 0..count {
+                let lvl = m
+                    .read_u32(requested_ptr + i as u64 * 4)
+                    .map_err(ExitReason::MemoryFault)?;
+                if matches!(
+                    lvl,
+                    0x9100 | 0x9200 | 0x9300 | 0xa000 | 0xa100 | 0xb000 | 0xb100 | 0xc000 | 0xc100 | 0xc200
+                ) {
+                    best = Some(best.map_or(lvl, |prev: u32| prev.max(lvl)));
+                }
+            }
+            let Some(highest) = best else {
+                return Ok(UNSUPPORTED);
+            };
+            m.write_u32(a.r8 + 16, highest).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        // D3D12_FEATURE_FORMAT_SUPPORT (12 bytes)
+        3 => {
+            if size != 12 {
+                return Ok(INVALID);
+            }
+            let mut buf = [0u8; 12];
+            m.read_bytes(a.r8, &mut buf).map_err(ExitReason::MemoryFault)?;
+            let fmt = read32(&buf, 0);
+            let (s1, s2): (u32, u32) = match fmt {
+                28 | 29 | 87 | 91 => (0x0000_ffff, 0x0000_00ff),
+                71 => (0x0000_00f3, 0),
+                40 | 45 => (0x0000_40f3, 0),
+                42 | 57 => (0x0000_0013, 0),
+                _ => (0, 0),
+            };
+            buf[4..8].copy_from_slice(&s1.to_le_bytes());
+            buf[8..12].copy_from_slice(&s2.to_le_bytes());
+            m.write_bytes(a.r8, &buf).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        // D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS (16 bytes)
+        4 => {
+            if size != 16 {
+                return Ok(INVALID);
+            }
+            let mut buf = [0u8; 16];
+            m.read_bytes(a.r8, &mut buf).map_err(ExitReason::MemoryFault)?;
+            let sample_count = read32(&buf, 4);
+            let quality_levels = if sample_count == 1 { 1u32 } else { 0u32 };
+            m.write_u32(a.r8 + 12, quality_levels).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        // D3D12_FEATURE_SHADER_MODEL (4 bytes)
+        7 => {
+            if size != 4 {
+                return Ok(INVALID);
+            }
+            let requested = m.read_u32(a.r8).map_err(ExitReason::MemoryFault)?;
+            m.write_u32(a.r8, requested.min(0x66)).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        // D3D12_FEATURE_D3D12_OPTIONS1 (24 bytes)
+        8 => {
+            if size != 24 {
+                return Ok(INVALID);
+            }
+            m.check_write(a.r8, 24).map_err(ExitReason::MemoryFault)?;
+            let vals: [u32; 6] = [1, 32, 64, 1024, 1, 1];
+            let mut buf = [0u8; 24];
+            for (i, v) in vals.iter().enumerate() {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            m.write_bytes(a.r8, &buf).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        // D3D12_FEATURE_ARCHITECTURE1 (20 bytes)
+        16 => {
+            if size != 20 {
+                return Ok(INVALID);
+            }
+            let mut buf = [0u8; 20];
+            m.read_bytes(a.r8, &mut buf).map_err(ExitReason::MemoryFault)?;
+            if read32(&buf, 0) != 0 {
+                return Ok(INVALID);
+            }
+            buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+            buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+            buf[16..20].copy_from_slice(&0u32.to_le_bytes());
+            m.write_bytes(a.r8, &buf).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        // D3D12_FEATURE_D3D12_OPTIONS4 (12 bytes)
+        23 => {
+            if size != 12 {
+                return Ok(INVALID);
+            }
+            m.check_write(a.r8, 12).map_err(ExitReason::MemoryFault)?;
+            let mut buf = [0u8; 12];
+            buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+            m.write_bytes(a.r8, &buf).map_err(ExitReason::MemoryFault)?;
+            Ok(0)
+        }
+        _ => Ok(UNSUPPORTED),
+    }
+}
+
+fn resource_desc_size(raw: &[u8; 56]) -> u64 {
+    let dim = read32(raw, 0);
+    let width = read64(raw, 16);
+    let height = u64::from(read32(raw, 24).max(1));
+    let mips = u64::from(read16(raw, 30).max(1));
+    let fmt = read32(raw, 32);
+    if dim == 1 {
+        width.div_ceil(256) * 256
+    } else if let Some(tf) = TextureFormat::from_dxgi(fmt) {
+        let bytes = tf.level_offset(width.min(u64::from(u32::MAX)) as u32, height as u32, mips as u32) as u64;
+        bytes.div_ceil(65536) * 65536
+    } else {
+        (width.saturating_mul(height).saturating_mul(4)).div_ceil(65536) * 65536
+    }
+}
+
+fn device_get_resource_allocation_info(
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !objects.lock().unwrap().0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+        return Err(FAULT);
+    }
+    let out = a.rdx;
+    if out == 0 {
+        return Err(FAULT);
+    }
+    m.check_write(out, 16).map_err(ExitReason::MemoryFault)?;
+    let num_descs = a.r9 as u32;
+    let p_descs = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+    let mut total_size = 0u64;
+    if num_descs > 0 && p_descs != 0 && num_descs <= 64 {
+        for i in 0..u64::from(num_descs) {
+            let mut raw = [0u8; 56];
+            m.read_bytes(p_descs + i * 56, &mut raw)
+                .map_err(ExitReason::MemoryFault)?;
+            total_size = total_size.saturating_add(resource_desc_size(&raw).max(65536));
+        }
+    }
+    let mut info = [0u8; 16];
+    info[0..8].copy_from_slice(&total_size.to_le_bytes());
+    info[8..16].copy_from_slice(&65536u64.to_le_bytes());
+    m.write_bytes(out, &info).map_err(ExitReason::MemoryFault)?;
+    Ok(out)
+}
+
+fn device_get_custom_heap_properties(
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !objects.lock().unwrap().0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+        return Err(FAULT);
+    }
+    let out = a.rdx;
+    if out == 0 {
+        return Err(FAULT);
+    }
+    m.check_write(out, 20).map_err(ExitReason::MemoryFault)?;
+    let heap_type = a.r9 as u32;
+    let (cpu_page, pool) = match heap_type {
+        1 => (1u32, 2u32), // DEFAULT -> NOT_AVAILABLE, L1
+        2 => (2u32, 1u32), // UPLOAD -> WRITE_COMBINE, L0
+        3 => (3u32, 1u32), // READBACK -> WRITE_BACK, L0
+        _ => (0u32, 0u32),
+    };
+    let mut props = [0u8; 20];
+    props[0..4].copy_from_slice(&heap_type.to_le_bytes());
+    props[4..8].copy_from_slice(&cpu_page.to_le_bytes());
+    props[8..12].copy_from_slice(&pool.to_le_bytes());
+    props[12..16].copy_from_slice(&1u32.to_le_bytes());
+    props[16..20].copy_from_slice(&1u32.to_le_bytes());
+    m.write_bytes(out, &props).map_err(ExitReason::MemoryFault)?;
+    Ok(out)
+}
+
+fn device_get_copyable_footprints(
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !objects.lock().unwrap().0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+        return Err(FAULT);
+    }
+    if a.rdx == 0 {
+        return Ok(0);
+    }
+    let mut desc = [0u8; 56];
+    m.read_bytes(a.rdx, &mut desc).map_err(ExitReason::MemoryFault)?;
+    let dim = read32(&desc, 0);
+    let base_w = read64(&desc, 16).max(1);
+    let base_h = read32(&desc, 24).max(1);
+    let base_depth = read16(&desc, 28).max(1);
+    let fmt = read32(&desc, 32);
+    let first = a.r8 as u32;
+    let count = (a.r9 as u32).min(32);
+    let base_offset = a.get(4, m).map_err(ExitReason::MemoryFault)?;
+    let p_layouts = a.get(5, m).map_err(ExitReason::MemoryFault)?;
+    let p_num_rows = a.get(6, m).map_err(ExitReason::MemoryFault)?;
+    let p_row_size = a.get(7, m).map_err(ExitReason::MemoryFault)?;
+    let p_total = a.get(8, m).map_err(ExitReason::MemoryFault)?;
+
+    let mut cur_offset = base_offset;
+    let mut total_bytes = 0u64;
+    for idx in 0..count {
+        let sub = first + idx;
+        let (w, h, d, rows, row_bytes, pitch) = if dim == 1 {
+            let row_bytes = base_w;
+            let pitch = ((row_bytes + 255) / 256 * 256).min(u64::from(u32::MAX)) as u32;
+            (base_w.min(u64::from(u32::MAX)) as u32, 1u32, 1u32, 1u32, row_bytes, pitch)
+        } else {
+            let shift = sub.min(30);
+            let w = ((base_w >> shift).max(1)).min(u64::from(u32::MAX)) as u32;
+            let h = (base_h >> shift).max(1);
+            let d = u32::from(base_depth);
+            let (rows, row_bytes) = if fmt == 71 {
+                // BC1: 4x4 blocks, 8 bytes/block
+                (h.div_ceil(4), u64::from(w.div_ceil(4)) * 8)
+            } else {
+                (h, u64::from(w) * 4)
+            };
+            let pitch = ((row_bytes + 255) / 256 * 256).min(u64::from(u32::MAX)) as u32;
+            (w, h, d, rows, row_bytes, pitch)
+        };
+        let aligned_offset = cur_offset.div_ceil(512) * 512;
+        if p_layouts != 0 {
+            let mut layout = [0u8; 32];
+            layout[0..8].copy_from_slice(&aligned_offset.to_le_bytes());
+            layout[8..12].copy_from_slice(&fmt.to_le_bytes());
+            layout[12..16].copy_from_slice(&w.to_le_bytes());
+            layout[16..20].copy_from_slice(&h.to_le_bytes());
+            layout[20..24].copy_from_slice(&d.to_le_bytes());
+            layout[24..28].copy_from_slice(&pitch.to_le_bytes());
+            m.write_bytes(p_layouts + u64::from(idx) * 32, &layout)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        if p_num_rows != 0 {
+            m.write_u32(p_num_rows + u64::from(idx) * 4, rows)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        if p_row_size != 0 {
+            m.write_u64(p_row_size + u64::from(idx) * 8, row_bytes)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        let sub_bytes = u64::from(pitch) * u64::from(rows.saturating_sub(1)) * u64::from(d)
+            + u64::from(pitch) * u64::from(d.saturating_sub(1))
+            + row_bytes;
+        total_bytes = aligned_offset.saturating_sub(base_offset).saturating_add(sub_bytes);
+        cur_offset = aligned_offset.saturating_add(sub_bytes);
+    }
+    if p_total != 0 {
+        m.write_u64(p_total, total_bytes).map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(0)
+}
+
+fn queue_get_desc(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let o = objects.lock().unwrap();
+    let Some(obj) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Queue) else {
+        return Err(FAULT);
+    };
+    let out = a.rdx;
+    if out == 0 {
+        return Err(FAULT);
+    }
+    m.check_write(out, 16).map_err(ExitReason::MemoryFault)?;
+    let _ = state;
+    let mut raw = [0u8; 16];
+    let _ = obj.handle;
+    raw[0..4].copy_from_slice(&0u32.to_le_bytes()); // DIRECT default
+    m.write_bytes(out, &raw).map_err(ExitReason::MemoryFault)?;
+    Ok(out)
+}
+
+fn resource_get_desc(
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    let o = objects.lock().unwrap();
+    let Some(obj) = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Resource) else {
+        return Err(FAULT);
+    };
+    let info = obj.resource.as_ref().ok_or(FAULT)?;
+    let out = a.rdx;
+    if out == 0 {
+        return Err(FAULT);
+    }
+    m.check_write(out, 56).map_err(ExitReason::MemoryFault)?;
+    let mut raw = [0u8; 56];
+    let dim = match info.dimension {
+        ResourceDimension::Buffer => 1u32,
+        ResourceDimension::Texture2D => 3u32,
+        _ => 0u32,
+    };
+    let width = if info.width != 0 {
+        info.width
+    } else {
+        info.bytes as u64
+    };
+    let height = info.height.max(1);
+    raw[0..4].copy_from_slice(&dim.to_le_bytes());
+    raw[16..24].copy_from_slice(&width.to_le_bytes());
+    raw[24..28].copy_from_slice(&height.to_le_bytes());
+    raw[28..30].copy_from_slice(&1u16.to_le_bytes());
+    raw[30..32].copy_from_slice(&info.mip_levels.max(1).to_le_bytes());
+    raw[32..36].copy_from_slice(&info.format.to_le_bytes());
+    raw[36..40].copy_from_slice(&1u32.to_le_bytes());
+    raw[44..48].copy_from_slice(&u32::from(dim == 1).to_le_bytes());
+    raw[48..52].copy_from_slice(&info.flags.to_le_bytes());
+    m.write_bytes(out, &raw).map_err(ExitReason::MemoryFault)?;
+    Ok(out)
+}
+
+fn create_queue_x(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    vtable: &[u64],
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if args.rdx == 0 || args.r9 == 0 {
+        return Ok(INVALID);
+    }
+    memory.check_write(args.r9, 8).map_err(ExitReason::MemoryFault)?;
+    memory.write_u64(args.r9, 0).map_err(ExitReason::MemoryFault)?;
+    let Some(iid) = read_iid(memory, args.r8)? else {
+        return Ok(INVALID);
+    };
+    if iid != QUEUE && iid != UNKNOWN {
+        return Ok(NO_INTERFACE);
+    }
+    let ty = match memory.read_u32(args.rdx).map_err(ExitReason::MemoryFault)? {
+        0 => CommandListType::Direct,
+        2 => CommandListType::Compute,
+        3 => CommandListType::Copy,
+        _ => return Ok(UNSUPPORTED),
+    };
+    let mut objects = objects.lock().unwrap();
+    let Some(owner) = objects.0.get(&args.rcx) else {
+        return Ok(INVALID);
+    };
+    if owner.kind != Kind::Device {
+        return Ok(INVALID);
+    }
+    let mut graphics = state.graphics.lock().unwrap();
+    let handle = graphics.create_command_queue(owner.handle, ty).map_err(|_| FAULT)?;
+    let Some(at) = allocate(memory, &mut objects, Kind::Queue, handle, Some(args.rcx), vtable)? else {
+        graphics.destroy_command_queue(handle).map_err(|_| FAULT)?;
+        return Ok(OUT_OF_MEMORY);
+    };
+    memory.write_u64(args.r9, at).map_err(ExitReason::MemoryFault)?;
+    Ok(0)
+}
+
+/// Allocate an Xbox-extended `ID3D12Device` COM object sharing `d3d12_device`'s
+/// `Objects` registry and vtable (including `CreateCommandQueueX` and frame pacing slots).
+pub(super) fn create_xbox_device_object(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    memory: &mut GuestMemory,
+    iid: &[u8; 16],
+    out_ptr: u64,
+) -> Result<u64, ExitReason> {
+    if !is_device_iid(iid) && *iid != UNKNOWN {
+        return Ok(NO_INTERFACE);
+    }
+    let mut o = objects.lock().unwrap();
+    let vtable = o.3.clone();
+    if vtable.is_empty() {
+        return Ok(UNSUPPORTED);
+    }
+    let mut g = state.graphics.lock().unwrap();
+    let handle = g.create_device().map_err(|_| FAULT)?;
+    // 0x58-byte Xbox Device header (vtable at 0x00, out_of_line[0]=1 at 0x18) followed by vtable.
+    let total_bytes = 0x58 + vtable.len() * 8;
+    let Ok(at) = memory.map_heap_allocation(PROCESS_HEAP, total_bytes) else {
+        g.destroy_device(handle).map_err(|_| FAULT)?;
+        return Ok(OUT_OF_MEMORY);
+    };
+    let write = (|| {
+        memory.write_bytes(at, &[0u8; 0x58]).map_err(ExitReason::MemoryFault)?;
+        memory.write_u64(at, at + 0x58).map_err(ExitReason::MemoryFault)?;
+        memory.write_u32(at + 0x18, 1).map_err(ExitReason::MemoryFault)?;
+        for (i, entry) in vtable.iter().enumerate() {
+            memory
+                .write_u64(at + 0x58 + i as u64 * 8, *entry)
+                .map_err(ExitReason::MemoryFault)?;
+        }
+        Ok::<_, ExitReason>(())
+    })();
+    if let Err(err) = write {
+        memory.release_heap_allocation(PROCESS_HEAP, at);
+        g.destroy_device(handle).map_err(|_| FAULT)?;
+        return Err(err);
+    }
+    o.0.insert(
+        at,
+        Object {
+            kind: Kind::Device,
+            references: 1,
+            handle,
+            parent: None,
+            resource: None,
+            rtv: None,
+            dxil_pipeline: None,
+            dxil_mode: false,
+            dxgi: None,
+        },
+    );
+    if let Err(err) = memory.write_u64(out_ptr, at) {
+        o.0.remove(&at);
+        memory.release_heap_allocation(PROCESS_HEAP, at);
+        g.destroy_device(handle).map_err(|_| FAULT)?;
+        return Err(ExitReason::MemoryFault(err));
+    }
+    Ok(0)
+}
+
 fn register_dxil_services(
     registry: &mut ImportRegistry,
     state: &Arc<ServicesState>,
     objects: &Arc<Mutex<Objects>>,
     base: &[u64],
+    set_name: u64,
+    get_device: u64,
     unsupported: u64,
 ) {
     for name in [
@@ -2496,6 +3142,8 @@ fn register_dxil_services(
     }
     let mut root = vec![unsupported; 8];
     root[..3].copy_from_slice(base);
+    root[6] = set_name;
+    root[7] = get_device;
     let st = Arc::clone(state);
     let o = Arc::clone(objects);
     registry.register_with_status(
@@ -2506,6 +3154,8 @@ fn register_dxil_services(
     );
     let mut pipeline = vec![unsupported; 9];
     pipeline[..3].copy_from_slice(base);
+    pipeline[6] = set_name;
+    pipeline[7] = get_device;
     let st = Arc::clone(state);
     let o = Arc::clone(objects);
     registry.register_with_status(
@@ -2521,6 +3171,8 @@ fn register_rtv_services(
     state: &Arc<ServicesState>,
     objects: &Arc<Mutex<Objects>>,
     base: &[u64],
+    set_name: u64,
+    get_device: u64,
     unsupported: u64,
 ) {
     for name in [
@@ -2555,6 +3207,8 @@ fn register_rtv_services(
     };
     let mut vt = vec![unsupported; 11];
     vt[..3].copy_from_slice(base);
+    vt[6] = set_name;
+    vt[7] = get_device;
     vt[8] = tr(registry, "HeapGetDesc");
     vt[9] = tr(registry, "RtvCpuStart");
     vt[10] = tr(registry, "HeapGpuStart");
@@ -2573,15 +3227,18 @@ fn register_resource_services(
     state: &Arc<ServicesState>,
     objects: &Arc<Mutex<Objects>>,
     base: &[u64],
+    set_name: u64,
+    get_device: u64,
     unsupported: u64,
 ) {
-    for name in ["ResourceMap", "ResourceUnmap", "ListCopyBuffer"] {
+    for name in ["ResourceMap", "ResourceUnmap", "ResourceGetDesc", "ListCopyBuffer"] {
         let st = Arc::clone(state);
         let o = Arc::clone(objects);
         registry.register_with_status(PRIVATE, name, ServiceStatus::Partial, move |a, _, m| {
             match name {
                 "ResourceMap" => resource_map(&o, a, m),
                 "ResourceUnmap" => resource_unmap(&o, a, m),
+                "ResourceGetDesc" => resource_get_desc(&o, a, m),
                 _ => list_copy_buffer(&st, &o, a, m),
             }
         });
@@ -2592,8 +3249,11 @@ fn register_resource_services(
     };
     let mut vt = vec![unsupported; 15];
     vt[..3].copy_from_slice(base);
+    vt[6] = set_name;
+    vt[7] = get_device;
     vt[8] = tr(registry, "ResourceMap");
     vt[9] = tr(registry, "ResourceUnmap");
+    vt[10] = tr(registry, "ResourceGetDesc");
     vt[11] = tr(registry, "ResourceGpuVa");
     objects.lock().unwrap().2 = vt.clone();
     let st = Arc::clone(state);
@@ -2620,8 +3280,21 @@ pub(super) fn register_objects(
         "QueryInterface",
         "AddRef",
         "Release",
+        "ObjectSetName",
+        "ChildGetDevice",
         "GetNodeCount",
         "GetAdapterLuid",
+        "DeviceCheckFeatureSupport",
+        "DeviceGetResourceAllocationInfo",
+        "DeviceGetCustomHeapProperties",
+        "DeviceGetDeviceRemovedReason",
+        "DeviceGetCopyableFootprints",
+        "QueueGetDesc",
+        "QueueGetTimestampFrequency",
+        "QueueGetClockCalibration",
+        "SetFrameIntervalX",
+        "ScheduleFrameEventX",
+        "WaitFrameEventX",
         "Unsupported",
         "AllocatorReset",
         "ListClose",
@@ -2644,6 +3317,8 @@ pub(super) fn register_objects(
                 "QueryInterface" => query(&objects, args, memory),
                 "AddRef" => Ok(add_ref(&objects, args.rcx)),
                 "Release" => release(&objects, &state, memory, args.rcx),
+                "ObjectSetName" => object_set_name(&objects, args, memory),
+                "ChildGetDevice" => child_get_device(&objects, args, memory),
                 "GetNodeCount" => {
                     let o = objects.lock().unwrap();
                     if o.0.get(&args.rcx).is_some_and(|x| x.kind == Kind::Device) {
@@ -2669,6 +3344,68 @@ pub(super) fn register_objects(
                         .map_err(ExitReason::MemoryFault)?;
                     Ok(args.rdx)
                 }
+                "DeviceCheckFeatureSupport" => device_check_feature_support(&objects, args, memory),
+                "DeviceGetResourceAllocationInfo" => {
+                    device_get_resource_allocation_info(&objects, args, memory)
+                }
+                "DeviceGetCustomHeapProperties" => {
+                    device_get_custom_heap_properties(&objects, args, memory)
+                }
+                "DeviceGetDeviceRemovedReason" => {
+                    if objects.lock().unwrap().0.get(&args.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                        Ok(0)
+                    } else {
+                        Err(FAULT)
+                    }
+                }
+                "DeviceGetCopyableFootprints" => {
+                    device_get_copyable_footprints(&objects, args, memory)
+                }
+                "QueueGetDesc" => queue_get_desc(&state, &objects, args, memory),
+                "QueueGetTimestampFrequency" => {
+                    if !objects.lock().unwrap().0.get(&args.rcx).is_some_and(|x| x.kind == Kind::Queue) {
+                        return Err(FAULT);
+                    }
+                    if args.rdx == 0 {
+                        return Ok(INVALID);
+                    }
+                    memory.check_write(args.rdx, 8).map_err(ExitReason::MemoryFault)?;
+                    memory.write_u64(args.rdx, 100_000_000).map_err(ExitReason::MemoryFault)?;
+                    Ok(0)
+                }
+                "QueueGetClockCalibration" => {
+                    if !objects.lock().unwrap().0.get(&args.rcx).is_some_and(|x| x.kind == Kind::Queue) {
+                        return Err(FAULT);
+                    }
+                    if args.rdx == 0 || args.r8 == 0 {
+                        return Ok(INVALID);
+                    }
+                    let ticks = crate::graphics::monotonic_nanos() / 10;
+                    memory.check_write(args.rdx, 8).map_err(ExitReason::MemoryFault)?;
+                    memory.check_write(args.r8, 8).map_err(ExitReason::MemoryFault)?;
+                    memory.write_u64(args.rdx, ticks).map_err(ExitReason::MemoryFault)?;
+                    memory.write_u64(args.r8, ticks).map_err(ExitReason::MemoryFault)?;
+                    Ok(0)
+                }
+                "SetFrameIntervalX" | "ScheduleFrameEventX" => {
+                    if !objects.lock().unwrap().0.get(&args.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                        return Err(FAULT);
+                    }
+                    Ok(0)
+                }
+                "WaitFrameEventX" => {
+                    if !objects.lock().unwrap().0.get(&args.rcx).is_some_and(|x| x.kind == Kind::Device) {
+                        return Err(FAULT);
+                    }
+                    let token_out = args.get(5, memory).map_err(ExitReason::MemoryFault)?;
+                    if token_out != 0 {
+                        static FRAME_TOKEN: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let token = FRAME_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        memory.write_u64(token_out, token).map_err(ExitReason::MemoryFault)?;
+                    }
+                    Ok(0)
+                }
                 "Unsupported" => Err(FAULT),
                 _ => command_method(name, &state, &objects, args, memory),
             },
@@ -2683,24 +3420,44 @@ pub(super) fn register_objects(
         trampoline(registry, "AddRef"),
         trampoline(registry, "Release"),
     ];
+    let set_name = trampoline(registry, "ObjectSetName");
+    let get_device = trampoline(registry, "ChildGetDevice");
     let unsupported = trampoline(registry, "Unsupported");
-    register_rtv_services(registry, state, &objects, &base, unsupported);
-    register_dxil_services(registry, state, &objects, &base, unsupported);
-    register_resource_services(registry, state, &objects, &base, unsupported);
-    let mut device = vec![unsupported; 44];
+    register_rtv_services(registry, state, &objects, &base, set_name, get_device, unsupported);
+    register_dxil_services(registry, state, &objects, &base, set_name, get_device, unsupported);
+    register_resource_services(registry, state, &objects, &base, set_name, get_device, unsupported);
+    let mut device = vec![unsupported; 82];
     device[..3].copy_from_slice(&base);
+    device[6] = set_name;
     device[7] = trampoline(registry, "GetNodeCount");
+    device[13] = trampoline(registry, "DeviceCheckFeatureSupport");
+    device[25] = trampoline(registry, "DeviceGetResourceAllocationInfo");
+    device[26] = trampoline(registry, "DeviceGetCustomHeapProperties");
+    device[37] = trampoline(registry, "DeviceGetDeviceRemovedReason");
+    device[38] = trampoline(registry, "DeviceGetCopyableFootprints");
     device[43] = trampoline(registry, "GetAdapterLuid");
+    device[78] = trampoline(registry, "SetFrameIntervalX");
+    device[79] = trampoline(registry, "ScheduleFrameEventX");
+    device[80] = trampoline(registry, "WaitFrameEventX");
     let mut queue = vec![unsupported; 20];
     queue[..3].copy_from_slice(&base);
+    queue[6] = set_name;
+    queue[7] = get_device;
+    queue[8] = trampoline(registry, "QueueGetDesc");
     queue[10] = trampoline(registry, "QueueExecute");
     queue[14] = trampoline(registry, "QueueSignal");
     queue[15] = trampoline(registry, "QueueWait");
+    queue[18] = trampoline(registry, "QueueGetTimestampFrequency");
+    queue[19] = trampoline(registry, "QueueGetClockCalibration");
     let mut allocator = vec![unsupported; 9];
     allocator[..3].copy_from_slice(&base);
+    allocator[6] = set_name;
+    allocator[7] = get_device;
     allocator[8] = trampoline(registry, "AllocatorReset");
     let mut list = vec![unsupported; 60];
     list[..3].copy_from_slice(&base);
+    list[6] = set_name;
+    list[7] = get_device;
     list[9] = trampoline(registry, "ListClose");
     list[10] = trampoline(registry, "ListReset");
     list[15] = trampoline(registry, "ListCopyBuffer");
@@ -2725,11 +3482,13 @@ pub(super) fn register_objects(
     list[47] = trampoline(registry, "ListClearDsv");
     let mut fence = vec![unsupported; 11];
     fence[..3].copy_from_slice(&base);
+    fence[6] = set_name;
+    fence[7] = get_device;
     fence[8] = trampoline(registry, "FenceCompleted");
     fence[9] = trampoline(registry, "FenceSetEvent");
     fence[10] = trampoline(registry, "FenceSignal");
     for (name, kind, methods) in [
-        ("CreateCommandQueue", Kind::Queue, queue),
+        ("CreateCommandQueue", Kind::Queue, queue.clone()),
         ("CreateCommandAllocator", Kind::Allocator, allocator),
     ] {
         let state = Arc::clone(state);
@@ -2741,6 +3500,15 @@ pub(super) fn register_objects(
             move |args, _, memory| create_child(&state, &objects, &methods, kind, args, memory),
         );
     }
+    let st_qx = Arc::clone(state);
+    let o_qx = Arc::clone(&objects);
+    let q_vt_x = queue;
+    registry.register_with_status(
+        PRIVATE,
+        "CreateCommandQueueX",
+        ServiceStatus::Partial,
+        move |args, _, memory| create_queue_x(&st_qx, &o_qx, &q_vt_x, args, memory),
+    );
     let st = Arc::clone(state);
     let o = Arc::clone(&objects);
     registry.register_with_status(
@@ -2762,6 +3530,7 @@ pub(super) fn register_objects(
         (9, "CreateCommandAllocator"),
         (12, "CreateCommandList"),
         (36, "CreateFence"),
+        (48, "CreateCommandQueueX"),
     ] {
         device[slot] = trampoline(registry, name);
     }
@@ -2780,11 +3549,29 @@ pub(super) fn register_objects(
     device[24] = trampoline(registry, "CopyDescriptorsSimple");
     device[10] = trampoline(registry, "CreateDxilGraphicsPipeline");
     device[16] = trampoline(registry, "CreateEmptyRootSignature");
+    device[73] = device[12];
+    device[76] = device[27];
+    objects.lock().unwrap().3 = device.clone();
     registry.register_with_status(
         DLL,
         "D3D12CreateDevice",
         ServiceStatus::Partial,
         move |args, _, memory| create_device(&state, &objects, &device, args, memory),
+    );
+    registry.register_with_status(
+        DLL,
+        "D3D12GetDebugInterface",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            if args.rdx != 0 {
+                memory.check_write(args.rdx, 8).map_err(ExitReason::MemoryFault)?;
+                memory.write_u64(args.rdx, 0).map_err(ExitReason::MemoryFault)?;
+            }
+            if read_iid(memory, args.rcx)?.is_none() {
+                return Ok(INVALID);
+            }
+            Ok(NO_INTERFACE)
+        },
     );
     result
 }

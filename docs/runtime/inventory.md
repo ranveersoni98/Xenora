@@ -12,12 +12,12 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2457 |
+| Canonical services | 2473 |
 | Typed registry services | 1156 |
-| Manual code registrations | 1301 |
+| Manual code registrations | 1317 |
 | Canonical libraries | 120 |
 | Implemented | 436 |
-| Partial | 1943 |
+| Partial | 1959 |
 | Stub | 78 |
 | Data-import services | 25 |
 | Aliases of every kind | 1341 |
@@ -79,7 +79,7 @@ independent acceptance or compatibility claims.
 | <code>chad.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>combase.dll</code> | <code>other</code> | 62 | 62 | 0 | 0 | 24 | 38 | 0 | 0 |
 | <code>crypt32.dll</code> | <code>other</code> | 15 | 0 | 15 | 0 | 0 | 15 | 0 | 0 |
-| <code>d3d12.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>d3d12.dll</code> | <code>other</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>dxgi.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>gameconfighelper.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
@@ -123,7 +123,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_bink_fixture.dll</code> | <code>xenora-fixture</code> | 28 | 0 | 28 | 0 | 0 | 28 | 0 | 0 |
 | <code>xenora_bvh_fixture.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_com_objects.dll</code> | <code>xenora-fixture</code> | 24 | 0 | 24 | 0 | 0 | 24 | 0 | 0 |
-| <code>xenora_d3d12_com.dll</code> | <code>xenora-fixture</code> | 58 | 0 | 58 | 0 | 0 | 58 | 0 | 0 |
+| <code>xenora_d3d12_com.dll</code> | <code>xenora-fixture</code> | 73 | 0 | 73 | 0 | 0 | 73 | 0 | 0 |
 | <code>xenora_d3d12_xs_fixture.dll</code> | <code>xenora-fixture</code> | 14 | 0 | 14 | 0 | 0 | 14 | 0 | 0 |
 | <code>xenora_d3d_blob.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |

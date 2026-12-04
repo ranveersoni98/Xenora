@@ -124,7 +124,19 @@ fn wave48_configure_native(m: &mut GuestMemory, p: u64) -> Result<u64, ExitReaso
     Ok(0)
 }
 
-pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>) {
+pub(super) fn register_with_objects(
+    registry: &mut ImportRegistry,
+    host: &Arc<ServicesState>,
+    d3d_objects: &Arc<Mutex<super::d3d12_device::Objects>>,
+) {
+    register_inner(registry, host, Some(Arc::clone(d3d_objects)));
+}
+
+fn register_inner(
+    registry: &mut ImportRegistry,
+    host: &Arc<ServicesState>,
+    d3d_objects: Option<Arc<Mutex<super::d3d12_device::Objects>>>,
+) {
     registry.register_with_status(
         FIX,
         "ConfigureSparseFixture",
@@ -338,13 +350,13 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
     });
     let s = Arc::clone(&shared);
     let h = Arc::clone(host);
+    let d3d_objs = d3d_objects.clone();
     registry.register_with_status(
         DLL,
         "D3D12XboxCreateDevice",
         ServiceStatus::Partial,
         move |a, _, m| {
             // Public argument order: adapter, parameters, RIID, ppDevice.
-            // Only an explicitly tagged fixture descriptor and IUnknown are supported.
             if a.r9 == 0 || a.r8 == 0 || a.rdx == 0 {
                 return Ok(POINTER);
             }
@@ -355,14 +367,34 @@ pub(super) fn register(registry: &mut ImportRegistry, host: &Arc<ServicesState>)
             {
                 return Ok(INVALID);
             }
-            if !readable(m, a.rdx, 4) {
+            if !readable(m, a.rdx, 4) || !readable(m, a.r8, 16) {
                 return Ok(INVALID);
             }
-            if m.read_u32(a.rdx).map_err(fault)? != DEVICE_TAG {
+            let tag_or_version = m.read_u32(a.rdx).map_err(fault)?;
+            if tag_or_version != DEVICE_TAG {
                 m.write_u64(a.r9, 0).map_err(fault)?;
-                return Ok(UNSUPPORTED);
+                let valid_xs_version = (0x0002_0000..=0x0002_0004).contains(&tag_or_version);
+                if !valid_xs_version {
+                    return Ok(UNSUPPORTED);
+                }
+                let Some(ref objs) = d3d_objs else {
+                    return Ok(UNSUPPORTED);
+                };
+                if a.rcx != 0 {
+                    let guard = objs.lock().map_err(|_| LIMIT)?;
+                    let valid_adapter = guard
+                        .0
+                        .get(&a.rcx)
+                        .is_some_and(|obj| obj.kind == super::d3d12_device::Kind::DxgiAdapter);
+                    if !valid_adapter {
+                        return Ok(UNSUPPORTED);
+                    }
+                }
+                let mut iid = [0; 16];
+                m.read_bytes(a.r8, &mut iid).map_err(fault)?;
+                return super::d3d12_device::create_xbox_device_object(&h, objs, m, &iid, a.r9);
             }
-            if !readable(m, a.rdx, 8) || !readable(m, a.r8, 16) {
+            if !readable(m, a.rdx, 8) {
                 return Ok(INVALID);
             }
             let mut iid = [0; 16];

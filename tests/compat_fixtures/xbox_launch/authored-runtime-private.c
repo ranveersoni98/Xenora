@@ -27,19 +27,56 @@ static const unsigned char foreign_iid[16] = {
 };
 
 static int g_ran;
+static int g_monitored;
+static int g_work_ran;
+static int g_completed_ran;
+
+typedef struct XAsyncBlock {
+    u64 queue;
+    void *context;
+    void (*callback)(struct XAsyncBlock *);
+    unsigned char internal[32];
+} XAsyncBlock;
 
 static void on_dispatch(void *context) { *(int *)context = 1; }
+static void on_monitor(void *context, u64 q, u32 port) {
+    (void)q;
+    (void)port;
+    (*(int *)context)++;
+}
+static u64 on_async_work(XAsyncBlock *block) {
+    if (block->context == (void *)0x1234ULL) g_work_ran++;
+    return 0;
+}
+static void on_async_done(XAsyncBlock *block) {
+    if (block->context == (void *)0x1234ULL) g_completed_ran++;
+}
 
 typedef u64 (*method)(void *, u64, u64, u64);
-typedef u64 (*method5)(void *, u64, u64, u64, u64);
 typedef u64 (*method0)(void *);
+typedef u64 (*method1)(void *, u64);
+typedef u64 (*method2)(void *, u64, u64);
+typedef u64 (*method5)(void *, u64, u64, u64, u64);
+typedef u64 (*method6)(void *, u64, u64, u64, u64, u64);
 
 static method slot4(void *object, unsigned int index) {
     return (method)(((void **)*(void **)object)[index]);
 }
 
+static method1 slot1(void *object, unsigned int index) {
+    return (method1)(((void **)*(void **)object)[index]);
+}
+
+static method2 slot2(void *object, unsigned int index) {
+    return (method2)(((void **)*(void **)object)[index]);
+}
+
 static method5 slot5(void *object, unsigned int index) {
     return (method5)(((void **)*(void **)object)[index]);
+}
+
+static method6 slot6(void *object, unsigned int index) {
+    return (method6)(((void **)*(void **)object)[index]);
 }
 
 int launch_entry(void) {
@@ -80,6 +117,37 @@ int launch_entry(void) {
     u64 current = 0;
     if (slot4(object, 25)(object, (u64)&current, 0, 0) == 0) return 14;
     if (current == 0) return 14;
+
+    // Slot 23/24: RegisterMonitor / UnregisterMonitor on an IMMEDIATE queue (3, 3),
+    // plus Slot 6 (XAsyncRun), Slot 3 (XAsyncGetStatus), Slot 11 (XAsyncGetResult).
+    u64 imm_queue = 0;
+    if (slot4(object, 12)(object, 3, 3, (u64)&imm_queue) != 0 || imm_queue == 0) return 21;
+    u64 mon_token = 0;
+    if (slot5(object, 23)(object, imm_queue, (u64)&g_monitored, (u64)&on_monitor, (u64)&mon_token) != 0 || mon_token == 0) return 22;
+
+    XAsyncBlock block;
+    for (unsigned int i = 0; i < sizeof(block); ++i) ((unsigned char *)&block)[i] = 0;
+    block.queue = imm_queue;
+    block.context = (void *)0x1234ULL;
+    block.callback = on_async_done;
+    if (slot2(object, 6)(object, (u64)&block, (u64)&on_async_work) != 0) return 23;
+    if (g_work_ran != 1 || g_completed_ran != 1 || g_monitored != 2) return 24;
+    if (slot2(object, 3)(object, (u64)&block, 0) != 0) return 25;
+    if (slot6(object, 11)(object, (u64)&block, 0, 0, 0, 0) != 0x80070032ULL) return 26;
+
+    slot2(object, 24)(object, imm_queue, mon_token);
+    if (slot4(object, 17)(object, imm_queue, 0, 0) != 0) return 27;
+
+    // Slots 27/29/30: XThreadSetTimeSensitive / AssertNotTimeSensitive / IsTimeSensitive.
+    if (slot1(object, 30)(object, 0) != 0) return 28;
+    if (slot1(object, 27)(object, 1) != 0) return 29;
+    if (slot1(object, 30)(object, 0) != 1) return 30;
+    if (slot1(object, 27)(object, 0) != 0) return 31;
+    if (slot1(object, 30)(object, 0) != 0) return 32;
+    slot1(object, 29)(object, 0);
+
+    // Slot 8: XAsyncBeginAlloc remains explicitly E_NOTIMPL.
+    if (slot1(object, 8)(object, 0) != 0x80004001ULL) return 33;
 
     // An unserved class answers HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED).
     void *refused = (void *)1;

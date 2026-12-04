@@ -5,7 +5,7 @@
 use super::ServicesState;
 use super::events::{INFINITE, TICKS_PER_MILLI, Waitable};
 use super::threads::{Pending, ThreadRequest};
-use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GuestObject};
+use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
 use crate::cpu::{ExitReason, Register};
 use crate::imports::{
     CallbackStart, CallbackStep, CallbackTask, GuestCallback, ImportRegistry, ServiceStatus,
@@ -27,9 +27,37 @@ const SERIALIZED_THREAD_POOL: u32 = 2;
 const IMMEDIATE: u32 = 3;
 const E_ABORT: u64 = 0x8000_4004;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CallbackKind {
+    Standard,
+    XAsyncProvider,
+    XAsyncCompletion,
+    XAsyncRunWork { block: u64 },
+    Waiter { owner: u64, token: u64 },
+}
+
+#[derive(Clone, Copy)]
+struct MonitorRegistration {
+    token: u64,
+    handle: u64,
+    context: u64,
+    entry: u64,
+}
+
+struct WaiterRegistration {
+    token: u64,
+    owner: u64,
+    port: u32,
+    waitable: Arc<Mutex<Waitable>>,
+    context: u64,
+    entry: u64,
+    in_flight: bool,
+}
+
 #[derive(Default)]
 pub(super) struct QueueHandles {
     last_id: u64,
+    last_token: u64,
     /// The process-wide queue XTaskQueueSetCurrentProcessTaskQueue names,
     /// zero until set: the queue an XAsyncBlock with no queue of its own
     /// schedules on, exactly as the documentation describes the fallback.
@@ -41,6 +69,9 @@ pub(super) struct QueueHandles {
     pending: BTreeMap<u64, VecDeque<ScheduledCallback>>,
     pool_workers: Vec<PoolWorker>,
     serialized_dispatches: BTreeSet<(u64, u32)>,
+    monitors: BTreeMap<u64, Vec<MonitorRegistration>>,
+    waiters: BTreeMap<u64, Vec<WaiterRegistration>>,
+    time_sensitive: BTreeSet<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +93,7 @@ struct QueueTermination {
 struct ScheduledCallback {
     owner: u64,
     termination: bool,
+    kind: CallbackKind,
     ready_at: Instant,
     ready_ticks: Option<u64>,
     /// Invoke the callback with these exact arguments instead of the
@@ -77,6 +109,7 @@ struct ReadyCallback {
     owner: u64,
     port: u32,
     termination: bool,
+    kind: CallbackKind,
     callback: GuestCallback,
     invoke_args: Option<[u64; 4]>,
 }
@@ -85,18 +118,20 @@ struct PoolWorker {
     id: u32,
     owner: u64,
     port: u32,
+    kind: CallbackKind,
     object: Arc<Mutex<Waitable>>,
     finished: bool,
 }
 
+fn pool_worker_exit_code(worker: &PoolWorker) -> Option<u32> {
+    match *worker.object.lock().expect("guest thread object") {
+        Waitable::Thread { exit_code, .. } => exit_code,
+        _ => None,
+    }
+}
+
 fn pool_worker_finished(worker: &PoolWorker) -> bool {
-    matches!(
-        *worker.object.lock().expect("guest thread object"),
-        Waitable::Thread {
-            exit_code: Some(_),
-            ..
-        }
-    )
+    pool_worker_exit_code(worker).is_some()
 }
 
 impl QueueHandles {
@@ -135,6 +170,9 @@ impl QueueHandles {
         self.pending.clear();
         self.pool_workers.clear();
         self.serialized_dispatches.clear();
+        self.monitors.clear();
+        self.waiters.clear();
+        self.time_sensitive.clear();
     }
 
     fn open(
@@ -178,6 +216,8 @@ impl QueueHandles {
             if !self.queues.values().any(|live| live.id == queue.id) {
                 self.terminated.remove(&queue.id);
                 self.terminations.remove(&queue.id);
+                self.monitors.remove(&queue.id);
+                self.waiters.remove(&queue.id);
             }
             for port in queue.ports {
                 if !self.queues.values().any(|live| live.ports.contains(&port)) {
@@ -185,6 +225,245 @@ impl QueueHandles {
                 }
             }
         }
+    }
+
+    fn port_mode(&self, port: u64) -> Option<u32> {
+        self.queues.values().find_map(|live| {
+            live.ports
+                .iter()
+                .position(|&candidate| candidate == port)
+                .map(|index| live.modes[index])
+        })
+    }
+
+    fn allocate_token(&mut self) -> Result<u64, u32> {
+        let next = self.last_token.checked_add(1).ok_or(ERROR_OUTOFMEMORY)?;
+        self.last_token = next;
+        Ok(next)
+    }
+
+    fn register_monitor(
+        &mut self,
+        handle: u64,
+        context: u64,
+        entry: u64,
+        token_out: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<(), u32> {
+        let Some(&queue) = self.queues.get(&handle) else {
+            return Err(ERROR_INVALID_HANDLE);
+        };
+        if entry == 0 || memory.fetch_instruction_byte(entry).is_err() {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        if token_out == 0 || memory.check_write(token_out, 8).is_err() {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let token = self.allocate_token()?;
+        memory
+            .write_u64(token_out, token)
+            .map_err(|_| ERROR_INVALID_PARAMETER)?;
+        self.monitors
+            .entry(queue.id)
+            .or_default()
+            .push(MonitorRegistration {
+                token,
+                handle,
+                context,
+                entry,
+            });
+        Ok(())
+    }
+
+    fn unregister_monitor(&mut self, handle: u64, token: u64) {
+        let Some(&queue) = self.queues.get(&handle) else {
+            return;
+        };
+        if let Some(list) = self.monitors.get_mut(&queue.id) {
+            list.retain(|entry| entry.token != token);
+        }
+    }
+
+    fn monitors_for(&self, handle: u64, port: u32) -> Vec<(u64, [u64; 4])> {
+        let Some(&queue) = self.queues.get(&handle) else {
+            return Vec::new();
+        };
+        let Some(&port_handle) = queue.ports.get(port as usize) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for live in self.queues.values() {
+            if live.id != queue.id && live.ports.get(port as usize) != Some(&port_handle) {
+                continue;
+            }
+            if let Some(list) = self.monitors.get(&live.id) {
+                for reg in list {
+                    if seen.insert((live.id, reg.token)) {
+                        out.push((
+                            reg.entry,
+                            [reg.context, reg.handle, u64::from(port), 0],
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn register_waiter(
+        &mut self,
+        handle: u64,
+        port: u32,
+        waitable: Arc<Mutex<Waitable>>,
+        context: u64,
+        entry: u64,
+        token_out: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<(), u64> {
+        let Some(&queue) = self.queues.get(&handle) else {
+            return Err(HResult::from_win32(ERROR_INVALID_HANDLE).guest_return());
+        };
+        if port > 1 || entry == 0 || memory.fetch_instruction_byte(entry).is_err() {
+            return Err(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
+        }
+        if token_out == 0 || memory.check_write(token_out, 8).is_err() {
+            return Err(HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return());
+        }
+        if self.terminated.contains(&queue.id) {
+            return Err(E_ABORT);
+        }
+        let token = self
+            .allocate_token()
+            .map_err(|err| HResult::from_win32(err).guest_return())?;
+        memory
+            .write_u64(token_out, token)
+            .map_err(|_| HResult::from_win32(ERROR_INVALID_PARAMETER).guest_return())?;
+        self.waiters
+            .entry(queue.id)
+            .or_default()
+            .push(WaiterRegistration {
+                token,
+                owner: queue.id,
+                port,
+                waitable,
+                context,
+                entry,
+                in_flight: false,
+            });
+        Ok(())
+    }
+
+    fn unregister_waiter(&mut self, handle: u64, token: u64) {
+        let Some(&queue) = self.queues.get(&handle) else {
+            return;
+        };
+        if let Some(list) = self.waiters.get_mut(&queue.id) {
+            list.retain(|entry| entry.token != token);
+        }
+        for port in queue.ports {
+            if let Some(pending) = self.pending.get_mut(&port) {
+                pending.retain(|item| {
+                    item.kind
+                        != CallbackKind::Waiter {
+                            owner: queue.id,
+                            token,
+                        }
+                });
+            }
+        }
+    }
+
+    fn clear_waiter_in_flight(&mut self, kind: CallbackKind) {
+        if let CallbackKind::Waiter { owner, token } = kind
+            && let Some(list) = self.waiters.get_mut(&owner)
+        {
+            for waiter in list {
+                if waiter.token == token {
+                    waiter.in_flight = false;
+                }
+            }
+        }
+    }
+
+    fn poll_waiters(
+        &mut self,
+        filter: Option<(u64, u32)>,
+        teb: u64,
+        now: Instant,
+        now_ticks: Option<u64>,
+    ) -> bool {
+        let mut to_push: Vec<(u64, ScheduledCallback)> = Vec::new();
+        for (&owner, list) in &mut self.waiters {
+            if self.terminated.contains(&owner) {
+                continue;
+            }
+            let Some(queue) = self.queues.values().find(|q| q.id == owner).copied() else {
+                continue;
+            };
+            for waiter in list {
+                if waiter.in_flight {
+                    continue;
+                }
+                if let Some((filter_owner, filter_port)) = filter
+                    && (waiter.owner != filter_owner || waiter.port != filter_port)
+                {
+                    continue;
+                }
+                let Some(&port_handle) = queue.ports.get(waiter.port as usize) else {
+                    continue;
+                };
+                let pending_len = self.pending.get(&port_handle).map_or(0, VecDeque::len);
+                if pending_len >= MAX_CALLBACKS_PER_PORT {
+                    continue;
+                }
+                let ready = {
+                    let mut guard = waiter.waitable.lock().expect("waitable object");
+                    if guard.is_ready(teb) {
+                        guard.consume(teb);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if ready {
+                    waiter.in_flight = true;
+                    to_push.push((
+                        port_handle,
+                        ScheduledCallback {
+                            owner: waiter.owner,
+                            termination: false,
+                            kind: CallbackKind::Waiter {
+                                owner: waiter.owner,
+                                token: waiter.token,
+                            },
+                            ready_at: now,
+                            ready_ticks: now_ticks,
+                            invoke_args: None,
+                            callback: GuestCallback {
+                                entry: waiter.entry,
+                                context: waiter.context,
+                                cancelled: false,
+                            },
+                        },
+                    ));
+                }
+            }
+        }
+        let changed = !to_push.is_empty();
+        for (port_handle, callback) in to_push {
+            let queue = self.pending.entry(port_handle).or_default();
+            if queue.len() < MAX_CALLBACKS_PER_PORT {
+                let index = queue.partition_point(|item| {
+                    match (item.ready_ticks, callback.ready_ticks) {
+                        (Some(item), Some(callback)) => item <= callback,
+                        _ => item.ready_at <= callback.ready_at,
+                    }
+                });
+                queue.insert(index, callback);
+            }
+        }
+        changed
     }
 
     #[cfg(test)]
@@ -287,43 +566,6 @@ impl QueueHandles {
             .is_ok()
     }
 
-    /// XAsync schedules a provider invocation: the callback is the provider
-    /// entry invoked with the operation code and the data pointer, which
-    /// the standard context-and-cancelled pair cannot express - the
-    /// arguments travel with the callback itself. Manual ports only: a
-    /// thread-pool worker starts at the entry with the context alone, so
-    /// the provider's contract cannot be honored there yet.
-    pub(super) fn schedule_provider(
-        &mut self,
-        block: u64,
-        handle: u64,
-        entry: u64,
-        data: u64,
-        op: u64,
-        delay_ms: u32,
-    ) -> Result<(), u32> {
-        let _ = block;
-        let Some(queue) = self.queues.get(&handle) else {
-            return Err(ERROR_INVALID_HANDLE);
-        };
-        if queue.modes[0] != MANUAL {
-            return Err(ERROR_NOT_SUPPORTED);
-        }
-        let callback = ScheduledCallback {
-            owner: 0,
-            termination: false,
-            ready_at: Instant::now() + Duration::from_millis(u64::from(delay_ms)),
-            ready_ticks: None,
-            invoke_args: Some([op, data, 0, 0]),
-            callback: GuestCallback {
-                entry,
-                context: 0,
-                cancelled: false,
-            },
-        };
-        self.submit(handle, 0, callback)
-    }
-
     /// XAsync queues the completion callback on the completion port with
     /// the async block as its argument, as XAsyncCompletionRoutine takes it.
     pub(super) fn schedule_completion(
@@ -341,6 +583,7 @@ impl QueueHandles {
         let callback = ScheduledCallback {
             owner: 0,
             termination: false,
+            kind: CallbackKind::XAsyncCompletion,
             ready_at: Instant::now(),
             ready_ticks: None,
             invoke_args: Some([block, 0, 0, 0]),
@@ -380,16 +623,27 @@ impl QueueHandles {
     /// Collect ThreadPool workers that reached their thread return. Their
     /// thread is the callback itself, so thread exit is the exact point at
     /// which that callback returned.
-    fn refresh_pool_workers(&mut self, now: Instant, now_ticks: Option<u64>) -> bool {
+    fn refresh_pool_workers(
+        &mut self,
+        now: Instant,
+        now_ticks: Option<u64>,
+    ) -> (bool, Vec<(u64, u32)>) {
         let mut finished = Vec::new();
+        let mut completed_runs = Vec::new();
         for worker in &mut self.pool_workers {
-            if !worker.finished && pool_worker_finished(worker) {
+            if !worker.finished
+                && let Some(exit_code) = pool_worker_exit_code(worker)
+            {
                 worker.finished = true;
-                finished.push((worker.owner, worker.port));
+                finished.push((worker.owner, worker.port, worker.kind));
+                if let CallbackKind::XAsyncRunWork { block } = worker.kind {
+                    completed_runs.push((block, exit_code));
+                }
             }
         }
         let mut owners = BTreeSet::new();
-        for (owner, port) in finished {
+        for (owner, port, kind) in finished {
+            self.clear_waiter_in_flight(kind);
             if let Some(termination) = self.terminations.get_mut(&owner) {
                 match port {
                     0 => {
@@ -408,7 +662,7 @@ impl QueueHandles {
         for owner in owners {
             changed |= self.maybe_queue_termination_callback(owner, now, now_ticks);
         }
-        changed
+        (changed, completed_runs)
     }
 
     /// Queue the termination callback once both ports have returned every
@@ -448,6 +702,7 @@ impl QueueHandles {
             let item = ScheduledCallback {
                 owner,
                 termination: true,
+                kind: CallbackKind::Standard,
                 ready_at: now,
                 ready_ticks: now_ticks,
                 invoke_args: None,
@@ -533,6 +788,7 @@ impl QueueHandles {
             }
         }
         self.terminated.insert(queue.id);
+        self.waiters.remove(&queue.id);
         self.terminations.insert(
             queue.id,
             QueueTermination {
@@ -562,6 +818,7 @@ impl QueueHandles {
     ) -> bool {
         self.serialized_dispatches
             .remove(&(ready.owner, ready.port));
+        self.clear_waiter_in_flight(ready.kind);
         if !self.terminated.contains(&ready.owner) {
             return false;
         }
@@ -585,7 +842,7 @@ impl QueueHandles {
     }
 
     fn termination_complete(&mut self, handle: u64, now: Instant, now_ticks: Option<u64>) -> bool {
-        self.refresh_pool_workers(now, now_ticks);
+        let _ = self.refresh_pool_workers(now, now_ticks);
         self.queues.get(&handle).is_none_or(|queue| {
             self.terminations
                 .get(&queue.id)
@@ -609,6 +866,7 @@ fn poll_dispatch(
     queues: &mut QueueHandles,
     handle: u64,
     selector: u32,
+    teb: u64,
     memory: &GuestMemory,
     clock_ticks: Option<u64>,
 ) -> Result<DispatchPoll, ExitReason> {
@@ -618,13 +876,14 @@ fn poll_dispatch(
     let Some(&port) = queue.ports.get(selector as usize) else {
         return Ok(DispatchPoll::Done);
     };
-    queues.refresh_pool_workers(Instant::now(), clock_ticks);
+    let now = Instant::now();
+    let _ = queues.refresh_pool_workers(now, clock_ticks);
+    queues.poll_waiters(Some((queue.id, selector)), teb, now, clock_ticks);
     let terminated = queues.terminated.contains(&queue.id);
     let work_remaining = queues
         .terminations
         .get(&queue.id)
         .map_or(0, |termination| termination.work_remaining);
-    let now = Instant::now();
     if queue.modes[selector as usize] == SERIALIZED_THREAD_POOL
         && (queues.serialized_dispatches.contains(&(queue.id, selector))
             || queues.pool_workers.iter().any(|worker| {
@@ -662,6 +921,7 @@ fn poll_dispatch(
                 owner: item.owner,
                 port: selector,
                 termination: item.termination,
+                kind: item.kind,
                 callback: item.callback,
                 invoke_args: item.invoke_args,
             }));
@@ -770,6 +1030,7 @@ fn dispatch_scheduled(
             &mut queues,
             args.rcx,
             args.rdx as u32,
+            teb,
             memory,
             Some(state.clock.performance_count()),
         )?
@@ -810,7 +1071,7 @@ fn dispatch_host(
     };
     let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
     loop {
-        let poll = poll_dispatch(&mut queues, args.rcx, args.rdx as u32, memory, None)?;
+        let poll = poll_dispatch(&mut queues, args.rcx, args.rdx as u32, 0, memory, None)?;
         match poll {
             DispatchPoll::Ready(callback) => return Ok(Some(callback)),
             DispatchPoll::Done => return Ok(None),
@@ -852,10 +1113,24 @@ struct DispatchTask {
     owner: u64,
     port: u32,
     termination: bool,
+    kind: CallbackKind,
+    follow_up: VecDeque<(u64, [u64; 4])>,
+    in_follow_up: bool,
 }
 
 impl CallbackTask for DispatchTask {
-    fn resume(&mut self, _: u64, _: u64, _: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+    fn resume(
+        &mut self,
+        result: u64,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        if self.in_follow_up {
+            if let Some((entry, args)) = self.follow_up.pop_front() {
+                return Ok(CallbackStep::Call { entry, args });
+            }
+            return Ok(CallbackStep::Return(1));
+        }
         let now = Instant::now();
         let now_ticks = self
             .state
@@ -873,6 +1148,7 @@ impl CallbackTask for DispatchTask {
                     owner: self.owner,
                     port: self.port,
                     termination: self.termination,
+                    kind: self.kind,
                     callback: GuestCallback {
                         entry: 0,
                         context: 0,
@@ -887,6 +1163,25 @@ impl CallbackTask for DispatchTask {
         if changed {
             self.state.gdk_queue_changed.notify_all();
             self.state.hooks.signal();
+        }
+        if let CallbackKind::XAsyncRunWork { block } = self.kind {
+            let hr = result & 0xffff_ffff;
+            if hr != 0x8000_000A {
+                if let Some(outcome) =
+                    super::xasync::complete_from_run(&self.state, teb, memory, block, hr)?
+                {
+                    for monitor in outcome.monitors {
+                        self.follow_up.push_back(monitor);
+                    }
+                    if let Some((entry, args, _)) = outcome.immediate {
+                        self.follow_up.push_back((entry, args));
+                    }
+                }
+            }
+        }
+        if let Some((entry, args)) = self.follow_up.pop_front() {
+            self.in_follow_up = true;
+            return Ok(CallbackStep::Call { entry, args });
         }
         Ok(CallbackStep::Return(1))
     }
@@ -913,6 +1208,29 @@ fn dispatch_start(
     let Some(ready) = ready else {
         return Ok(CallbackStart::Return(0));
     };
+    if let CallbackKind::XAsyncRunWork { block } = ready.kind
+        && ready.callback.cancelled
+    {
+        let now = Instant::now();
+        let now_ticks = state
+            .hooks
+            .is_attached()
+            .then(|| state.clock.performance_count());
+        let changed = {
+            let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+            queues.callback_returned(ready, now, now_ticks)
+        };
+        if changed {
+            state.gdk_queue_changed.notify_all();
+            state.hooks.signal();
+        }
+        let outcome = super::xasync::complete_from_run(state, teb, memory, block, E_ABORT)?;
+        return if let Some(outcome) = outcome {
+            finish_submission(state, outcome, None, 1)
+        } else {
+            Ok(CallbackStart::Return(1))
+        };
+    }
     let args = ready.invoke_args.unwrap_or([
         ready.callback.context,
         u64::from(ready.callback.cancelled),
@@ -925,6 +1243,9 @@ fn dispatch_start(
             owner: ready.owner,
             port: ready.port,
             termination: ready.termination,
+            kind: ready.kind,
+            follow_up: VecDeque::new(),
+            in_follow_up: false,
         }),
         entry: ready.callback.entry,
         args,
@@ -945,10 +1266,9 @@ use crate::runtime::ServiceContext;
 // thread machinery, host time and the task-wait contracts the catalog does
 // not model.
 
-/// XTaskQueueCreate: open a queue whose port modes are dispatchable. The
-/// immediate mode is not supported honestly; a mode beyond the documented
-/// range is invalid; automatic pool modes need
-/// the host thread attachment.
+/// XTaskQueueCreate: open a queue whose port modes are dispatchable. A mode
+/// beyond the documented range is invalid; automatic pool modes need the host
+/// thread attachment.
 pub fn xtask_queue_create(
     context: &mut ServiceContext<'_>,
     work_mode: u32,
@@ -956,9 +1276,6 @@ pub fn xtask_queue_create(
     output: u64,
 ) -> Result<u32, ExitReason> {
     let modes = [work_mode, completion_mode];
-    if modes.contains(&IMMEDIATE) {
-        return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)) as u32);
-    }
     if modes.iter().any(|mode| *mode > IMMEDIATE) {
         return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)) as u32);
     }
@@ -1040,7 +1357,8 @@ pub fn xtask_queue_get_port(
 }
 
 /// XTaskQueueCreateComposite: one queue forwarding onto two existing ports,
-/// both of which must belong to live queues.
+/// both of which must belong to live queues. Preserves the dispatch mode of
+/// each source port.
 pub fn xtask_queue_create_composite(
     context: &mut ServiceContext<'_>,
     work_port: u64,
@@ -1053,16 +1371,18 @@ pub fn xtask_queue_create_composite(
         .lock()
         .expect("GDK queue handle table");
     let ports = [work_port, completion_port];
-    if ports
-        .iter()
-        .any(|port| !queues.queues.values().any(|live| live.ports.contains(port)))
-    {
+    let (Some(work_mode), Some(completion_mode)) =
+        (queues.port_mode(work_port), queues.port_mode(completion_port))
+    else {
         return Ok(guest_hresult(Err(ERROR_INVALID_HANDLE)) as u32);
-    }
-    Ok(
-        guest_hresult(queues.open(None, Some(ports), [MANUAL, MANUAL], output, context.memory))
-            as u32,
-    )
+    };
+    Ok(guest_hresult(queues.open(
+        None,
+        Some(ports),
+        [work_mode, completion_mode],
+        output,
+        context.memory,
+    )) as u32)
 }
 
 /// XTaskQueueGetCurrentProcessTaskQueue: the machine-wide slot the blockless
@@ -1095,6 +1415,163 @@ pub fn xtask_queue_set_current_process(
     Ok(())
 }
 
+pub(super) struct SubmissionOutcome {
+    pub(super) monitors: Vec<(u64, [u64; 4])>,
+    pub(super) immediate: Option<(u64, [u64; 4], CallbackKind)>,
+}
+
+fn spawn_pool_worker(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    owner: u64,
+    port: u32,
+    entry: u64,
+    args: [u64; 4],
+    kind: CallbackKind,
+) -> Result<Result<(), u32>, ExitReason> {
+    let request = ThreadRequest {
+        stack: 0,
+        start: entry,
+        parameter: args[0],
+        suspended: false,
+        reservation: false,
+        id_output: 0,
+    };
+    let worker_handle = state.create_thread(teb, memory, &request)?;
+    if worker_handle == 0 {
+        return Ok(Err(ERROR_OUTOFMEMORY));
+    }
+    let (object, _) = state
+        .thread_handle(teb, worker_handle)
+        .map_err(|_| ExitReason::ServiceAbiViolation)?;
+    let worker_id = {
+        let guard = object.lock().expect("guest thread object");
+        match *guard {
+            Waitable::Thread { id, .. } => id,
+            _ => return Err(ExitReason::ServiceAbiViolation),
+        }
+    };
+    {
+        let mut table = state.threads.lock().expect("guest thread table");
+        let cpu = table
+            .threads
+            .get_mut(&worker_id)
+            .and_then(|thread| thread.cpu.as_mut())
+            .ok_or(ExitReason::ServiceAbiViolation)?;
+        cpu.set(Register::Rcx, args[0]);
+        cpu.set(Register::Rdx, args[1]);
+        cpu.set(Register::R8, args[2]);
+        cpu.set(Register::R9, args[3]);
+    }
+    if !state.close_thread_waitable(worker_handle) {
+        return Err(ExitReason::ServiceAbiViolation);
+    }
+    state
+        .gdk_queues
+        .lock()
+        .expect("GDK queue handle table")
+        .pool_workers
+        .push(PoolWorker {
+            id: worker_id,
+            owner,
+            port,
+            kind,
+            object,
+            finished: false,
+        });
+    state.hooks.signal();
+    Ok(Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors the ABI-shaped callback parameters
+pub(super) fn schedule_callback_plan(
+    state: &ServicesState,
+    teb: u64,
+    memory: &mut GuestMemory,
+    handle: u64,
+    port: u32,
+    entry: u64,
+    args: [u64; 4],
+    invoke_args: Option<[u64; 4]>,
+    delay_ms: u32,
+    kind: CallbackKind,
+    terminated_hresult: u64,
+) -> Result<Result<SubmissionOutcome, u64>, ExitReason> {
+    if port > 1 || entry == 0 || memory.fetch_instruction_byte(entry).is_err() {
+        return Ok(Err(guest_hresult(Err(ERROR_INVALID_PARAMETER))));
+    }
+
+    let (mode, owner, monitors) = {
+        let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+
+        let Some(&queue) = queues.queues.get(&handle) else {
+            return Ok(Err(guest_hresult(Err(ERROR_INVALID_HANDLE))));
+        };
+
+        if queues.terminated.contains(&queue.id) {
+            return Ok(Err(terminated_hresult));
+        }
+
+        let mode = queue.modes[port as usize];
+        let monitors = queues.monitors_for(handle, port);
+
+        if mode == IMMEDIATE && delay_ms == 0 {
+            return Ok(Ok(SubmissionOutcome {
+                monitors,
+                immediate: Some((entry, args, kind)),
+            }));
+        }
+
+        if mode == THREAD_POOL && delay_ms == 0 {
+            if !state.hooks.is_attached() {
+                return Ok(Err(guest_hresult(Err(ERROR_NOT_SUPPORTED))));
+            }
+            (mode, queue.id, monitors)
+        } else {
+            if matches!(mode, THREAD_POOL | IMMEDIATE) && !state.hooks.is_attached() {
+                return Ok(Err(guest_hresult(Err(ERROR_NOT_SUPPORTED))));
+            }
+            let ready_ticks = state.hooks.is_attached().then(|| {
+                state
+                    .clock
+                    .performance_count()
+                    .saturating_add(u64::from(delay_ms).saturating_mul(TICKS_PER_MILLI))
+            });
+            let callback = ScheduledCallback {
+                owner: 0,
+                termination: false,
+                kind,
+                ready_at: Instant::now() + Duration::from_millis(u64::from(delay_ms)),
+                ready_ticks,
+                invoke_args,
+                callback: GuestCallback {
+                    entry,
+                    context: if invoke_args.is_none() { args[0] } else { 0 },
+                    cancelled: false,
+                },
+            };
+            if let Err(err) = queues.submit(handle, port, callback) {
+                return Ok(Err(guest_hresult(Err(err))));
+            }
+            state.gdk_queue_changed.notify_all();
+            state.hooks.signal();
+            return Ok(Ok(SubmissionOutcome {
+                monitors,
+                immediate: None,
+            }));
+        }
+    };
+    let _ = mode;
+    if let Err(err) = spawn_pool_worker(state, teb, memory, owner, port, entry, args, kind)? {
+        return Ok(Err(guest_hresult(Err(err))));
+    }
+    Ok(Ok(SubmissionOutcome {
+        monitors,
+        immediate: None,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)] // mirrors the ABI-shaped callback parameters
 pub(super) fn schedule_async_callback(
     state: &ServicesState,
@@ -1105,165 +1582,115 @@ pub(super) fn schedule_async_callback(
     entry: u64,
     args: [u64; 4],
     delay_ms: u32,
-) -> Result<Result<(), u32>, ExitReason> {
-    if port > 1 || entry == 0 || memory.fetch_instruction_byte(entry).is_err() {
-        return Ok(Err(ERROR_INVALID_PARAMETER));
-    }
-
-    let owner = {
-        let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
-
-        let Some(&queue) = queues.queues.get(&handle) else {
-            return Ok(Err(ERROR_INVALID_HANDLE));
-        };
-
-        if queues.terminated.contains(&queue.id) {
-            return Ok(Err(995));
+) -> Result<Result<SubmissionOutcome, u32>, ExitReason> {
+    let kind = if port == 0 {
+        CallbackKind::XAsyncProvider
+    } else {
+        CallbackKind::XAsyncCompletion
+    };
+    let terminated_err = 995;
+    match schedule_callback_plan(
+        state,
+        teb,
+        memory,
+        handle,
+        port,
+        entry,
+        args,
+        Some(args),
+        delay_ms,
+        kind,
+        guest_hresult(Err(terminated_err)),
+    )? {
+        Ok(outcome) => Ok(Ok(outcome)),
+        Err(hr) => {
+            let code = (hr & 0xffff) as u32;
+            Ok(Err(if code == 0 { ERROR_NOT_SUPPORTED } else { code }))
         }
+    }
+}
 
-        match queue.modes[port as usize] {
-            MANUAL => {
-                let result = if port == 0 {
-                    queues.schedule_provider(0, handle, entry, args[1], args[0], delay_ms)
-                } else {
-                    queues.schedule_completion(args[0], handle, entry)
-                };
+struct ChainTask {
+    state: Arc<ServicesState>,
+    remaining: VecDeque<(u64, [u64; 4], Option<CallbackKind>)>,
+    current_kind: Option<CallbackKind>,
+    post_task: Option<Box<dyn CallbackTask>>,
+    return_value: u64,
+    in_post_task: bool,
+}
 
-                if result.is_ok() {
-                    state.gdk_queue_changed.notify_all();
+impl CallbackTask for ChainTask {
+    fn resume(
+        &mut self,
+        result: u64,
+        teb: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        if self.in_post_task {
+            return self
+                .post_task
+                .as_mut()
+                .expect("post task")
+                .resume(result, teb, memory);
+        }
+        if let Some(CallbackKind::XAsyncRunWork { block }) = self.current_kind.take() {
+            let hr = result & 0xffff_ffff;
+            if hr != 0x8000_000A
+                && let Some(outcome) =
+                    super::xasync::complete_from_run(&self.state, teb, memory, block, hr)?
+            {
+                for (entry, args) in outcome.monitors {
+                    self.remaining.push_back((entry, args, None));
                 }
-
-                return Ok(result);
-            }
-            THREAD_POOL => queue.id,
-            SERIALIZED_THREAD_POOL => {
-                let callback = ScheduledCallback {
-                    owner: 0,
-                    termination: false,
-                    ready_at: Instant::now() + Duration::from_millis(u64::from(delay_ms)),
-                    ready_ticks: state.hooks.is_attached().then(|| {
-                        state
-                            .clock
-                            .performance_count()
-                            .saturating_add(u64::from(delay_ms).saturating_mul(TICKS_PER_MILLI))
-                    }),
-                    invoke_args: Some(args),
-                    callback: GuestCallback {
-                        entry,
-                        context: 0,
-                        cancelled: false,
-                    },
-                };
-                let result = queues.submit(handle, port, callback);
-                if result.is_ok() {
-                    state.gdk_queue_changed.notify_all();
-                    state.hooks.signal();
+                if let Some((entry, args, kind)) = outcome.immediate {
+                    self.remaining.push_back((entry, args, Some(kind)));
                 }
-                return Ok(result);
             }
-            _ => return Ok(Err(ERROR_NOT_SUPPORTED)),
         }
-    };
-
-    // Delayed ordinary pool work enters the same scheduler-backed pending
-    // queue as serialized work. The scheduler starts it only at its deadline.
-    if !state.hooks.is_attached() {
-        return Ok(Err(ERROR_NOT_SUPPORTED));
-    }
-    if delay_ms != 0 {
-        let callback = ScheduledCallback {
-            owner: 0,
-            termination: false,
-            ready_at: Instant::now() + Duration::from_millis(u64::from(delay_ms)),
-            ready_ticks: Some(
-                state
-                    .clock
-                    .performance_count()
-                    .saturating_add(u64::from(delay_ms).saturating_mul(TICKS_PER_MILLI)),
-            ),
-            invoke_args: Some(args),
-            callback: GuestCallback {
-                entry,
-                context: 0,
-                cancelled: false,
-            },
-        };
-        let result = state
-            .gdk_queues
-            .lock()
-            .expect("GDK queue handle table")
-            .submit(handle, port, callback);
-        if result.is_ok() {
-            state.gdk_queue_changed.notify_all();
-            state.hooks.signal();
+        if let Some((entry, args, kind)) = self.remaining.pop_front() {
+            self.current_kind = kind;
+            return Ok(CallbackStep::Call { entry, args });
         }
-        return Ok(result);
-    }
-
-    let request = ThreadRequest {
-        stack: 0,
-        start: entry,
-        parameter: args[0],
-        suspended: false,
-        reservation: false,
-        id_output: 0,
-    };
-
-    let worker_handle = state.create_thread(teb, memory, &request)?;
-
-    if worker_handle == 0 {
-        return Ok(Err(ERROR_OUTOFMEMORY));
-    }
-
-    let (object, _) = state
-        .thread_handle(teb, worker_handle)
-        .map_err(|_| ExitReason::ServiceAbiViolation)?;
-
-    let worker_id = {
-        let guard = object.lock().expect("guest thread object");
-        match *guard {
-            Waitable::Thread { id, .. } => id,
-            _ => return Err(ExitReason::ServiceAbiViolation),
+        if let Some(post) = self.post_task.as_mut() {
+            self.in_post_task = true;
+            return post.resume(result, teb, memory);
         }
-    };
-
-    // create_thread initializes RCX. Populate the remaining ABI arguments
-    // before the cooperative scheduler can execute the new worker.
-    {
-        let mut table = state.threads.lock().expect("guest thread table");
-
-        let cpu = table
-            .threads
-            .get_mut(&worker_id)
-            .and_then(|thread| thread.cpu.as_mut())
-            .ok_or(ExitReason::ServiceAbiViolation)?;
-
-        cpu.set(Register::Rcx, args[0]);
-        cpu.set(Register::Rdx, args[1]);
-        cpu.set(Register::R8, args[2]);
-        cpu.set(Register::R9, args[3]);
+        Ok(CallbackStep::Return(self.return_value))
     }
+}
 
-    if !state.close_thread_waitable(worker_handle) {
+pub(super) fn finish_submission(
+    state: &Arc<ServicesState>,
+    outcome: SubmissionOutcome,
+    post_task: Option<Box<dyn CallbackTask>>,
+    return_value: u64,
+) -> Result<CallbackStart, ExitReason> {
+    let mut remaining: VecDeque<(u64, [u64; 4], Option<CallbackKind>)> = outcome
+        .monitors
+        .into_iter()
+        .map(|(entry, args)| (entry, args, None))
+        .collect();
+    if let Some((entry, args, kind)) = outcome.immediate {
+        remaining.push_back((entry, args, Some(kind)));
+    }
+    if let Some((entry, args, kind)) = remaining.pop_front() {
+        return Ok(CallbackStart::Call {
+            task: Box::new(ChainTask {
+                state: Arc::clone(state),
+                remaining,
+                current_kind: kind,
+                post_task,
+                return_value,
+                in_post_task: false,
+            }),
+            entry,
+            args,
+        });
+    }
+    if post_task.is_some() {
         return Err(ExitReason::ServiceAbiViolation);
     }
-
-    state
-        .gdk_queues
-        .lock()
-        .expect("GDK queue handle table")
-        .pool_workers
-        .push(PoolWorker {
-            id: worker_id,
-            owner,
-            port,
-            object,
-            finished: false,
-        });
-
-    state.hooks.signal();
-
-    Ok(Ok(()))
+    Ok(CallbackStart::Return(return_value))
 }
 
 /// Start at most one queued callback for a serialized port on each scheduler
@@ -1274,17 +1701,26 @@ pub(crate) fn pump_serialized_callback(
     parent_teb: u64,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    let item = {
+    let (completed_runs, item) = {
         let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
-        queues.refresh_pool_workers(Instant::now(), Some(state.clock.performance_count()));
-        let now = state.clock.performance_count();
+        let now = Instant::now();
+        let now_ticks = state.clock.performance_count();
+        let (worker_changed, completed_runs) = queues.refresh_pool_workers(now, Some(now_ticks));
+        let waiter_changed = queues.poll_waiters(None, parent_teb, now, Some(now_ticks));
+        if worker_changed || waiter_changed {
+            state.gdk_queue_changed.notify_all();
+            state.hooks.signal();
+        }
         let candidates: Vec<_> = queues
             .queues
             .values()
             .copied()
             .flat_map(|queue| (0..2).map(move |port| (queue, port)))
             .filter(|(queue, port)| {
-                matches!(queue.modes[*port], SERIALIZED_THREAD_POOL | THREAD_POOL)
+                matches!(
+                    queue.modes[*port],
+                    SERIALIZED_THREAD_POOL | THREAD_POOL | IMMEDIATE
+                )
             })
             .collect();
         let mut selected = None;
@@ -1303,7 +1739,7 @@ pub(crate) fn pump_serialized_callback(
                 continue;
             };
             let Some(index) = pending.iter().position(|item| {
-                item.owner == queue.id && item.ready_ticks.is_none_or(|deadline| deadline <= now)
+                item.owner == queue.id && item.ready_ticks.is_none_or(|deadline| deadline <= now_ticks)
             }) else {
                 continue;
             };
@@ -1311,66 +1747,67 @@ pub(crate) fn pump_serialized_callback(
             selected = Some((queue.id, port as u32, callback));
             break;
         }
-        selected
+        (completed_runs, selected)
     };
+    for (block, exit_code) in completed_runs {
+        let hr = u64::from(exit_code);
+        if hr != 0x8000_000A
+            && let Some(outcome) = super::xasync::complete_from_run(state, parent_teb, memory, block, hr)?
+            && let Some((entry, args, kind)) = outcome.immediate
+        {
+            let _ = spawn_pool_worker(state, parent_teb, memory, 0, 1, entry, args, kind)?;
+        }
+    }
     let Some((owner, port, callback)) = item else {
         return Ok(());
     };
+    if let CallbackKind::XAsyncRunWork { block } = callback.kind
+        && callback.callback.cancelled
+    {
+        let now = Instant::now();
+        let now_ticks = state.clock.performance_count();
+        {
+            let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
+            queues.callback_returned(
+                ReadyCallback {
+                    owner,
+                    port,
+                    termination: callback.termination,
+                    kind: callback.kind,
+                    callback: callback.callback,
+                    invoke_args: callback.invoke_args,
+                },
+                now,
+                Some(now_ticks),
+            );
+        }
+        if let Some(outcome) =
+            super::xasync::complete_from_run(state, parent_teb, memory, block, E_ABORT)?
+            && let Some((entry, args, kind)) = outcome.immediate
+        {
+            let _ = spawn_pool_worker(state, parent_teb, memory, 0, 1, entry, args, kind)?;
+        }
+        state.gdk_queue_changed.notify_all();
+        state.hooks.signal();
+        return Ok(());
+    }
     let args = callback.invoke_args.unwrap_or([
         callback.callback.context,
         u64::from(callback.callback.cancelled),
         0,
         0,
     ]);
-    let request = ThreadRequest {
-        stack: 0,
-        start: callback.callback.entry,
-        parameter: args[0],
-        suspended: false,
-        reservation: false,
-        id_output: 0,
-    };
-    let handle = state.create_thread(parent_teb, memory, &request)?;
-    if handle == 0 {
-        return Err(ExitReason::ServiceAbiViolation);
-    }
-    let (object, _) = state
-        .thread_handle(parent_teb, handle)
-        .map_err(|_| ExitReason::ServiceAbiViolation)?;
-    let worker_id = match *object.lock().expect("guest thread object") {
-        Waitable::Thread { id, .. } => id,
-        _ => return Err(ExitReason::ServiceAbiViolation),
-    };
-    {
-        let mut threads = state.threads.lock().expect("guest thread table");
-        let cpu = threads
-            .threads
-            .get_mut(&worker_id)
-            .and_then(|thread| thread.cpu.as_mut())
-            .ok_or(ExitReason::ServiceAbiViolation)?;
-        for (register, value) in [Register::Rcx, Register::Rdx, Register::R8, Register::R9]
-            .into_iter()
-            .zip(args)
-        {
-            cpu.set(register, value);
-        }
-    }
-    if !state.close_thread_waitable(handle) {
-        return Err(ExitReason::ServiceAbiViolation);
-    }
-    state
-        .gdk_queues
-        .lock()
-        .expect("GDK queue handle table")
-        .pool_workers
-        .push(PoolWorker {
-            id: worker_id,
-            owner,
-            port,
-            object,
-            finished: false,
-        });
-    state.hooks.signal();
+    spawn_pool_worker(
+        state,
+        parent_teb,
+        memory,
+        owner,
+        port,
+        callback.callback.entry,
+        args,
+        callback.kind,
+    )?
+    .map_err(|_| ExitReason::ServiceAbiViolation)?;
     Ok(())
 }
 
@@ -1381,7 +1818,10 @@ pub(crate) fn serialized_deadline(state: &ServicesState) -> Option<u64> {
         .values()
         .flat_map(|queue| {
             queue.ports.iter().enumerate().filter_map(|(port, handle)| {
-                if !matches!(queue.modes[port], SERIALIZED_THREAD_POOL | THREAD_POOL)
+                if !matches!(
+                    queue.modes[port],
+                    SERIALIZED_THREAD_POOL | THREAD_POOL | IMMEDIATE
+                )
                     || (queue.modes[port] == SERIALIZED_THREAD_POOL
                         && (queues
                             .serialized_dispatches
@@ -1412,115 +1852,194 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         ("XTaskQueueSubmitDelayedCallback", true),
     ] {
         let submit = Arc::clone(state);
-        registry.register_with_status(
+        registry.register_callback_task(
             MODULE,
             symbol,
             ServiceStatus::Partial,
-            move |args, cpu, memory| {
+            move |args, teb, memory, _| {
                 let (delay, context, entry) = if delayed {
                     let Ok(entry) = args.get(4, memory) else {
-                        return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)));
+                        return Ok(CallbackStart::Return(guest_hresult(Err(
+                            ERROR_INVALID_PARAMETER,
+                        ))));
                     };
                     (args.r8 as u32, args.r9, entry)
                 } else {
                     (0, args.r8, args.r9)
                 };
-                if entry == 0 || memory.fetch_instruction_byte(entry).is_err() {
-                    return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)));
-                }
-                let selector = args.rdx as u32;
-                let (mode, owner) = {
-                    let queues = submit.gdk_queues.lock().expect("GDK queue handle table");
-                    let Some(queue) = queues.queues.get(&args.rcx) else {
-                        return Ok(guest_hresult(Err(ERROR_INVALID_HANDLE)));
-                    };
-                    if queues.terminated.contains(&queue.id) {
-                        return Ok(E_ABORT);
+                match schedule_callback_plan(
+                    &submit,
+                    teb,
+                    memory,
+                    args.rcx,
+                    args.rdx as u32,
+                    entry,
+                    [context, 0, 0, 0],
+                    None,
+                    delay,
+                    CallbackKind::Standard,
+                    E_ABORT,
+                )? {
+                    Ok(outcome) => {
+                        finish_submission(&submit, outcome, None, HResult::OK.guest_return())
                     }
-                    let Some(mode) = queue.modes.get(selector as usize) else {
-                        return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)));
-                    };
-                    (*mode, queue.id)
-                };
-                if mode == THREAD_POOL && !delayed {
-                    let request = ThreadRequest {
-                        stack: 0,
-                        start: entry,
-                        parameter: context,
-                        suspended: false,
-                        reservation: false,
-                        id_output: 0,
-                    };
-                    let handle = match submit.create_thread(cpu.gs_base, memory, &request) {
-                        Ok(0) => return Ok(guest_hresult(Err(ERROR_OUTOFMEMORY))),
-                        Ok(handle) => handle,
-                        Err(reason) => return Err(reason),
-                    };
-                    // ThreadPool workers are implementation-owned. Closing the
-                    // object handle cannot stop the thread; it only keeps one
-                    // invisible handle per callback out of the guest namespace.
-                    // The object itself remains referenced here so termination
-                    // can observe the exact worker exit.
-                    let (worker_id, worker_object) = {
-                        let mut objects = submit.objects.lock().expect("guest object state");
-                        let Some(GuestObject::Waitable { state: object, .. }) =
-                            objects.handles.get(&handle)
-                        else {
-                            return Err(ExitReason::ServiceAbiViolation);
-                        };
-                        let id = match *object.lock().expect("guest thread object") {
-                            Waitable::Thread { id, .. } => id,
-                            _ => return Err(ExitReason::ServiceAbiViolation),
-                        };
-                        let object = Arc::clone(object);
-                        objects.handles.remove(&handle);
-                        (id, object)
-                    };
-                    submit
-                        .gdk_queues
-                        .lock()
-                        .expect("GDK queue handle table")
-                        .pool_workers
-                        .push(PoolWorker {
-                            id: worker_id,
-                            owner,
-                            port: selector,
-                            object: worker_object,
-                            finished: false,
-                        });
-                    return Ok(HResult::OK.guest_return());
+                    Err(hr) => Ok(CallbackStart::Return(hr)),
                 }
-                if mode == THREAD_POOL && !submit.hooks.is_attached() {
-                    return Ok(guest_hresult(Err(ERROR_NOT_SUPPORTED)));
-                }
-                let ready_ticks = submit.hooks.is_attached().then(|| {
-                    submit
-                        .clock
-                        .performance_count()
-                        .saturating_add(u64::from(delay).saturating_mul(TICKS_PER_MILLI))
-                });
-                let callback = ScheduledCallback {
-                    owner: 0,
-                    termination: false,
-                    ready_at: Instant::now() + Duration::from_millis(u64::from(delay)),
-                    ready_ticks,
-                    invoke_args: None,
-                    callback: GuestCallback {
-                        entry,
-                        context,
-                        cancelled: false,
-                    },
-                };
-                let mut queues = submit.gdk_queues.lock().expect("GDK queue handle table");
-                let result = queues.submit(args.rcx, selector, callback);
-                if result.is_ok() {
-                    submit.gdk_queue_changed.notify_all();
-                    submit.hooks.signal();
-                }
-                Ok(guest_hresult(result))
             },
         );
     }
+
+    let register_monitor = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XTaskQueueRegisterMonitor",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            let mut queues = register_monitor
+                .gdk_queues
+                .lock()
+                .expect("GDK queue handle table");
+            Ok(guest_hresult(queues.register_monitor(
+                args.rcx,
+                args.rdx,
+                args.r8,
+                args.r9,
+                memory,
+            )))
+        },
+    );
+
+    let unregister_monitor = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XTaskQueueUnregisterMonitor",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            unregister_monitor
+                .gdk_queues
+                .lock()
+                .expect("GDK queue handle table")
+                .unregister_monitor(args.rcx, args.rdx);
+            Ok(0)
+        },
+    );
+
+    let register_waiter = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XTaskQueueRegisterWaiter",
+        ServiceStatus::Partial,
+        move |args, _, memory| {
+            let queue = args.rcx;
+            let port = args.rdx as u32;
+            let wait_handle = args.r8;
+            let context = args.r9;
+            let Ok(entry) = args.get(4, memory) else {
+                return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)));
+            };
+            let Ok(token_out) = args.get(5, memory) else {
+                return Ok(guest_hresult(Err(ERROR_INVALID_PARAMETER)));
+            };
+            let waitable = {
+                let objects = register_waiter
+                    .objects
+                    .lock()
+                    .expect("guest object state");
+                match super::events::waitable_for_handle(
+                    objects.handles.get(&wait_handle),
+                    wait_handle,
+                ) {
+                    Ok(waitable) => Arc::clone(waitable),
+                    Err(err) => return Ok(guest_hresult(Err(err))),
+                }
+            };
+            let result = {
+                let mut queues = register_waiter
+                    .gdk_queues
+                    .lock()
+                    .expect("GDK queue handle table");
+                queues.register_waiter(queue, port, waitable, context, entry, token_out, memory)
+            };
+            match result {
+                Ok(()) => {
+                    register_waiter.gdk_queue_changed.notify_all();
+                    register_waiter.hooks.signal();
+                    Ok(HResult::OK.guest_return())
+                }
+                Err(hr) => Ok(hr),
+            }
+        },
+    );
+
+    let unregister_waiter = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XTaskQueueUnregisterWaiter",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            unregister_waiter
+                .gdk_queues
+                .lock()
+                .expect("GDK queue handle table")
+                .unregister_waiter(args.rcx, args.rdx);
+            Ok(0)
+        },
+    );
+
+    let is_empty = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XTaskQueueIsEmpty",
+        ServiceStatus::Partial,
+        move |args, _, _| {
+            let empty = is_empty
+                .gdk_queues
+                .lock()
+                .expect("GDK queue handle table")
+                .port_is_empty(args.rcx, args.rdx as u32);
+            Ok(u64::from(empty == Some(true)))
+        },
+    );
+
+    let set_time_sensitive = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XThreadSetTimeSensitive",
+        ServiceStatus::Partial,
+        move |args, cpu, _| {
+            let mut queues = set_time_sensitive
+                .gdk_queues
+                .lock()
+                .expect("GDK queue handle table");
+            if args.rcx & 0xff != 0 {
+                queues.time_sensitive.insert(cpu.gs_base);
+            } else {
+                queues.time_sensitive.remove(&cpu.gs_base);
+            }
+            Ok(HResult::OK.guest_return())
+        },
+    );
+
+    let is_time_sensitive = Arc::clone(state);
+    registry.register_with_status(
+        MODULE,
+        "XThreadIsTimeSensitive",
+        ServiceStatus::Partial,
+        move |_, cpu, _| {
+            let queues = is_time_sensitive
+                .gdk_queues
+                .lock()
+                .expect("GDK queue handle table");
+            Ok(u64::from(queues.time_sensitive.contains(&cpu.gs_base)))
+        },
+    );
+
+    registry.register_with_status(
+        MODULE,
+        "XThreadAssertNotTimeSensitive",
+        ServiceStatus::Partial,
+        move |_, _, _| Ok(0),
+    );
     // The process queue pair: one machine-wide slot the blockless XAsync
     // operations fall back to, exactly as the documentation describes the
     // arrangement. Set validates the handle is a live queue; Get answers
@@ -1732,5 +2251,531 @@ mod wave80_lifecycle_tests {
         queues.close_all();
 
         assert_eq!(queues.active_runtime_resources(), 0);
+    }
+}
+
+#[cfg(test)]
+mod phoenix_queue_completion_tests {
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::import_table::ImportName;
+    use crate::memory::MemoryPermissions;
+    use crate::services::{MockClock, register_standard_services};
+
+    #[test]
+    fn composite_queue_preserves_source_port_modes() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x1800);
+        let create = registry.binding(MODULE, "XTaskQueueCreate").unwrap().handler.clone();
+        let get_port = registry.binding(MODULE, "XTaskQueueGetPort").unwrap().handler.clone();
+        let composite = registry
+            .binding(MODULE, "XTaskQueueCreateComposite")
+            .unwrap()
+            .handler
+            .clone();
+        let close = registry
+            .binding(MODULE, "XTaskQueueCloseHandle")
+            .unwrap()
+            .handler
+            .clone();
+
+        // Queue 1: (IMMEDIATE, MANUAL), Queue 2: (MANUAL, IMMEDIATE)
+        assert_eq!(
+            create(
+                &Win64Args {
+                    rcx: u64::from(IMMEDIATE),
+                    rdx: u64::from(MANUAL),
+                    r8: 0x1000,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let q1 = memory.read_u64(0x1000).unwrap();
+        assert_eq!(
+            create(
+                &Win64Args {
+                    rcx: u64::from(MANUAL),
+                    rdx: u64::from(IMMEDIATE),
+                    r8: 0x1008,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let q2 = memory.read_u64(0x1008).unwrap();
+
+        assert_eq!(
+            get_port(
+                &Win64Args {
+                    rcx: q1,
+                    rdx: 0,
+                    r8: 0x1010,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let p_imm = memory.read_u64(0x1010).unwrap();
+        assert_eq!(
+            get_port(
+                &Win64Args {
+                    rcx: q2,
+                    rdx: 0,
+                    r8: 0x1018,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let p_man = memory.read_u64(0x1018).unwrap();
+
+        assert_eq!(
+            composite(
+                &Win64Args {
+                    rcx: p_imm,
+                    rdx: p_man,
+                    r8: 0x1020,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let comp = memory.read_u64(0x1020).unwrap();
+        assert_eq!(
+            state.gdk_queues.lock().unwrap().queues[&comp].modes,
+            [IMMEDIATE, MANUAL]
+        );
+        let _ = close(
+            &Win64Args {
+                rcx: q1,
+                rdx: 0,
+                r8: 0,
+                r9: 0,
+                rsp: 0x1800,
+            },
+            &mut cpu,
+            &mut memory,
+        );
+        let _ = close(
+            &Win64Args {
+                rcx: q2,
+                rdx: 0,
+                r8: 0,
+                r9: 0,
+                rsp: 0x1800,
+            },
+            &mut cpu,
+            &mut memory,
+        );
+        assert!(state.gdk_queues.lock().unwrap().contains(comp));
+    }
+
+    #[test]
+    fn immediate_mode_and_monitors_and_waiters_and_time_sensitivity() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x3000, 0x1000, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        let mut cpu = CpuState::new(0x1000, 0x1800);
+
+        // Thread time sensitivity
+        let set_ts = registry
+            .binding(MODULE, "XThreadSetTimeSensitive")
+            .unwrap()
+            .handler
+            .clone();
+        let is_ts = registry
+            .binding(MODULE, "XThreadIsTimeSensitive")
+            .unwrap()
+            .handler
+            .clone();
+        let assert_not_ts = registry
+            .binding(MODULE, "XThreadAssertNotTimeSensitive")
+            .unwrap()
+            .handler
+            .clone();
+        let base_args = Win64Args {
+            rcx: 0,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: 0x1800,
+        };
+        assert_eq!(is_ts(&base_args, &mut cpu, &mut memory).unwrap(), 0);
+        assert_eq!(
+            set_ts(
+                &Win64Args {
+                    rcx: 1,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(is_ts(&base_args, &mut cpu, &mut memory).unwrap(), 1);
+        assert_eq!(
+            set_ts(
+                &Win64Args {
+                    rcx: 0,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(is_ts(&base_args, &mut cpu, &mut memory).unwrap(), 0);
+        assert_eq!(assert_not_ts(&base_args, &mut cpu, &mut memory).unwrap(), 0);
+
+        // Immediate mode + monitor registration
+        let create = registry.binding(MODULE, "XTaskQueueCreate").unwrap().handler.clone();
+        assert_eq!(
+            create(
+                &Win64Args {
+                    rcx: u64::from(IMMEDIATE),
+                    rdx: u64::from(MANUAL),
+                    r8: 0x1000,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let q = memory.read_u64(0x1000).unwrap();
+
+        let reg_mon = registry
+            .binding(MODULE, "XTaskQueueRegisterMonitor")
+            .unwrap()
+            .handler
+            .clone();
+        let unreg_mon = registry
+            .binding(MODULE, "XTaskQueueUnregisterMonitor")
+            .unwrap()
+            .handler
+            .clone();
+        assert_eq!(
+            reg_mon(
+                &Win64Args {
+                    rcx: q,
+                    rdx: 0x55,
+                    r8: 0x3000,
+                    r9: 0x1008,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let mon_token = memory.read_u64(0x1008).unwrap();
+        assert_ne!(mon_token, 0);
+
+        // Submit to IMMEDIATE port 0: monitor fires first, then immediate callback
+        let start = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XTaskQueueSubmitCallback".into()),
+                &Win64Args {
+                    rcx: q,
+                    rdx: 0,
+                    r8: 0x77,
+                    r9: 0x3000,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap();
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = start
+        else {
+            panic!("expected monitor + immediate call chain");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args, [0x55, q, 0, 0]);
+        let CallbackStep::Call { entry, args } = task.resume(0, 0, &mut memory).unwrap() else {
+            panic!("expected immediate callback after monitor");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args, [0x77, 0, 0, 0]);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+
+        // Unregister monitor and verify only immediate callback runs
+        assert_eq!(
+            unreg_mon(
+                &Win64Args {
+                    rcx: q,
+                    rdx: mon_token,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let start = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XTaskQueueSubmitCallback".into()),
+                &Win64Args {
+                    rcx: q,
+                    rdx: 0,
+                    r8: 0x88,
+                    r9: 0x3000,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap();
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = start
+        else {
+            panic!("expected immediate callback");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args, [0x88, 0, 0, 0]);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(0)
+        ));
+
+        // Waiter registration on MANUAL port 1 with auto-reset event
+        let create_event = registry
+            .binding("kernel32.dll", "CreateEventW")
+            .unwrap()
+            .handler
+            .clone();
+        let set_event = registry
+            .binding("kernel32.dll", "SetEvent")
+            .unwrap()
+            .handler
+            .clone();
+        let ev = create_event(
+            &Win64Args {
+                rcx: 0,
+                rdx: 0,
+                r8: 0,
+                r9: 0,
+                rsp: 0x1800,
+            },
+            &mut cpu,
+            &mut memory,
+        )
+        .unwrap();
+        assert_ne!(ev, 0);
+
+        let reg_waiter = registry
+            .binding(MODULE, "XTaskQueueRegisterWaiter")
+            .unwrap()
+            .handler
+            .clone();
+        let unreg_waiter = registry
+            .binding(MODULE, "XTaskQueueUnregisterWaiter")
+            .unwrap()
+            .handler
+            .clone();
+        memory.write_u64(0x1828, 0x3000).unwrap();
+        memory.write_u64(0x1830, 0x1028).unwrap();
+        assert_eq!(
+            reg_waiter(
+                &Win64Args {
+                    rcx: q,
+                    rdx: 1,
+                    r8: ev,
+                    r9: 0x99,
+                    rsp: 0x1800,
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        let waiter_token = memory.read_u64(0x1028).unwrap();
+        assert_ne!(waiter_token, 0);
+
+        // Unsignaled event -> dispatch returns 0
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: q,
+                        rdx: 1,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+
+        // Signal event -> dispatch fires waiter once
+        assert_eq!(
+            set_event(
+                &Win64Args {
+                    rcx: ev,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            1
+        );
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XTaskQueueDispatch".into()),
+                &Win64Args {
+                    rcx: q,
+                    rdx: 1,
+                    r8: 0,
+                    r9: 0,
+                    rsp: 0x1800,
+                },
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("expected waiter callback on dispatch");
+        };
+        assert_eq!(entry, 0x3000);
+        assert_eq!(args, [0x99, 0, 0, 0]);
+        assert!(matches!(
+            task.resume(0, 0, &mut memory).unwrap(),
+            CallbackStep::Return(1)
+        ));
+
+        // Auto-reset consumed signal -> second dispatch returns 0
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: q,
+                        rdx: 1,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
+
+        // Unregister waiter, signal again -> dispatch returns 0
+        assert_eq!(
+            unreg_waiter(
+                &Win64Args {
+                    rcx: q,
+                    rdx: waiter_token,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            set_event(
+                &Win64Args {
+                    rcx: ev,
+                    ..base_args
+                },
+                &mut cpu,
+                &mut memory,
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matches!(
+            registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XTaskQueueDispatch".into()),
+                    &Win64Args {
+                        rcx: q,
+                        rdx: 1,
+                        r8: 0,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap(),
+            CallbackStart::Return(0)
+        ));
     }
 }

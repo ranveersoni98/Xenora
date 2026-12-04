@@ -32,12 +32,12 @@
 
 use super::ServicesState;
 use super::authored_dll_contract::EXPORTS;
-use crate::cpu::{CpuState, ExitReason};
+use crate::cpu::ExitReason;
 use crate::import_table::ImportName;
 use crate::imports::{ImportRegistry, MethodGuard, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 const DLL: &str = "xgameruntime.dll";
 /// Registration key for interface-slot services. It is never a loadable guest
@@ -108,10 +108,11 @@ const THREADING_SLOTS: [&str; 28] = [
 /// Slots forwarded to the named export of the same name, with the number of
 /// arguments that export consumes after `this`. The count comes from the
 /// handler Xenora already registers, so the slot and the export agree.
-const ALIAS_ARITY: [(&str, u8); 18] = [
+const ALIAS_ARITY: [(&str, u8); 27] = [
     ("XAsyncGetStatus", 2),
     ("XAsyncGetResultSize", 2),
     ("XAsyncCancel", 1),
+    ("XAsyncRun", 2),
     ("XAsyncBegin", 5),
     ("XAsyncSchedule", 2),
     ("XAsyncComplete", 3),
@@ -124,9 +125,17 @@ const ALIAS_ARITY: [(&str, u8); 18] = [
     ("XTaskQueueCloseHandle", 1),
     ("XTaskQueueSubmitCallback", 4),
     ("XTaskQueueSubmitDelayedCallback", 5),
+    ("XTaskQueueRegisterWaiter", 6),
+    ("XTaskQueueUnregisterWaiter", 2),
     ("XTaskQueueTerminate", 4),
+    ("XTaskQueueRegisterMonitor", 4),
+    ("XTaskQueueUnregisterMonitor", 2),
     ("XTaskQueueGetCurrentProcessTaskQueue", 1),
     ("XTaskQueueSetCurrentProcessTaskQueue", 1),
+    ("XThreadSetTimeSensitive", 1),
+    ("XTaskQueueIsEmpty", 2),
+    ("XThreadAssertNotTimeSensitive", 0),
+    ("XThreadIsTimeSensitive", 0),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,7 +162,6 @@ struct Inner {
     next_serial: u32,
     vtable: Vec<u64>,
     vtable_address: Option<u64>,
-    time_sensitive: BTreeSet<u64>,
     reports: VecDeque<ErrorRecord>,
 }
 
@@ -214,7 +222,6 @@ impl Inner {
 /// One session's private runtime export surface.
 pub struct PrivateRuntimeApi {
     inner: Arc<Mutex<Inner>>,
-    state: Weak<ServicesState>,
 }
 
 fn fault(error: MemoryError) -> ExitReason {
@@ -499,61 +506,6 @@ fn release(
     Ok(u64::from(remaining))
 }
 
-fn set_time_sensitive(inner: &Arc<Mutex<Inner>>, args: &Win64Args, cpu: &CpuState) -> u64 {
-    if !owned(inner, args.rcx) {
-        return E_INVALIDARG;
-    }
-    let mut inner = inner.lock().expect("private runtime state");
-    let teb = cpu.gs_base;
-    let previous = inner.time_sensitive.contains(&teb);
-    if args.rdx & 0xff != 0 {
-        inner.time_sensitive.insert(teb);
-    } else {
-        inner.time_sensitive.remove(&teb);
-    }
-    // The documented answer is whether the thread was already time sensitive.
-    u64::from(previous)
-}
-
-fn is_time_sensitive(inner: &Arc<Mutex<Inner>>, args: &Win64Args, cpu: &CpuState) -> u64 {
-    if !owned(inner, args.rcx) {
-        return E_INVALIDARG;
-    }
-    let inner = inner.lock().expect("private runtime state");
-    u64::from(inner.time_sensitive.contains(&cpu.gs_base))
-}
-
-fn assert_not_time_sensitive(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
-    if !owned(inner, args.rcx) {
-        return E_INVALIDARG;
-    }
-    // Xenora models the flag for the two queries above but enforces nothing,
-    // so there is no assertion to raise here.
-    S_OK
-}
-
-fn task_queue_is_empty(
-    inner: &Arc<Mutex<Inner>>,
-    state: &Weak<ServicesState>,
-    args: &Win64Args,
-) -> u64 {
-    if !owned(inner, args.rcx) {
-        return E_INVALIDARG;
-    }
-    let Some(state) = state.upgrade() else {
-        return 0;
-    };
-    let port = args.r8 as u32;
-    let empty = state
-        .gdk_queues
-        .lock()
-        .expect("GDK queue handle table")
-        .port_is_empty(args.rdx, port);
-    // An unknown handle or port is not known to be empty. A Boolean-returning
-    // method answers a Boolean, never an HRESULT.
-    if empty == Some(true) { 1 } else { 0 }
-}
-
 fn not_implemented(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
     if !owned(inner, args.rcx) {
         return E_INVALIDARG;
@@ -636,10 +588,8 @@ pub fn register_private_runtime_exports(
             .try_ordinal_alias(DLL, name, ordinal)
             .map_err(|_| "runtime export ordinal conflict")?;
     }
-    Ok(PrivateRuntimeApi {
-        inner,
-        state: Arc::downgrade(state),
-    })
+    let _ = state;
+    Ok(PrivateRuntimeApi { inner })
 }
 
 impl PrivateRuntimeApi {
@@ -731,50 +681,12 @@ impl PrivateRuntimeApi {
     ) -> Result<(), &'static str> {
         let shared = Arc::clone(&self.inner);
         match name {
-            "XAsyncRun"
-            | "XAsyncBeginAlloc"
-            | "XTaskQueueRegisterWaiter"
-            | "XTaskQueueUnregisterWaiter"
-            | "XTaskQueueRegisterMonitor"
-            | "XTaskQueueUnregisterMonitor" => {
+            "XAsyncBeginAlloc" => {
                 registry.register_with_status(
                     SLOTS,
                     name,
                     ServiceStatus::Stub,
                     move |args, _, _| Ok(not_implemented(&shared, args)),
-                );
-            }
-            "XThreadSetTimeSensitive" => {
-                registry.register_with_status(
-                    SLOTS,
-                    name,
-                    ServiceStatus::Partial,
-                    move |args, cpu, _| Ok(set_time_sensitive(&shared, args, cpu)),
-                );
-            }
-            "XTaskQueueIsEmpty" => {
-                let state = Weak::clone(&self.state);
-                registry.register_with_status(
-                    SLOTS,
-                    name,
-                    ServiceStatus::Partial,
-                    move |args, _, _| Ok(task_queue_is_empty(&shared, &state, args)),
-                );
-            }
-            "XThreadAssertNotTimeSensitive" => {
-                registry.register_with_status(
-                    SLOTS,
-                    name,
-                    ServiceStatus::Partial,
-                    move |args, _, _| Ok(assert_not_time_sensitive(&shared, args)),
-                );
-            }
-            "XThreadIsTimeSensitive" => {
-                registry.register_with_status(
-                    SLOTS,
-                    name,
-                    ServiceStatus::Partial,
-                    move |args, cpu, _| Ok(is_time_sensitive(&shared, args, cpu)),
                 );
             }
             _ => return Err("unknown interface slot"),
@@ -793,7 +705,7 @@ fn alias_arity(name: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::Register;
+    use crate::cpu::{CpuState, Register};
     use crate::memory::MemoryPermissions;
     use crate::services::{MockClock, register_standard_services};
 

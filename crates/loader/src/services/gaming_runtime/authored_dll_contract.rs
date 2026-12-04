@@ -84,13 +84,12 @@ impl State {
         if !admitted {
             return VERSION_MISMATCH;
         }
-        if let Some(previous) = self.request {
-            if previous.gdk_version != request.gdk_version
+        if let Some(previous) = self.request
+            && (previous.gdk_version != request.gdk_version
                 || previous.services_version != request.services_version
-                || previous.mode.zip(request.mode).is_some_and(|(a, b)| a != b)
-            {
-                return INVALID_ARGUMENT;
-            }
+                || previous.mode.zip(request.mode).is_some_and(|(a, b)| a != b))
+        {
+            return INVALID_ARGUMENT;
         }
         let Some(refs) = self.refs.checked_add(1) else {
             return UNSUPPORTED;

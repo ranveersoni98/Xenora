@@ -6,8 +6,9 @@
 //! Sources: Microsoft Learn and the public headers `combaseapi.h` and
 //! `objbase.h` (`CoInitializeEx`, `CoUninitialize`, `CoCreateGuid`,
 //! `StringFromGUID2`, `CLSIDFromString`, `CoCreateInstance`, `CoTaskMemAlloc`,
-//! `CoTaskMemFree`, `CoTaskMemRealloc`), the `COINIT` enumeration, and
-//! `propidl.h` for the `PROPVARIANT` layout and `PropVariantClear`.
+//! `CoTaskMemFree`, `CoTaskMemRealloc`, `CoRegisterPSClsid` and
+//! `CoGetPSClsid`), the `COINIT` enumeration, and `propidl.h` for the
+//! `PROPVARIANT` layout and `PropVariantClear`.
 //!
 //! The runtime exposes a limited WASAPI activation route. An explicitly enabled synthetic
 //! fixture supplies one class for local host-vtable tests. `PropVariantClear`
@@ -31,6 +32,10 @@ pub(crate) const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 pub(crate) const E_POINTER: i32 = 0x8000_4003u32 as i32;
 /// `E_UNEXPECTED`: the host had no entropy for a new GUID.
 pub(crate) const E_UNEXPECTED: i32 = 0x8000_FFFFu32 as i32;
+/// `E_OUTOFMEMORY`.
+pub(crate) const E_OUTOFMEMORY: i32 = 0x8007_000eu32 as i32;
+/// `REGDB_E_IIDNOTREG`: no proxy/stub CLSID is registered for the interface.
+pub(crate) const REGDB_E_IIDNOTREG: i32 = 0x8004_0155u32 as i32;
 /// `RPC_E_CHANGED_MODE`: the thread already chose the other apartment model.
 pub(crate) const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 /// `CO_E_CLASSSTRING`: the text is not a CLSID string.
@@ -55,6 +60,10 @@ const GUID_TEXT_BYTES: usize = GUID_TEXT_UNITS as usize * 2;
 /// A CLSID string is never longer than its braced form; anything longer is not
 /// one, and bounding the scan keeps a missing terminator from running away.
 const MAX_GUID_TEXT_UNITS: usize = 64;
+/// Bound on process-local IID-to-proxy/stub-CLSID registrations. The public
+/// contract has no revocation entry point for this table, so the in-memory
+/// mapping cannot grow without limit.
+const MAX_PROXY_STUB_REGISTRATIONS: usize = 1024;
 
 /// `PROPVARIANT` on x64: the type word, three reserved words, then a 16-byte
 /// union.
@@ -126,6 +135,8 @@ pub(crate) struct Com {
     /// from the process heap so that a block freed with the wrong free cannot
     /// appear to succeed.
     task_heap: Option<u64>,
+    /// Process-local proxy/stub CLSIDs registered by interface ID.
+    proxy_stub_clsids: BTreeMap<[u8; 16], [u8; 16]>,
 }
 
 impl Com {
@@ -258,6 +269,23 @@ impl Com {
     fn task_heap(&self, memory: &GuestMemory) -> Option<u64> {
         self.task_heap.filter(|heap| memory.has_heap(*heap))
     }
+
+    fn register_proxy_stub_clsid(&mut self, iid: [u8; 16], clsid: [u8; 16]) -> bool {
+        if self.proxy_stub_clsids.len() >= MAX_PROXY_STUB_REGISTRATIONS
+            && !self.proxy_stub_clsids.contains_key(&iid)
+        {
+            return false;
+        }
+        // Microsoft does not specify the result of registering one IID again.
+        // Xenora keeps one deterministic mapping per IID, as the registry's
+        // single ProxyStubClsid32 value does.
+        self.proxy_stub_clsids.insert(iid, clsid);
+        true
+    }
+
+    fn proxy_stub_clsid(&self, iid: &[u8; 16]) -> Option<[u8; 16]> {
+        self.proxy_stub_clsids.get(iid).copied()
+    }
 }
 
 /// `CoInitializeEx`: record the apartment for the calling thread.
@@ -320,6 +348,52 @@ pub(super) fn host_entropy(bytes: &mut [u8]) -> bool {
         let _ = bytes;
         false
     }
+}
+
+fn read_guid_bytes(memory: &GuestMemory, address: u64) -> Outcome<[u8; 16]> {
+    let mut bytes = [0u8; 16];
+    memory.read_bytes(address, &mut bytes).map_err(fault)?;
+    Ok(bytes)
+}
+
+/// `CoRegisterPSClsid`: register one process-local IID-to-proxy/stub-CLSID
+/// mapping. No COM apartment initialization is required by the documented
+/// contract, and Xenora does not impose one.
+pub(crate) fn co_register_ps_clsid(
+    context: &mut ServiceContext<'_>,
+    iid_address: u64,
+    clsid_address: u64,
+) -> Outcome<i32> {
+    if iid_address == 0 || clsid_address == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let iid = read_guid_bytes(context.memory, iid_address)?;
+    let clsid = read_guid_bytes(context.memory, clsid_address)?;
+    let registered = context.state.com().register_proxy_stub_clsid(iid, clsid);
+    Ok(if registered { S_OK } else { E_OUTOFMEMORY })
+}
+
+/// `CoGetPSClsid`: query Xenora's process-local proxy/stub CLSID mappings.
+/// Host registry discovery and type-library marshaler lookup remain outside
+/// this bounded implementation.
+pub(crate) fn co_get_ps_clsid(
+    context: &mut ServiceContext<'_>,
+    iid_address: u64,
+    output: OutPtr<16>,
+) -> Outcome<i32> {
+    if iid_address == 0 || output.0 == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let iid = read_guid_bytes(context.memory, iid_address)?;
+    output.check_write(context.memory).map_err(fault)?;
+    let result = context.state.com().proxy_stub_clsid(&iid);
+    let bytes = result.unwrap_or([0; 16]);
+    output.store(context.memory, bytes).map_err(fault)?;
+    Ok(if result.is_some() {
+        S_OK
+    } else {
+        REGDB_E_IIDNOTREG
+    })
 }
 
 /// `StringFromGUID2`: render a GUID as `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`.
@@ -861,6 +935,28 @@ mod tests {
         assert!(!com.uninitialize(1));
         assert_eq!(com.initialize(1, true), Ok(S_OK));
         assert_ne!(com.membership(1), Some(membership));
+    }
+
+    #[test]
+    fn proxy_stub_registration_is_bounded_and_replaces_deterministically() {
+        let mut com = Com::default();
+        let key = |index: usize| {
+            let mut bytes = [0xA5; 16];
+            bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            bytes
+        };
+        for index in 0..MAX_PROXY_STUB_REGISTRATIONS {
+            assert!(com.register_proxy_stub_clsid(key(index), [index as u8; 16]));
+        }
+        assert!(!com.register_proxy_stub_clsid(key(MAX_PROXY_STUB_REGISTRATIONS), [0xEE; 16]));
+
+        assert!(com.register_proxy_stub_clsid(key(7), [0x42; 16]));
+        assert_eq!(com.proxy_stub_clsid(&key(7)), Some([0x42; 16]));
+        assert_eq!(com.proxy_stub_clsid(&key(8)), Some([8; 16]));
+        assert_eq!(
+            com.proxy_stub_clsid(&key(MAX_PROXY_STUB_REGISTRATIONS)),
+            None
+        );
     }
 
     #[test]

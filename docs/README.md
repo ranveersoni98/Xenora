@@ -76,6 +76,7 @@ retired prototype's fixture and coverage record is in
 - [Performance telemetry](app/performance.md) — Measured session metrics, bounded history, export and Instruments signposts.
 - [Packaged scene fixture](../fixtures/pe/package-scene/README.md) — Relocate a guest DLL, render two reference frames and export the guest file through the CLI.
 - [GDeflate tiled streams](runtime/gdeflate.md) — Bounded clean-room tiled-stream decoding, validation limits, vector provenance and non-goals.
+- [Native audio DSP utilities](runtime/audio-dsp.md) — Original biquad, state-variable, dynamics, delay and environmental-reverb primitives, validation boundaries, independent vectors and measured local cost; explicitly not XAudio2 effect-chain compatibility.
 - [Guest audio runtime](runtime/xaudio2.md) — XAudio2 voices and deferred commands, PCM and ADPCM decoding, audio routing, guest callback scheduling, the native CoreAudio sink and the WASAPI render boundary.
 - [DirectStorage-style host streaming](runtime/directstorage.md) — Bounded host queues, status/fence/event markers, cancellation, memory reads and LZ4 frame decompression, with explicit guest-ABI exclusions.
 - [Host save containers](runtime/save.md) — Bounded local provider/container/blob persistence with atomic multi-blob updates, quotas, corruption detection and explicit cloud and guest-ABI limits.

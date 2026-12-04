@@ -3091,9 +3091,9 @@ pub(crate) mod handlers {
     // handlers stay together; the generated adapters still reach them here.
     pub(crate) use super::com::{
         clsid_from_string, co_create_guid, co_create_instance, co_create_instance_ex,
-        co_get_class_object, co_initialize, co_initialize_ex, co_task_mem_alloc, co_task_mem_free,
-        co_task_mem_realloc, co_uninitialize, iid_from_string, prop_variant_clear,
-        string_from_guid2,
+        co_get_class_object, co_get_ps_clsid, co_initialize, co_initialize_ex,
+        co_register_ps_clsid, co_task_mem_alloc, co_task_mem_free, co_task_mem_realloc,
+        co_uninitialize, iid_from_string, prop_variant_clear, string_from_guid2,
     };
 
     // Event tracing and UUID services.
@@ -3140,11 +3140,11 @@ pub(crate) mod handlers {
 
     // Extended COM infrastructure services.
     pub(crate) use super::com_ext::{
-        co_create_free_threaded_marshaler, co_decrement_mta_usage, co_get_apartment_type,
-        co_get_interface_and_release_stream, co_get_marshal_size_max, co_increment_mta_usage,
-        co_marshal_inter_thread_interface_in_stream, co_marshal_interface, co_release_marshal_data,
-        co_unmarshal_interface, co_wait_for_multiple_handles, create_stream_on_hglobal,
-        ro_get_agile_reference,
+        co_create_free_threaded_marshaler, co_decrement_mta_usage, co_disconnect_object,
+        co_get_apartment_type, co_get_interface_and_release_stream, co_get_marshal_size_max,
+        co_increment_mta_usage, co_marshal_inter_thread_interface_in_stream, co_marshal_interface,
+        co_release_marshal_data, co_unmarshal_interface, co_wait_for_multiple_handles,
+        create_stream_on_hglobal, ro_get_agile_reference,
     };
 
     // COM call-context services. Their guest-object paths use the existing

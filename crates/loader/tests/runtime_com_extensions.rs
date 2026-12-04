@@ -25,6 +25,7 @@ const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoUnmarshalInterface"),
     (COM, "CoGetInterfaceAndReleaseStream"),
     (COM, "CoReleaseMarshalData"),
+    (COM, "CoDisconnectObject"),
     (COM, "RoGetAgileReference"),
     (KERNEL32, "CreateEventW"),
     (KERNEL32, "CloseHandle"),
@@ -346,6 +347,51 @@ fn agile_reference_resolves_host_objects_with_reference_lifetime() {
         guest.call("RoGetAgileReference", &[9, IID + 0x20, 0xdead, OUT]),
         E_INVALIDARG
     );
+}
+
+#[test]
+fn co_disconnect_object_is_bounded_to_zero_remote_connections() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    let stream = create_stream(&mut guest);
+
+    assert_eq!(
+        guest.call("CoDisconnectObject", &[stream, 0]),
+        CO_E_NOTINITIALIZED
+    );
+    assert_eq!(guest.call("CoInitializeEx", &[0, 0]), S_OK);
+    assert_eq!(guest.call("CoDisconnectObject", &[0, 0]), E_INVALIDARG);
+    assert_eq!(guest.call("CoDisconnectObject", &[stream, 1]), E_INVALIDARG);
+    assert_eq!(
+        guest.call("CoDisconnectObject", &[0xdead_beef, 0]),
+        E_INVALIDARG
+    );
+    // Xenora currently has no remote-process connections for any object. For a
+    // recognized object, deleting that empty connection set is therefore a
+    // truthful no-op rather than a claim that wire marshaling exists.
+    assert_eq!(guest.call("CoDisconnectObject", &[stream, 0]), S_OK);
+    // The no-op must not consume or manufacture object references.
+    assert_eq!(invoke(&mut guest, ADDREF, stream, 0, 0, 0), 2);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 1);
+
+    // In-process marshal records are not remote-process connections. They
+    // remain governed by the normal marshal/unmarshal ownership rules.
+    guest.memory.write_bytes(IID, &iid_stream()).unwrap();
+    assert_eq!(
+        guest.call("CoMarshalInterface", &[stream, IID, stream, 3, 0, 0]),
+        S_OK
+    );
+    assert_eq!(invoke(&mut guest, SEEK, stream, 0, 0, 0), S_OK);
+    assert_eq!(guest.call("CoDisconnectObject", &[stream, 0]), S_OK);
+    assert_eq!(
+        guest.call("CoUnmarshalInterface", &[stream, IID, OUT]),
+        S_OK
+    );
+    assert_eq!(guest.u64_at(OUT), stream);
+
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 1);
+    assert_eq!(invoke(&mut guest, RELEASE, stream, 0, 0, 0), 0);
+    assert_eq!(guest.call("CoDisconnectObject", &[stream, 0]), E_INVALIDARG);
+    guest.call("CoUninitialize", &[]);
 }
 
 #[test]

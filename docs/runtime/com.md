@@ -117,6 +117,25 @@ endpoints. The wire value codec does not replace that Microsoft-format work.
 No COM method dispatcher, proxy/stub, apartment integration or Gaming Runtime
 contract uses it yet.
 
+## Local remoting transport core
+
+`crates/loader/src/com_rpc.rs` is an internal host transport foundation for
+future COM remoting. It frames requests, responses, cancellation and shutdown
+over explicitly established Unix-domain stream pairs. Version-1 frames carry a
+frame kind, call identifier, random 128-bit session identifier and bounded
+payload length. The default payload bound is 64 KiB; a configuration may raise
+it only to 1 MiB. Server admission, queued plus executing calls and worker
+threads are bounded. Client timeouts transmit cooperative cancellation, while
+server shutdown marks active calls cancelled and then sends an explicit
+shutdown frame.
+
+Malformed versions, flags, frame kinds, session identifiers, reserved or
+duplicate call identifiers, and oversized frames terminate the affected local
+connection. The implementation does not open a TCP listener or any other
+network listener. It is not Microsoft RPC and does not parse or produce
+OBJREF, ORPC or NDR data. No COM activation path, apartment dispatcher,
+proxy/stub implementation or Gaming Runtime interface uses this transport yet.
+
 Public contracts: [COM apartments](https://learn.microsoft.com/en-us/windows/win32/com/processes--threads--and-apartments),
 [COM initialization](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex),
 [class activation](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance),

@@ -230,6 +230,52 @@ entitlement, telemetry or notification behavior, or invent method contracts.
 Further research requires licensed development materials or other legitimately
 accessible primary metadata.
 
+## Xenora wire value codec
+
+`crates/loader/src/com_wire.rs` defines version 1 of a bounded value codec for
+future local COM remoting. It encodes an ordered sequence of directional
+parameters containing HRESULT bit patterns, signed and unsigned 32/64-bit
+integers, raw 16-byte GUID representations, byte arrays, integer arrays and
+Unicode strings as UTF-16LE. One structured call record may contain at most 64 parameters; the
+encoded record is limited to 1 MiB, arrays to 64 KiB each and strings to
+64 KiB of UTF-16 data. Direction bytes distinguish input, output and
+input/output parameters. An output-only request carries the interface-defined
+zero or empty placeholder of the same type.
+
+The codec validates magic, version, reserved fields, fixed scalar widths,
+array element alignment, UTF-16 correctness, parameter count, dynamic lengths
+and trailing input before allocating or copying a bounded payload. Raw host
+pointers, object references and interface references have no representation in
+its value types. This prevents them from entering wire data by construction;
+it does not by itself enforce the correctness of a future interface schema.
+
+This format is Xenora-defined. It is not Microsoft NDR and does not encode
+OBJREF, ORPC, COM object identity or interface pointers. It is also separate
+from the branch's bounded integer-only `NdrClientCall3` path, which interprets
+a narrow public NDR32 metadata subset for explicitly provisioned local fixture
+endpoints. The wire value codec does not replace that Microsoft-format work.
+No COM method dispatcher, proxy/stub, apartment integration or Gaming Runtime
+contract uses it yet.
+
+## Local remoting transport core
+
+`crates/loader/src/com_rpc.rs` is an internal host transport foundation for
+future COM remoting. It frames requests, responses, cancellation and shutdown
+over explicitly established Unix-domain stream pairs. Version-1 frames carry a
+frame kind, call identifier, random 128-bit session identifier and bounded
+payload length. The default payload bound is 64 KiB; a configuration may raise
+it only to 1 MiB. Server admission, queued plus executing calls and worker
+threads are bounded. Client timeouts transmit cooperative cancellation, while
+server shutdown marks active calls cancelled and then sends an explicit
+shutdown frame.
+
+Malformed versions, flags, frame kinds, session identifiers, reserved or
+duplicate call identifiers, and oversized frames terminate the affected local
+connection. The implementation does not open a TCP listener or any other
+network listener. It is not Microsoft RPC and does not parse or produce
+OBJREF, ORPC or NDR data. No COM activation path, apartment dispatcher,
+proxy/stub implementation or Gaming Runtime interface uses this transport yet.
+
 Public contracts: [COM apartments](https://learn.microsoft.com/en-us/windows/win32/com/processes--threads--and-apartments),
 [COM initialization](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex),
 [class activation](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance),

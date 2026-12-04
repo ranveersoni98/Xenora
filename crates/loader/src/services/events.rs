@@ -312,6 +312,15 @@ pub(super) fn wait_for_single(
         return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
     }
     run_pending_children_for_wait(state, &[handle], memory);
+    if timeout != 0 {
+        if let Err(error) = state.graphics.lock().expect("guest graphics state")
+            .wait_for_native_fence_event(handle, std::time::Duration::from_millis(u64::from(timeout.min(1_000)))) {
+            if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                eprintln!("[graphics-fence-wait] {error:?}");
+            }
+            return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
+        }
+    }
     wait_for_objects(state, teb, &[handle], false, timeout).map(|value| value as u32)
 }
 

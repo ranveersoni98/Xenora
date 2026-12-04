@@ -6,7 +6,9 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
-- Add a separate original PE32+ fixture that initializes the opt-in synthetic public runtime, performs guest-driven D3D12/DXGI draw and presentation, releases graphics resources and uninitializes the runtime. The local reference-backend test verifies three pixel buffers and zero allocated graphics resource bytes. Native Metal CLI execution currently stops at a guest fence wait, also seen with the pre-existing graphics fixture; the combined native path is not accepted.
+- Let guest waits on native Metal fence completion events give an in-flight GPU signal bounded host time before the synthetic scheduler advances its timeout clock. An original runtime-to-Metal PE now passes native three-frame pixel readback, guest exit and resource cleanup locally with Metal validation enabled. Update the flat-triangle regression to expect the existing early cross-device vertex-buffer rejection.
+
+- Add a separate original PE32+ fixture that initializes the opt-in synthetic public runtime, performs guest-driven D3D12/DXGI draw and presentation, releases graphics resources and uninitializes the runtime. The local reference-backend test verifies three pixel buffers and zero allocated graphics resource bytes. Initial native Metal CLI execution stopped at a guest fence wait; the follow-up fix above addresses this local failure.
 
 - Add an original PE32+ guest fixture that calls the seven opt-in authored Gaming Runtime exports through nine import slots, including two ordinal imports. The guest checks initialization, unsupported interface acquisition, bounded error capture, shutdown and unload state. Local loader execution exits successfully; private export signatures remain unverified.
 

@@ -1824,6 +1824,22 @@ impl GraphicsContext {
         Ok(ready)
     }
 
+    /// Give an in-flight native fence bounded host time to complete when a
+    /// guest waits on its registered Win32 event. Other events and reference
+    /// fences continue through the ordinary scheduler.
+    pub fn wait_for_native_fence_event(&self, event: u64, timeout: Duration) -> Result<(), GraphicsError> {
+        let Some(entry) = self.fence_events.iter().find(|entry| entry.event == event) else {
+            return Ok(());
+        };
+        if self.fence(entry.fence)?.native.is_none() {
+            return Ok(());
+        }
+        match self.wait_for_fence(entry.fence, entry.value, timeout.min(MAX_FENCE_WAIT)) {
+            Ok(()) | Err(GraphicsError::FenceTimeout { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Submission vs GPU completion statistics for a queue.
     pub fn queue_completion_stats(
         &self,

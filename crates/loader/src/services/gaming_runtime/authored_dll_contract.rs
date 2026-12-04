@@ -6,6 +6,7 @@
 //! No automatic registration in either production backend.
 use super::{ACTIVE_OBJECTS, INVALID_ARGUMENT, VERSION_MISMATCH};
 use crate::cpu::ExitReason;
+use crate::import_table::ImportName;
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::GuestMemory;
 use std::collections::VecDeque;
@@ -16,6 +17,19 @@ const UNSUPPORTED: u64 = 0x80070032;
 const E_POINTER: u64 = 0x80004003;
 const LIMIT: usize = 64;
 const MAX_MESSAGE: usize = 1024;
+const S_FALSE: u64 = 1;
+
+/// Export-table names and ordinals from the user-supplied Windows PE metadata.
+/// The table establishes resolution identity, not a private function ABI.
+pub const EXPORTS: [(&str, u16); 7] = [
+    ("DllCanUnloadNow", 1),
+    ("InitializeApiImpl", 2),
+    ("InitializeApiImplEx", 3),
+    ("InitializeApiImplEx2", 4),
+    ("QueryApiImpl", 5),
+    ("UninitializeApiImpl", 6),
+    ("XErrorReport", 7),
+];
 
 /// Only a provider with a tested ABI and real interface objects may opt in.
 /// Version and mode evidence must come from an independently authored fixture.
@@ -34,6 +48,10 @@ pub trait AuthoredDllProvider: Send + Sync + 'static {
     ) -> Result<Option<u64>, ExitReason>;
     /// Count all provider-owned outstanding references/handles.
     fn active_objects(&self) -> usize;
+    /// Outstanding server locks held by this authored provider.
+    fn server_locks(&self) -> usize {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,22 +71,34 @@ pub struct ErrorRecord {
 #[derive(Default)]
 struct State {
     refs: u32,
+    request: Option<InitRequest>,
     terminal: Option<u64>,
     reports: VecDeque<ErrorRecord>,
 }
 
 impl State {
-    fn initialize(&mut self, admitted: bool) -> u64 {
+    fn initialize(&mut self, request: InitRequest, admitted: bool) -> u64 {
         if let Some(hr) = self.terminal {
             return hr;
         }
         if !admitted {
             return VERSION_MISMATCH;
         }
+        if let Some(previous) = self.request {
+            if previous.gdk_version != request.gdk_version
+                || previous.services_version != request.services_version
+                || previous.mode.zip(request.mode).is_some_and(|(a, b)| a != b)
+            {
+                return INVALID_ARGUMENT;
+            }
+        }
         let Some(refs) = self.refs.checked_add(1) else {
             return UNSUPPORTED;
         };
         self.refs = refs;
+        if self.request.is_none() {
+            self.request = Some(request);
+        }
         0
     }
     fn uninitialize(&mut self, active: usize) -> u64 {
@@ -79,6 +109,9 @@ impl State {
             return UNSUPPORTED;
         }
         self.refs -= 1;
+        if self.refs == 0 {
+            self.request = None;
+        }
         if self.refs == 0 && active != 0 {
             self.terminal = Some(ACTIVE_OBJECTS);
             return ACTIVE_OBJECTS;
@@ -99,6 +132,12 @@ impl AuthoredDllContract {
 }
 
 fn request(generation: u8, args: &Win64Args, memory: &GuestMemory) -> Option<InitRequest> {
+    if args.rcx > u32::MAX as u64
+        || args.rdx > u32::MAX as u64
+        || (generation != 0 && args.r8 > u8::MAX as u64)
+    {
+        return None;
+    }
     // Only a null/default options payload is admitted in this fixture slice.
     // Community documentation leaves the mode flags incompletely explained.
     if generation == 2 && args.r9 != 0 {
@@ -144,26 +183,23 @@ pub fn register_authored_dll_contract(
     registry: &mut ImportRegistry,
     provider: Arc<dyn AuthoredDllProvider>,
 ) -> Result<AuthoredDllContract, &'static str> {
-    let names = [
-        "InitializeApiImpl",
-        "InitializeApiImplEx",
-        "InitializeApiImplEx2",
-        "QueryApiImpl",
-        "UninitializeApiImpl",
-        "XErrorReport",
-    ];
-    if registry.is_image_provider(DLL) || names.iter().any(|name| registry.has_binding(DLL, name)) {
+    if registry.is_image_provider(DLL)
+        || EXPORTS.iter().any(|(name, ordinal)| {
+            registry.has_binding(DLL, name)
+                || registry.has_binding_key(DLL, &ImportName::Ordinal(*ordinal))
+        })
+    {
         return Err("runtime export ownership conflict");
     }
     let shared = Arc::new(Mutex::new(State::default()));
-    for (generation, name) in names[..3].iter().enumerate() {
+    for (generation, (name, _)) in EXPORTS[1..4].iter().enumerate() {
         let st = Arc::clone(&shared);
         let provider = Arc::clone(&provider);
         registry.register_with_status(DLL, name, ServiceStatus::Partial, move |a, _, m| {
             let Some(req) = request(generation as u8, a, m) else {
                 return Ok(INVALID_ARGUMENT);
             };
-            Ok(st.lock().unwrap().initialize(provider.accepts(&req)))
+            Ok(st.lock().unwrap().initialize(req, provider.accepts(&req)))
         });
     }
     let st = Arc::clone(&shared);
@@ -204,13 +240,14 @@ pub fn register_authored_dll_contract(
         },
     );
     let st = Arc::clone(&shared);
+    let shutdown_provider = Arc::clone(&provider);
     registry.register_with_status(
         DLL,
         "UninitializeApiImpl",
         ServiceStatus::Partial,
         move |_, _, _| {
             let mut state = st.lock().unwrap();
-            Ok(state.uninitialize(provider.active_objects()))
+            Ok(state.uninitialize(shutdown_provider.active_objects()))
         },
     );
     let st = Arc::clone(&shared);
@@ -233,6 +270,28 @@ pub fn register_authored_dll_contract(
             Ok(0) // Local fixture capture only; no telemetry sent externally.
         },
     );
+    let st = Arc::clone(&shared);
+    registry.register_with_status(
+        DLL,
+        "DllCanUnloadNow",
+        ServiceStatus::Partial,
+        move |_, _, _| {
+            let state = st.lock().unwrap();
+            Ok(
+                if state.refs == 0 && provider.active_objects() == 0 && provider.server_locks() == 0
+                {
+                    0
+                } else {
+                    S_FALSE
+                },
+            )
+        },
+    );
+    for (name, ordinal) in EXPORTS {
+        registry
+            .try_ordinal_alias(DLL, name, ordinal)
+            .expect("preflighted ordinal alias");
+    }
     Ok(AuthoredDllContract(shared))
 }
 
@@ -241,6 +300,7 @@ mod tests {
     use super::*;
     use crate::cpu::CpuState;
     use crate::memory::MemoryPermissions;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     struct Fixture;
     impl AuthoredDllProvider for Fixture {
         fn accepts(&self, r: &InitRequest) -> bool {
@@ -352,11 +412,17 @@ mod tests {
     #[test]
     fn phoenix_vii_terminal_shutdown() {
         let mut state = State::default();
-        assert_eq!(state.initialize(true), 0);
-        assert_eq!(state.initialize(true), 0);
+        let request = InitRequest {
+            generation: 0,
+            gdk_version: 123,
+            services_version: 456,
+            mode: None,
+        };
+        assert_eq!(state.initialize(request, true), 0);
+        assert_eq!(state.initialize(request, true), 0);
         assert_eq!(state.uninitialize(1), 0);
         assert_eq!(state.uninitialize(1), ACTIVE_OBJECTS);
-        assert_eq!(state.initialize(true), ACTIVE_OBJECTS);
+        assert_eq!(state.initialize(request, true), ACTIVE_OBJECTS);
     }
     #[test]
     fn phoenix_vii_local_error_capture() {
@@ -383,5 +449,202 @@ mod tests {
                 message: b"fixture error".to_vec()
             }]
         );
+    }
+
+    #[test]
+    fn repeated_init_requires_consistent_configuration_and_rolls_back() {
+        let first = InitRequest {
+            generation: 1,
+            gdk_version: 123,
+            services_version: 456,
+            mode: Some(2),
+        };
+        let changed_version = InitRequest {
+            services_version: 457,
+            ..first
+        };
+        let changed_mode = InitRequest {
+            mode: Some(3),
+            ..first
+        };
+        let mut state = State::default();
+        assert_eq!(state.initialize(first, true), 0);
+        assert_eq!(state.initialize(changed_version, true), INVALID_ARGUMENT);
+        assert_eq!(state.initialize(changed_mode, true), INVALID_ARGUMENT);
+        assert_eq!(state.refs, 1);
+        assert_eq!(state.uninitialize(0), 0);
+        assert_eq!(state.initialize(changed_version, true), 0);
+
+        let mut registry = ImportRegistry::new();
+        let contract = register_authored_dll_contract(&mut registry, Arc::new(Fixture)).unwrap();
+        let mut memory = GuestMemory::new();
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImpl",
+                [123, 456, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx",
+                [123, 456, 3, 0]
+            ),
+            VERSION_MISMATCH
+        );
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImpl",
+                [124, 456, 0, 0]
+            ),
+            VERSION_MISMATCH
+        );
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx",
+                [123, 456, 2, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx",
+                [123, 456, 2, 0]
+            ),
+            0
+        );
+        assert_eq!(contract.references(), 3);
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImpl",
+                [u64::from(u32::MAX) + 1, 456, 0, 0]
+            ),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx",
+                [123, 456, 258, 0]
+            ),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(contract.references(), 3);
+        for _ in 0..3 {
+            assert_eq!(
+                call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]),
+                0
+            );
+        }
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImpl",
+                [123, 456, 0, 0]
+            ),
+            0
+        );
+    }
+
+    struct CountedProvider {
+        objects: AtomicUsize,
+        locks: AtomicUsize,
+    }
+    impl AuthoredDllProvider for CountedProvider {
+        fn accepts(&self, _: &InitRequest) -> bool {
+            true
+        }
+        fn acquire(
+            &self,
+            _: [u8; 16],
+            _: [u8; 16],
+            _: u64,
+            _: &mut GuestMemory,
+        ) -> Result<Option<u64>, ExitReason> {
+            Ok(None)
+        }
+        fn active_objects(&self) -> usize {
+            self.objects.load(Ordering::SeqCst)
+        }
+        fn server_locks(&self) -> usize {
+            self.locks.load(Ordering::SeqCst)
+        }
+    }
+    #[test]
+    fn named_and_ordinal_exports_share_identity_and_unload_tracks_lifetimes() {
+        let provider = Arc::new(CountedProvider {
+            objects: AtomicUsize::new(0),
+            locks: AtomicUsize::new(0),
+        });
+        let mut registry = ImportRegistry::new();
+        register_authored_dll_contract(&mut registry, provider.clone()).unwrap();
+        for (name, ordinal) in EXPORTS {
+            let named = registry.binding(DLL, name).unwrap();
+            let numbered = registry
+                .binding_key(DLL, &ImportName::Ordinal(ordinal))
+                .unwrap();
+            assert!(std::ptr::eq(named, numbered), "{name} ordinal {ordinal}");
+        }
+        let mut memory = GuestMemory::new();
+        assert_eq!(call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]), 0);
+        provider.locks.store(1, Ordering::SeqCst);
+        assert_eq!(
+            call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]),
+            S_FALSE
+        );
+        provider.locks.store(0, Ordering::SeqCst);
+        provider.objects.store(1, Ordering::SeqCst);
+        assert_eq!(
+            call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]),
+            S_FALSE
+        );
+        provider.objects.store(0, Ordering::SeqCst);
+        assert_eq!(
+            call(&registry, &mut memory, "InitializeApiImpl", [1, 1, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]),
+            S_FALSE
+        );
+        assert_eq!(
+            call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]),
+            0
+        );
+        assert_eq!(call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]), 0);
+    }
+
+    #[test]
+    fn ordinal_conflict_leaves_contract_unregistered() {
+        let mut registry = ImportRegistry::new();
+        registry
+            .try_register(
+                DLL,
+                ImportName::Ordinal(5),
+                ServiceStatus::Partial,
+                Box::new(|_, _, _| Ok(0)),
+            )
+            .unwrap();
+        assert!(register_authored_dll_contract(&mut registry, Arc::new(Fixture)).is_err());
+        for (name, ordinal) in EXPORTS {
+            assert!(registry.binding(DLL, name).is_none());
+            if ordinal != 5 {
+                assert!(!registry.has_binding_key(DLL, &ImportName::Ordinal(ordinal)));
+            }
+        }
     }
 }

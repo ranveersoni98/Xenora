@@ -3011,7 +3011,9 @@ pub(super) fn get_file_attributes_typed(
         );
     }
     let objects = state.objects.lock().expect("guest object state");
-    if objects.directories.contains(&path) {
+    // The empty drive key is the C: root. GetFileAttributesEx already
+    // recognizes it as a directory; the basic query must agree.
+    if path.is_empty() || objects.directories.contains(&path) {
         return Ok(0x10); // FILE_ATTRIBUTE_DIRECTORY
     }
     if objects.symlinks.contains_key(&path) {
@@ -3624,9 +3626,32 @@ pub(super) fn device_io_control_typed(
 #[cfg(test)]
 mod tests {
     use super::super::ObjectState;
-    use super::{EPOCH_FILETIME3, read_guest_path, read_guest_path_a};
+    use super::{EPOCH_FILETIME3, get_file_attributes_typed, read_guest_path, read_guest_path_a};
     use crate::memory::GuestMemory;
-    use crate::services::Clock;
+    use crate::services::{Clock, MockClock, ServicesState};
+    use std::sync::Arc;
+
+    #[test]
+    fn drive_root_has_directory_attributes_in_both_path_widths() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        let mut memory = mapped_memory();
+        narrow_at(&mut memory, 0x1000, "C:\\");
+        let wide: Vec<u8> = "C:\\\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        memory.write_bytes(0x1100, &wide).unwrap();
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1000, true),
+            Ok(0x10)
+        );
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1100, false),
+            Ok(0x10)
+        );
+        memory.write_u16(0x1100, 0).unwrap();
+        assert_eq!(
+            get_file_attributes_typed(&state, &mut memory, 0, 0x1100, false),
+            Ok(u32::MAX as u64)
+        );
+    }
 
     fn narrow_at(memory: &mut GuestMemory, address: u64, text: &str) {
         memory.write_bytes(address, text.as_bytes()).expect("write");

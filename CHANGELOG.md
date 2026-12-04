@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Fix `GetFileAttributesA/W` on the synthetic `C:\` root so it returns directory attributes, matching `GetFileAttributesExA/W`. An authored local regression covers both path widths and keeps an empty input invalid. The supplied runtime trace reached this lookup before its breakpoint; its effect on later initialization awaits a manual rerun (#2541).
+
 - Add opt-in checked guest register and four-word stack context to fault diagnostics without changing INT3 or structured exception behavior. An original breakpoint test confirms the snapshot and unchanged exit reason; the manually supplied Phoenix XXVII trace reproduced 186,305,565 instructions and does not establish that unresolved COM activation caused its breakpoint (#2816).
 
 - Report synthetic absolute paths for dynamically loaded application and System32 modules, and apply documented `RegGetValueW` type and zero-on-failure flags after checking whether a value exists. Focused local tests cover both changes; no host path or registry view is exposed.

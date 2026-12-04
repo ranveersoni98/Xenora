@@ -175,7 +175,7 @@ fn bounded_message(memory: &GuestMemory, at: u64) -> Option<Vec<u8>> {
     None
 }
 
-/// Register all six candidate DLL names only for an explicitly supplied,
+/// Register the six candidate handlers and public COM unload query only for an explicitly supplied,
 /// independently authored provider. Do not use alongside an image backend.
 /// No default version profile, class mappings, or successful dummy objects.
 /// Registration is separate from the public single-library lifecycle.
@@ -278,7 +278,10 @@ pub fn register_authored_dll_contract(
         move |_, _, _| {
             let state = st.lock().unwrap();
             Ok(
-                if state.refs == 0 && provider.active_objects() == 0 && provider.server_locks() == 0
+                if state.refs == 0
+                    && state.terminal.is_none()
+                    && provider.active_objects() == 0
+                    && provider.server_locks() == 0
                 {
                     0
                 } else {
@@ -423,6 +426,7 @@ mod tests {
         assert_eq!(state.uninitialize(1), 0);
         assert_eq!(state.uninitialize(1), ACTIVE_OBJECTS);
         assert_eq!(state.initialize(request, true), ACTIVE_OBJECTS);
+        assert_eq!(state.terminal, Some(ACTIVE_OBJECTS));
     }
     #[test]
     fn phoenix_vii_local_error_capture() {
@@ -626,6 +630,11 @@ mod tests {
             0
         );
         assert_eq!(call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]), 0);
+        assert_eq!(call(&registry, &mut memory, "InitializeApiImpl", [1, 1, 0, 0]), 0);
+        provider.objects.store(1, Ordering::SeqCst);
+        assert_eq!(call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]), ACTIVE_OBJECTS);
+        provider.objects.store(0, Ordering::SeqCst);
+        assert_eq!(call(&registry, &mut memory, "DllCanUnloadNow", [0; 4]), S_FALSE);
     }
 
     #[test]

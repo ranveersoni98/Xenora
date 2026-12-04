@@ -701,6 +701,33 @@ mod provider_integration_tests {
         assert_eq!(call(&registry,&mut memory,COM,"DllCanUnloadNow",[0;4]),0);
     }
     #[test]
+    fn authored_pe_acquires_and_releases_a_real_fixture_interface() {
+        use crate::startup::{StartupLayout, run_synthetic_startup};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = root.join("artifacts/lxix-authored-value-test");
+        assert!(std::process::Command::new("sh")
+            .arg(root.join("tests/compat_fixtures/build-xbox-launch.sh"))
+            .arg(&out)
+            .status().unwrap().success());
+        let image = std::fs::read(out.join("authored-runtime-value.exe")).unwrap();
+        let state = Arc::new(ServicesState::new(Arc::new(crate::services::MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        crate::services::register_standard_services(&mut registry, Arc::clone(&state));
+        com_fixture::register_extensions(&mut registry, &state);
+        state.install_runtime_dll_provider(Arc::new(ValueProvider(Arc::downgrade(&state)))).unwrap();
+        select_runtime_backend(&mut registry, Arc::clone(&state), &ProvisionedModuleStore::new(), RuntimeBackend::Synthetic).unwrap();
+        let contract = state.runtime_dll_contract().unwrap();
+        let result = run_synthetic_startup(
+            &image,
+            StartupLayout { image_base: 0x1_4000_0000, stack_top: 0x2_0001_0000, tls_base: 0x3_0000_0000 },
+            registry,
+            10_000,
+        ).unwrap();
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+        assert_eq!(contract.references(), 0);
+        assert_eq!(com_fixture::runtime_test_live(&state), 0);
+    }
+    #[test]
     fn phoenix_vii_b_default_remains_public_only() {
         let (state,mut registry,_) = setup();
         select_runtime_backend(&mut registry,Arc::clone(&state),&ProvisionedModuleStore::new(),RuntimeBackend::Synthetic).unwrap();

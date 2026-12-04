@@ -58,3 +58,15 @@ cp "$src/MicrosoftGame.config" "$out/MicrosoftGame.config"
 "$linker" "$@" /timestamp:0 /machine:x64 /entry:launch_entry /subsystem:console \
     /nodefaultlib /out:authored-runtime.exe authored-runtime.obj \
     authored-runtime.lib authored-runtime-ordinal.lib
+cat > authored-ole32.def <<'DEF'
+LIBRARY ole32.dll
+EXPORTS
+    CoInitializeEx
+    CoUninitialize
+DEF
+"$linker" "$@" /lib /machine:x64 /def:authored-ole32.def /out:authored-ole32.lib
+"$clang" -target x86_64-pc-windows-msvc -ffreestanding -O2 \
+    -DAUTHORED_VALUE_PROVIDER -c "$src/authored-runtime.c" -o authored-runtime-value.obj
+"$linker" "$@" /timestamp:0 /machine:x64 /entry:launch_entry /subsystem:console \
+    /nodefaultlib /out:authored-runtime-value.exe authored-runtime-value.obj \
+    authored-runtime.lib authored-runtime-ordinal.lib authored-ole32.lib

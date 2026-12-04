@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Keep the opt-in authored runtime provider loaded after a terminal active-object shutdown, matching the documented runtime rule that this failure prevents unload. Extend original PE fixtures with pre-initialization refusal, version refusal and an explicitly registered local COM value interface acquired, called and released by the guest. This validates Xenora's authored fixture contract only; the private Gaming Runtime signatures remain experimental.
+
 - Repair the original V5 graphics acceptance guest teardown: reset refused command lists before destruction and release descriptor heaps before their viewed texture. The reference acceptance gate now reaches its existing root-signature blocker without changing expected frames, failure tolerances or gate criteria.
 
 - Let guest waits on native Metal fence completion events give an in-flight GPU signal bounded host time before the synthetic scheduler advances its timeout clock. An original runtime-to-Metal PE now passes native three-frame pixel readback, guest exit and resource cleanup locally with Metal validation enabled. Update the flat-triangle regression to expect the existing early cross-device vertex-buffer rejection.

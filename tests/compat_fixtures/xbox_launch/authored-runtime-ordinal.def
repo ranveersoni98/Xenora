@@ -1,0 +1,4 @@
+LIBRARY xgameruntime.dll
+EXPORTS
+    OrdinalUnload=DllCanUnloadNow @1 NONAME
+    OrdinalInitialize=InitializeApiImpl @2 NONAME

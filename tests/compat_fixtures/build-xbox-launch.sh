@@ -51,3 +51,10 @@ done
 "$linker" "$@" /timestamp:0 /machine:x64 /entry:launch_entry /subsystem:console \
     /nodefaultlib /out:scarlett-runtime.exe scarlett-runtime.obj scarlett-runtime.lib
 cp "$src/MicrosoftGame.config" "$out/MicrosoftGame.config"
+"$linker" "$@" /lib /machine:x64 "/def:$src/authored-runtime.def" /out:authored-runtime.lib
+"$linker" "$@" /lib /machine:x64 "/def:$src/authored-runtime-ordinal.def" /out:authored-runtime-ordinal.lib
+"$clang" -target x86_64-pc-windows-msvc -ffreestanding -O2 \
+    -c "$src/authored-runtime.c" -o authored-runtime.obj
+"$linker" "$@" /timestamp:0 /machine:x64 /entry:launch_entry /subsystem:console \
+    /nodefaultlib /out:authored-runtime.exe authored-runtime.obj \
+    authored-runtime.lib authored-runtime-ordinal.lib

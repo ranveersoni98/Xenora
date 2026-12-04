@@ -3090,10 +3090,23 @@ pub(crate) mod handlers {
     // The COM base surface lives in `services/com.rs` so its state and its
     // handlers stay together; the generated adapters still reach them here.
     pub(crate) use super::com::{
-        clsid_from_string, co_create_guid, co_create_instance, co_create_instance_ex,
-        co_get_class_object, co_get_ps_clsid, co_initialize, co_initialize_ex,
-        co_register_ps_clsid, co_task_mem_alloc, co_task_mem_free, co_task_mem_realloc,
-        co_uninitialize, iid_from_string, prop_variant_clear, string_from_guid2,
+        clsid_from_string,
+        co_create_guid,
+        co_create_instance,
+        co_create_instance_ex,
+        co_get_class_object,
+        co_get_current_process,
+        co_get_ps_clsid,
+        co_initialize,
+        co_initialize_ex,
+        co_register_ps_clsid,
+        co_task_mem_alloc,
+        co_task_mem_free,
+        co_task_mem_realloc,
+        co_uninitialize,
+        iid_from_string,
+        prop_variant_clear,
+        string_from_guid2,
     };
 
     // Event tracing and UUID services.

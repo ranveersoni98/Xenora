@@ -43,6 +43,10 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
 
+`CoGetCurrentProcess` returns Xenora's stable guest thread identity. Xenora
+never reuses thread IDs, so the value satisfies the API's no-reuse purpose
+without modelling RPCSS; it is not a process-wide or cross-machine identity.
+
 `CoSwitchCallContext` stores a borrowed per-membership call-context pointer
 without adding a reference, as documented for custom marshalers, and returns
 the previous pointer. Xenora deliberately validates a non-null replacement as

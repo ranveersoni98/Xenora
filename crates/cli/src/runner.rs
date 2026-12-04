@@ -1655,7 +1655,7 @@ fn run_program_inner(
         {
             let (out_w, out_h) = presentation_config.resolution.extent();
             eprintln!(
-                "trace present output={}x{} source={}x{} frames={} tex_allocs={} tex_reuses={} staging_allocs={} avg_encode_us={:.1}",
+                "trace present output={}x{} source={}x{} frames={} tex_allocs={} tex_reuses={} staging_allocs={} avg_encode_us={:.1} avg_cpu_submit_us={:.1} gpu_timed={} avg_gpu_us={:.1} submit_fps={:?} completed_fps={:?} displayed_fps={:?}",
                 out_w,
                 out_h,
                 stats.last_source_extent.0,
@@ -1664,7 +1664,13 @@ fn run_program_inner(
                 stats.source_texture_allocations,
                 stats.source_texture_reuses,
                 stats.staging_buffer_allocations,
-                stats.average_encode_ns() as f64 / 1000.0
+                stats.average_encode_ns() as f64 / 1000.0,
+                stats.average_cpu_submit_ns() as f64 / 1000.0,
+                stats.frames_gpu_timed,
+                stats.average_gpu_ns() as f64 / 1000.0,
+                stats.rate_snapshot().submitted_fps,
+                stats.rate_snapshot().completed_fps,
+                stats.rate_snapshot().displayed_fps
             );
         }
     }

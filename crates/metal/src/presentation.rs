@@ -13,8 +13,8 @@ use objc2_core_foundation::CGSize;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLoadAction, MTLOrigin, MTLPixelFormat,
-    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable, MTLLoadAction, MTLOrigin,
+    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource, MTLResourceOptions,
     MTLScissorRect, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
@@ -22,7 +22,9 @@ use objc2_metal::{
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use xenora_texture::{FilterMode, SamplerDesc};
 
-use crate::compute::{MetalError, NativeCompute, check_command_status, compile_options, find_function};
+use crate::compute::{
+    MetalError, NativeCompute, check_command_status, compile_options, find_function,
+};
 use crate::sampler::MetalSampler;
 
 /// Maximum width or height accepted by the bounded presentation contract.
@@ -253,12 +255,35 @@ pub trait PresentationPostProcessor: Send + Sync {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresentationStats {
     pub frames_submitted: u64,
+    pub frames_completed: u64,
+    pub frames_gpu_timed: u64,
+    pub frames_displayed: u64,
     pub resizes: u64,
     pub source_texture_allocations: u64,
     pub source_texture_reuses: u64,
     pub staging_buffer_allocations: u64,
     pub total_encode_ns: u64,
     pub max_encode_ns: u64,
+    pub total_cpu_submit_ns: u64,
+    pub max_cpu_submit_ns: u64,
+    pub last_cpu_submit_ns: u64,
+    pub total_gpu_ns: u64,
+    pub max_gpu_ns: u64,
+    pub last_gpu_ns: u64,
+    pub drawable_acquisitions: u64,
+    pub total_drawable_acquire_ns: u64,
+    pub max_drawable_acquire_ns: u64,
+    pub last_drawable_acquire_ns: u64,
+    pub submit_intervals: u64,
+    pub total_submit_interval_ns: u64,
+    pub max_submit_interval_ns: u64,
+    pub last_submit_interval_ns: u64,
+    pub first_submit_instant: Option<Instant>,
+    pub last_submit_instant: Option<Instant>,
+    pub first_completion_observed_instant: Option<Instant>,
+    pub last_completion_observed_instant: Option<Instant>,
+    pub first_display_time_ns: u64,
+    pub last_display_time_ns: u64,
     pub last_source_extent: (usize, usize),
     pub last_target_extent: (usize, usize),
 }
@@ -270,6 +295,77 @@ impl PresentationStats {
             None => 0,
         }
     }
+
+    pub const fn average_cpu_submit_ns(&self) -> u64 {
+        match self.total_cpu_submit_ns.checked_div(self.frames_submitted) {
+            Some(value) => value,
+            None => 0,
+        }
+    }
+
+    pub const fn average_gpu_ns(&self) -> u64 {
+        match self.total_gpu_ns.checked_div(self.frames_gpu_timed) {
+            Some(value) => value,
+            None => 0,
+        }
+    }
+
+    pub const fn average_drawable_acquire_ns(&self) -> u64 {
+        match self
+            .total_drawable_acquire_ns
+            .checked_div(self.drawable_acquisitions)
+        {
+            Some(value) => value,
+            None => 0,
+        }
+    }
+
+    /// Return independently measured submission, observed-completion and
+    /// displayed-frame rates. Completion is observed when Xenora retires the
+    /// command buffer, so it is an upper-bound host observation rather than an
+    /// exact GPU completion timestamp. Display rate uses `presentedTime` samples
+    /// only when CoreAnimation reports them; headless presentation reports none.
+    pub fn rate_snapshot(&self) -> PresentationRateSnapshot {
+        fn instant_rate(count: u64, first: Option<Instant>, last: Option<Instant>) -> Option<f64> {
+            if count < 2 {
+                return None;
+            }
+            let elapsed = last?.checked_duration_since(first?)?.as_secs_f64();
+            (elapsed > 0.0).then(|| (count - 1) as f64 / elapsed)
+        }
+        let displayed_elapsed = self
+            .last_display_time_ns
+            .checked_sub(self.first_display_time_ns)
+            .map(|ns| ns as f64 / 1_000_000_000.0)
+            .filter(|elapsed| *elapsed > 0.0);
+        PresentationRateSnapshot {
+            submitted_fps: instant_rate(
+                self.frames_submitted,
+                self.first_submit_instant,
+                self.last_submit_instant,
+            ),
+            completed_fps: instant_rate(
+                self.frames_completed,
+                self.first_completion_observed_instant,
+                self.last_completion_observed_instant,
+            ),
+            displayed_fps: if self.frames_displayed >= 2 {
+                displayed_elapsed.map(|elapsed| (self.frames_displayed - 1) as f64 / elapsed)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// Independently measured presentation rates. These are not guest rendering
+/// rates: repeated presentation of one guest frame still increments submission,
+/// completion and display counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PresentationRateSnapshot {
+    pub submitted_fps: Option<f64>,
+    pub completed_fps: Option<f64>,
+    pub displayed_fps: Option<f64>,
 }
 
 /// A bounded presentation surface backed either by a `CAMetalLayer` or by a
@@ -293,6 +389,7 @@ pub struct MetalPresenter {
     pipelines: Option<PresentPipelines>,
     post_processor: Option<Box<dyn PresentationPostProcessor>>,
     last_frame_instant: Option<Instant>,
+    last_submit_instant: Option<Instant>,
     stats: PresentationStats,
 }
 
@@ -312,6 +409,7 @@ struct PresentPipelines {
 struct SubmittedFrame {
     sequence: u64,
     command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
 }
 
 enum PresentTarget {
@@ -408,6 +506,7 @@ impl NativeCompute {
             pipelines: None,
             post_processor: None,
             last_frame_instant: None,
+            last_submit_instant: None,
             stats: PresentationStats::default(),
         })
     }
@@ -467,12 +566,15 @@ impl MetalPresenter {
         };
         descriptor.setStorageMode(MTLStorageMode::Shared);
         descriptor.setUsage(MTLTextureUsage::ShaderRead);
-        let texture = self.device.newTextureWithDescriptor(&descriptor).ok_or_else(|| {
-            MetalError::new(
-                "newTextureWithDescriptor",
-                "reusable source presentation texture allocation failed",
-            )
-        })?;
+        let texture = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .ok_or_else(|| {
+                MetalError::new(
+                    "newTextureWithDescriptor",
+                    "reusable source presentation texture allocation failed",
+                )
+            })?;
         self.stats.source_texture_allocations += 1;
         self.source_ring[slot] = Some(CachedSourceTexture {
             width,
@@ -490,11 +592,17 @@ impl MetalPresenter {
                 .device
                 .newLibraryWithSource_options_error(&source, Some(&options))
                 .map_err(|error| {
-                    MetalError::new("newLibraryWithSource", error.localizedDescription().to_string())
+                    MetalError::new(
+                        "newLibraryWithSource",
+                        error.localizedDescription().to_string(),
+                    )
                 })?;
             let vertex = find_function(&library, "xenora_present_vertex")?;
             let fragment = find_function(&library, "xenora_present_fragment")?;
-            let build_pso = |format: MTLPixelFormat| -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, MetalError> {
+            let build_pso = |format: MTLPixelFormat| -> Result<
+                Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+                MetalError,
+            > {
                 let desc = MTLRenderPipelineDescriptor::new();
                 desc.setVertexFunction(Some(&vertex));
                 desc.setFragmentFunction(Some(&fragment));
@@ -594,6 +702,7 @@ impl MetalPresenter {
             if sequence > 1 {
                 command.encodeWaitForEvent_value((*self.event).as_ref(), sequence - 1);
             }
+            let mut drawable_acquire_ns = None;
             let (texture, drawable) = match &mut self.target {
                 PresentTarget::Headless { ring } => {
                     let index = (usize::try_from(sequence - 1).map_err(|_| {
@@ -613,12 +722,14 @@ impl MetalPresenter {
                             "layer no longer has the configured device, format or timeout",
                         ));
                     }
+                    let drawable_started = Instant::now();
                     let drawable = layer.nextDrawable().ok_or_else(|| {
                         MetalError::new(
                             "nextDrawable",
                             "CAMetalLayer returned no drawable before its timeout",
                         )
                     })?;
+                    drawable_acquire_ns = Some(drawable_started.elapsed());
                     let texture = drawable.texture();
                     if !std::ptr::eq(Retained::as_ptr(&texture.device()), &*self.device)
                         || texture.pixelFormat() != LAYER_PIXEL_FORMAT
@@ -633,6 +744,14 @@ impl MetalPresenter {
                     (texture, Some(drawable))
                 }
             };
+            if let Some(elapsed) = drawable_acquire_ns {
+                let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                self.stats.drawable_acquisitions += 1;
+                self.stats.total_drawable_acquire_ns =
+                    self.stats.total_drawable_acquire_ns.saturating_add(ns);
+                self.stats.max_drawable_acquire_ns = self.stats.max_drawable_acquire_ns.max(ns);
+                self.stats.last_drawable_acquire_ns = ns;
+            }
 
             Ok(PresentFrame {
                 presenter: self,
@@ -680,6 +799,34 @@ impl MetalPresenter {
         {
             let frame = self.submitted.pop_front().expect("front checked above");
             self.retired_sequence = frame.sequence;
+            self.stats.frames_completed += 1;
+            let completion_observed = Instant::now();
+            self.stats.first_completion_observed_instant = self
+                .stats
+                .first_completion_observed_instant
+                .or(Some(completion_observed));
+            self.stats.last_completion_observed_instant = Some(completion_observed);
+            let gpu_seconds = frame.command.GPUEndTime() - frame.command.GPUStartTime();
+            if frame.command.GPUStartTime() > 0.0 && gpu_seconds.is_finite() && gpu_seconds > 0.0 {
+                let gpu_ns =
+                    u64::try_from((gpu_seconds * 1_000_000_000.0) as u128).unwrap_or(u64::MAX);
+                self.stats.frames_gpu_timed += 1;
+                self.stats.total_gpu_ns = self.stats.total_gpu_ns.saturating_add(gpu_ns);
+                self.stats.max_gpu_ns = self.stats.max_gpu_ns.max(gpu_ns);
+                self.stats.last_gpu_ns = gpu_ns;
+            }
+            if let Some(drawable) = &frame.drawable {
+                let presented = drawable.presentedTime();
+                if presented.is_finite() && presented > 0.0 {
+                    let display_ns =
+                        u64::try_from((presented * 1_000_000_000.0) as u128).unwrap_or(u64::MAX);
+                    self.stats.frames_displayed += 1;
+                    if self.stats.first_display_time_ns == 0 {
+                        self.stats.first_display_time_ns = display_ns;
+                    }
+                    self.stats.last_display_time_ns = display_ns;
+                }
+            }
         }
         Ok(())
     }
@@ -864,9 +1011,14 @@ impl PresentFrame<'_> {
                     MTLResourceOptions::StorageModeShared,
                 )
             }
-            .ok_or_else(|| MetalError::new("newBufferWithBytes", "staging buffer creation failed"))?;
+            .ok_or_else(|| {
+                MetalError::new("newBufferWithBytes", "staging buffer creation failed")
+            })?;
             let blit = self.command.blitCommandEncoder().ok_or_else(|| {
-                MetalError::new("blitCommandEncoder", "presentation blit encoder creation failed")
+                MetalError::new(
+                    "blitCommandEncoder",
+                    "presentation blit encoder creation failed",
+                )
             })?;
             let row_bytes = width * 4;
             // SAFETY: Staging buffer is `row_bytes * height` tightly packed bytes matching
@@ -911,7 +1063,9 @@ impl PresentFrame<'_> {
         let expected = src_width
             .checked_mul(src_height)
             .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| MetalError::new("encode_present_rgba8_scaled", "source extent overflow"))?;
+            .ok_or_else(|| {
+                MetalError::new("encode_present_rgba8_scaled", "source extent overflow")
+            })?;
         if rgba8.len() != expected {
             return Err(MetalError::new(
                 "encode_present_rgba8_scaled",
@@ -965,12 +1119,7 @@ impl PresentFrame<'_> {
         // SAFETY: `acquire_frame()` retired `sequence - MAX_PRESENT_FRAMES_IN_FLIGHT`,
         // so this ring slot texture is idle on the GPU, and `rgba8` is `row_bytes * src_height`.
         unsafe {
-            src_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region,
-                0,
-                ptr,
-                row_bytes,
-            );
+            src_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, row_bytes);
         }
 
         let target_format = self.texture.pixelFormat();
@@ -1059,6 +1208,7 @@ impl PresentFrame<'_> {
     }
 
     fn finish_inner(self, wait: bool) -> Result<PresentedFrame, MetalError> {
+        let submit_started = Instant::now();
         autoreleasepool(|_| {
             if let Some(drawable) = &self.drawable {
                 // CAMetalDrawable implements MTLDrawable. Presenting through the
@@ -1076,10 +1226,43 @@ impl PresentFrame<'_> {
             self.presenter.submitted.push_back(SubmittedFrame {
                 sequence: self.sequence,
                 command: self.command.clone(),
+                drawable: self.drawable.clone(),
             });
             self.command.commit();
             self.presenter.next_sequence = next_sequence;
             self.presenter.stats.frames_submitted += 1;
+            let submit_now = Instant::now();
+            let cpu_submit_ns =
+                u64::try_from(submit_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.presenter.stats.total_cpu_submit_ns = self
+                .presenter
+                .stats
+                .total_cpu_submit_ns
+                .saturating_add(cpu_submit_ns);
+            self.presenter.stats.max_cpu_submit_ns =
+                self.presenter.stats.max_cpu_submit_ns.max(cpu_submit_ns);
+            self.presenter.stats.last_cpu_submit_ns = cpu_submit_ns;
+            if let Some(previous) = self.presenter.last_submit_instant
+                && let Some(interval) = submit_now.checked_duration_since(previous)
+            {
+                let interval_ns = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+                self.presenter.stats.submit_intervals += 1;
+                self.presenter.stats.total_submit_interval_ns = self
+                    .presenter
+                    .stats
+                    .total_submit_interval_ns
+                    .saturating_add(interval_ns);
+                self.presenter.stats.max_submit_interval_ns =
+                    self.presenter.stats.max_submit_interval_ns.max(interval_ns);
+                self.presenter.stats.last_submit_interval_ns = interval_ns;
+            }
+            self.presenter.last_submit_instant = Some(submit_now);
+            self.presenter.stats.first_submit_instant = self
+                .presenter
+                .stats
+                .first_submit_instant
+                .or(Some(submit_now));
+            self.presenter.stats.last_submit_instant = Some(submit_now);
             if wait {
                 self.presenter.retire_through(self.sequence)?;
             }
@@ -1173,9 +1356,10 @@ mod tests {
         let mut presenter = gpu.new_headless_presenter(4, 4).unwrap();
         let frame = presenter.acquire_frame().unwrap();
         let err = frame.encode_upload_rgba8(&[0u8; 16]).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("pixel buffer byte length does not match frame extent"));
+        assert!(
+            err.to_string()
+                .contains("pixel buffer byte length does not match frame extent")
+        );
     }
 
     #[test]

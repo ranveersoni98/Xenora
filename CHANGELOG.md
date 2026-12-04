@@ -6,6 +6,7 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add native Metal presentation frame-pacing telemetry that separately counts submitted, completed and validly displayed frames; records CPU encode/submission cost, submission intervals, drawable-acquisition delay and Metal GPU execution time when exposed; and reports optional rate estimates without equating presentation rate with guest rendering rate. Native headless tests validate the independent counters.
 - Phoenix XCIII: report supervisor and worker module configuration
   counts, including empty stores, and verify CLI provisioning handoff.
 

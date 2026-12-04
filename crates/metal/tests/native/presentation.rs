@@ -311,15 +311,19 @@ fn scaled_1080p_and_1440p_presenter_reuses_textures_and_preserves_16_by_9() {
             assert_eq!(stage.viewport, (0, 0, dst_w, dst_h));
             let presented = native(frame.finish_and_wait());
             if seq == 1 || seq == 10 {
-                let pixels =
-                    native(unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, dst_w, dst_h) });
+                let pixels = native(unsafe {
+                    MetalPresenter::read_texture_rgba8(&presented.texture, dst_w, dst_h)
+                });
                 assert_eq!(pixels.len(), dst_w * dst_h * 4);
                 assert_eq!(&pixels[0..4], &[seq as u8 * 20, 180, 40, 255]);
             }
         }
         let stats = presenter.stats();
         assert_eq!(stats.frames_submitted, 10);
-        assert_eq!(stats.source_texture_allocations, MAX_PRESENT_FRAMES_IN_FLIGHT as u64);
+        assert_eq!(
+            stats.source_texture_allocations,
+            MAX_PRESENT_FRAMES_IN_FLIGHT as u64
+        );
         assert_eq!(stats.source_texture_reuses, 7);
         assert_eq!(stats.staging_buffer_allocations, 0);
     }
@@ -349,4 +353,31 @@ fn letterbox_16_by_9_fills_black_outside_fitted_viewport() {
     // Inside fitted 16:9 viewport (y=20, x=32) is sampled source color.
     let mid = (20 * 64 + 32) * 4;
     assert_eq!(&pixels[mid..mid + 4], &[220, 80, 40, 255]);
+}
+
+#[test]
+fn headless_submission_completion_and_gpu_timing_are_independently_counted() {
+    let metal = context();
+    let mut presenter = native(metal.new_headless_presenter(64, 64));
+    for sequence in 1..=4u64 {
+        let frame = native(presenter.acquire_frame());
+        native(frame.encode_clear([sequence as u8 * 30, 20, 200, 255]));
+        let presented = native(frame.finish_and_wait());
+        assert_eq!(presented.sequence, sequence);
+    }
+    let stats = presenter.stats();
+    assert_eq!(stats.frames_submitted, 4);
+    assert_eq!(stats.frames_completed, 4);
+    assert_eq!(stats.submit_intervals, 3);
+    assert!(stats.total_submit_interval_ns > 0);
+    assert!(stats.total_cpu_submit_ns > 0);
+    assert!(stats.frames_gpu_timed <= stats.frames_completed);
+    if stats.frames_gpu_timed > 0 {
+        assert!(stats.total_gpu_ns > 0);
+    }
+    assert_eq!(stats.frames_displayed, 0);
+    let rates = stats.rate_snapshot();
+    assert!(rates.submitted_fps.is_some());
+    assert!(rates.completed_fps.is_some());
+    assert_eq!(rates.displayed_fps, None);
 }

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Repair the original V5 graphics acceptance guest teardown: reset refused command lists before destruction and release descriptor heaps before their viewed texture. The reference acceptance gate now reaches its existing root-signature blocker without changing expected frames, failure tolerances or gate criteria.
+
 - Let guest waits on native Metal fence completion events give an in-flight GPU signal bounded host time before the synthetic scheduler advances its timeout clock. An original runtime-to-Metal PE now passes native three-frame pixel readback, guest exit and resource cleanup locally with Metal validation enabled. Update the flat-triangle regression to expect the existing early cross-device vertex-buffer rejection.
 
 - Add a separate original PE32+ fixture that initializes the opt-in synthetic public runtime, performs guest-driven D3D12/DXGI draw and presentation, releases graphics resources and uninitializes the runtime. The local reference-backend test verifies three pixel buffers and zero allocated graphics resource bytes. Initial native Metal CLI execution stopped at a guest fence wait; the follow-up fix above addresses this local failure.

@@ -43,10 +43,12 @@ IMPORT u32 XenoraSetViewport(u64 list, u32 width, u32 height);
 IMPORT u32 XenoraDraw(u64 list, u32 vertices, u32 instances, u32 start);
 IMPORT u32 XenoraDrawIndexed(u64 list, u32 indices, u32 instances, u64 start_and_base);
 IMPORT u32 XenoraCloseCommandList(u64 list);
+IMPORT u32 XenoraResetCommandList(u64 list, u64 allocator);
 IMPORT u32 XenoraExecuteCommandLists(u64 queue, u64 list);
 IMPORT u32 XenoraReadbackResource(u64 resource, void *out, u64 bytes);
 IMPORT u32 XenoraGetLastFrameInfo(u32 *info);
 IMPORT u32 XenoraDestroyResource(u64 resource);
+IMPORT u32 XenoraDestroyDescriptorHeap(u64 heap);
 IMPORT u32 XenoraDestroyCommandList(u64 list);
 IMPORT u32 XenoraDestroyCommandAllocator(u64 allocator);
 IMPORT u32 XenoraDestroyCommandQueue(u64 queue);
@@ -186,6 +188,10 @@ static void bind_texture(u64 list) {
 }
 
 static void end(struct recording r) {
+    // A refused execution retains the list's in-flight attribution until
+    // reset. Reset also drops recorded resource and descriptor references.
+    setup_check(XenoraResetCommandList(r.list, r.allocator));
+    setup_check(XenoraCloseCommandList(r.list));
     cleanup_check(0, XenoraDestroyCommandList(r.list));
     cleanup_check(1, XenoraDestroyCommandAllocator(r.allocator));
 }
@@ -300,6 +306,8 @@ static void negatives(void) {
 }
 
 static void cleanup(void) {
+    setup_check(XenoraDestroyDescriptorHeap(srv_heap));
+    setup_check(XenoraDestroyDescriptorHeap(sampler_heap));
     cleanup_check(2, XenoraDestroyResource(flat_buffer));
     cleanup_check(3, XenoraDestroyResource(textured_buffer));
     cleanup_check(4, XenoraDestroyResource(index16_buffer));

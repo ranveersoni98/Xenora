@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add the original `xenora-audio-dsp` utility crate with bounded biquad, state-variable filter, compressor, limiter, fractional delay and Schroeder-style environmental reverb primitives, independent golden-vector regression coverage, finite-input validation, denormal flushing a release-mode timing harness and runtime documentation. These native utilities do not claim XAudio2 proprietary effect interfaces, per-send filter behavior, XMA decoding or commercial-game compatibility.
+- Extend `xenora-audio-dsp` with an original streaming multichannel Blackman-windowed-sinc resampler supporting Balanced/High/Studio kernel widths, exact rational output accounting, bounded anti-aliased 1/8-through-8 rate ratios, chunk-invariant processing and independent mathematical regression coverage. The utility remains disconnected from the separately owned PCM mixer and XAudio2 runtime; loop stitching and guest sample accounting remain integration work.
 - Complete documented `XAsync` and `XTaskQueue` runtime services and wire them through both `xgameruntime.dll` named exports and `XThreadingImpl`:
   - Implement `XAsyncRun` across `Manual`, `ThreadPool`, `SerializedThreadPool`, and `Immediate` dispatch modes, automatically completing the `XAsyncBlock` and scheduling its completion callback when the work routine returns (and safely handling `XAsyncCancel` on `XAsyncRun` operations and `E_ABORT` on terminated queues).
   - Implement `IMMEDIATE` (`3`) dispatch mode for `XTaskQueueCreate`, `XTaskQueueSubmitCallback`, `XTaskQueueSubmitDelayedCallback`, `XAsyncSchedule`, and `XAsyncComplete`, and fix `XTaskQueueCreateComposite` to preserve the source port dispatch modes rather than hardcoding `[MANUAL, MANUAL]`.

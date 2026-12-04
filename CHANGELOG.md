@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Implement `CoGetCurrentProcess` as Xenora's stable, never-reused guest thread identity. The service does not require COM initialization and does not model RPCSS, DCOM or cross-machine identity.
+
 - Move `CoSwitchCallContext` and `CoGetCallContext` into the declarative runtime-service inventory while preserving real guest `QueryInterface` callbacks. Xenora validates replacement context objects as a safety policy but still provides no COM+ security context, DCOM authentication token or outbound remote call context (#2768).
 
 - Add bounded `CoDisconnectObject` coverage for initialized threads and recognized Xenora-owned in-process objects. Success is only the truthful deletion of today's empty remote-process connection set; in-process marshal records remain valid, foreign/provider objects are rejected, and no OBJREF/ORPC/NDR or remote-client disconnection is implemented.

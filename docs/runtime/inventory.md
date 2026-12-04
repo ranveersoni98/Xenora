@@ -12,11 +12,11 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2456 |
-| Typed registry services | 1155 |
+| Canonical services | 2457 |
+| Typed registry services | 1156 |
 | Manual code registrations | 1301 |
-| Canonical libraries | 119 |
-| Implemented | 435 |
+| Canonical libraries | 120 |
+| Implemented | 436 |
 | Partial | 1943 |
 | Stub | 78 |
 | Data-import services | 25 |
@@ -101,6 +101,7 @@ independent acceptance or compatibility claims.
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
 | <code>nsi.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>ntdll.dll</code> | <code>other</code> | 32 | 20 | 12 | 0 | 16 | 16 | 0 | 0 |
+| <code>ole32.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 |
 | <code>oleaut32.dll</code> | <code>other</code> | 30 | 20 | 10 | 0 | 10 | 20 | 0 | 0 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>rpcrt4.dll</code> | <code>other</code> | 10 | 1 | 9 | 0 | 1 | 9 | 0 | 0 |

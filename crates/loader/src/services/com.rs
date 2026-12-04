@@ -318,6 +318,15 @@ pub(crate) fn co_uninitialize(context: &mut ServiceContext<'_>) -> Outcome<()> {
     Ok(())
 }
 
+/// `CoGetCurrentProcess`: a stable identifier unique to the calling thread.
+///
+/// Xenora never reuses guest thread IDs, so the existing thread identity is
+/// already stronger than the reusable Windows thread ID this API compensates
+/// for. No RPCSS sequence service is modelled.
+pub(crate) fn co_get_current_process(context: &mut ServiceContext<'_>) -> Outcome<u32> {
+    Ok(context.state.thread_id_of(context.teb))
+}
+
 /// `CoCreateGuid`: a version 4 (random) GUID.
 ///
 /// Xenora chooses the version-4 layout and obtains randomness from the host.

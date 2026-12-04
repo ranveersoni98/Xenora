@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1155] = [
+pub static SERVICES: [ServiceMetadata; 1156] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -3213,6 +3213,17 @@ pub static SERVICES: [ServiceMetadata; 1155] = [
         failure: "never; a thread with no outstanding initialization is left unchanged",
         reference: "combaseapi.h CoUninitialize",
         tests: &["co_uninitialize_balances_each_initialization"],
+    },
+    ServiceMetadata {
+        library: "ole32.dll",
+        symbol: "CoGetCurrentProcess",
+        parameters: &[],
+        result: "u32",
+        status: ServiceStatus::Implemented,
+        aliases: &[],
+        failure: "never; returns Xenora's never-reused guest thread identity and does not require COM initialization",
+        reference: "combaseapi.h CoGetCurrentProcess",
+        tests: &["runtime_com_extensions::co_get_current_process_is_stable_without_com_initialization"],
     },
     ServiceMetadata {
         library: "combase.dll",
@@ -15294,6 +15305,13 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::co_uninitialize(&mut context)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("ole32.dll", "CoGetCurrentProcess", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let _ = args;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u32 = handlers::co_get_current_process(&mut context)?;
+        Ok(result.place(cpu))
     });
     let s = state.clone();
     registry.register_with_status("combase.dll", "CoSwitchCallContext", ServiceStatus::Partial, move |args, cpu, memory| {

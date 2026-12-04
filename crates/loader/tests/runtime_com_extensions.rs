@@ -8,8 +8,10 @@ use support::{Guest, SCRATCH, routine};
 
 const COM: &str = "combase.dll";
 const KERNEL32: &str = "kernel32.dll";
+const OLE32: &str = "ole32.dll";
 const IMPORTS: &[(&str, &str)] = &[
     (COM, "CoInitializeEx"),
+    (OLE32, "CoGetCurrentProcess"),
     (COM, "CoUninitialize"),
     (COM, "CoGetApartmentType"),
     (COM, "CoCreateInstance"),
@@ -129,6 +131,17 @@ fn create_stream(guest: &mut Guest) -> u64 {
         "newly allocated empty streams have zero logical size"
     );
     stream
+}
+
+#[test]
+fn co_get_current_process_is_stable_without_com_initialization() {
+    let mut guest = Guest::new(IMPORTS, &routines());
+    let first = guest.call("CoGetCurrentProcess", &[]);
+    assert_ne!(first, 0);
+    assert_eq!(guest.call("CoGetCurrentProcess", &[]), first);
+    // Xenora never reuses guest thread IDs, including after retirement, so the
+    // thread identity already satisfies this API's no-reuse purpose.
+    assert_eq!(first, 0x4104);
 }
 
 #[test]

@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Keep public synthetic runtime options honest: distinguish a different options request during an initialized session from unsupported Inline/File configuration, and reject invalid source values and null configuration pointers. Unsupported configuration now returns a generic unsupported result rather than claiming a package mismatch that Xenora cannot verify. Private DLL-layer handlers remain opt-in.
+
 - Keep the opt-in authored runtime provider loaded after a terminal active-object shutdown, matching the documented runtime rule that this failure prevents unload. Extend original PE fixtures with pre-initialization refusal, version refusal and an explicitly registered local COM value interface acquired, called and released by the guest. This validates Xenora's authored fixture contract only; the private Gaming Runtime signatures remain experimental.
 
 - Repair the original V5 graphics acceptance guest teardown: reset refused command lists before destruction and release descriptor heaps before their viewed texture. The reference acceptance gate now reaches its existing root-signature blocker without changing expected frames, failure tolerances or gate criteria.

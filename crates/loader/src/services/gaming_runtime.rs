@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 const ACTIVE_OBJECTS: u64 = 0x8924_0105;
 const VERSION_MISMATCH: u64 = 0x8924_0102;
-const OPTIONS_NOT_SUPPORTED: u64 = 0x8924_010a;
+const CONFIGURATION_UNAVAILABLE: u64 = 0x8007_0032;
+const OPTIONS_MISMATCH: u64 = 0x8924_0109;
 const INVALID_ARGUMENT: u64 = 0x8007_0057;
 
 fn trace_initialization(api: &str, result: u64) -> u64 {
@@ -17,7 +18,8 @@ fn trace_initialization(api: &str, result: u64) -> u64 {
             0 => "initialized",
             VERSION_MISMATCH => "unsupported-interface-version",
             ACTIVE_OBJECTS => "previous-shutdown-had-active-objects",
-            OPTIONS_NOT_SUPPORTED => "configuration-provider-unavailable",
+            CONFIGURATION_UNAVAILABLE => "configuration-provider-unavailable",
+            OPTIONS_MISMATCH => "configuration-mismatch",
             INVALID_ARGUMENT => "invalid-options",
             _ => "initialization-failed",
         };
@@ -179,6 +181,26 @@ impl Lifecycle {
         0
     }
 
+    fn initialize_with_options(&mut self, source: u32, config: u64) -> u64 {
+        if let Some(error) = self.terminal_error {
+            return error;
+        }
+        if source > 2 || (source == 0 && config != 0) || (source != 0 && config == 0) {
+            return INVALID_ARGUMENT;
+        }
+        if source != 0 {
+            // Inline and file configuration require a real package config
+            // provider. When default initialization is already active, the
+            // documented options-consistency check takes precedence.
+            return if self.initialized {
+                OPTIONS_MISMATCH
+            } else {
+                CONFIGURATION_UNAVAILABLE
+            };
+        }
+        self.initialize()
+    }
+
     fn uninitialize(&mut self, active: usize) {
         if !self.initialized {
             return;
@@ -272,21 +294,9 @@ fn register_lifecycle(
                     ));
                 }
             };
-            if source != 0 {
-                return Ok(trace_initialization(
-                    "XGameRuntimeInitializeWithOptions",
-                    OPTIONS_NOT_SUPPORTED,
-                ));
-            }
-            if config != 0 {
-                return Ok(trace_initialization(
-                    "XGameRuntimeInitializeWithOptions",
-                    INVALID_ARGUMENT,
-                ));
-            }
             Ok(trace_initialization(
                 "XGameRuntimeInitializeWithOptions",
-                init_with_options.lock().unwrap().initialize(),
+                init_with_options.lock().unwrap().initialize_with_options(source, config),
             ))
         },
     );
@@ -499,14 +509,20 @@ mod tests {
             r9: 0,
             rsp: 0x8000,
         };
+        memory.write_u32(args.rcx, 1).unwrap();
+        memory.write_u64(args.rcx + 8, 0x10080).unwrap();
+        assert_eq!(handler(&args, &mut cpu, &mut memory).unwrap(), CONFIGURATION_UNAVAILABLE);
         memory.write_u32(args.rcx, 0).unwrap();
         memory.write_u64(args.rcx + 8, 0).unwrap();
         assert_eq!(handler(&args, &mut cpu, &mut memory).unwrap(), 0);
         memory.write_u32(args.rcx, 1).unwrap();
+        memory.write_u64(args.rcx + 8, 0x10080).unwrap();
         assert_eq!(
             handler(&args, &mut cpu, &mut memory).unwrap(),
-            OPTIONS_NOT_SUPPORTED
+            OPTIONS_MISMATCH
         );
+        memory.write_u32(args.rcx, 3).unwrap();
+        assert_eq!(handler(&args, &mut cpu, &mut memory).unwrap(), INVALID_ARGUMENT);
         memory.write_u32(args.rcx, 0).unwrap();
         memory.write_u64(args.rcx + 8, 0x11000).unwrap();
         assert_eq!(

@@ -178,6 +178,12 @@ fn xasync_begin_start(
     memory
         .read_bytes(block, header.as_flattened_mut())
         .map_err(ExitReason::MemoryFault)?;
+    // Validate the completion routine before resolving a queue, writing
+    // provider data or publishing the operation. Match XAsyncRun's checks.
+    let callback = u64::from_le_bytes(header[2]);
+    if callback != 0 && memory.fetch_instruction_byte(callback).is_err() {
+        return Ok(CallbackStart::Return(E_INVALIDARG));
+    }
     let block_queue = u64::from_le_bytes(header[0]);
     let queue = match resolve_queue(state, block_queue) {
         Ok(queue) => queue,
@@ -950,6 +956,43 @@ mod tests {
             Ok(CallbackStart::Return(0))
         ));
         assert!(state.xasync_ops.lock().unwrap().ops.contains_key(&block));
+    }
+
+    #[test]
+    fn lxxxi_begin_rejects_invalid_completion_without_mutation() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1400;
+        args.rcx = block;
+        memory.write_u64(block, queue).unwrap();
+        let sentinel = [0xa5; 32];
+        memory
+            .write_bytes(block + BLOCK_INTERNAL, &sentinel)
+            .unwrap();
+        // One mapped but non-executable address and one unmapped address.
+        for invalid in [0x1500, 0xdead0000] {
+            memory.write_u64(block + BLOCK_CALLBACK, invalid).unwrap();
+            assert!(matches!(
+                xasync_begin_start(&state, &args, &mut memory),
+                Ok(CallbackStart::Return(E_INVALIDARG))
+            ));
+            assert!(!state.xasync_ops.lock().unwrap().ops.contains_key(&block));
+            let mut observed = [0; 32];
+            memory
+                .read_bytes(block + BLOCK_INTERNAL, &mut observed)
+                .unwrap();
+            assert_eq!(observed, sentinel);
+        }
+        // Correct the pointer and reuse the exact same block.
+        memory.write_u64(block + BLOCK_CALLBACK, 0x3000).unwrap();
+        assert!(matches!(
+            xasync_begin_start(&state, &args, &mut memory),
+            Ok(CallbackStart::Call { entry: 0x3000, .. })
+        ));
+        assert_eq!(
+            state.xasync_ops.lock().unwrap().active_runtime_resources(),
+            1
+        );
+        assert_eq!(memory.read_u64(block + BLOCK_INTERNAL).unwrap(), block);
     }
 
     #[test]

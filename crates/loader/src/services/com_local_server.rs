@@ -67,6 +67,11 @@ enum Kind {
     Factory,
     Value,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarContract {
+    Value,
+    BytePair,
+}
 struct Proxy {
     kind: Kind,
     remote: u64,
@@ -76,7 +81,7 @@ struct Proxy {
 #[derive(Default)]
 struct Proxies {
     heap: Option<u64>,
-    methods: Option<[u64; 6]>,
+    methods: Option<[u64; 8]>,
     objects: BTreeMap<u64, Proxy>,
     locks: u32,
 }
@@ -87,6 +92,7 @@ pub struct LocalValueServer {
     state: Arc<ServicesState>,
     iid: [u8; 16],
     proxy_clsid: [u8; 16],
+    contract: ScalarContract,
     client: RpcClient,
     server: Mutex<RpcServer>,
     server_objects: Arc<Mutex<ServerObjects>>,
@@ -121,7 +127,11 @@ impl LocalValueServer {
             return Err(E_OUTOFMEMORY);
         }
         let methods = proxies.methods.ok_or(E_FAIL)?;
-        let slots = if kind == Kind::Factory { 5 } else { 6 };
+        let slots = match (kind, self.contract) {
+            (Kind::Factory, _) => 5,
+            (Kind::Value, ScalarContract::Value) => 6,
+            (Kind::Value, ScalarContract::BytePair) => 8,
+        };
         for &method in &methods[..slots] {
             if memory.fetch_instruction_byte(method).is_err()
                 && memory
@@ -152,7 +162,15 @@ impl LocalValueServer {
                 bytes[32..40].copy_from_slice(&methods[3].to_le_bytes());
                 bytes[40..48].copy_from_slice(&methods[4].to_le_bytes());
             }
-            Kind::Value => bytes[32..40].copy_from_slice(&methods[5].to_le_bytes()),
+            Kind::Value => match self.contract {
+                ScalarContract::Value => {
+                    bytes[32..40].copy_from_slice(&methods[5].to_le_bytes());
+                }
+                ScalarContract::BytePair => {
+                    bytes[32..40].copy_from_slice(&methods[6].to_le_bytes());
+                    bytes[40..48].copy_from_slice(&methods[7].to_le_bytes());
+                }
+            },
         }
         if memory.write_bytes(address, &bytes).is_err() {
             memory.release_heap_allocation(heap, address);
@@ -431,6 +449,63 @@ pub fn install_value_server<F>(
 where
     F: Fn(u32) -> Result<u32, i32> + Send + Sync + 'static,
 {
+    install_scalar_server(
+        registry,
+        state,
+        clsid,
+        iid,
+        proxy_clsid,
+        config,
+        ScalarContract::Value,
+        handler,
+    )
+}
+
+/// Original authored interface: IUnknown followed by two methods of the
+/// form HRESULT Method(INT8 *out). The callback receives slot 3 or 4.
+/// No service-specific meaning is assigned to either output byte.
+pub fn install_byte_pair_server<F>(
+    registry: &mut ImportRegistry,
+    state: &Arc<ServicesState>,
+    clsid: [u8; 16],
+    iid: [u8; 16],
+    proxy_clsid: [u8; 16],
+    config: RpcTransportConfig,
+    handler: F,
+) -> Result<Arc<LocalValueServer>, RpcError>
+where
+    F: Fn(u8) -> Result<i8, i32> + Send + Sync + 'static,
+{
+    install_scalar_server(
+        registry,
+        state,
+        clsid,
+        iid,
+        proxy_clsid,
+        config,
+        ScalarContract::BytePair,
+        move |slot| {
+            if slot != 3 && slot != 4 {
+                return Err(E_FAIL);
+            }
+            handler(slot as u8).map(|value| u32::from(value as u8))
+        },
+    )
+}
+
+fn install_scalar_server<F>(
+    registry: &mut ImportRegistry,
+    state: &Arc<ServicesState>,
+    clsid: [u8; 16],
+    iid: [u8; 16],
+    proxy_clsid: [u8; 16],
+    config: RpcTransportConfig,
+    contract: ScalarContract,
+    handler: F,
+) -> Result<Arc<LocalValueServer>, RpcError>
+where
+    F: Fn(u32) -> Result<u32, i32> + Send + Sync + 'static,
+{
     if clsid == [0; 16]
         || iid == [0; 16]
         || proxy_clsid == [0; 16]
@@ -473,6 +548,7 @@ where
         state: Arc::clone(state),
         iid,
         proxy_clsid,
+        contract,
         client,
         server: Mutex::new(server),
         server_objects: objects,
@@ -485,6 +561,8 @@ where
         "CreateInstance",
         "LockServer",
         "Invoke",
+        "ByteSlot3",
+        "ByteSlot4",
     ];
     let names: Vec<_> = symbols.iter().map(|s| format!("{prefix}_{s}")).collect();
     for (index, name) in names.iter().enumerate() {
@@ -618,6 +696,9 @@ where
                         }
                     }
                     5 => {
+                        if provider.contract != ScalarContract::Value {
+                            return Ok(E_NOINTERFACE as u32 as u64);
+                        }
                         if args.r8 == 0 {
                             E_POINTER as u32 as u64
                         } else {
@@ -647,6 +728,38 @@ where
                             }
                         }
                     }
+                    6 | 7 => {
+                        if provider.contract != ScalarContract::BytePair {
+                            return Ok(E_NOINTERFACE as u32 as u64);
+                        }
+                        if args.rdx == 0 {
+                            return Ok(E_POINTER as u32 as u64);
+                        }
+                        memory.check_write(args.rdx, 1).map_err(fault)?;
+                        let (kind, remote) = match provider.checked(memory, cpu.gs_base, args.rcx) {
+                            Ok(proxy) => proxy,
+                            Err(hr) => return Ok(hr as u32 as u64),
+                        };
+                        if kind != Kind::Value {
+                            return Ok(E_NOINTERFACE as u32 as u64);
+                        }
+                        match provider.call(&[
+                            WireValue::U32(4),
+                            WireValue::U64(remote),
+                            WireValue::U32((index - 3) as u32),
+                        ]) {
+                            Ok(values) => match values.as_slice() {
+                                [WireValue::U32(output)] if *output <= 255 => {
+                                    memory
+                                        .write_bytes(args.rdx, &[*output as u8])
+                                        .map_err(fault)?;
+                                    0
+                                }
+                                _ => E_FAIL as u32 as u64,
+                            },
+                            Err(hr) => hr as u32 as u64,
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 Ok(result)
@@ -654,7 +767,7 @@ where
         );
     }
     let trampolines = registry.dynamic_trampolines();
-    let mut methods = [0; 6];
+    let mut methods = [0; 8];
     for (i, name) in names.iter().enumerate() {
         methods[i] = trampolines.expose(
             registry
@@ -872,6 +985,87 @@ mod tests {
         );
         assert_eq!(
             method(&registry, &mut memory, factory, 2, [factory, 0, 0, 0]),
+            0
+        );
+        assert_eq!(server.live_proxies(), 0);
+        assert_eq!(server.live_remote_objects(), 0);
+    }
+
+    #[test]
+    fn phoenix_xxxiv_byte_pair_guest_vtable_and_lifetime() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let server = install_byte_pair_server(
+            &mut registry,
+            &state,
+            CLSID,
+            IID,
+            PROXY_CLSID,
+            RpcTransportConfig::default(),
+            |slot| match slot {
+                3 => Ok(-127),
+                4 => Ok(66),
+                _ => Err(E_FAIL),
+            },
+        )
+        .unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(0x10000, &CLSID).unwrap();
+        memory.write_bytes(0x10020, &IID).unwrap();
+        memory.write_bytes(0x10060, &IID_UNKNOWN).unwrap();
+        let mut context = ServiceContext {
+            state: &state,
+            teb: TEB,
+            memory: &mut memory,
+        };
+        assert_eq!(
+            super::super::com::co_initialize_ex(&mut context, 0, 0),
+            Ok(0)
+        );
+        assert_eq!(
+            super::super::com::co_create_instance(&mut context, 0x10000, 0, 5, 0x10020, 0x10100),
+            Ok(0)
+        );
+        let object = memory.read_u64(0x10100).unwrap();
+        memory
+            .write_bytes(0x10120, &[0xaa, 0xbb, 0xcc, 0xdd])
+            .unwrap();
+        assert_eq!(
+            method(&registry, &mut memory, object, 3, [object, 0x10121, 0, 0]),
+            0
+        );
+        assert_eq!(
+            method(&registry, &mut memory, object, 4, [object, 0x10122, 0, 0]),
+            0
+        );
+        let mut actual = [0; 4];
+        memory.read_bytes(0x10120, &mut actual).unwrap();
+        assert_eq!(actual, [0xaa, 0x81, 0x42, 0xdd]);
+        assert_eq!(
+            method(&registry, &mut memory, object, 3, [object, 0, 0, 0]),
+            E_POINTER as u32 as u64
+        );
+        assert_eq!(
+            method(
+                &registry,
+                &mut memory,
+                object,
+                0,
+                [object, 0x10060, 0x10128, 0]
+            ),
+            0
+        );
+        assert_eq!(memory.read_u64(0x10128), Ok(object));
+        assert_eq!(
+            method(&registry, &mut memory, object, 2, [object, 0, 0, 0]),
+            1
+        );
+        assert_eq!(
+            method(&registry, &mut memory, object, 2, [object, 0, 0, 0]),
             0
         );
         assert_eq!(server.live_proxies(), 0);

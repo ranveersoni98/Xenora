@@ -647,4 +647,43 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn authored_pe_calls_all_seven_exports_by_name_and_ordinal() {
+        use crate::startup::{StartupLayout, run_synthetic_startup};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = root.join("artifacts/lxvii-authored-test");
+        assert!(
+            std::process::Command::new("sh")
+                .arg(root.join("tests/compat_fixtures/build-xbox-launch.sh"))
+                .arg(&out)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let image = std::fs::read(out.join("authored-runtime.exe")).unwrap();
+        let mut registry = ImportRegistry::new();
+        let contract = register_authored_dll_contract(&mut registry, Arc::new(Fixture)).unwrap();
+        let result = run_synthetic_startup(
+            &image,
+            StartupLayout {
+                image_base: 0x1_4000_0000,
+                stack_top: 0x2_0001_0000,
+                tls_base: 0x3_0000_0000,
+            },
+            registry,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(result.bound_imports, 9);
+        assert_eq!(result.execution.exit_reason, ExitReason::ProcessExit(0));
+        assert_eq!(contract.references(), 0);
+        assert_eq!(
+            contract.drain_reports(),
+            vec![ErrorRecord {
+                status: 0x8000_4005,
+                message: b"authored guest".to_vec(),
+            }]
+        );
+    }
 }

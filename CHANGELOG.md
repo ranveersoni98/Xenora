@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add an original PE32+ guest fixture that calls the seven opt-in authored Gaming Runtime exports through nine import slots, including two ordinal imports. The guest checks initialization, unsupported interface acquisition, bounded error capture, shutdown and unload state. Local loader execution exits successfully; private export signatures remain unverified.
+
 - Add the seven user-supplied Gaming Runtime PE export names and ordinals to the opt-in authored fixture registry, with named and ordinal resolution sharing each handler. `DllCanUnloadNow` reports whether this synthetic provider has initialization references, outstanding objects or server locks. Reject truncated version and mode arguments; repeated initialization checks configuration consistency and complete shutdown permits reinitialization. Focused local loader tests cover these boundaries; export metadata does not validate private function signatures.
 - Add local regression assertions for the supplied Windows auto-reset event, manual-reset event and two-permit semaphore transitions. These pin the existing synthetic synchronization behavior; they do not verify execution on Xbox hardware.
 

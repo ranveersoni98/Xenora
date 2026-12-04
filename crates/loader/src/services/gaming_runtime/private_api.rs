@@ -278,6 +278,10 @@ fn initialize(
     name: &'static str,
     args: &Win64Args,
 ) -> u64 {
+    trace(format_args!(
+        "api={name} raw-args rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x}",
+        args.rcx, args.rdx, args.r8, args.r9
+    ));
     // The measured ABI passes 32-bit version words. A wider value is not a
     // version this surface can record, so it is refused instead of truncated.
     if args.rcx > u64::from(u32::MAX) || args.rdx > u64::from(u32::MAX) {
@@ -413,7 +417,9 @@ fn query_api_impl(
     };
     memory.write_u64(output, 0).map_err(fault)?;
     if class != THREADING_CLASS {
-        trace("api=QueryApiImpl class=unknown result=not-supported");
+        trace(format_args!(
+            "api=QueryApiImpl class={class:02x?} iid={iid:02x?} result=not-supported"
+        ));
         return Ok(ERROR_NOT_SUPPORTED);
     }
     if iid != THREADING_CLASS && iid != IID_UNKNOWN {

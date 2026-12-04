@@ -1043,8 +1043,23 @@ fn module_file_name(
             }
         }
     } else {
-        dynamic_name.expect("validated dynamic module name")
+        // PHOENIX XXV: report the synthetic absolute module path.
+        // Runtime snapshots carry an explicit search location; package images
+        // without a store entry reside in the synthetic application directory.
+        let name = dynamic_name.expect("validated dynamic module name");
+        let location = state.provisioned_modules().and_then(|store| {
+            store.get(&name).map(|module| module.location())
+        });
+        match location {
+            Some(crate::module_store::ProvisionedModuleLocation::System) => {
+                format!("c:\\windows\\system32\\{name}")
+            }
+            _ => format!("c:\\{name}"),
+        }
     };
+    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        eprintln!("[module-filename] handle={module:#x} path={path:?} capacity={capacity} wide={wide}");
+    }
     // The count semantics are the documented truncation form: a
     // small buffer receives what fits, terminated, and the answer
     // is the capacity itself with ERROR_INSUFFICIENT_BUFFER.
@@ -2614,8 +2629,8 @@ mod tests {
         );
         assert_eq!(service, direct_service);
 
-        // A dynamic module file name is its closed-world logical name, not a
-        // host path. The original ASCII casing is preserved in the answer.
+        // A dynamic application module reports a synthetic absolute path,
+        // never its host path. The original ASCII casing is preserved.
         let length = call_service(
             &registry,
             &mut memory,
@@ -2624,11 +2639,11 @@ mod tests {
             0x30900,
             64,
         );
-        assert_eq!(length, 12);
-        let mut name = [0; 13];
+        let expected = b"c:\\Provider.dll\0";
+        assert_eq!(length, (expected.len() - 1) as u64);
+        let mut name = [0; 16];
         memory.read_bytes(0x30900, &mut name).unwrap();
-        assert_eq!(&name[..12], b"Provider.dll");
-        assert_eq!(name[12], 0);
+        assert_eq!(&name[..expected.len()], expected);
 
         // Dynamic batch modules are no longer pinned: the registration count
         // is the batch's own reference, so freeing it reaches zero and the
@@ -3093,6 +3108,20 @@ mod tests {
         assert_ne!(data, 0);
         let executable = load(&mut memory, 0);
         assert_eq!(executable, preferred_base);
+        // A system snapshot has a synthetic System32 path in both ABI forms.
+        let path = "c:\\windows\\system32\\scope.dll";
+        let narrow = call_service(&registry, &mut memory, "GetModuleFileNameA", executable, 0x10100, 64);
+        assert_eq!(narrow, path.len() as u64);
+        let mut actual = vec![0u8; path.len() + 1];
+        memory.read_bytes(0x10100, &mut actual).unwrap();
+        assert_eq!(&actual[..path.len()], path.as_bytes());
+        assert_eq!(actual[path.len()], 0);
+        let wide = call_service(&registry, &mut memory, "GetModuleFileNameW", executable, 0x10200, 64);
+        assert_eq!(wide, path.len() as u64);
+        for (i, ch) in path.encode_utf16().chain(std::iter::once(0)).enumerate() {
+            assert_eq!(memory.read_u16(0x10200 + (i as u64)*2).unwrap(), ch);
+        }
+
         // Existing executable reference takes precedence over search filters
         // and data mappings, even if the requested search location differs.
         assert_eq!(load(&mut memory, 0x200 | 0x40), executable);

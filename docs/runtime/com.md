@@ -7,7 +7,7 @@ runtime supports local activation of `MMDeviceEnumerator` for the bounded
 fixture registry supplies two original synthetic classes with class-specific
 interfaces and factories. The same opt-in extension supplies bounded Windows
 Runtime and OLE Automation fixtures in private import namespaces. General guest class registration, system
-class discovery, proxy marshaling and remote activation remain unsupported.
+class discovery, general proxy marshaling and remote activation remain unsupported.
 See the [COM extension contract](../../fixtures/pe/com-extensions/README.md)
 for the explicit session registration and supported limits. No Xbox or Windows
 hardware behavior has been independently verified.
@@ -42,6 +42,22 @@ synthetic class factories. `CoCreateInstanceEx` accepts at most 64 local
 `MULTI_QI` entries for the opt-in classes and reports an unregistered class. Xenora rejects nonzero server information and larger requests as
 unsupported. Its choice to leave the result array unchanged after class lookup
 fails is a Xenora policy: Windows behavior for that case is not established.
+
+An explicitly admitted authored local value server can also use the bounded
+Unix socket transport. The host registers one original class, interface and
+proxy/stub class identifier before guest execution. Activation checks the
+process-local proxy/stub mapping and creates a guest-backed proxy with an
+`IUnknown` identity, `IClassFactory` methods and an original
+`Invoke(UINT32, UINT32*)` method. Invocation transfers typed scalar values
+through Xenora's wire codec and returns the server's HRESULT. The proxy checks
+its apartment, counts local references, releases its remote object at zero or
+after the owning apartment's final uninitialization or final MTA usage-cookie
+release, and returns a
+disconnection error after server shutdown. A bounded caller timeout
+is configurable. The original x86-64 test program calls `Invoke` through the
+guest vtable using the Win64 calling convention. This is a deliberately narrow
+authored interface, not an implementation of Microsoft ORPC, NDR, arbitrary
+COM interfaces, class discovery or the observed Gaming Services classes.
 
 `CoGetCurrentProcess` returns Xenora's stable guest thread identity. Xenora
 never reuses thread IDs, so the value satisfies the API's no-reuse purpose
@@ -125,6 +141,14 @@ first requests CLSID `42A916AC-911D-47DB-8676-8862EC17CC54` with IID
 `EF8615E3-B070-48DE-B115-302FF9A8A1B8` in context `CLSCTX_LOCAL_SERVER` (`0x4`).
 The second requests CLSID `834366DA-2D43-4FE3-8DCD-42FF2274BD0D` with IID
 `D8ADEEB3-9E06-4568-A634-D5E8DD1843EE`; public traces show context `0x5`.
+In a manually supplied Phoenix XXVII startup trace, both requests return
+`REGDB_E_CLASSNOTREG` (`0x80040154`). After the last request, the guest raises
+`INT3` at `0x155a91c21`; its structured exception path ends with guest exit
+`0x80000003` after 186,305,565 instructions, the same count as the prior
+checkpoint. This is a local trace observation, not proof that either COM result
+caused the breakpoint or that initialization succeeded. The opt-in
+`XENORA_FAULT_TRACE` diagnostic now records general registers, tracked flags
+and four checked stack words at a fault without changing exception dispatch.
 Public traces from Minecraft and Forza running under Proton show the same
 class-registration failures. Public DCOM reports associate the second class with
 the `GamingServices` service, and a public behavioral capture shows Gaming

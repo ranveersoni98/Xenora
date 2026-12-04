@@ -819,6 +819,7 @@ pub(crate) fn co_decrement_mta_usage(
         return Ok(E_INVALIDARG);
     }
     super::com_fixture::retire_inactive(context.state, context.memory)?;
+    super::com_provider::retire_inactive(context.state, context.memory)?;
     Ok(S_OK)
 }
 

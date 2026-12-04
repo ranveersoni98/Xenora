@@ -47,6 +47,20 @@ pub trait ComProvider: Send + Sync {
     ) -> Result<Option<Vec<ActivationResult>>, ExitReason> {
         Ok(None)
     }
+
+    /// Retire apartment-owned guest views after the last apartment member
+    /// uninitializes. Providers without such views keep the default behavior.
+    fn retire_inactive(&self, _memory: &mut GuestMemory) -> Result<(), ExitReason> {
+        Ok(())
+    }
+}
+
+pub(super) fn retire_inactive(state: &ServicesState, memory: &mut GuestMemory)
+    -> Result<(), ExitReason> {
+    let providers: Vec<_> = state.com_providers.lock().expect("COM providers").values()
+        .map(|entry| Arc::clone(&entry.provider)).collect();
+    for provider in providers { provider.retire_inactive(memory)?; }
+    Ok(())
 }
 
 pub(super) struct Entry {

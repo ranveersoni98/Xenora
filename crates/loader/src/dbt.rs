@@ -25,6 +25,26 @@ use std::time::Instant;
 
 const MAX_BLOCK_INSTRUCTIONS: usize = 16;
 
+/// A bounded, read-only fault snapshot. Failed stack reads are explicit and
+/// guest instruction bytes are never copied into diagnostics.
+fn guest_fault_context(cpu: &CpuState, memory: &GuestMemory) -> String {
+    let rsp = cpu.get(Register::Rsp);
+    let stack = (0..4u64)
+        .map(|index| rsp.checked_add(index * 8).and_then(|at| memory.read_u64(at).ok()))
+        .map(|value| value.map_or_else(|| "unreadable".to_owned(), |word| format!("{word:#x}")))
+        .collect::<Vec<_>>();
+    format!(
+        "[guest-context] rip={:#x} rsp={rsp:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} flags={:?} stack=[{}]",
+        cpu.rip,
+        cpu.get(Register::Rax), cpu.get(Register::Rbx), cpu.get(Register::Rcx),
+        cpu.get(Register::Rdx), cpu.get(Register::Rbp), cpu.get(Register::Rsi),
+        cpu.get(Register::Rdi), cpu.get(Register::R8), cpu.get(Register::R9),
+        cpu.get(Register::R10), cpu.get(Register::R11), cpu.get(Register::R12),
+        cpu.get(Register::R13), cpu.get(Register::R14), cpu.get(Register::R15),
+        cpu.flags, stack.join(",")
+    )
+}
+
 // A native code cache is separate from guest XMem and is not a process RSS cap.
 const JIT_MIB: usize = 1024 * 1024;
 
@@ -1063,6 +1083,7 @@ impl DbtEngine {
                             "[guest-fault] phase=decode reason={reason:?} rip={:#x}",
                             cpu.rip
                         );
+                        eprintln!("{}", guest_fault_context(cpu, memory));
                     }
                     let dispatched = crate::exceptions::dispatch_fault(reason, true, cpu, memory);
                     self.advance_epoch();
@@ -1154,6 +1175,7 @@ impl DbtEngine {
                         "[guest-fault] phase=execute reason={exit:?} rip={:#x}",
                         cpu.rip
                     );
+                    eprintln!("{}", guest_fault_context(cpu, memory));
                 }
                 let exit = match crate::exceptions::dispatch_fault(exit, false, cpu, memory) {
                     Ok(()) => continue,
@@ -4670,6 +4692,24 @@ mod tests {
             ExitReason::IllegalInstruction(0xCC)
         );
         assert_eq!(unsupported.instructions_executed, 0);
+    }
+
+    #[test]
+    fn breakpoint_fault_context_is_checked_and_does_not_change_execution() {
+        let (mut engine, mut cpu, mut memory) = fixture(&[0xcc]);
+        memory.map_region(0x3000, 16, MemoryPermissions::READ_WRITE).unwrap();
+        memory.write_u64(0x3000, 0x1234).unwrap();
+        memory.write_u64(0x3008, 0x5678).unwrap();
+        cpu.set(Register::Rsp, 0x3000);
+        cpu.set(Register::Rax, 0x8004_0154);
+        cpu.set(Register::Rcx, 0x42);
+        let report = guest_fault_context(&cpu, &memory);
+        assert!(report.contains("rip=0x1000 rsp=0x3000 rax=0x80040154"));
+        assert!(report.contains("rcx=0x42"));
+        assert!(report.contains("stack=[0x1234,0x5678,unreadable,unreadable]"));
+        let result = engine.run(&mut cpu, &mut memory, 1);
+        assert_eq!(result.exit_reason, ExitReason::IllegalInstruction(0xcc));
+        assert_eq!(cpu.rip, ENTRY);
     }
 
     #[test]

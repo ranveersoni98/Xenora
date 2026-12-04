@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 - Document the verified public evidence and remaining unknowns for the two unresolved Gaming Services COM activations, including exact public-symbol evidence tying the second IID to the client-side `IGameCoreTelemetryService_V1` factory type and direct GameWnf registration, notification and teardown behavior in the public x64 runtime build. No interface method contract, dummy provider or runtime initialization behavior is claimed (#2742).
+- Add a bounded process-local COM proxy/stub CLSID registry through `CoRegisterPSClsid` and `CoGetPSClsid`. Registrations are session-isolated, validate GUID and output pointers, and are capped at 1,024 distinct IIDs; missing mappings report `REGDB_E_IIDNOTREG`. Host registry/type-library lookup and actual proxy marshaling remain unsupported, and repeated registration replaces the prior mapping as a documented Xenora policy (#2731).
 
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 

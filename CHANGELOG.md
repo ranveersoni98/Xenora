@@ -7,6 +7,7 @@ exact revision and known limitations.
 ## [Unreleased]
 
 - Add an internal bounded Unix-domain stream transport core for future COM remoting, with versioned framing, random session identifiers, call correlation, bounded payloads/queues/workers, timeouts, cooperative cancellation, malformed-frame rejection, concurrent calls and cooperative server shutdown. No network listener, COM activation integration, Microsoft RPC/OBJREF/ORPC/NDR compatibility or Gaming Services behavior is provided (#2734).
+- Add a bounded process-local COM proxy/stub CLSID registry through `CoRegisterPSClsid` and `CoGetPSClsid`. Registrations are session-isolated, validate GUID and output pointers, and are capped at 1,024 distinct IIDs; missing mappings report `REGDB_E_IIDNOTREG`. Host registry/type-library lookup and actual proxy marshaling remain unsupported, and repeated registration replaces the prior mapping as a documented Xenora policy (#2731).
 
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 

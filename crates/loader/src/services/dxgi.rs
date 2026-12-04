@@ -3,7 +3,7 @@
 
 use super::ServicesState;
 use super::d3d12_device::{
-    DEVICE, FAULT, INVALID, Kind, NO_INTERFACE, OUT_OF_MEMORY, Objects, PRIVATE as D3D_PRIV,
+    FAULT, INVALID, Kind, NO_INTERFACE, OUT_OF_MEMORY, Objects, PRIVATE as D3D_PRIV,
     RESOURCE, ResourceInfo, UNKNOWN, allocate, read_iid, read32,
 };
 use crate::cpu::ExitReason;
@@ -294,6 +294,10 @@ fn allocate_backbuffer_com_objects(
             bytes,
             upload: None,
             dimension: ResourceDimension::Texture2D,
+            width: 0,
+            height: 0,
+            mip_levels: 1,
+            format: 28,
             initial_state: 0, // PRESENT
             flags: 1,         // ALLOW_RENDER_TARGET
             device_ptr,
@@ -821,7 +825,7 @@ fn swapchain_method(
             let Some(iid) = read_iid(m, a.rdx)? else {
                 return Ok(INVALID);
             };
-            if iid != UNKNOWN && iid != DEVICE {
+            if iid != UNKNOWN && !super::d3d12_device::is_device_iid(&iid) {
                 return Ok(NO_INTERFACE);
             }
             let dev = o.0.get_mut(&device_ptr).ok_or(FAULT)?;
@@ -1126,6 +1130,7 @@ pub(super) fn register(
 
 #[cfg(test)]
 mod tests {
+    use super::super::d3d12_device::DEVICE;
     use super::*;
     use crate::cpu::CpuState;
     use crate::graphics::GraphicsBackendId;

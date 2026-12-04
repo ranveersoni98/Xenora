@@ -1440,9 +1440,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     xapu_queue::register(registry);
     audio_hal_fixture::register(registry);
     gameinput_v0::register(registry, &state);
-    d3d12_xs_fixture::register(registry, &state);
     d3d_root_blob::register(registry);
     let d3d_objects = d3d12_device::register_objects(registry, &state);
+    d3d12_xs_fixture::register_with_objects(registry, &state, &d3d_objects);
     dxgi::register(registry, &state, &d3d_objects);
     xg_linear_computer::register(registry);
     bvh_fixture_bridge::register(registry);

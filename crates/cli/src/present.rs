@@ -17,6 +17,8 @@ struct Options {
     width: usize,
     height: usize,
     frames: usize,
+    fullscreen: bool,
+    aspect_16_by_9: bool,
 }
 
 pub fn command(args: Vec<String>) -> ExitCode {
@@ -25,7 +27,7 @@ pub fn command(args: Vec<String>) -> ExitCode {
         Err(message) => {
             eprintln!("{message}");
             eprintln!(
-                "usage: xenora present [--mode headless|window] [--width N] [--height N] [--frames N]"
+                "usage: xenora present [--mode headless|window] [--resolution 1080p|1440p] [--width N] [--height N] [--fullscreen] [--frames N]"
             );
             return ExitCode::from(2);
         }
@@ -50,6 +52,8 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
         width: DEFAULT_WIDTH,
         height: DEFAULT_HEIGHT,
         frames: DEFAULT_FRAMES,
+        fullscreen: false,
+        aspect_16_by_9: false,
     };
     let mut index = 0;
     while index < args.len() {
@@ -62,6 +66,16 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
                 options.mode = value(index, "--mode")?.clone();
                 index += 2;
             }
+            "--resolution" => {
+                let raw = value(index, "--resolution")?;
+                let preset = xenora_metal::PresentationPreset::parse(raw)
+                    .ok_or_else(|| "--resolution needs 1080p or 1440p".to_string())?;
+                let (w, h) = preset.extent();
+                options.width = w;
+                options.height = h;
+                options.aspect_16_by_9 = true;
+                index += 2;
+            }
             "--width" => {
                 options.width = parse_usize(value(index, "--width")?, "--width")?;
                 index += 2;
@@ -70,12 +84,19 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
                 options.height = parse_usize(value(index, "--height")?, "--height")?;
                 index += 2;
             }
+            "--fullscreen" => {
+                options.fullscreen = true;
+                index += 1;
+            }
             "--frames" => {
                 options.frames = parse_usize(value(index, "--frames")?, "--frames")?;
                 index += 2;
             }
             other => return Err(format!("unknown present argument: {other}")),
         }
+    }
+    if xenora_metal::is_16_by_9(options.width, options.height) {
+        options.aspect_16_by_9 = true;
     }
     if !matches!(options.mode.as_str(), "headless" | "window") {
         return Err(format!("unsupported presentation mode {}", options.mode));
@@ -151,7 +172,7 @@ fn run_window(options: &Options) -> Result<(), String> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSView, NSWindow,
-        NSWindowStyleMask,
+        NSWindowCollectionBehavior, NSWindowStyleMask,
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::NSString;
@@ -194,18 +215,32 @@ fn run_window(options: &Options) -> Result<(), String> {
         // SAFETY: Retained owns the window and releases it when this function
         // exits. AppKit must not perform an additional release on close.
         unsafe { window.setReleasedWhenClosed(false) };
+        window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
         window.setTitle(&NSString::from_str("Xenora native Metal presentation"));
-        let view = NSView::initWithFrame(mtm.alloc(), rect);
+        let scale = window.backingScaleFactor().max(1.0);
+        let logical_size = CGSize::new(
+            (options.width as f64 / scale).round().max(1.0),
+            (options.height as f64 / scale).round().max(1.0),
+        );
+        window.setContentSize(logical_size);
+        if options.aspect_16_by_9 {
+            window.setContentAspectRatio(CGSize::new(16.0, 9.0));
+        }
+        layer.setContentsScale(scale);
+        let view = NSView::initWithFrame(mtm.alloc(), CGRect::new(CGPoint::ZERO, logical_size));
         view.setLayer(Some(&layer));
         view.setWantsLayer(true);
         window.setContentView(Some(&view));
         window.center();
         window.makeKeyAndOrderFront(None);
-        let initial_scale = window.backingScaleFactor();
+        if options.fullscreen {
+            window.toggleFullScreen(None);
+        }
+        let initial_scale = window.backingScaleFactor().max(1.0);
         presenter
             .resize(
-                (options.width as f64 * initial_scale).round() as usize,
-                (options.height as f64 * initial_scale).round() as usize,
+                (view.bounds().size.width * initial_scale).round().min(4096.0) as usize,
+                (view.bounds().size.height * initial_scale).round().min(4096.0) as usize,
             )
             .map_err(|error| error.to_string())?;
 
@@ -217,14 +252,14 @@ fn run_window(options: &Options) -> Result<(), String> {
                 break;
             }
             let bounds = view.bounds();
-            let scale = window.backingScaleFactor();
+            let scale = window.backingScaleFactor().max(1.0);
+            if (layer.contentsScale() - scale).abs() > f64::EPSILON {
+                layer.setContentsScale(scale);
+            }
             let (width, height) = if minimized {
                 (0, 0)
             } else {
-                (
-                    (bounds.size.width * scale).round().max(0.0) as usize,
-                    (bounds.size.height * scale).round().max(0.0) as usize,
-                )
+                xenora_metal::retina_drawable_extent(bounds.size.width, bounds.size.height, scale)
             };
             if (width, height) != presenter.extent() {
                 presenter

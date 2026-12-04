@@ -8,6 +8,15 @@ exact revision and known limitations.
 
 - Implement `CoGetCurrentProcess` as Xenora's stable, never-reused guest thread identity. The service does not require COM initialization and does not model RPCSS, DCOM or cross-machine identity.
 
+- Move `CoSwitchCallContext` and `CoGetCallContext` into the declarative runtime-service inventory while preserving real guest `QueryInterface` callbacks. Xenora validates replacement context objects as a safety policy but still provides no COM+ security context, DCOM authentication token or outbound remote call context (#2768).
+
+- Add bounded `CoDisconnectObject` coverage for initialized threads and recognized Xenora-owned in-process objects. Success is only the truthful deletion of today's empty remote-process connection set; in-process marshal records remain valid, foreign/provider objects are rejected, and no OBJREF/ORPC/NDR or remote-client disconnection is implemented.
+
+- Document the verified public evidence and remaining unknowns for the two unresolved Gaming Services COM activations, including exact public-symbol evidence tying the second IID to the client-side `IGameCoreTelemetryService_V1` factory type and direct GameWnf registration, notification and teardown behavior in the public x64 runtime build. No interface method contract, dummy provider or runtime initialization behavior is claimed (#2742).
+- Add a bounded Xenora wire value codec for future local COM remoting, covering directional HRESULT, integer, GUID, bounded array and UTF-16 string parameters with strict length and malformed-input validation. No Microsoft NDR/OBJREF/ORPC compatibility, object reference marshaling, COM dispatch or Gaming Services behavior is provided (#2737).
+- Add an internal bounded Unix-domain stream transport core for future COM remoting, with versioned framing, random session identifiers, call correlation, bounded payloads/queues/workers, timeouts, cooperative cancellation, malformed-frame rejection, concurrent calls and cooperative server shutdown. No network listener, COM activation integration, Microsoft RPC/OBJREF/ORPC/NDR compatibility or Gaming Services behavior is provided (#2734).
+- Add a bounded process-local COM proxy/stub CLSID registry through `CoRegisterPSClsid` and `CoGetPSClsid`. Registrations are session-isolated, validate GUID and output pointers, and are capped at 1,024 distinct IIDs; missing mappings report `REGDB_E_IIDNOTREG`. Host registry/type-library lookup and actual proxy marshaling remain unsupported, and repeated registration replaces the prior mapping as a documented Xenora policy (#2731).
+
 - Add opt-in original fixture guest COM class registration, revocation and visibility with same-apartment factory ownership. No private classes, arbitrary factory callbacks or SCM transport.
 
 - Complete bounded D3D12 synchronization and execution, DXGI factory/adapter/swapchain COM lifecycle, graphics descriptor/root/mipmap resources, and genuine native Metal swapchain presentation:

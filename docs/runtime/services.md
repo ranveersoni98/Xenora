@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1151 |
+| Services with a declared ABI | 1156 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1136 |
-| Unique handler implementations | 1060 |
+| Generated adapters | 1141 |
+| Unique handler implementations | 1065 |
 | Implemented | 296 |
-| Partial | 850 |
+| Partial | 855 |
 | Stub | 5 |
-| Conformance-tested through guest dispatch | 1151 |
-| API-set aliases (not services) | 963 |
+| Conformance-tested through guest dispatch | 1156 |
+| API-set aliases (not services) | 975 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -311,6 +311,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CoInitializeEx` | `(reserved: ptr, model: u32) -> i32` | partial | E_INVALIDARG for a non-null reserved pointer or a COINIT bit outside the documented set; RPC_E_CHANGED_MODE when the thread already initialized the other apartment model |
 | `combase.dll!CoUninitialize` | `() -> void` | partial | never; a thread with no outstanding initialization is left unchanged |
 | `ole32.dll!CoGetCurrentProcess` | `() -> u32` | implemented | never; returns Xenora's never-reused guest thread identity and does not require COM initialization |
+| `combase.dll!CoSwitchCallContext` | `(new_context: ptr, old_context: ptr) -> i32` | partial | E_INVALIDARG for a null or unwritable old-context output, CO_E_NOTINITIALIZED for an uninitialized thread, and E_NOINTERFACE for a context object Xenora cannot validate as either a typed host object or executable guest IUnknown; no reference is added or removed by the switch |
+| `combase.dll!CoGetCallContext` | `(iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for a null or inaccessible IID or output and E_NOINTERFACE when there is no context or the requested interface is unsupported; the output is nulled first, host-backed objects use typed interface lookup, and guest-owned objects enter their real QueryInterface through the callback task machinery |
 | `combase.dll!CoCreateGuid` | `(guid: out<16>) -> i32` | partial | E_UNEXPECTED when the host has no entropy; a guest fault for an address it cannot write |
 | `combase.dll!StringFromGUID2` | `(guid: ptr, text: ptr, capacity: i32) -> i32` | partial | 0 and no write when capacity is below 39 units; a guest fault for a GUID or buffer address it cannot access |
 | `combase.dll!CLSIDFromString` | `(text: ptr, clsid: out<16>) -> i32` | partial | CO_E_CLASSSTRING and no write for text that is not the braced or bare CLSID form; NULL produces GUID_NULL; a guest fault for an address it cannot read |
@@ -321,6 +323,8 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CoCreateInstance` | `(clsid: ptr, outer: ptr, class_context: u32, iid: ptr, object: ptr) -> i32` | partial | E_POINTER for a null out pointer, E_INVALIDARG for a null CLSID or IID, CO_E_NOTINITIALIZED for an uninitialized thread, and REGDB_E_CLASSNOTREG for unregistered classes; the out pointer is nulled first; MMDeviceEnumerator supports local activation; a synthetic class exists only with explicit fixture registration |
 | `combase.dll!CoGetClassObject` | `(clsid: ptr, class_context: u32, server_info: ptr, iid: ptr, object: ptr) -> i32` | partial | uninitialized threads return CO_E_NOTINITIALIZED; ordinary runtime has no registered classes; remote activation is unsupported |
 | `combase.dll!CoCreateInstanceEx` | `(clsid: ptr, outer: ptr, class_context: u32, server_info: ptr, count: u32, results: ptr) -> i32` | partial | validates up to 64 MULTI_QI records; refuses remote or larger requests; ordinary runtime has no registered classes and output records remain unchanged on class lookup failure |
+| `combase.dll!CoRegisterPSClsid` | `(iid: ptr, clsid: ptr) -> i32` | partial | E_INVALIDARG for a null IID or CLSID pointer or E_OUTOFMEMORY beyond 1024 process-local registrations; unmapped input memory faults the guest |
+| `combase.dll!CoGetPSClsid` | `(iid: ptr, clsid: out<16>) -> i32` | partial | E_INVALIDARG for a null IID or output pointer and REGDB_E_IIDNOTREG when no process-local registration exists; host registry and type-library lookup are unsupported |
 | `combase.dll!PropVariantClear` | `(variant: ptr) -> i32` | partial | stops the guest for a null pointer, array, vector and by-reference forms, VT_BSTR, VT_UNKNOWN and VT_DISPATCH; their results or release paths are not modelled |
 | `libstdc++-6.dll!__cxa_guard_acquire` | `(guard: ptr) -> i32` | partial | stops the guest with the runtime-limit fault for a null, unaligned, unmapped, contended or reentrant guard |
 | `libstdc++-6.dll!__cxa_guard_release` | `(guard: ptr) -> void` | partial | stops the guest for a guard the calling thread did not acquire |
@@ -1076,6 +1080,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `combase.dll!CoUnmarshalInterface` | `(stream: ptr, iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for malformed, consumed or foreign in-process marshal records and E_NOINTERFACE when the target lacks the requested interface; cross-apartment/wire unmarshaling is unsupported |
 | `combase.dll!CoGetInterfaceAndReleaseStream` | `(stream: ptr, iid: ptr, object: ptr) -> i32` | partial | E_INVALIDARG for malformed data and releases the stream even on failure; only Xenora in-proc marshal records are supported |
 | `combase.dll!CoReleaseMarshalData` | `(stream: ptr) -> i32` | partial | E_INVALIDARG for malformed or foreign marshal data; only Xenora in-proc marshal records are supported |
+| `combase.dll!CoDisconnectObject` | `(object: ptr, reserved: u32) -> i32` | partial | E_INVALIDARG for a null object, nonzero reserved value or foreign/unknown object and CO_E_NOTINITIALIZED before COM initialization; recognizes only Xenora-owned in-process objects and currently has zero remote-process connections to remove |
 | `combase.dll!RoGetAgileReference` | `(options: u32, iid: ptr, object: ptr, agile_reference: ptr) -> i32` | partial | E_POINTER for a null output, E_INVALIDARG for bad options or foreign objects, E_NOINTERFACE for an unsupported interface; INoMarshal and platform proxy behavior are not modelled |
 | `combase.dll!RoInitialize` | `(model: u32) -> i32` | implemented | E_INVALIDARG for an unknown RO_INIT_TYPE or RPC_E_CHANGED_MODE for the opposite model |
 | `combase.dll!RoUninitialize` | `() -> void` | implemented | never; unmatched calls are ignored as documented for balanced-use infrastructure |

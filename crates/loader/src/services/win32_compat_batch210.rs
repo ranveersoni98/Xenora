@@ -6,6 +6,7 @@ use super::ServicesState;
 use crate::cpu::ExitReason;
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::GuestMemory;
+use crate::runtime::ServiceContext;
 use std::sync::Arc;
 
 const COM: &str = "api-ms-win-core-com-l1-1-0.dll";
@@ -122,27 +123,92 @@ fn security(s:&ServicesState,a:&Win64Args,teb:u64,m:&mut GuestMemory,scratch:u64
     m.write_bytes(scratch,&iid).map_err(fault)?;
     begin(m,scratch,object,scratch,scratch+16,op)
 }
-fn get_context(s:&ServicesState,a:&Win64Args,teb:u64,m:&mut GuestMemory,scratch:u64)->Result<CallbackStart,ExitReason>{
-    if a.rcx==0||a.rdx==0||!m.can_read(a.rcx,16)||!m.can_write(a.rdx,8){return Ok(CallbackStart::Return(E_INVALIDARG));}
-    let mut iid=[0u8;16];m.read_bytes(a.rcx,&mut iid).map_err(fault)?;
-    m.write_u64(a.rdx,0).map_err(fault)?;
-    let current=s.com().call_context206(teb).unwrap_or(0);
-    if current==0{return Ok(CallbackStart::Return(E_NOINTERFACE));}
-    if super::com_ext::object_data(s,current).is_some() {
-        let result=match super::com_ext::interface_pointer(s,m,current,&iid)? {
-            None=>E_NOINTERFACE,Some(0)=>E_OUTOFMEMORY,Some(ptr)=>{
-                if super::com_ext::addref_object(s,ptr)?{m.write_u64(a.rdx,ptr).map_err(fault)?;0}else{E_NOINTERFACE}
+/// `CoSwitchCallContext`: replace the borrowed context for this apartment
+/// membership. COM does not add a reference to the new object; the custom
+/// marshaler remains responsible for its lifetime. Xenora validates either a
+/// typed host object or executable guest `IUnknown` methods as a safety
+/// policy instead of trusting an arbitrary pointer.
+pub(crate) fn co_switch_call_context(
+    context: &mut ServiceContext<'_>,
+    new_context: u64,
+    old_context: u64,
+) -> Result<i32, ExitReason> {
+    if old_context == 0 || !context.memory.can_write(old_context, 8) {
+        return Ok(E_INVALIDARG as i32);
+    }
+    let teb = context.teb;
+    if context.state.com().call_context206(teb).is_none() {
+        return Ok(CO_E_NOTINITIALIZED as i32);
+    }
+    if new_context != 0
+        && super::com_ext::object_data(context.state, new_context).is_none()
+        && !guest_unknown(context.memory, new_context)
+    {
+        return Ok(E_NOINTERFACE as i32);
+    }
+    let mut com = context.state.com();
+    let Some(old) = com.call_context206(teb) else {
+        return Ok(CO_E_NOTINITIALIZED as i32);
+    };
+    context.memory.write_u64(old_context, old).map_err(fault)?;
+    com.switch_context206(teb, new_context)
+        .ok_or(ExitReason::IllegalInstruction(0xfe))?;
+    Ok(0)
+}
+
+/// `CoGetCallContext`: query the current borrowed context. Host-backed objects
+/// use Xenora's typed interface path; guest-owned objects enter the real guest
+/// `QueryInterface` implementation through the callback task machinery.
+pub(crate) fn co_get_call_context(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    scratch: u64,
+    iid_address: u64,
+    output: u64,
+) -> Result<CallbackStart, ExitReason> {
+    if iid_address == 0
+        || output == 0
+        || !memory.can_read(iid_address, 16)
+        || !memory.can_write(output, 8)
+    {
+        return Ok(CallbackStart::Return(E_INVALIDARG));
+    }
+    let mut iid = [0u8; 16];
+    memory.read_bytes(iid_address, &mut iid).map_err(fault)?;
+    memory.write_u64(output, 0).map_err(fault)?;
+    let current = state.com().call_context206(teb).unwrap_or(0);
+    if current == 0 {
+        return Ok(CallbackStart::Return(E_NOINTERFACE));
+    }
+    if super::com_ext::object_data(state, current).is_some() {
+        let result = match super::com_ext::interface_pointer(state, memory, current, &iid)? {
+            None => E_NOINTERFACE,
+            Some(0) => E_OUTOFMEMORY,
+            Some(pointer) => {
+                if super::com_ext::addref_object(state, pointer)? {
+                    memory.write_u64(output, pointer).map_err(fault)?;
+                    0
+                } else {
+                    E_NOINTERFACE
+                }
             }
         };
         return Ok(CallbackStart::Return(result));
     }
     // Preserve the IID even if the caller supplied overlapping input/output.
-    m.write_bytes(scratch,&iid).map_err(fault)?;
-    begin(m,scratch,current,scratch,a.rdx,Operation::GetContext{out:a.rdx})
+    memory.write_bytes(scratch, &iid).map_err(fault)?;
+    begin(
+        memory,
+        scratch,
+        current,
+        scratch,
+        output,
+        Operation::GetContext { out: output },
+    )
 }
+
 pub(super) fn register(r:&mut ImportRegistry,s:&Arc<ServicesState>){
-    let st=s.clone();
-    r.attach_phoenix_callback(COM,"CoGetCallContext",move |a,t,m,x|get_context(&st,a,t,m,x));
     for (name,slot) in [("CoImpersonateClient",Some(4)),("CoRevertToSelf",Some(5)),("CoSetProxyBlanket",None)] {
         let st=s.clone();
         r.register_callback_task(COM,name,ServiceStatus::Partial,move |a,t,m,x|security(&st,a,t,m,x,slot));

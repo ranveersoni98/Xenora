@@ -31,6 +31,7 @@ fn run(modules: &[(&str, &str)]) -> Output {
     command
         .arg("run")
         .arg("--experimental")
+        .arg("--trace")
         .arg("--max-steps")
         .arg("200000")
         .arg("--wall-seconds")
@@ -60,6 +61,15 @@ fn provisioned_provider_loads_initializes_and_answers_its_exports() {
     // indirect export call tripled its argument, and the evidence markers
     // were exact.
     assert_eq!(result.status.code(), Some(70), "{}", stderr(&result));
+    let trace = stderr(&result);
+    assert!(
+        trace.contains("trace session-config supervisor modules=1 packages=0"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains("trace session-config worker modules=1 packages=0 admitted=1"),
+        "{trace}"
+    );
 }
 
 #[test]
@@ -67,6 +77,15 @@ fn unprovisioned_load_fails_at_the_loadlibrary_step() {
     let result = run(&[]);
     // 21 is the consumer's distinct step code for LoadLibrary returning null.
     assert_eq!(result.status.code(), Some(21), "{}", stderr(&result));
+    let trace = stderr(&result);
+    assert!(
+        trace.contains("trace session-config supervisor modules=0 packages=0"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains("trace session-config worker modules=0 packages=0 admitted=0"),
+        "{trace}"
+    );
 }
 
 #[test]

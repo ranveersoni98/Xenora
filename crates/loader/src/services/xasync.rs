@@ -299,6 +299,10 @@ fn xasync_run_start(
     memory
         .read_bytes(block, &mut header)
         .map_err(ExitReason::MemoryFault)?;
+    let callback = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    if callback != 0 && memory.fetch_instruction_byte(callback).is_err() {
+        return Ok(CallbackStart::Return(E_INVALIDARG));
+    }
     let block_queue = u64::from_le_bytes(header[..8].try_into().unwrap());
     let queue = match resolve_queue(state, block_queue) {
         Ok(queue) => queue,
@@ -321,7 +325,7 @@ fn xasync_run_start(
             },
         );
     }
-    match schedule_callback_plan(
+    let submission = schedule_callback_plan(
         state,
         teb,
         memory,
@@ -333,16 +337,31 @@ fn xasync_run_start(
         0,
         CallbackKind::XAsyncRunWork { block },
         guest_hresult_err(995),
-    )? {
-        Ok(outcome) => finish_submission(state, outcome, None, HResult::OK.guest_return()),
-        Err(hr) => {
+    );
+    finish_run_submission(state, block, submission)
+}
+
+// Only a successfully submitted operation may remain pending. Preserve the
+// scheduler's original error on either failure path; do not fabricate success.
+fn finish_run_submission(
+    state: &Arc<ServicesState>,
+    block: u64,
+    submission: Result<Result<SubmissionOutcome, u64>, ExitReason>,
+) -> Result<CallbackStart, ExitReason> {
+    match submission {
+        Ok(Ok(outcome)) => finish_submission(state, outcome, None, HResult::OK.guest_return()),
+        failure => {
             state
                 .xasync_ops
                 .lock()
                 .expect("XAsync operation table")
                 .ops
                 .remove(&block);
-            Ok(CallbackStart::Return(hr))
+            match failure {
+                Ok(Err(hr)) => Ok(CallbackStart::Return(hr)),
+                Err(reason) => Err(reason),
+                Ok(Ok(_)) => unreachable!(),
+            }
         }
     }
 }
@@ -870,6 +889,67 @@ mod tests {
         args.rdx = 0x55;
         args.r8 = 0;
         (state, memory, args, queue)
+    }
+
+    #[test]
+    fn lxxx_run_submission_errors_rollback_only_the_failed_operation() {
+        let (state, _memory, _args, queue) = begin_fixture();
+        let failed = 0x1400;
+        let retained = 0x1500;
+        let insert = |block| {
+            state.xasync_ops.lock().unwrap().ops.insert(
+                block,
+                AsyncOp {
+                    provider: 0,
+                    context: 0x3000,
+                    identity: 0,
+                    result: None,
+                    result_size: 0,
+                    queue,
+                },
+            );
+        };
+        insert(retained);
+        insert(failed);
+        let rejected = guest_hresult_err(995);
+        assert!(matches!(
+            finish_run_submission(&state, failed, Ok(Err(rejected))),
+            Ok(CallbackStart::Return(hr)) if hr == rejected
+        ));
+        assert!(!state.xasync_ops.lock().unwrap().ops.contains_key(&failed));
+        insert(failed);
+        assert!(matches!(
+            finish_run_submission(&state, failed, Err(ExitReason::ServiceAbiViolation)),
+            Err(ExitReason::ServiceAbiViolation)
+        ));
+        let ops = state.xasync_ops.lock().unwrap();
+        assert!(!ops.ops.contains_key(&failed));
+        assert!(ops.ops.contains_key(&retained));
+        assert_eq!(ops.active_runtime_resources(), 1);
+    }
+
+    #[test]
+    fn lxxx_run_invalid_completion_callback_never_publishes_operation() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1400;
+        args.rcx = block;
+        args.rdx = 0x3000;
+        memory.write_u64(block, queue).unwrap();
+        memory
+            .write_u64(block + BLOCK_CALLBACK, 0xdead0000)
+            .unwrap();
+        assert!(matches!(
+            xasync_run_start(&state, &args, 0, &mut memory),
+            Ok(CallbackStart::Return(E_INVALIDARG))
+        ));
+        assert!(!state.xasync_ops.lock().unwrap().ops.contains_key(&block));
+        // The same block is usable after correcting the invalid pointer.
+        memory.write_u64(block + BLOCK_CALLBACK, 0).unwrap();
+        assert!(matches!(
+            xasync_run_start(&state, &args, 0, &mut memory),
+            Ok(CallbackStart::Return(0))
+        ));
+        assert!(state.xasync_ops.lock().unwrap().ops.contains_key(&block));
     }
 
     #[test]

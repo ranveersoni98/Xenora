@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add explicit bounded synthetic-root data snapshots for original authored fixtures, through `--fixture-data name=path`. No host filesystem mount, image-mode provisioning, package identity, or private runtime emulation is introduced. Distinguish absent, suspended, context-mismatched and selected explicit COM providers under the existing module trace flag, without changing dispatch semantics. Added focused source tests; native verification must be recorded separately.
+
 - Fix `GetFileAttributesA/W` on the synthetic `C:\` root so it returns directory attributes, matching `GetFileAttributesExA/W`. An authored local regression covers both path widths and keeps an empty input invalid. The supplied runtime trace reached this lookup before its breakpoint; its effect on later initialization awaits a manual rerun (#2541).
 
 - Add opt-in checked guest register and four-word stack context to fault diagnostics without changing INT3 or structured exception behavior. An original breakpoint test confirms the snapshot and unchanged exit reason; the manually supplied Phoenix XXVII trace reproduced 186,305,565 instructions and does not establish that unresolved COM activation caused its breakpoint (#2816).

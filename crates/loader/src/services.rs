@@ -3147,6 +3147,10 @@ pub(crate) mod handlers {
         create_stream_on_hglobal, ro_get_agile_reference,
     };
 
+    // COM call-context services. Their guest-object paths use the existing
+    // Phoenix callback task machinery rather than a fabricated security token.
+    pub(crate) use super::win32_compat_batch210::{co_get_call_context, co_switch_call_context};
+
     // WinRT activation and restricted-error services.
     pub(crate) use super::winrt_activation::{
         get_restricted_error_info, is_error_propagation_enabled, ro_activate_instance,

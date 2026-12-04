@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Move `CoSwitchCallContext` and `CoGetCallContext` into the declarative runtime-service inventory while preserving real guest `QueryInterface` callbacks. Xenora validates replacement context objects as a safety policy but still provides no COM+ security context, DCOM authentication token or outbound remote call context (#2768).
+
 - Add bounded `CoDisconnectObject` coverage for initialized threads and recognized Xenora-owned in-process objects. Success is only the truthful deletion of today's empty remote-process connection set; in-process marshal records remain valid, foreign/provider objects are rejected, and no OBJREF/ORPC/NDR or remote-client disconnection is implemented.
 
 - Document the verified public evidence and remaining unknowns for the two unresolved Gaming Services COM activations, including exact public-symbol evidence tying the second IID to the client-side `IGameCoreTelemetryService_V1` factory type and direct GameWnf registration, notification and teardown behavior in the public x64 runtime build. No interface method contract, dummy provider or runtime initialization behavior is claimed (#2742).

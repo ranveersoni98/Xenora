@@ -6,6 +6,7 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Extend the typed texture sampler contract with bounded anisotropy (`1..=16`) and documented-range LOD bias. Native Metal sampler creation now programs validated anisotropy, while nonzero LOD bias is explicitly rejected in the legacy fixed-binding path until a descriptor-table implementation is verified; the software reference sampler implements the bias before LOD clamping. Add CPU and native validation coverage without changing existing default sampler behavior.
 - Phoenix XCIII: report supervisor and worker module configuration
   counts, including empty stores, and verify CLI provisioning handoff.
 

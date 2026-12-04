@@ -35,6 +35,12 @@ impl MetalSampler {
     ) -> Result<Self, MetalError> {
         desc.validate()
             .map_err(|err: SamplerError| MetalError::new("sampler validation", err.to_string()))?;
+        if desc.lod_bias != 0.0 {
+            return Err(MetalError::new(
+                "sampler validation",
+                "LOD bias requires a verified descriptor-table encoding path; legacy fixed sampler binding does not evidence it",
+            ));
+        }
 
         autoreleasepool(|_| {
             let descriptor = MTLSamplerDescriptor::new();
@@ -84,6 +90,7 @@ impl MetalSampler {
             // Validated LOD bounds.
             descriptor.setLodMinClamp(desc.min_lod);
             descriptor.setLodMaxClamp(desc.max_lod);
+            descriptor.setMaxAnisotropy(desc.max_anisotropy);
 
             let sampler = device
                 .newSamplerStateWithDescriptor(&descriptor)

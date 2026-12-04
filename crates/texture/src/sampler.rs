@@ -64,6 +64,10 @@ pub enum SamplerError {
     InvalidTextureDimensions,
     /// Texture mip count is zero.
     InvalidTextureMipCount,
+    /// Anisotropy is zero or exceeds Xenora's bounded sampler contract.
+    InvalidAnisotropy,
+    /// LOD bias is NaN or infinite.
+    InvalidLodBias,
 }
 
 impl fmt::Display for SamplerError {
@@ -75,6 +79,8 @@ impl fmt::Display for SamplerError {
             Self::MipOutOfBounds => write!(f, "selected mip or lod exceeds texture mip count"),
             Self::InvalidTextureDimensions => write!(f, "invalid texture dimensions"),
             Self::InvalidTextureMipCount => write!(f, "texture mip count must be at least 1"),
+            Self::InvalidAnisotropy => write!(f, "max_anisotropy must be in 1..=16"),
+            Self::InvalidLodBias => write!(f, "lod_bias must be finite and in -16.0..=15.999"),
         }
     }
 }
@@ -115,6 +121,19 @@ impl TextureMetadata {
     }
 }
 
+/// Xenora's bounded maximum anisotropy. Metal supports anisotropic values up
+/// to 16 in its public sampler contract; higher requests are rejected before
+/// reaching the driver.
+pub const MAX_SAMPLER_ANISOTROPY: usize = 16;
+
+/// Inclusive minimum documented for Metal sampler LOD bias.
+pub const MIN_SAMPLER_LOD_BIAS: f32 = -16.0;
+
+/// Inclusive maximum documented for Metal sampler LOD bias. Metal quantizes the
+/// value to a signed fixed-point format, so validation uses Apple's documented
+/// decimal range rather than inventing a wider floating-point range.
+pub const MAX_SAMPLER_LOD_BIAS: f32 = 15.999;
+
 /// Reusable, typed sampler descriptor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerDesc {
@@ -129,6 +148,12 @@ pub struct SamplerDesc {
     /// The colour read outside the texture when an address mode reads the
     /// border.
     pub border_color: BorderColor,
+    /// Maximum anisotropy in `1..=16`. One disables anisotropic filtering and
+    /// is the backward-compatible default.
+    pub max_anisotropy: usize,
+    /// Signed bias added to the computed or explicit level of detail before
+    /// LOD clamping. Zero is the backward-compatible default.
+    pub lod_bias: f32,
 }
 
 impl Default for SamplerDesc {
@@ -150,6 +175,8 @@ impl SamplerDesc {
             max_lod: f32::MAX,
             explicit_mip: None,
             border_color: BorderColor::TransparentBlack,
+            max_anisotropy: 1,
+            lod_bias: 0.0,
         }
     }
 
@@ -166,6 +193,18 @@ impl SamplerDesc {
         self
     }
 
+    /// Builder for setting maximum anisotropy.
+    pub const fn with_max_anisotropy(mut self, max_anisotropy: usize) -> Self {
+        self.max_anisotropy = max_anisotropy;
+        self
+    }
+
+    /// Builder for setting LOD bias.
+    pub const fn with_lod_bias(mut self, lod_bias: f32) -> Self {
+        self.lod_bias = lod_bias;
+        self
+    }
+
     /// Validates the sampler descriptor on its own.
     pub fn validate(&self) -> Result<(), SamplerError> {
         if !self.min_lod.is_finite()
@@ -174,6 +213,15 @@ impl SamplerDesc {
             || self.min_lod > self.max_lod
         {
             return Err(SamplerError::InvalidLodRange);
+        }
+        if self.max_anisotropy == 0 || self.max_anisotropy > MAX_SAMPLER_ANISOTROPY {
+            return Err(SamplerError::InvalidAnisotropy);
+        }
+        if !self.lod_bias.is_finite()
+            || self.lod_bias < MIN_SAMPLER_LOD_BIAS
+            || self.lod_bias > MAX_SAMPLER_LOD_BIAS
+        {
+            return Err(SamplerError::InvalidLodBias);
         }
         Ok(())
     }
@@ -308,6 +356,59 @@ mod tests {
         assert_eq!(
             TextureMetadata::new(3, 3, 3),
             Err(SamplerError::MipOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn test_anisotropy_and_lod_bias_defaults_and_validation() {
+        let standard = SamplerDesc::nearest_clamp();
+        assert_eq!(standard.max_anisotropy, 1);
+        assert_eq!(standard.lod_bias, 0.0);
+        assert_eq!(standard.validate(), Ok(()));
+        assert_eq!(
+            standard
+                .with_max_anisotropy(MAX_SAMPLER_ANISOTROPY)
+                .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            standard.with_max_anisotropy(0).validate(),
+            Err(SamplerError::InvalidAnisotropy)
+        );
+        assert_eq!(
+            standard
+                .with_max_anisotropy(MAX_SAMPLER_ANISOTROPY + 1)
+                .validate(),
+            Err(SamplerError::InvalidAnisotropy)
+        );
+        assert_eq!(standard.with_lod_bias(-2.5).validate(), Ok(()));
+        assert_eq!(
+            standard.with_lod_bias(MIN_SAMPLER_LOD_BIAS).validate(),
+            Ok(())
+        );
+        assert_eq!(
+            standard.with_lod_bias(MAX_SAMPLER_LOD_BIAS).validate(),
+            Ok(())
+        );
+        assert_eq!(
+            standard
+                .with_lod_bias(MIN_SAMPLER_LOD_BIAS - 0.001)
+                .validate(),
+            Err(SamplerError::InvalidLodBias)
+        );
+        assert_eq!(
+            standard
+                .with_lod_bias(MAX_SAMPLER_LOD_BIAS + 0.001)
+                .validate(),
+            Err(SamplerError::InvalidLodBias)
+        );
+        assert_eq!(
+            standard.with_lod_bias(f32::NAN).validate(),
+            Err(SamplerError::InvalidLodBias)
+        );
+        assert_eq!(
+            standard.with_lod_bias(f32::INFINITY).validate(),
+            Err(SamplerError::InvalidLodBias)
         );
     }
 }

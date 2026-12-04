@@ -35,6 +35,7 @@ pub(crate) fn sample(
     lod: f32,
 ) -> [f32; 4] {
     let lod = if lod.is_nan() { 0.0 } else { lod };
+    let lod = lod + sampler.lod_bias;
     let lod = lod.max(sampler.min_lod).min(sampler.max_lod);
     let last = levels.len() - 1;
     let filtered =
@@ -235,6 +236,11 @@ mod tests {
             ..trilinear
         };
         assert_eq!(at(&clamped, 0.3, -4.0), 200.0);
+        let biased = SamplerDesc {
+            lod_bias: 1.0,
+            ..point
+        };
+        assert_eq!(at(&biased, 0.3, 0.0), 200.0);
         // Two texels of the fine level per pixel are one level.
         assert_eq!(implicit_lod(&levels()[0], [0.5, 0.0], [0.0, 0.0]), 1.0);
     }

@@ -149,6 +149,12 @@ fn every_vector_fixture_matches_the_reference_in_both_engines() {
         })
         .unwrap_or_else(|error| panic!("{text}: {error:?}"));
         let native = is_native(&insn);
+        #[cfg(target_arch = "aarch64")]
+        if (text.starts_with("aes") && std::arch::is_aarch64_feature_detected!("aes"))
+            || (text.starts_with("pclmulqdq") && std::arch::is_aarch64_feature_detected!("pmull"))
+        {
+            assert!(native, "{text} must lower natively on a capable host");
+        }
         native_forms += usize::from(native);
         let mut engine = DbtEngine::new(64 * 1024).unwrap();
         for _ in 0..64 {

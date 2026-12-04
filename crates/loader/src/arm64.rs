@@ -473,6 +473,33 @@ impl Arm64Assembler {
         );
     }
 
+    /// AESE/AESD Vd.16B, Vn.16B (round-key XOR before the row/substitution steps).
+    pub fn aes_round(&mut self, vd: u8, vn: u8, inverse: bool) {
+        let base = if inverse { 0x4e28_5800 } else { 0x4e28_4800 };
+        self.emit(base | ((u32::from(vn) & 0x1f) << 5) | (u32::from(vd) & 0x1f));
+    }
+
+    /// AESMC/AESIMC Vd.16B, Vn.16B.
+    pub fn aes_mix(&mut self, vd: u8, vn: u8, inverse: bool) {
+        let base = if inverse { 0x4e28_7800 } else { 0x4e28_6800 };
+        self.emit(base | ((u32::from(vn) & 0x1f) << 5) | (u32::from(vd) & 0x1f));
+    }
+
+    /// EXT Vd.16B, Vd.16B, Vd.16B, #8 (swap the qwords).
+    pub fn swap_vector_qwords(&mut self, vd: u8) {
+        self.neon3(0x6e00_4000, vd, vd, vd);
+    }
+
+    /// TBL Vd.16B, {Vn.16B}, Vm.16B.
+    pub fn table_lookup(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.neon3(0x4e00_0000, vd, vn, vm);
+    }
+
+    /// PMULL Vd.1Q, Vn.1D, Vm.1D.
+    pub fn polynomial_multiply_qword(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.neon3(0x0ee0_e000, vd, vn, vm);
+    }
+
     /// SHL Vd, Vn, #shift for 0 <= shift < lane
     pub fn shl_vector(&mut self, vd: u8, vn: u8, lane: u32, shift: u32) {
         self.emit(
@@ -957,6 +984,25 @@ mod tests {
                 0x8b0a0129, 0xcb0a0129, 0x8a0a0129, 0xaa0003f3, 0xca0a0129, 0x91002021, 0xd1002021,
                 0xd2824689, 0xf2d579a9, 0xf9404269, 0xf90013f5, 0xb9408a60, 0xb9008a60, 0xf86a6a69,
                 0xf82a6a69, 0xd53b4209, 0xd51b4209,
+            ]
+        );
+    }
+
+    #[test]
+    fn crypto_encodings_match_llvm_mc() {
+        // llvm-mc 23.1.6 -triple=aarch64-apple-macos -mattr=+aes -show-encoding.
+        let mut asm = Arm64Assembler::new();
+        asm.aes_round(0, 2, false);
+        asm.aes_round(0, 2, true);
+        asm.aes_mix(0, 0, false);
+        asm.aes_mix(0, 1, true);
+        asm.swap_vector_qwords(0);
+        asm.table_lookup(0, 1, 2);
+        asm.polynomial_multiply_qword(0, 0, 1);
+        assert_eq!(
+            asm.instructions(),
+            &[
+                0x4e284840, 0x4e285840, 0x4e286800, 0x4e287820, 0x6e004000, 0x4e020020, 0x0ee1e000
             ]
         );
     }

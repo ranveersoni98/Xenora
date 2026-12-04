@@ -354,6 +354,124 @@ fn avx2_signed_multiply_endpoints_wrap_in_both_halves() {
     }
 }
 
+/// The capable native DBT must execute every supported 128-bit crypto
+/// fixture directly, and match the independent vector reference, including
+/// all register aliases, memory operands and immediate selectors.
+#[test]
+fn vex_crypto_forms_are_native_on_capable_hosts() {
+    let mut random = Random(0xA5E);
+    let mut checked = [0, 0];
+    for (text, code) in fixture() {
+        let is_aes = text.starts_with("vaes");
+        let is_pmull = text.starts_with("vpclmulqdq");
+        if !is_aes && !is_pmull {
+            continue;
+        }
+        #[cfg(target_arch = "aarch64")]
+        let supported = if is_aes {
+            std::arch::is_aarch64_feature_detected!("aes")
+        } else {
+            std::arch::is_aarch64_feature_detected!("pmull")
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let supported = false;
+
+        let state = random.state();
+        let wanted = integer(&state, text);
+        let (mut expected, _) = load(&wanted, &code, 0x1F80);
+        expected.rip += code.len() as u64;
+        let (mut cpu, mut memory) = load(&state, &code, 0x1F80);
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        let result = engine.run(&mut cpu, &mut memory, 1);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded, "{text}");
+        assert_eq!(result.final_state, expected, "{text}");
+        assert_eq!(
+            engine.metrics.interpreter_fallbacks == 0,
+            supported,
+            "{text}"
+        );
+        checked[usize::from(is_pmull)] += 1;
+    }
+    assert!(checked[0] > 50 && checked[1] > 50, "{checked:?}");
+}
+
+/// Known answers previously derived for legacy AES-NI from FIPS 197/SDM
+/// in x86_vector.rs. VEX uses a separate state source and clears the upper
+/// half even when the destination aliases the round key.
+#[test]
+fn vex_crypto_known_answers_clear_the_upper_half() {
+    let fixtures = fixture();
+    let state = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
+    let round_key = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+    let mut initial = Random(0xAE5).state();
+    initial.ymm[9] = joined(u128::from_le_bytes(state), u128::MAX);
+    initial.ymm[3] = joined(u128::from_le_bytes(round_key), u128::MAX);
+    initial.ymm[10] = initial.ymm[3];
+    for (text, answer) in [
+        (
+            "vaesenc xmm3, xmm9, xmm3",
+            [
+                0x62, 0x5a, 0xa3, 0xbe, 0x7d, 0xcc, 0x36, 0x99, 0x53, 0xda, 0x86, 0x6c, 0xa4, 0xbf,
+                0xb8, 0xb3,
+            ],
+        ),
+        (
+            "vaesenclast xmm3, xmm9, xmm10",
+            [
+                0x62, 0xdf, 0xe9, 0x71, 0x92, 0x45, 0xe5, 0x2c, 0x3a, 0x1d, 0x29, 0x6d, 0x3d, 0xd6,
+                0x01, 0xfa,
+            ],
+        ),
+        (
+            "vaesdec xmm3, xmm9, xmm10",
+            [
+                0xdc, 0xc4, 0x45, 0xa6, 0xab, 0xda, 0xf4, 0x87, 0xf6, 0xd2, 0x8c, 0x3b, 0x15, 0xad,
+                0x73, 0xa0,
+            ],
+        ),
+        (
+            "vaesdeclast xmm3, xmm9, xmm10",
+            [
+                0x53, 0xea, 0x27, 0x65, 0x0f, 0x48, 0x54, 0x11, 0x69, 0x31, 0x2e, 0xe5, 0x51, 0xad,
+                0xe1, 0x76,
+            ],
+        ),
+        (
+            "vaesimc xmm3, xmm9",
+            [
+                0xaa, 0xff, 0x88, 0xdd, 0xee, 0xbb, 0xcc, 0x99, 0x22, 0x77, 0x00, 0x55, 0x66, 0x33,
+                0x44, 0x11,
+            ],
+        ),
+        (
+            "vaeskeygenassist xmm3, xmm9, 255",
+            [
+                0x1b, 0xfc, 0x33, 0xf5, 0x03, 0x33, 0xf5, 0x1b, 0x4b, 0xc1, 0x28, 0x16, 0x3e, 0x28,
+                0x16, 0x4b,
+            ],
+        ),
+    ] {
+        let mut expected = initial.clone();
+        expected.ymm[3] = joined(u128::from_le_bytes(answer), 0);
+        expect(&initial, &expected, &fixtures[text], (0x1F80, 0x1F80), text);
+    }
+
+    // Select both high qwords despite the ignored immediate bits. The
+    // polynomial product of x^63 and x+1 is x^64+x^63.
+    initial.ymm[9] = joined(1u128 << 127, u128::MAX);
+    initial.ymm[10] = joined(3u128 << 64, u128::MAX);
+    let mut expected = initial.clone();
+    expected.ymm[3] = joined((1u128 << 64) | (1u128 << 63), 0);
+    let text = "vpclmulqdq xmm3, xmm9, xmm10, 255";
+    expect(&initial, &expected, &fixtures[text], (0x1F80, 0x1F80), text);
+}
+
 /// VEX.W selects RAX and RDX over EAX and EDX as the lengths.
 #[test]
 fn string_lengths_are_64_bit_with_w() {

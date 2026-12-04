@@ -6,6 +6,8 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Add a bounded native RGBA8 cubemap foundation with validated six-face upload, documented Metal slice ordering, authored compute sampling probes, exact direction-selection tests and explicit non-support of cube arrays, mipmapped cubemaps and guest cubemap translation.
+
 - Phoenix XCIII: report supervisor and worker module configuration
   counts, including empty stores, and verify CLI provisioning handoff.
 

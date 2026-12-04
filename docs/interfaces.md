@@ -3051,6 +3051,26 @@ that every backend performs every check in the same place.
   uploads keep their declared pitches and reject lengths that do not satisfy
   the pitched layout.
 
+### Native RGBA8 cubemap fixture path
+
+`xenora_metal::MetalRgba8CubeTexture` is a bounded host-authored cubemap
+foundation, not a guest texture-translation contract. It allocates one
+shared-storage `MTLTextureType::TypeCube` RGBA8Unorm texture with one mip
+level and a validated edge length from 1 through 4096 texels. Face uploads use
+Metal cube slices in the documented order `+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`
+(slice indices 0 through 5). A complete upload requires six distinct faces;
+duplicate or out-of-range face indices, incompatible row pitch or byte length,
+zero or oversized edges and arithmetic overflow are rejected before encoding.
+The synchronous `NativeCompute::probe_rgba8_cube` fixture accepts 1 through 64
+finite nonzero direction vectors, expands them explicitly to Metal's 16-byte
+`float3` stride, samples level zero with nearest/clamp sampling in an original
+MSL compute kernel, waits for successful command completion and returns exact
+quantized RGBA8 bytes. It checks that the texture belongs to the same device.
+Cube arrays, mipmapped cubemaps, compressed cubemaps, render-target cubemaps
+and translated guest cube instructions remain unsupported. Native evidence is
+limited to authored fixtures on Apple Silicon and establishes no guest or game
+compatibility.
+
 ### Compatibility and future work
 
 The original fixtures described in the linked contracts stay within these

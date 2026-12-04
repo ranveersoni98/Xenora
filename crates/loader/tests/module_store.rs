@@ -405,7 +405,7 @@ fn active_service_ordinal_collision_does_not_prevent_unrelated_preparation() {
             "ordinal_only.dll",
             ImportName::Ordinal(17),
             ServiceStatus::Implemented,
-            Box::new(|_, _, _| Ok(17)),
+            std::sync::Arc::new(|_, _, _| Ok(17)),
         )
         .unwrap();
     let mut memory = GuestMemory::new();

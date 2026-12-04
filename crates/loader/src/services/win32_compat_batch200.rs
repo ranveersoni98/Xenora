@@ -32,18 +32,25 @@ fn guest_path(s:&ServicesState)->Option<String>{let image=s.spawn_image_name();l
 pub(super) fn register(r:&mut ImportRegistry,state:&Arc<ServicesState>){
     macro_rules! bind{($m:expr,$n:expr,$f:expr)=>{if r.binding($m,$n).is_none(){r.register_with_status($m,$n,ServiceStatus::Partial,$f);}};}
     let local=Arc::new(Mutex::new(Local::default()));
-    // The existing public UCRT is C-locale only. Allocate a real two-pointer
-    // locale object with an owned lifetime; non-C locales remain unsupported.
-    let t=Arc::clone(&local);bind!(LOC,"_create_locale",move |a,c,m|{
-        if a.rcx as u32>5||!narrow(m,a.rdx)?.is_some_and(|s|s==b"C"){super::crt::set_errno(m,c.gs_base,22)?;return Ok(0);}
+    // The formatter consumes only these independently measured code-page
+    // choices; other locale services retain their existing C-only contract.
+    let t=Arc::clone(&local);let st=Arc::clone(state);bind!(LOC,"_create_locale",move |a,c,m|{
+        let encoding=match narrow(m,a.rdx)?.as_deref(){
+            Some(b"C")=>Some(super::crt_format::GuestEncoding::CSingleByte),
+            Some(b"English_United States.1252")=>Some(super::crt_format::GuestEncoding::Windows1252),
+            Some(b".UTF8")=>Some(super::crt_format::GuestEncoding::Utf8),
+            Some(b"Japanese_Japan.932")=>Some(super::crt_format::GuestEncoding::Cp932Measured),
+            _=>None,
+        };
+        if a.rcx as u32>5||encoding.is_none(){super::crt::set_errno(m,c.gs_base,22)?;return Ok(0);}
         let mut t=t.lock().expect("locale objects");if t.locales.len()>=128{super::crt::set_errno(m,c.gs_base,12)?;return Ok(0);}
         // Only this runtime's locale-aware helpers may consume these opaque
         // objects. The unsupported internal UCRT locinfo layout stays opaque.
-        let p=super::crt::crt_malloc(m,c.gs_base,16)?;if p==0{return Ok(0);}m.write_bytes(p,&[0;16]).map_err(fault)?;t.locales.insert(p,(0,0));Ok(p)
+        let p=super::crt::crt_malloc(m,c.gs_base,16)?;if p==0{return Ok(0);}m.write_bytes(p,&[0;16]).map_err(fault)?;t.locales.insert(p,(0,0));st.crt_format_locales.lock().expect("format locales").insert(p,encoding.expect("checked locale"));Ok(p)
     });
-    let t=Arc::clone(&local);bind!(LOC,"_free_locale",move |a,_,m|{if a.rcx==0{return Ok(0);}let mut t=t.lock().expect("locale objects");if !t.locales.contains_key(&a.rcx)||m.heap_allocation_size(PROCESS_HEAP,a.rcx)!=Some(16){return Err(ExitReason::IllegalInstruction(0xfe));}super::crt::crt_free(m,a.rcx)?;t.locales.remove(&a.rcx);Ok(0)});
-    let t=Arc::clone(&local);bind!("api-ms-win-crt-convert-l1-1-0.dll","_wcstod_l",move |a,c,m|{
-        if a.rcx==0||(a.r8!=0&&!t.lock().expect("locale objects").locales.contains_key(&a.r8)){super::crt::set_errno(m,c.gs_base,22)?;c.xmm[0]=0;return Ok(0);}
+    let t=Arc::clone(&local);let st=Arc::clone(state);bind!(LOC,"_free_locale",move |a,_,m|{if a.rcx==0{return Ok(0);}let mut t=t.lock().expect("locale objects");if !t.locales.contains_key(&a.rcx)||m.heap_allocation_size(PROCESS_HEAP,a.rcx)!=Some(16){return Err(ExitReason::IllegalInstruction(0xfe));}super::crt::crt_free(m,a.rcx)?;t.locales.remove(&a.rcx);st.crt_format_locales.lock().expect("format locales").remove(&a.rcx);Ok(0)});
+    let t=Arc::clone(&local);let st=Arc::clone(state);bind!("api-ms-win-crt-convert-l1-1-0.dll","_wcstod_l",move |a,c,m|{
+        if a.rcx==0||(a.r8!=0&&(!t.lock().expect("locale objects").locales.contains_key(&a.r8)||st.crt_format_locales.lock().expect("format locales").get(&a.r8)!=Some(&super::crt_format::GuestEncoding::CSingleByte))){super::crt::set_errno(m,c.gs_base,22)?;c.xmm[0]=0;return Ok(0);}
         let mut v=Vec::new();let mut ended=false;for i in 0..32768u64{let x=m.read_u16(at(a.rcx,2*i)?).map_err(fault)?;if x==0{ended=true;break;}v.push(x);}if !ended{return Err(ExitReason::IllegalInstruction(0xfe));}
         // Bounded decimal syntax only. No claim of hexadecimal/NaN/Inf support.
         let (value,n)=parse_decimal(&v);if a.rdx!=0{m.write_u64(a.rdx,at(a.rcx,n as u64*2)?).map_err(fault)?;}if value.is_infinite(){super::crt::set_errno(m,c.gs_base,34)?;}c.xmm[0]=u128::from(value.to_bits());Ok(0)

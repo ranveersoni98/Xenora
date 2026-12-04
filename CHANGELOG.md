@@ -6,6 +6,18 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+- Run an XAsync provider's `Cleanup` callback after a failed `GetResult` response, remove the completed operation, and preserve the original failing HRESULT.
+
+- Require explicit thread apartment membership for the authored COM fixture's `QueryInterface` check, preserving its uninitialized-worker HRESULT without changing other fixture methods or general implicit-MTA discovery.
+
+- Repair loader test registrations for the shared Arc-backed service handler API, restoring compilation of X15 graphics, delay imports, module storage and runtime-service coverage without changing their assertions.
+
+- Extend bounded narrow CRT formatting with measured Windows-1252 default wide-character conversion and guest locale objects selecting C, Windows-1252, UTF-8 or a limited CP932 character set. Wide-string precision counts UTF-16 units and width padding uses those units, including the measured 13-byte UTF-8 result for a width of 12. Measured encoding failures return EILSEQ and terminate a nonempty output buffer. Add Windows-derived Unicode and malformed-surrogate regressions; unmeasured CP932 characters remain unsupported.
+
+- Admit the independently witnessed 0x0a narrow snprintf option pair for bounded integer, finite floating-point and selected legacy infinity/NaN forms as well as character/string formatting; retain explicit refusal of unverified combinations. Add reference-output and buffer-boundary regressions.
+
+- Add bounded ASCII wide-to-narrow CRT character/string formatting and original regression fixtures; non-ASCII locale conversion and legacy option semantics remain unsupported.
+
 - Complete documented `XAsync` and `XTaskQueue` runtime services and wire them through both `xgameruntime.dll` named exports and `XThreadingImpl`:
   - Implement `XAsyncRun` across `Manual`, `ThreadPool`, `SerializedThreadPool`, and `Immediate` dispatch modes, automatically completing the `XAsyncBlock` and scheduling its completion callback when the work routine returns (and safely handling `XAsyncCancel` on `XAsyncRun` operations and `E_ABORT` on terminated queues).
   - Implement `IMMEDIATE` (`3`) dispatch mode for `XTaskQueueCreate`, `XTaskQueueSubmitCallback`, `XTaskQueueSubmitDelayedCallback`, `XAsyncSchedule`, and `XAsyncComplete`, and fix `XTaskQueueCreateComposite` to preserve the source port dispatch modes rather than hardcoding `[MANUAL, MANUAL]`.

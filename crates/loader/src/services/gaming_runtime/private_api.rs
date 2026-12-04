@@ -11,9 +11,12 @@
 //! implementation and the measured retail call sequence establish (Palmetto,
 //! GPL-3.0: facts only, no code copied):
 //!
-//! - `InitializeApiImpl(u32 gdk, u32 services)`
-//! - `InitializeApiImplEx(u32 gdk, u32 services, u8 mode)`
-//! - `InitializeApiImplEx2(u32 gdk, u32 services, u8 mode, const ApiImplOptions*)`
+//! - Legacy authored callers use two checked 32-bit words.
+//! - The experimental mode-2 decoder preserves two 64-bit words; each
+//!   has a low and high 32-bit component. Evidence: user-observed argument
+//!   normalization in a signed Windows reference, not a complete ABI.
+//! - Modes other than the legacy default and mode 2, and non-null Ex2
+//!   options, are not supported by this synthetic provider.
 //! - `QueryApiImpl(const GUID* class_id, REFIID iid, void** out)`
 //! - `UninitializeApiImpl()`
 //! - `XErrorReport(HRESULT, const char*)`
@@ -141,8 +144,9 @@ const ALIAS_ARITY: [(&str, u8); 27] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct InitRequest {
     generation: u8,
-    gdk: u32,
-    services: u32,
+    // Keep both halves: mode 2 carries additional version words.
+    gdk: u64,
+    services: u64,
     mode: Option<u8>,
     options: bool,
 }
@@ -272,6 +276,42 @@ fn object_guard(inner: &Arc<Mutex<Inner>>) -> MethodGuard {
     })
 }
 
+// These are representation operations only. Do not interpret a version
+// as proof of platform support, identity, authorization or entitlement.
+fn split_version_words(raw: u64) -> (u32, u32) {
+    (raw as u32, (raw >> 32) as u32)
+}
+
+fn decode_init_request(generation: u8, args: &Win64Args) -> Result<InitRequest, u64> {
+    if generation > 2 {
+        return Err(E_INVALIDARG);
+    }
+    // The no-mode wrapper supplies zero flags. The reference rejects flag
+    // bits outside the low nibble; only 0 and 2 have fixture coverage here.
+    let flags = if generation == 0 { 0 } else { args.r8 };
+    if flags & !0xf != 0 {
+        return Err(E_INVALIDARG);
+    }
+    if flags != 0 && flags != 2 {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
+    if generation == 2 && args.r9 != 0 {
+        // The options payload is not implemented. Never ignore an unknown
+        // requested behavior or dereference an unvalidated guest pointer.
+        return Err(ERROR_NOT_SUPPORTED);
+    }
+    if flags == 0 && (args.rcx > u64::from(u32::MAX) || args.rdx > u64::from(u32::MAX)) {
+        return Err(E_INVALIDARG);
+    }
+    Ok(InitRequest {
+        generation,
+        gdk: args.rcx,
+        services: args.rdx,
+        mode: (generation != 0).then_some(flags as u8),
+        options: false,
+    })
+}
+
 fn initialize(
     inner: &Arc<Mutex<Inner>>,
     generation: u8,
@@ -282,21 +322,22 @@ fn initialize(
         "api={name} raw-args rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x}",
         args.rcx, args.rdx, args.r8, args.r9
     ));
-    // The measured ABI passes 32-bit version words. A wider value is not a
-    // version this surface can record, so it is refused instead of truncated.
-    if args.rcx > u64::from(u32::MAX) || args.rdx > u64::from(u32::MAX) {
-        trace(format_args!("api={name} result=invalid-arguments"));
-        return E_INVALIDARG;
-    }
-    let request = InitRequest {
-        generation,
-        gdk: args.rcx as u32,
-        services: args.rdx as u32,
-        // `mode` is a single character in the measured ABI: the low byte is
-        // the value and the upper bits are not part of the contract.
-        mode: (generation != 0).then_some(args.r8 as u8),
-        options: generation == 2 && args.r9 != 0,
+    let request = match decode_init_request(generation, args) {
+        Ok(request) => request,
+        Err(hr) => {
+            trace(format_args!(
+                "api={name} result=invalid-arguments hresult={hr:#x}"
+            ));
+            return hr;
+        }
     };
+    if request.mode == Some(2) {
+        let (gdk_low, gdk_high) = split_version_words(request.gdk);
+        let (services_low, services_high) = split_version_words(request.services);
+        trace(format_args!(
+            "api={name} encoding=split32 gdk_low={gdk_low} gdk_high={gdk_high} services_low={services_low} services_high={services_high}"
+        ));
+    }
     let mut inner = inner.lock().expect("private runtime state");
     let Some(refs) = inner.refs.checked_add(1) else {
         return E_UNEXPECTED;
@@ -788,6 +829,64 @@ mod tests {
         let object = memory.read_u64(0x10020).unwrap();
         assert_ne!(object, 0);
         object
+    }
+
+    #[test]
+    fn lxxxiii_mode2_records_both_version_words_without_truncation() {
+        let (_state, registry, private, mut memory) = setup();
+        // Arbitrary authored values; no title-specific version constants.
+        let gdk = 0x1234_5678_0000_0009u64;
+        let services = 0xabcd_ef01_0000_000au64;
+        assert_eq!(split_version_words(gdk), (9, 0x1234_5678));
+        assert_eq!(split_version_words(services), (10, 0xabcd_ef01));
+        for (name, flags, options, expected) in [
+            ("InitializeApiImpl", 0, 0, E_INVALIDARG),
+            ("InitializeApiImplEx2", 0, 0, E_INVALIDARG),
+            ("InitializeApiImplEx2", 0x12, 0, E_INVALIDARG),
+            ("InitializeApiImplEx2", 0x1_0000_0002, 0, E_INVALIDARG),
+            ("InitializeApiImplEx2", 3, 0, ERROR_NOT_SUPPORTED),
+            ("InitializeApiImplEx2", 2, 0xdead_0000, ERROR_NOT_SUPPORTED),
+        ] {
+            assert_eq!(
+                call(
+                    &registry,
+                    &mut memory,
+                    name,
+                    [gdk, services, flags, options]
+                ),
+                expected
+            );
+            assert_eq!(private.inner.lock().unwrap().refs, 0);
+            assert!(private.inner.lock().unwrap().request.is_none());
+        }
+        assert_eq!(
+            call(
+                &registry,
+                &mut memory,
+                "InitializeApiImplEx2",
+                [gdk, services, 2, 0]
+            ),
+            S_OK
+        );
+        {
+            let inner = private.inner.lock().unwrap();
+            assert_eq!(inner.refs, 1);
+            assert_eq!(
+                inner.request,
+                Some(InitRequest {
+                    generation: 2,
+                    gdk,
+                    services,
+                    mode: Some(2),
+                    options: false,
+                })
+            );
+        }
+        assert_eq!(
+            call(&registry, &mut memory, "UninitializeApiImpl", [0; 4]),
+            S_OK
+        );
+        assert_eq!(private.inner.lock().unwrap().refs, 0);
     }
 
     #[test]

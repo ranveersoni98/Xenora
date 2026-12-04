@@ -6317,7 +6317,8 @@ fn generated_metadata_matches_the_live_registry() {
 
 #[test]
 fn conflicting_or_invalid_registrations_are_refused() {
-    let handler = || Box::new(|_: &Win64Args, _: &mut CpuState, _: &mut GuestMemory| Ok(0));
+    let handler =
+        || std::sync::Arc::new(|_: &Win64Args, _: &mut CpuState, _: &mut GuestMemory| Ok(0));
     let mut registry = ImportRegistry::new();
     let mut add = |module: &str, name: ImportName| {
         registry.try_register(module, name, ServiceStatus::Stub, handler())
@@ -6411,7 +6412,7 @@ fn aliases_share_a_trampoline_and_ordinals_bind_only_ordinals() {
             "o.dll",
             ImportName::Ordinal(7),
             ServiceStatus::Partial,
-            Box::new(|_, _, _| Ok(77)),
+            std::sync::Arc::new(|_, _, _| Ok(77)),
         )
         .unwrap();
     let image = build(&[
@@ -6869,7 +6870,7 @@ fn inspection_and_binding_agree_on_damaged_tables() {
                 "o.dll",
                 ImportName::Ordinal(3),
                 ServiceStatus::Stub,
-                Box::new(|_, _, _| Ok(0)),
+                std::sync::Arc::new(|_, _, _| Ok(0)),
             )
             .unwrap();
         let pe = ParsedPe::parse(&image.bytes).unwrap();
@@ -9571,7 +9572,10 @@ fn co_ps_clsid_round_trips_process_local_registration() {
 
     // Registration is process-local COM state; the documented contract does
     // not require the calling thread to initialize an apartment first.
-    assert_eq!(guest.call("CoRegisterPSClsid", &[SCRATCH, SCRATCH + 16]), 0);
+    assert_eq!(
+        guest.call("CoRegisterPSClsid", &[SCRATCH, SCRATCH + 16]),
+        0
+    );
     guest.memory.write_bytes(SCRATCH + 32, &[0xA5; 16]).unwrap();
     assert_eq!(guest.call("CoGetPSClsid", &[SCRATCH, SCRATCH + 32]), 0);
     let mut returned = [0; 16];

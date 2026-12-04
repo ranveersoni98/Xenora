@@ -18,24 +18,27 @@
 //! exact binary digits, rounded correctly with ties to the even digit, as
 //! Microsoft's `printf` page describes since Windows 10 version 2004. That
 //! page also says the rounding follows the mode `fesetround` sets; here it is
-//! always to nearest. The decimal point is always `.`: no locale is modelled.
+//! always to nearest. The decimal point is `.` in the bounded locales here.
 //! The caller's option bits choose two things, see [`Floats`]: the exponent
 //! width and the rounding of halfway cases, to the even digit or away from
 //! zero as the older Windows runtime did.
 //!
 //! Refused as invalid, as Windows does by default: `%n`, and a character that
 //! has no meaning as a type. Refused as not modelled, so that nothing is
-//! printed wrongly: wide characters and strings.
+//! printed wrongly: unmeasured code-page mappings and counted strings.
+//! Wide-to-narrow conversions validate UTF-16 before encoding. The default
+//! guest encoding follows the measured Windows-1252 reference rows.
 //!
 //! Where the documentation leaves a choice, the choice made here is marked
 //! "Xenora's choice" at the code that makes it.
 
+use super::codepages;
 use crate::memory::MemoryError;
 
 /// The most one call may produce, and the largest width or precision.
 pub(super) const MAX_OUTPUT: usize = 1 << 20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum FormatError {
     /// The format is not valid: `%n`, an unknown type, a size prefix that
     /// does not apply to its type, or a string that ends inside a
@@ -43,6 +46,12 @@ pub(super) enum FormatError {
     Invalid,
     /// The format is valid and asks for something that is not modelled.
     Unsupported,
+    /// A measured encoding cannot represent the requested UTF-16 value.
+    Encoding,
+    /// Bytes emitted before an unrepresentable wide-string character.
+    EncodingPartial(Vec<u8>),
+    /// A single wide character is unrepresentable; measured CRT calls return zero.
+    EncodingCharacter,
     /// The output, a width or a precision exceeds [`MAX_OUTPUT`].
     TooLong,
     /// Reading an argument or a string failed.
@@ -62,6 +71,63 @@ pub(super) struct Floats {
     pub(super) standard_rounding: bool,
 }
 
+/// The encoding selected for a bounded guest formatting call. The default
+/// UCRT process locale in the measured Windows matrix uses Windows-1252.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuestEncoding {
+    Windows1252,
+    /// Measured C locale: one output byte for Unicode values through U+00FF.
+    CSingleByte,
+    Utf8,
+    /// Only the independently measured characters below are admitted.
+    Cp932Measured,
+}
+
+fn encode_wide(units: &[u16], encoding: GuestEncoding) -> Result<Vec<u8>, FormatError> {
+    // A split pair, lone high surrogate or lone low surrogate is an encoding
+    // error. Do this before the code-page conversion, which otherwise uses
+    // replacement bytes for malformed input.
+    let text = String::from_utf16(units).map_err(|_| FormatError::Encoding)?;
+    let mut bytes = Vec::new();
+    for ch in text.chars() {
+        match encoding {
+        GuestEncoding::CSingleByte => match u8::try_from(ch as u32) {
+            Ok(byte) => bytes.push(byte),
+            Err(_) => return Err(if bytes.is_empty() { FormatError::Encoding } else { FormatError::EncodingPartial(bytes) }),
+        },
+        GuestEncoding::Windows1252 | GuestEncoding::Utf8 => {
+            let page = if encoding == GuestEncoding::Utf8 {
+                65001
+            } else {
+                1252
+            };
+            let page = codepages::resolve(page).expect("served guest code page");
+            let mut pair = [0; 2];
+            let units = ch.encode_utf16(&mut pair);
+            let (encoded, unmapped) = codepages::encode(page, units, b'?');
+            if !unmapped.is_empty() {
+                return Err(if bytes.is_empty() { FormatError::Encoding } else { FormatError::EncodingPartial(bytes) });
+            }
+            bytes.extend_from_slice(&encoded);
+        }
+        GuestEncoding::Cp932Measured => {
+                match ch {
+                    '\u{0000}'..='\u{007f}' => bytes.push(ch as u8),
+                    '\u{00e9}' => bytes.push(b'e'),
+                    '\u{65e5}' => bytes.extend_from_slice(&[0x93, 0xfa]),
+                    '\u{672c}' => bytes.extend_from_slice(&[0x96, 0x7b]),
+                    '\u{20ac}' | '\u{1f600}' | '\u{0928}' | '\u{092e}'
+                    | '\u{0938}' | '\u{094d}' | '\u{0924}' | '\u{0947}' => {
+                        return Err(if bytes.is_empty() { FormatError::Encoding } else { FormatError::EncodingPartial(bytes) });
+                    }
+                    _ => return Err(FormatError::Unsupported),
+                }
+        }
+        }
+    }
+    Ok(bytes)
+}
+
 /// Where the arguments and strings of one call come from.
 pub(super) trait Source {
     /// The next 8-byte argument slot.
@@ -69,6 +135,10 @@ pub(super) trait Source {
     /// The bytes of the string at `address` up to its terminator, or the first
     /// `limit` of them. Never called with a null address.
     fn string(&mut self, address: u64, limit: usize) -> Result<Vec<u8>, MemoryError>;
+    // Sources without wide-memory access must refuse wide strings explicitly.
+    fn wide_unit(&mut self, _address: u64) -> Result<u16, FormatError> {
+        Err(FormatError::Unsupported)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -647,6 +717,41 @@ pub(super) fn float(
     Ok(())
 }
 
+/// Exact special-value spellings observed for option 0x0a in the Phoenix
+/// Windows matrix. Other combinations remain unsupported rather than being
+/// inferred from these five format strings.
+fn measured_legacy_special(spec: &Spec, kind: u8, bits: u64) -> Result<Vec<u8>, FormatError> {
+    if spec.size != Size::None || spec.width != 0 || spec.flags.left || spec.flags.plus
+        || spec.flags.space || spec.flags.alternate || spec.flags.zero {
+        return Err(FormatError::Unsupported);
+    }
+    let value = f64::from_bits(bits);
+    let negative = value.is_sign_negative();
+    let subject = if value.is_infinite() {
+        0
+    } else if bits == f64::NAN.to_bits() {
+        1
+    } else {
+        return Err(FormatError::Unsupported);
+    };
+    let body: &[u8] = match (kind, spec.precision, subject) {
+        (b'f', Some(0), _) => b"1",
+        (b'f', Some(2), 0) => b"1.#J",
+        (b'f', Some(2), 1) => b"1.#R",
+        (b'e', Some(3), 0) => b"1.#IOe+00",
+        (b'e', Some(3), 1) => b"1.#QOe+00",
+        (b'g', Some(5), 0) => b"1.#INF",
+        (b'g', Some(5), 1) => b"1.#QNB",
+        (b'a', None, 0) => b"0x1.#INF000000000p+0",
+        (b'a', None, 1) => b"0x1.#QNAN00000000p+0",
+        _ => return Err(FormatError::Unsupported),
+    };
+    let mut out = Vec::with_capacity(body.len() + usize::from(negative));
+    if negative { out.push(b'-'); }
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
 /// Format `format` with the arguments and strings `source` supplies. Returns
 /// the bytes to write; their number is the function result of the `printf`
 /// family.
@@ -654,6 +759,42 @@ pub(super) fn format(
     format: &[u8],
     source: &mut dyn Source,
     floats: Floats,
+) -> Result<Vec<u8>, FormatError> {
+    format_impl(format, source, floats, false, GuestEncoding::Windows1252)
+}
+
+pub(super) fn format_with_encoding(
+    format: &[u8],
+    source: &mut dyn Source,
+    floats: Floats,
+    encoding: GuestEncoding,
+) -> Result<Vec<u8>, FormatError> {
+    format_impl(format, source, floats, false, encoding)
+}
+
+/// The independently witnessed subset for the 0x0a narrow snprintf mode.
+/// Other legacy conversions remain explicitly unsupported.
+#[cfg(test)]
+pub(super) fn format_legacy_subset(
+    format: &[u8],
+    source: &mut dyn Source,
+    floats: Floats,
+) -> Result<Vec<u8>, FormatError> {
+    format_legacy_subset_with_encoding(format, source, floats, GuestEncoding::Windows1252)
+}
+
+pub(super) fn format_legacy_subset_with_encoding(
+    format: &[u8], source: &mut dyn Source, floats: Floats, encoding: GuestEncoding,
+) -> Result<Vec<u8>, FormatError> {
+    format_impl(format, source, floats, true, encoding)
+}
+
+fn format_impl(
+    format: &[u8],
+    source: &mut dyn Source,
+    floats: Floats,
+    legacy_subset: bool,
+    encoding: GuestEncoding,
 ) -> Result<Vec<u8>, FormatError> {
     let mut out = Vec::new();
     let mut parser = Parser { format, at: 0 };
@@ -712,40 +853,98 @@ pub(super) fn format(
         let kind = parser.peek().ok_or(FormatError::Invalid)?;
         parser.at += 1;
 
+        // The reference matrix covers the ordinary integer size family and
+        // finite floating-point forms under 0x0a. Special float spellings
+        // and other legacy-specific conversions remain outside this slice.
+        if legacy_subset {
+            let admitted = match kind {
+                b'd' | b'i' | b'u' | b'o' | b'x' | b'X' => {
+                    !matches!(spec.size, Size::Wide | Size::LongDouble)
+                }
+                b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                    matches!(spec.size, Size::None | Size::Long | Size::LongDouble)
+                }
+                b's' => matches!(spec.size, Size::None | Size::Long),
+                b'S' | b'C' => spec.size == Size::None,
+                b'c' => spec.size == Size::Long,
+                _ => false,
+            };
+            if !admitted {
+                return Err(FormatError::Unsupported);
+            }
+        }
+
         match kind {
             b'd' | b'i' | b'u' | b'o' | b'x' | b'X' => {
                 let slot = source.argument().map_err(FormatError::Fault)?;
                 integer(&mut out, &spec, kind, slot)?;
             }
-            b'c' => {
-                match spec.size {
-                    Size::None | Size::Short => {}
-                    Size::Long | Size::Wide => return Err(FormatError::Unsupported),
+            b'c' | b'C' => {
+                let wide = match spec.size {
+                    Size::None => kind == b'C',
+                    Size::Short => false,
+                    Size::Long | Size::Wide => true,
                     _ => return Err(FormatError::Invalid),
-                }
-                // The precision has no effect on a character.
+                };
                 let slot = source.argument().map_err(FormatError::Fault)?;
-                // Xenora's choice: 0 pads any type, as the page's description
-                // of the flag is not limited to numbers.
-                pad(&mut out, &spec, 0, &[slot as u8], spec.flags.zero);
-            }
-            b's' => {
-                match spec.size {
-                    Size::None | Size::Short => {}
-                    Size::Long | Size::Wide => return Err(FormatError::Unsupported),
-                    _ => return Err(FormatError::Invalid),
-                }
-                let address = source.argument().map_err(FormatError::Fault)?;
-                let limit = spec.precision.unwrap_or(MAX_OUTPUT + 1);
-                let text = if address == 0 {
-                    // Xenora's choice: the precision also limits "(null)".
-                    let null = b"(null)";
-                    null[..null.len().min(limit)].to_vec()
+                let text = if wide {
+                    encode_wide(&[slot as u16], encoding).map_err(|error| {
+                        if error == FormatError::Encoding { FormatError::EncodingCharacter } else { error }
+                    })?
                 } else {
-                    source.string(address, limit).map_err(FormatError::Fault)?
+                    vec![slot as u8]
                 };
                 bounded(text.len().max(spec.width))?;
                 pad(&mut out, &spec, 0, &text, spec.flags.zero);
+            }
+            b's' | b'S' => {
+                let wide = match spec.size {
+                    Size::None => kind == b'S',
+                    Size::Short => false,
+                    Size::Long | Size::Wide => true,
+                    _ => return Err(FormatError::Invalid),
+                };
+                let address = source.argument().map_err(FormatError::Fault)?;
+                let limit = spec.precision.unwrap_or(MAX_OUTPUT + 1);
+                let (text, wide_units) = if address == 0 {
+                    let null = b"(null)";
+                    (null[..null.len().min(limit)].to_vec(), None)
+                } else if wide {
+                    let mut units = Vec::new();
+                    // The measured precision and padding count UTF-16 units.
+                    for i in 0..limit {
+                        let at = address
+                            .checked_add((i as u64) * 2)
+                            .ok_or(FormatError::Fault(MemoryError::Overflow))?;
+                        let unit = source.wide_unit(at)?;
+                        if unit == 0 {
+                            break;
+                        }
+                        units.push(unit);
+                        bounded(units.len())?;
+                    }
+                    let encoded = encode_wide(&units, encoding).map_err(|error| match error {
+                        FormatError::EncodingPartial(prefix) => FormatError::EncodingPartial([out.as_slice(), prefix.as_slice()].concat()),
+                        other => other,
+                    })?;
+                    (encoded, Some(units.len()))
+                } else {
+                    (source.string(address, limit).map_err(FormatError::Fault)?, None)
+                };
+                if let Some(units) = wide_units {
+                    let fill = spec.width.saturating_sub(units);
+                    bounded(out.len().saturating_add(text.len()).saturating_add(fill))?;
+                    if spec.flags.left {
+                        out.extend_from_slice(&text);
+                        out.resize(out.len() + fill, b' ');
+                    } else {
+                        out.resize(out.len() + fill, b' ');
+                        out.extend_from_slice(&text);
+                    }
+                } else {
+                    bounded(text.len().max(spec.width))?;
+                    pad(&mut out, &spec, 0, &text, spec.flags.zero);
+                }
             }
             b'p' => {
                 if spec.size != Size::None {
@@ -760,11 +959,17 @@ pub(super) fn format(
             }
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A' => {
                 let slot = source.argument().map_err(FormatError::Fault)?;
+                if legacy_subset && !f64::from_bits(slot).is_finite() {
+                    let text = measured_legacy_special(&spec, kind, slot)?;
+                    bounded(out.len().saturating_add(text.len()))?;
+                    out.extend_from_slice(&text);
+                    continue;
+                }
                 float(&mut out, &spec, kind, slot, floats)?;
             }
             // Wide characters and strings and the counted string structures
             // are valid and not modelled.
-            b'C' | b'S' | b'Z' => return Err(FormatError::Unsupported),
+            b'Z' => return Err(FormatError::Unsupported),
             // %n is disabled by default, and any other character has no
             // meaning as a type.
             _ => return Err(FormatError::Invalid),
@@ -776,7 +981,10 @@ pub(super) fn format(
 
 #[cfg(test)]
 mod tests {
-    use super::{Floats, FormatError, MAX_OUTPUT, Source, format};
+    use super::{
+        Floats, FormatError, GuestEncoding, MAX_OUTPUT, Source, format, format_legacy_subset,
+        format_with_encoding,
+    };
     use crate::memory::MemoryError;
 
     /// What mingw-w64 asks for: two exponent digits and standard rounding.
@@ -787,6 +995,178 @@ mod tests {
 
     /// A string argument is the address `STRINGS + 0x100 * index`.
     const STRINGS: u64 = 0x1000_0000;
+
+    struct WideCall {
+        slot: u64,
+        units: Vec<u16>,
+    }
+
+    impl Source for WideCall {
+        fn argument(&mut self) -> Result<u64, MemoryError> {
+            Ok(self.slot)
+        }
+        fn string(&mut self, address: u64, _limit: usize) -> Result<Vec<u8>, MemoryError> {
+            Err(MemoryError::UnmappedAddress(address))
+        }
+        fn wide_unit(&mut self, address: u64) -> Result<u16, FormatError> {
+            let offset = address
+                .checked_sub(STRINGS)
+                .ok_or(FormatError::Fault(MemoryError::Overflow))?;
+            if offset % 2 != 0 {
+                return Err(FormatError::Fault(MemoryError::UnmappedAddress(address)));
+            }
+            self.units
+                .get((offset / 2) as usize)
+                .copied()
+                .ok_or(FormatError::Fault(MemoryError::UnmappedAddress(address)))
+        }
+    }
+
+    #[test]
+    fn lxxxix_measured_wide_encoding_vectors() {
+        // Independently measured Windows x64 rows in the Phoenix LXXXIX
+        // matrix. Both precision and wide-string padding count UTF-16 units.
+        let cases: &[(GuestEncoding, &str, &[u16], &[u8])] = &[
+            (
+                GuestEncoding::Windows1252,
+                "%ls",
+                &[b'c' as u16, b'a' as u16, b'f' as u16, 0x00e9, 0],
+                b"caf\xe9",
+            ),
+            (GuestEncoding::Windows1252, "%ls", &[0x20ac, 0], b"\x80"),
+            (
+                GuestEncoding::Utf8,
+                "%ls",
+                &[0x65e5, 0x672c, 0],
+                b"\xe6\x97\xa5\xe6\x9c\xac",
+            ),
+            (
+                GuestEncoding::Utf8,
+                "%ls",
+                &[0xd83d, 0xde00, 0],
+                b"\xf0\x9f\x98\x80",
+            ),
+            (
+                GuestEncoding::Utf8,
+                "%.2ls",
+                &[b'A' as u16, 0x00e9, 0x65e5, b'Z' as u16, 0],
+                b"A\xc3\xa9",
+            ),
+            (
+                GuestEncoding::Cp932Measured,
+                "%ls",
+                &[0x65e5, 0x672c, 0],
+                b"\x93\xfa\x96\x7b",
+            ),
+            (
+                GuestEncoding::Cp932Measured,
+                "%ls",
+                &[b'A' as u16, 0x00e9, 0x65e5, b'Z' as u16, 0],
+                b"Ae\x93\xfaZ",
+            ),
+            (
+                GuestEncoding::Windows1252,
+                "%-12.4ls",
+                &[b'A' as u16, 0x00e9, b'Z' as u16, 0],
+                b"A\xe9Z         ",
+            ),
+            (
+                GuestEncoding::Utf8,
+                "%-12.4ls",
+                &[b'A' as u16, 0x00e9, b'Z' as u16, 0],
+                b"A\xc3\xa9Z         ",
+            ),
+        ];
+        for &(encoding, template, units, expected) in cases {
+            let mut source = WideCall {
+                slot: STRINGS,
+                units: units.to_vec(),
+            };
+            assert_eq!(
+                format_with_encoding(template.as_bytes(), &mut source, STANDARD, encoding),
+                Ok(expected.to_vec()),
+                "{encoding:?} {template}"
+            );
+        }
+        for (encoding, units, expected) in [
+            (GuestEncoding::Utf8, vec![0xd83d, 0], FormatError::Encoding),
+            (GuestEncoding::Utf8, vec![0xde00, 0], FormatError::Encoding),
+            (GuestEncoding::Windows1252, vec![0x65e5, 0], FormatError::Encoding),
+            (GuestEncoding::Cp932Measured, vec![0x20ac, 0], FormatError::Encoding),
+        ] {
+            let mut source = WideCall {
+                slot: STRINGS,
+                units,
+            };
+            assert_eq!(
+                format_with_encoding(b"%ls", &mut source, STANDARD, encoding),
+                Err(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn lxxxix_measured_legacy_integer_and_finite_vectors() {
+        let legacy = Floats {
+            three_digit_exponents: false,
+            standard_rounding: false,
+        };
+        // Selected option 0x0a rows from the independently measured Windows
+        // matrix. Inputs are Win64 argument-slot bits, not host formatting.
+        let cases: &[(&str, u64, &str)] = &[
+            ("%i", (-42i64) as u64, "-42"),
+            ("%u", 0xffff_ffff, "4294967295"),
+            ("%#o", 63, "077"),
+            ("%#X", 42, "0X2A"),
+            ("%hd", 0xffff, "-1"),
+            ("%hhd", 0xff, "-1"),
+            ("%ld", 0xffff_ffff, "-1"),
+            ("%lld", (-1_234_567_890_123i64) as u64, "-1234567890123"),
+            ("%zu", 1_234_567_890_123, "1234567890123"),
+            ("%I64u", 1_234_567_890_123, "1234567890123"),
+            ("%.0f", 1.25f64.to_bits(), "1"),
+            ("%.2f", 1.25f64.to_bits(), "1.25"),
+            ("%.0f", (-0.0f64).to_bits(), "-0"),
+            ("%.0f", 2.5f64.to_bits(), "3"),
+            ("%.2f", 2.5f64.to_bits(), "2.50"),
+        ];
+        for &(template, slot, expected) in cases {
+            let mut call = Call {
+                slots: vec![slot],
+                strings: Vec::new(),
+                next: 0,
+            };
+            assert_eq!(
+                format_legacy_subset(template.as_bytes(), &mut call, legacy),
+                Ok(expected.as_bytes().to_vec()),
+                "{template} {slot:#x}"
+            );
+        }
+        for &(bits, template, expected) in &[
+            (f64::INFINITY.to_bits(), "%.0f", "1"),
+            (f64::INFINITY.to_bits(), "%.2f", "1.#J"),
+            (f64::INFINITY.to_bits(), "%.3e", "1.#IOe+00"),
+            (f64::INFINITY.to_bits(), "%.5g", "1.#INF"),
+            (f64::INFINITY.to_bits(), "%a", "0x1.#INF000000000p+0"),
+            (f64::NEG_INFINITY.to_bits(), "%.2f", "-1.#J"),
+            (f64::NAN.to_bits(), "%.2f", "1.#R"),
+            (f64::NAN.to_bits(), "%.3e", "1.#QOe+00"),
+            (f64::NAN.to_bits(), "%.5g", "1.#QNB"),
+            (f64::NAN.to_bits(), "%a", "0x1.#QNAN00000000p+0"),
+        ] {
+            let mut call = Call { slots: vec![bits], strings: Vec::new(), next: 0 };
+            assert_eq!(format_legacy_subset(template.as_bytes(), &mut call, legacy), Ok(expected.as_bytes().to_vec()), "{template} {bits:#x}");
+        }
+        let mut call = Call {
+            slots: vec![f64::INFINITY.to_bits()],
+            strings: Vec::new(),
+            next: 0,
+        };
+        assert_eq!(
+            format_legacy_subset(b"%f", &mut call, legacy),
+            Err(FormatError::Unsupported)
+        );
+    }
 
     struct Call {
         slots: Vec<u64>,
@@ -1214,7 +1594,7 @@ mod tests {
             }
         }
         // Wide characters and strings: C and S, and c and s with l or w.
-        for text in ["%C", "%S", "%lc", "%ls", "%wc", "%ws", "%Z", "%hC", "%hS"] {
+        for text in ["%S", "%ls", "%ws", "%Z"] {
             let mut call = Call {
                 slots: vec![STRINGS],
                 strings: vec![b"w".to_vec()],

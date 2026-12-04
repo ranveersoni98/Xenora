@@ -10,15 +10,17 @@ use crate::frame_profile::MetalRenderProfile;
 
 use xenora_loader::ServicesState;
 use xenora_loader::graphics::{
-    D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    CompiledRdna2Pipeline, D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
     D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
     D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation, GraphicsBackendId, GraphicsError, NativeFence,
-    SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
+    Rdna2Draw, SamplerDesc as GuestSamplerDesc, TextureFormat, TexturedDraw,
 };
 use xenora_metal::frame::MetalFrameBackend;
 use xenora_metal::sampler::MetalSampler;
 use xenora_metal::texture_pipeline::{MetalRgba8Texture, Rgba8MipLevel, Rgba8TextureDesc};
-use xenora_metal::{MetalPresenter, NativeCompute};
+use xenora_metal::{
+    MetalPresenter, NativeCompute, PresentationResolution, PresentationStats, UpscaleFilter,
+};
 use xenora_shader::{Architecture, PIXEL_ENTRY_POINT, VERTEX_ENTRY_POINT, compile_graphics};
 use xenora_texture::{AddressMode, Bc1Upload, Bc1UploadDesc, BorderColor, SamplerDesc};
 
@@ -79,20 +81,50 @@ pub fn compile_sampled_shader() -> Result<String, Box<dyn Error>> {
     .msl)
 }
 
+pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentationConfig {
+    pub resolution: PresentationResolution,
+    pub fullscreen: bool,
+    pub explicit_output_resolution: bool,
+}
+
 pub fn install_metal(state: &ServicesState) -> Result<(), Box<dyn Error>> {
-    install_metal_backend(state, None)
+    install_metal_with_config(state, None, None, PresentationConfig::default(), None)
+}
+
+pub fn install_metal_with_observer(
+    state: &ServicesState,
+    observer: WindowFrameObserver,
+) -> Result<(), Box<dyn Error>> {
+    install_metal_with_config(state, None, Some(observer), PresentationConfig::default(), None)
 }
 
 pub fn install_metal_profiled(
     state: &ServicesState,
     profile: Arc<MetalRenderProfile>,
 ) -> Result<(), Box<dyn Error>> {
-    install_metal_backend(state, Some(profile))
+    install_metal_with_config(state, Some(profile), None, PresentationConfig::default(), None)
+}
+
+pub fn install_metal_with_config(
+    state: &ServicesState,
+    profile: Option<Arc<MetalRenderProfile>>,
+    frame_observer: Option<WindowFrameObserver>,
+    config: PresentationConfig,
+    stats_out: Option<Arc<Mutex<Option<PresentationStats>>>>,
+) -> Result<(), Box<dyn Error>> {
+    config.resolution.validate()?;
+    install_metal_backend(state, profile, frame_observer, config, stats_out)
 }
 
 fn install_metal_backend(
     state: &ServicesState,
     profile: Option<Arc<MetalRenderProfile>>,
+    frame_observer: Option<WindowFrameObserver>,
+    config: PresentationConfig,
+    stats_out: Option<Arc<Mutex<Option<PresentationStats>>>>,
 ) -> Result<(), Box<dyn Error>> {
     let flat_msl = compile_rgba_shader()?;
     let sampled_msl = compile_sampled_shader()?;
@@ -134,11 +166,67 @@ fn install_metal_backend(
         })
     });
     let sampled_gpu = Arc::clone(&gpu);
+    let sampled_profile = profile.clone();
     graphics.set_metal_textured_backend(move |draw| {
-        profile_draw(profile.as_deref(), |_| {
+        profile_draw(sampled_profile.as_deref(), |_| {
             render_sampled(&sampled_gpu, &sampled_msl, draw).map(|pixels| (pixels, None))
         })
     });
+    let rdna2_gpu = Arc::clone(&gpu);
+    let rdna2_profile = profile;
+    graphics.set_rdna2_pipeline_backend(
+        |vs, ps| {
+            let compiled = compile_graphics(Architecture::Gfx1030, vs, ps)
+                .map_err(|err| GraphicsError::BackendError(format!("RDNA2 compile: {err}")))?;
+            Ok(CompiledRdna2Pipeline {
+                uses_textures: compiled.msl.contains("texture2d<float>"),
+                msl: compiled.msl,
+            })
+        },
+        move |draw: &Rdna2Draw<'_>| {
+            profile_draw(rdna2_profile.as_deref(), |profiled| {
+                let entries = [VERTEX_ENTRY_POINT, PIXEL_ENTRY_POINT];
+                if let (Some(texcoords), Some(texture), Some(sampler)) =
+                    (draw.texcoords, draw.texture, draw.sampler)
+                {
+                    let sampled = TexturedDraw {
+                        positions: draw.positions,
+                        texcoords,
+                        viewport: draw.viewport,
+                        clear_color: draw.clear_color,
+                        texture,
+                        sampler,
+                    };
+                    render_sampled(&rdna2_gpu, draw.msl, &sampled).map(|pixels| (pixels, None))
+                } else {
+                    let colors = &[[0.0; 4]; 3];
+                    let extent = [draw.viewport.0, draw.viewport.1];
+                    if profiled {
+                        rdna2_gpu.render_rgba8_profiled(
+                            draw.msl,
+                            entries,
+                            &draw.positions,
+                            colors,
+                            extent,
+                            draw.clear_color,
+                        )
+                    } else {
+                        rdna2_gpu
+                            .render_rgba8(
+                                draw.msl,
+                                entries,
+                                &draw.positions,
+                                colors,
+                                extent,
+                                draw.clear_color,
+                            )
+                            .map(|pixels| (pixels, None))
+                    }
+                    .map_err(backend_error)
+                }
+            })
+        },
+    );
     struct HeadlessPresenter(MetalPresenter);
 
     // SAFETY: Constructed exclusively with `new_headless_presenter` (which holds
@@ -148,36 +236,86 @@ fn install_metal_backend(
 
     let present_gpu = Arc::clone(&gpu);
     let presenter_slot: Mutex<Option<HeadlessPresenter>> = Mutex::new(None);
-    graphics.set_native_presenter(move |pixels, width, height, _sequence| {
+    let scaled_headless = config.explicit_output_resolution && frame_observer.is_none();
+    graphics.set_native_presenter(move |pixels, width, height, sequence| {
         let mut guard = presenter_slot
             .lock()
             .map_err(|_| backend_error("presenter lock poisoned"))?;
+        let target_extent = if scaled_headless {
+            config.resolution.extent()
+        } else {
+            (width, height)
+        };
         let presenter = &mut match guard.as_mut() {
             Some(existing) => {
-                if existing.0.extent() != (width, height) {
-                    existing.0.resize(width, height).map_err(backend_error)?;
+                if existing.0.extent() != target_extent {
+                    existing
+                        .0
+                        .resize(target_extent.0, target_extent.1)
+                        .map_err(backend_error)?;
                 }
                 existing
             }
             None => {
                 let created = present_gpu
-                    .new_headless_presenter(width, height)
+                    .new_headless_presenter(target_extent.0, target_extent.1)
                     .map_err(backend_error)?;
                 guard.insert(HeadlessPresenter(created))
             }
         }
         .0;
-        let frame = presenter.acquire_frame().map_err(backend_error)?;
-        frame.encode_upload_rgba8(pixels).map_err(backend_error)?;
-        let presented = frame.finish_and_wait().map_err(backend_error)?;
-        // SAFETY: `finish_and_wait` completed the Metal command buffer writing to
-        // `presented.texture`, and the lock prevents any concurrent reuse.
-        let readback = unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, width, height) }
-            .map_err(backend_error)?;
-        if readback != pixels {
-            return Err(backend_error(
-                "native Metal presentation readback mismatch",
-            ));
+        let mut frame = presenter.acquire_frame().map_err(backend_error)?;
+        if scaled_headless {
+            frame
+                .encode_present_rgba8_scaled(
+                    pixels,
+                    width,
+                    height,
+                    UpscaleFilter::Bilinear,
+                    config.resolution.aspect_ratio(),
+                )
+                .map_err(backend_error)?;
+            let presented = frame.finish_and_wait().map_err(backend_error)?;
+            // Verify full-frame RGBA8 readback on the first and milestone frames
+            // without imposing per-frame multi-megabyte CPU readbacks on every frame.
+            if sequence == 1 || sequence % 120 == 0 {
+                // SAFETY: `finish_and_wait` completed the GPU render pass writing
+                // to `presented.texture`, and the mutex prevents concurrent reuse.
+                let readback = unsafe {
+                    MetalPresenter::read_texture_rgba8(
+                        &presented.texture,
+                        target_extent.0,
+                        target_extent.1,
+                    )
+                }
+                .map_err(backend_error)?;
+                if readback.len() != target_extent.0 * target_extent.1 * 4 {
+                    return Err(backend_error(
+                        "native Metal scaled presentation readback size mismatch",
+                    ));
+                }
+            }
+        } else {
+            frame.encode_upload_rgba8(pixels).map_err(backend_error)?;
+            let presented = frame.finish_and_wait().map_err(backend_error)?;
+            // SAFETY: `finish_and_wait` completed the Metal command buffer writing to
+            // `presented.texture`, and the lock prevents any concurrent reuse.
+            let readback =
+                unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, width, height) }
+                    .map_err(backend_error)?;
+            if readback != pixels {
+                return Err(backend_error(
+                    "native Metal presentation readback mismatch",
+                ));
+            }
+        }
+        if let Some(stats_sink) = &stats_out
+            && let Ok(mut slot) = stats_sink.lock()
+        {
+            *slot = Some(presenter.stats().clone());
+        }
+        if let Some(observer) = &frame_observer {
+            observer(pixels, width, height, sequence);
         }
         Ok(())
     });
@@ -358,6 +496,96 @@ pub fn native_frame_presented(state: &ServicesState) -> bool {
         && !f.pixels.is_empty()
 }
 
+/// Explicit opt-in for the independently authored, digest-pinned DXIL witness.
+/// The host prepares every input and the trusted native renderer. The guest
+/// supplies only the already supported exact shader pair; no guest pathname
+/// or executable is ever forwarded to the host.
+pub fn install_phoenix_fixture_dxil(
+    state: &ServicesState,
+    guest: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(dir) = std::env::var_os("XENORA_PHOENIX_FIXTURE_DIR") else {
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir).canonicalize()?;
+    let pin = std::fs::read_to_string(dir.join("guest.sha256"))?;
+    if format!("{:x}", Sha256::digest(guest)) != pin.trim() {
+        return Err("PHOENIX fixture provider requires the exact authored PE".into());
+    }
+    let read = |name: &str| -> Result<Vec<u8>, Box<dyn Error>> {
+        let path = dir.join(name);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 1024 * 1024 {
+            return Err("invalid provisioned fixture artifact".into());
+        }
+        Ok(std::fs::read(path)?)
+    };
+    let vs = read("vertex.dxil")?;
+    let red = read("red.dxil")?;
+    let green = read("green.dxil")?;
+    let expected = [read("red.rgba")?, read("green.rgba")?];
+    if expected.iter().any(|b| b.len() != 64 * 64 * 4) {
+        return Err("unexpected fixture reference extent".into());
+    }
+    let helper = dir.join("draw");
+    if !std::fs::symlink_metadata(&helper)?.is_file() {
+        return Err("native fixture helper missing".into());
+    }
+    let sequence = AtomicUsize::new(0);
+    state.graphics.lock().map_err(|_| "graphics context poisoned")?.set_provisioned_dxil_renderer(
+        vec![(vs.clone(),red),(vs,green)],
+        move |id,(w,h),background| {
+            if (w,h)!=(64,64) || id>1 || background.len()!=64*64*4 {
+                return Err(GraphicsError::Unsupported("authored DXIL witness extent or shader"));
+            }
+            let n = sequence.fetch_add(1,Ordering::Relaxed);
+            if n>=2 {return Err(GraphicsError::Unsupported("authored DXIL witness draw limit"));}
+            let input=dir.join(format!("input-{n}.rgba"));
+            let output=dir.join(format!("output-{n}.rgba"));
+            std::fs::write(&input,background).map_err(backend_error)?;
+            let ps=if id==0{"red.metallib"}else{"green.metallib"};
+            let result=std::process::Command::new(&helper)
+                .arg(dir.join("vertex.metallib")).arg(dir.join(ps))
+                .arg("64").arg("64").arg(&input).arg(&output)
+                .output().map_err(backend_error)?;
+            if !result.status.success(){return Err(backend_error(String::from_utf8_lossy(&result.stderr)));}
+            let pixels=std::fs::read(output).map_err(backend_error)?;
+            if pixels!=expected[id as usize] {return Err(backend_error("native DXIL fixture pixel mismatch"));}
+            eprintln!("PHOENIX standalone DXIL native draw verified: sequence={} shader={} extent=64x64",n+1,id);
+            Ok(pixels)
+        }
+    )?;
+    Ok(())
+}
+
+/// A completed GPU draw is not a DXGI presentation. Do not treat a clear or
+/// copy-only submission as GPU rendering evidence.
+pub fn native_draw_completed(state: &ServicesState) -> bool {
+    let Ok(g) = state.graphics.lock() else {
+        return false;
+    };
+    if let Ok(latest) = g.last_swapchain_presentation.lock()
+        && let Some(f) = latest.as_ref()
+    {
+        return f.backend == GraphicsBackendId::MetalNative
+            && f.draw_count > 0
+            && f.present_sequence > 0
+            && f.width.checked_mul(f.height).and_then(|n| n.checked_mul(4))
+                == Some(f.pixels.len())
+            && !f.pixels.is_empty();
+    }
+    let Ok(f) = g.last_presentation.lock() else {
+        return false;
+    };
+    f.backend == Some(GraphicsBackendId::MetalNative)
+        && f.draw_count > 0
+        && f.frame_index > 0
+        && f.width.checked_mul(f.height).and_then(|n| n.checked_mul(4)) == Some(f.pixels.len())
+        && !f.pixels.is_empty()
+}
+
 #[cfg(test)]
 mod sampler_tests {
     use super::*;
@@ -523,94 +751,4 @@ mod sampler_tests {
             }
         }
     }
-}
-
-/// Explicit opt-in for the independently authored, digest-pinned DXIL witness.
-/// The host prepares every input and the trusted native renderer. The guest
-/// supplies only the already supported exact shader pair; no guest pathname
-/// or executable is ever forwarded to the host.
-pub fn install_phoenix_fixture_dxil(
-    state: &ServicesState,
-    guest: &[u8],
-) -> Result<(), Box<dyn Error>> {
-    use sha2::{Digest, Sha256};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let Some(dir) = std::env::var_os("XENORA_PHOENIX_FIXTURE_DIR") else {
-        return Ok(());
-    };
-    let dir = std::path::PathBuf::from(dir).canonicalize()?;
-    let pin = std::fs::read_to_string(dir.join("guest.sha256"))?;
-    if format!("{:x}", Sha256::digest(guest)) != pin.trim() {
-        return Err("PHOENIX fixture provider requires the exact authored PE".into());
-    }
-    let read = |name: &str| -> Result<Vec<u8>, Box<dyn Error>> {
-        let path = dir.join(name);
-        let meta = std::fs::symlink_metadata(&path)?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > 1024 * 1024 {
-            return Err("invalid provisioned fixture artifact".into());
-        }
-        Ok(std::fs::read(path)?)
-    };
-    let vs = read("vertex.dxil")?;
-    let red = read("red.dxil")?;
-    let green = read("green.dxil")?;
-    let expected = [read("red.rgba")?, read("green.rgba")?];
-    if expected.iter().any(|b| b.len() != 64 * 64 * 4) {
-        return Err("unexpected fixture reference extent".into());
-    }
-    let helper = dir.join("draw");
-    if !std::fs::symlink_metadata(&helper)?.is_file() {
-        return Err("native fixture helper missing".into());
-    }
-    let sequence = AtomicUsize::new(0);
-    state.graphics.lock().map_err(|_| "graphics context poisoned")?.set_provisioned_dxil_renderer(
-        vec![(vs.clone(),red),(vs,green)],
-        move |id,(w,h),background| {
-            if (w,h)!=(64,64) || id>1 || background.len()!=64*64*4 {
-                return Err(GraphicsError::Unsupported("authored DXIL witness extent or shader"));
-            }
-            let n = sequence.fetch_add(1,Ordering::Relaxed);
-            if n>=2 {return Err(GraphicsError::Unsupported("authored DXIL witness draw limit"));}
-            let input=dir.join(format!("input-{n}.rgba"));
-            let output=dir.join(format!("output-{n}.rgba"));
-            std::fs::write(&input,background).map_err(backend_error)?;
-            let ps=if id==0{"red.metallib"}else{"green.metallib"};
-            let result=std::process::Command::new(&helper)
-                .arg(dir.join("vertex.metallib")).arg(dir.join(ps))
-                .arg("64").arg("64").arg(&input).arg(&output)
-                .output().map_err(backend_error)?;
-            if !result.status.success(){return Err(backend_error(String::from_utf8_lossy(&result.stderr)));}
-            let pixels=std::fs::read(output).map_err(backend_error)?;
-            if pixels!=expected[id as usize] {return Err(backend_error("native DXIL fixture pixel mismatch"));}
-            eprintln!("PHOENIX standalone DXIL native draw verified: sequence={} shader={} extent=64x64",n+1,id);
-            Ok(pixels)
-        }
-    )?;
-    Ok(())
-}
-
-/// A completed GPU draw is not a DXGI presentation. Do not treat a clear or
-/// copy-only submission as GPU rendering evidence.
-pub fn native_draw_completed(state: &ServicesState) -> bool {
-    let Ok(g) = state.graphics.lock() else {
-        return false;
-    };
-    if let Ok(latest) = g.last_swapchain_presentation.lock()
-        && let Some(f) = latest.as_ref()
-    {
-        return f.backend == GraphicsBackendId::MetalNative
-            && f.draw_count > 0
-            && f.present_sequence > 0
-            && f.width.checked_mul(f.height).and_then(|n| n.checked_mul(4))
-                == Some(f.pixels.len())
-            && !f.pixels.is_empty();
-    }
-    let Ok(f) = g.last_presentation.lock() else {
-        return false;
-    };
-    f.backend == Some(GraphicsBackendId::MetalNative)
-        && f.draw_count > 0
-        && f.frame_index > 0
-        && f.width.checked_mul(f.height).and_then(|n| n.checked_mul(4)) == Some(f.pixels.len())
-        && !f.pixels.is_empty()
 }

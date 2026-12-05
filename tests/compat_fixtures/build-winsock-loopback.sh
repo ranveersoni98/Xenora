@@ -30,6 +30,7 @@ EXPORTS
     CreateEventW
     CreateIoCompletionPort
     CreateThread
+    CancelIoEx
     ExitProcess
     GetCurrentThreadId
     GetExitCodeThread
@@ -53,11 +54,16 @@ EXPORTS
     recvfrom
     send
     sendto
+    setsockopt
     socket
     WSACleanup
     WSAGetLastError
+    WSAGetOverlappedResult
+    WSAIoctl
     WSARecv
+    WSARecvFrom
     WSASend
+    WSASendTo
     WSASocketW
     WSAStartup
 DEF
@@ -77,3 +83,9 @@ build() {
 build winsock-loopback
 build winsock-wsasocket-udp-witness -DWSASOCKET_UDP_WITNESS
 build winsock-overlapped-witness -DOVERLAPPED_WITNESS
+
+arch -arm64 "$clang" --target=x86_64-pc-windows-msvc -std=c11 -O1 -Wall -Wextra -Werror \
+    -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize -fno-slp-vectorize \
+    -c "$here/winsock_extension.c" -o extension.obj
+link /entry:entry /subsystem:console /nodefaultlib /timestamp:0 /machine:x64 \
+    "/out:$out/winsock-extension-witness.exe" extension.obj kernel32.lib ws2_32.lib

@@ -170,8 +170,8 @@ static int expect_packet(u64 port, u32 bytes, u64 key, u64 overlapped) {
     return actual_bytes == bytes && actual_key == key && actual_overlapped == overlapped;
 }
 
-// The bounded service leaves outputs untouched when a zero-timeout poll
-// finds no packet. No Windows comparison is implied by this check.
+// Microsoft documents a null overlapped output for a zero-timeout poll that
+// finds no packet. The byte-count and completion-key outputs remain untouched.
 static int expect_empty_port(u64 port) {
     u32 transferred = 0x12345678u;
     u64 key = 0x123456789abcdef0ull;
@@ -179,7 +179,7 @@ static int expect_empty_port(u64 port) {
     if (GetQueuedCompletionStatus(port, &transferred, &key, &overlapped, 0))
         return 0;
     return GetLastError() == 258u && transferred == 0x12345678u &&
-           key == 0x123456789abcdef0ull && overlapped == 0xfedcba9876543210ull;
+           key == 0x123456789abcdef0ull && overlapped == 0;
 }
 
 static u32 decompress_worker(void *opaque) {

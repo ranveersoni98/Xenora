@@ -80,8 +80,8 @@ fn manual_completion_packets_dequeue_as_a_fifo_batch() {
         let at = entries + index as u64 * 32;
         assert_eq!(guest.u64_at(at), *key);
         assert_eq!(guest.u64_at(at + 8), *overlapped);
-        assert_eq!(guest.u32_at(at + 16), *bytes);
-        assert_eq!(guest.u64_at(at + 24), 0);
+        assert_eq!(guest.u32_at(at + 24), *bytes);
+        assert_eq!(guest.u64_at(at + 16), 0);
     }
 
     assert_eq!(
@@ -94,12 +94,12 @@ fn manual_completion_packets_dequeue_as_a_fifo_batch() {
     assert_eq!(guest.u32_at(removed), 1);
     assert_eq!(guest.u64_at(entries), 0x13);
     assert_eq!(guest.u64_at(entries + 8), 0x23);
-    assert_eq!(guest.u32_at(entries + 16), 12);
+    assert_eq!(guest.u32_at(entries + 24), 12);
     assert_eq!(guest.call("CloseHandle", &[port]), 1);
 }
 
 #[test]
-fn empty_port_timeout_writes_no_output_and_reports_wait_timeout() {
+fn empty_port_timeout_writes_null_overlapped_and_reports_wait_timeout() {
     let mut guest = guest();
     let port = guest.call("CreateIoCompletionPort", &[u64::MAX, 0, 0, 0]);
     let out = SCRATCH + 0x100;
@@ -117,7 +117,7 @@ fn empty_port_timeout_writes_no_output_and_reports_wait_timeout() {
     assert_eq!(guest.error(), 258);
     assert_eq!(guest.u64_at(out) & 0xFFFF_FFFF, 0xAAAA);
     assert_eq!(guest.u64_at(out + 8), 0xBBBB);
-    assert_eq!(guest.u64_at(out + 16), 0xCCCC);
+    assert_eq!(guest.u64_at(out + 16), 0);
 }
 
 #[test]

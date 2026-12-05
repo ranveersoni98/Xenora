@@ -56,7 +56,7 @@ IMPORT u32 XenoraDestroyCommandAllocator(u64 allocator);
 IMPORT u32 XenoraDestroyCommandQueue(u64 queue);
 IMPORT u32 XenoraDestroyDevice(u64 device);
 #ifdef UNSUPPORTED
-IMPORT u32 XenoraSetGraphicsRootConstantBufferView(u64 list, u32 parameter, u64 resource);
+IMPORT u32 XenoraDefinitelyUnsupportedGraphicsCall(u64 list, u32 parameter, u64 resource);
 #endif
 
 int _fltused = 0;
@@ -236,7 +236,7 @@ void entry(void) {
 
     draw_frames(settings.frames);
 #ifdef UNSUPPORTED
-    require(XenoraSetGraphicsRootConstantBufferView(0, 0, 0) == 0);
+    require(XenoraDefinitelyUnsupportedGraphicsCall(0, 0, 0) == 0);
 #endif
     EngineLog("app:frames-done");
 

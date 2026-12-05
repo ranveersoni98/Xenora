@@ -25,6 +25,7 @@ const IO_API: &str = "api-ms-win-core-io-l1-1-0.dll";
 const OVERLAPPED_ENTRY_SIZE: u64 = 32;
 const INVALID_HANDLE_VALUE_FILE: u64 = u64::MAX;
 const ERROR_WAIT_TIMEOUT: u32 = 258;
+const ERROR_NOT_FOUND: u32 = 1168;
 /// A completion port is a synchronization object with no documented fixed
 /// queue bound. Xenora bounds host memory while leaving ample room for manual
 /// completion traffic.
@@ -37,6 +38,7 @@ struct CompletionPacket {
     bytes: u32,
     key: u64,
     overlapped: u64,
+    error: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +60,9 @@ pub(super) struct FileCompletion {
 /// FIFO packets and the guest TEBs parked for one.
 pub(super) struct CompletionPort {
     packets: VecDeque<CompletionPacket>,
+    /// Slots reserved by pending socket operations. The reservation is
+    /// consumed only when that operation publishes its completion packet.
+    reserved: usize,
     /// TEB to clock deadline; `None` is an infinite wait. The waiter is stored
     /// here rather than in the generic object-wait table because retrieval pops
     /// the packet as part of completing the same import call.
@@ -68,6 +73,7 @@ impl CompletionPort {
     fn new() -> Self {
         Self {
             packets: VecDeque::new(),
+            reserved: 0,
             waiters: BTreeMap::new(),
         }
     }
@@ -75,7 +81,27 @@ impl CompletionPort {
 
 /// Whether one more completion packet fits in the bounded queue.
 pub(super) fn completion_has_capacity(port: &Arc<Mutex<CompletionPort>>) -> bool {
-    port.lock().expect("completion port").packets.len() < MAX_PACKETS
+    let port = port.lock().expect("completion port");
+    port.packets.len() + port.reserved < MAX_PACKETS
+}
+
+/// Reserve one future completion slot for a pending socket operation.
+pub(super) fn reserve_completion_packet(port: &Arc<Mutex<CompletionPort>>) -> bool {
+    let mut port = port.lock().expect("completion port");
+    if port.packets.len() + port.reserved == MAX_PACKETS {
+        return false;
+    }
+    port.reserved += 1;
+    true
+}
+
+/// Release a reservation whose operation is being destroyed without a
+/// completion publication. This is used only for process teardown paths that
+/// have no guest-memory access; normal close and cancellation complete the
+/// operation and consume the reservation instead.
+pub(super) fn release_completion_packet(port: &Arc<Mutex<CompletionPort>>) {
+    let mut port = port.lock().expect("completion port");
+    port.reserved = port.reserved.saturating_sub(1);
 }
 
 /// Queue one successful file completion. The caller validates capacity before
@@ -91,11 +117,12 @@ pub(super) fn queue_file_completion(
 ) {
     let queued = {
         let mut port = port.lock().expect("completion port");
-        if port.packets.len() < MAX_PACKETS {
+        if port.packets.len() + port.reserved < MAX_PACKETS {
             port.packets.push_back(CompletionPacket {
                 bytes,
                 key,
                 overlapped,
+                error: 0,
             });
             true
         } else {
@@ -107,6 +134,70 @@ pub(super) fn queue_file_completion(
         "completion capacity was validated before the transfer"
     );
     state.hooks.signal();
+}
+
+/// Queue one socket completion. Unlike the file path, socket completion can
+/// become ready after the initiating call, so capacity is reported rather
+/// than asserted.
+pub(super) fn queue_socket_completion(
+    state: &Arc<ServicesState>,
+    port: &Arc<Mutex<CompletionPort>>,
+    bytes: u32,
+    key: u64,
+    overlapped: u64,
+    error: u32,
+) -> bool {
+    let queued = {
+        let mut port = port.lock().expect("completion port");
+        if port.packets.len() + port.reserved < MAX_PACKETS {
+            port.packets.push_back(CompletionPacket {
+                bytes,
+                key,
+                overlapped,
+                error,
+            });
+            true
+        } else {
+            false
+        }
+    };
+    if queued {
+        state.hooks.signal();
+    }
+    queued
+}
+
+/// Queue a completion whose slot was reserved when the socket operation
+/// became pending. Returns false only if the internal reservation invariant
+/// was broken; the caller still publishes the operation result in overlapped
+/// memory so the guest is never left without a completion state.
+pub(super) fn queue_reserved_socket_completion(
+    state: &Arc<ServicesState>,
+    port: &Arc<Mutex<CompletionPort>>,
+    bytes: u32,
+    key: u64,
+    overlapped: u64,
+    error: u32,
+) -> bool {
+    let queued = {
+        let mut port = port.lock().expect("completion port");
+        if port.reserved == 0 {
+            false
+        } else {
+            port.reserved -= 1;
+            port.packets.push_back(CompletionPacket {
+                bytes,
+                key,
+                overlapped,
+                error,
+            });
+            true
+        }
+    };
+    if queued {
+        state.hooks.signal();
+    }
+    queued
 }
 
 fn port_for(state: &Arc<ServicesState>, handle: u64) -> Option<Arc<Mutex<CompletionPort>>> {
@@ -157,6 +248,36 @@ fn create_port(
     } else {
         None
     };
+    drop(objects);
+
+    // Winsock endpoints are synthetic socket handles rather than kernel
+    // object-table entries. Their association state therefore lives in the
+    // Winsock table, but uses the same completion-port object and the same
+    // one-association rule as an overlapped file.
+    let is_socket = state
+        .winsock
+        .lock()
+        .expect("guest Winsock state")
+        .is_socket(file);
+    if is_socket {
+        let port = existing_port.unwrap_or_else(|| Arc::new(Mutex::new(CompletionPort::new())));
+        let result = state
+            .winsock
+            .lock()
+            .expect("guest Winsock state")
+            .associate_completion(file, Arc::clone(&port), args.r8);
+        if let Err(error) = result {
+            return state.fail(teb, error, 0);
+        }
+        if let Some(handle) = new_handle {
+            let mut objects = state.objects.lock().expect("guest object state");
+            objects.insert_handle(handle, GuestObject::CompletionPort(port));
+            return Ok(handle);
+        }
+        return Ok(existing);
+    }
+
+    let mut objects = state.objects.lock().expect("guest object state");
     let Some(GuestObject::File(open)) = objects.handles.get_mut(&file) else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
@@ -193,13 +314,14 @@ fn post_packet(
     };
     {
         let mut port = port.lock().expect("completion port");
-        if port.packets.len() == MAX_PACKETS {
+        if port.packets.len() + port.reserved == MAX_PACKETS {
             return state.fail(teb, ERROR_NOT_ENOUGH_MEMORY, 0);
         }
         port.packets.push_back(CompletionPacket {
             bytes: bytes as u32,
             key,
             overlapped,
+            error: 0,
         });
     }
     state.hooks.signal();
@@ -236,10 +358,14 @@ fn get_packet(
     if let Some(&deadline) = port.waiters.get(&teb) {
         if deadline.is_some_and(|deadline| state.clock.performance_count() >= deadline) {
             port.waiters.remove(&teb);
+            drop(port);
+            let _ = memory.write_u64(output.overlapped, 0);
             return state.fail(teb, ERROR_WAIT_TIMEOUT, 0);
         }
     } else if port.packets.is_empty() {
         if timeout == 0 {
+            drop(port);
+            let _ = memory.write_u64(output.overlapped, 0);
             return state.fail(teb, ERROR_WAIT_TIMEOUT, 0);
         }
         if !state.hooks.is_attached() {
@@ -266,6 +392,9 @@ fn get_packet(
     memory
         .write_u64(output.overlapped, packet.overlapped)
         .map_err(ExitReason::MemoryFault)?;
+    if packet.error != 0 {
+        return state.fail(teb, packet.error, 0);
+    }
     Ok(1)
 }
 
@@ -357,10 +486,10 @@ fn get_packets_ex(
             .write_u64(at + 8, packet.overlapped)
             .map_err(ExitReason::MemoryFault)?;
         memory
-            .write_u32(at + 16, packet.bytes)
+            .write_u64(at + 16, u64::from(packet.error))
             .map_err(ExitReason::MemoryFault)?;
         memory
-            .write_u64(at + 24, 0)
+            .write_u32(at + 24, packet.bytes)
             .map_err(ExitReason::MemoryFault)?;
     }
     memory
@@ -421,6 +550,106 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             )
         },
     );
+    let modes = Arc::clone(state);
+    registry.register(
+        KERNEL32,
+        "SetFileCompletionNotificationModes",
+        move |args, cpu, _memory| {
+            let flags = args.rdx as u32;
+            if flags & !1 != 0 {
+                return modes.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
+            }
+            let mut net = modes.winsock.lock().expect("guest Winsock state");
+            if !net.is_socket(args.rcx) {
+                return modes.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0);
+            }
+            match net.set_skip_completion_port_on_success(args.rcx, flags & 1 != 0) {
+                Ok(()) => Ok(1),
+                Err(error) => modes.fail(cpu.gs_base, error, 0),
+            }
+        },
+    );
+
+    let cancel = Arc::clone(state);
+    registry.register(KERNEL32, "CancelIo", move |args, cpu, memory| {
+        let handle = args.rcx;
+        let is_socket = cancel
+            .winsock
+            .lock()
+            .expect("guest Winsock state")
+            .is_socket(handle);
+        if is_socket {
+            let result = cancel
+                .winsock
+                .lock()
+                .expect("guest Winsock state")
+                .cancel_overlapped(&cancel, memory, handle, None, Some(cpu.gs_base))
+                .map(|_| 1);
+            return match result {
+                Ok(value) => Ok(value),
+                Err(error) => cancel.fail(cpu.gs_base, error, 0),
+            };
+        }
+        let is_file = matches!(
+            cancel
+                .objects
+                .lock()
+                .expect("guest object state")
+                .handles
+                .get(&handle),
+            Some(GuestObject::File(_))
+        );
+        if is_file {
+            // File transfers in this machine finish inside their initiating
+            // call, so there is never a pending file operation left to cancel.
+            Ok(1)
+        } else {
+            cancel.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0)
+        }
+    });
+    let cancel_ex = Arc::clone(state);
+    registry.register(KERNEL32, "CancelIoEx", move |args, cpu, memory| {
+        let handle = args.rcx;
+        let requested = (args.rdx != 0).then_some(args.rdx);
+        let is_socket = cancel_ex
+            .winsock
+            .lock()
+            .expect("guest Winsock state")
+            .is_socket(handle);
+        if is_socket {
+            let result = cancel_ex
+                .winsock
+                .lock()
+                .expect("guest Winsock state")
+                .cancel_overlapped(&cancel_ex, memory, handle, requested, None)
+                .and_then(|count| {
+                    if count == 0 {
+                        Err(ERROR_NOT_FOUND)
+                    } else {
+                        Ok(1)
+                    }
+                });
+            return match result {
+                Ok(value) => Ok(value),
+                Err(error) => cancel_ex.fail(cpu.gs_base, error, 0),
+            };
+        }
+        let is_file = matches!(
+            cancel_ex
+                .objects
+                .lock()
+                .expect("guest object state")
+                .handles
+                .get(&handle),
+            Some(GuestObject::File(_))
+        );
+        if is_file {
+            Ok(1)
+        } else {
+            cancel_ex.fail(cpu.gs_base, ERROR_INVALID_HANDLE, 0)
+        }
+    });
+
     for symbol in [
         "CreateIoCompletionPort",
         "PostQueuedCompletionStatus",
@@ -428,6 +657,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         "GetQueuedCompletionStatusEx",
     ] {
         registry.alias(IO_API, KERNEL32, symbol);
+        registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
+    }
+    for symbol in [
+        "CancelIo",
+        "CancelIoEx",
+        "SetFileCompletionNotificationModes",
+    ] {
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
 }
@@ -565,15 +801,15 @@ mod tests {
             let at = OUT + 0x100 + index as u64 * OVERLAPPED_ENTRY_SIZE;
             assert_eq!(memory.read_u64(at), Ok(*key));
             assert_eq!(memory.read_u64(at + 8), Ok(*overlapped));
-            assert_eq!(memory.read_u32(at + 16), Ok(*bytes));
-            assert_eq!(memory.read_u64(at + 24), Ok(0));
+            assert_eq!(memory.read_u32(at + 24), Ok(*bytes));
+            assert_eq!(memory.read_u64(at + 16), Ok(0));
         }
 
         assert_eq!(get_ex(&state, &mut memory, port, 2, 0, 0), Ok(1));
         assert_eq!(memory.read_u32(OUT), Ok(1));
         assert_eq!(memory.read_u64(OUT + 0x100), Ok(0x13));
         assert_eq!(memory.read_u64(OUT + 0x108), Ok(0x23));
-        assert_eq!(memory.read_u32(OUT + 0x110), Ok(12));
+        assert_eq!(memory.read_u32(OUT + 0x118), Ok(12));
     }
 
     #[test]
@@ -597,7 +833,7 @@ mod tests {
         // The failed calls did not consume the packet or park the thread.
         assert_eq!(get_ex(&state, &mut memory, port, 1, 0, 0), Ok(1));
         assert_eq!(memory.read_u32(OUT), Ok(1));
-        assert_eq!(memory.read_u32(OUT + 0x110), Ok(7));
+        assert_eq!(memory.read_u32(OUT + 0x118), Ok(7));
     }
 
     #[test]
@@ -631,13 +867,43 @@ mod tests {
         assert_eq!(post_packet(&state, TEB, port, 2, 0x32, 0x42), Ok(1));
         assert_eq!(get_ex(&state, &mut memory, port, 4, u32::MAX, 0), Ok(1));
         assert_eq!(memory.read_u32(OUT), Ok(2));
-        assert_eq!(memory.read_u32(OUT + 0x110), Ok(1));
-        assert_eq!(memory.read_u32(OUT + 0x130), Ok(2));
+        assert_eq!(memory.read_u32(OUT + 0x118), Ok(1));
+        assert_eq!(memory.read_u32(OUT + 0x138), Ok(2));
 
         // An already available packet can be retrieved by an alertable call:
         // no wait, alertable or otherwise, is needed.
         assert_eq!(post_packet(&state, TEB, port, 3, 0x33, 0x43), Ok(1));
         assert_eq!(get_ex(&state, &mut memory, port, 4, 0, 1), Ok(1));
         assert_eq!(memory.read_u32(OUT), Ok(1));
+    }
+    #[test]
+    fn socket_completion_reservations_are_not_consumed_by_unreserved_packets() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let port = Arc::new(Mutex::new(CompletionPort::new()));
+        assert!(reserve_completion_packet(&port));
+        {
+            let mut inner = port.lock().expect("completion port");
+            for index in 0..MAX_PACKETS - 1 {
+                inner.packets.push_back(CompletionPacket {
+                    bytes: index as u32,
+                    key: 0,
+                    overlapped: 0,
+                    error: 0,
+                });
+            }
+        }
+        assert!(!completion_has_capacity(&port));
+        assert!(!queue_socket_completion(&state, &port, 1, 2, 3, 0));
+        assert!(queue_reserved_socket_completion(&state, &port, 1, 2, 3, 0));
+        let inner = port.lock().expect("completion port");
+        assert_eq!(inner.packets.len(), MAX_PACKETS);
+        assert_eq!(inner.reserved, 0);
+        drop(inner);
+
+        let port = Arc::new(Mutex::new(CompletionPort::new()));
+        assert!(reserve_completion_packet(&port));
+        release_completion_packet(&port);
+        let inner = port.lock().expect("completion port");
+        assert_eq!(inner.reserved, 0);
     }
 }

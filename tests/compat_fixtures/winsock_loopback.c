@@ -17,6 +17,7 @@ typedef unsigned long long u64;
 #define WSAEWOULDBLOCK 10035
 #define WSA_IO_PENDING 997
 #define WSA_FLAG_OVERLAPPED 1u
+#define STREAM_WINDOW_BYTES 65536u
 #define WAIT_TIMEOUT_MS 5000u
 #define WAIT_TIMEOUT 258u
 
@@ -87,6 +88,14 @@ IMPORT int WSARecv(u64 socket, wsabuf *buffers, u32 count, u32 *received,
                    u32 *flags, overlapped *operation, void *completion);
 IMPORT int WSASend(u64 socket, wsabuf *buffers, u32 count, u32 *sent,
                    u32 flags, overlapped *operation, void *completion);
+IMPORT int WSARecvFrom(u64 socket, wsabuf *buffers, u32 count, u32 *received,
+                       u32 *flags, sockaddr_in *source, int *source_length,
+                       overlapped *operation, void *completion);
+IMPORT int WSASendTo(u64 socket, wsabuf *buffers, u32 count, u32 *sent,
+                     u32 flags, const sockaddr_in *destination, int destination_length,
+                     overlapped *operation, void *completion);
+IMPORT int WSAGetOverlappedResult(u64 socket, overlapped *operation, u32 *bytes,
+                                  int wait, u32 *flags);
 
 // Literal network-order 127.0.0.1. A port of zero requests an ephemeral port.
 static const sockaddr_in loopback = {AF_INET, 0, 0x0100007fu, {0}};
@@ -201,6 +210,8 @@ static overlapped receive_operation;
 static overlapped send_operation;
 static char receive_data[sizeof(payload)];
 static overlapped batch_operations[2];
+static overlapped flow_operations[2];
+static u8 window_payload[STREAM_WINDOW_BYTES];
 
 static void check_empty_port(u64 port, u32 status) {
     u32 bytes = 0;
@@ -246,6 +257,69 @@ static void check_batch(u64 port, u64 key, u64 client) {
             equal_bytes(input + sizeof(payload), second_payload, sizeof(second_payload)), 92);
 }
 
+static void datagram_overlapped(void) {
+    u64 reader = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, 0, 0, WSA_FLAG_OVERLAPPED);
+    require(reader != INVALID_SOCKET, 100);
+    u64 writer = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, 0, 0, WSA_FLAG_OVERLAPPED);
+    require(writer != INVALID_SOCKET, 101);
+    require(bind(reader, &loopback, sizeof(loopback)) == 0, 102);
+    require(bind(writer, &loopback, sizeof(loopback)) == 0, 103);
+    sockaddr_in destination, expected_source, observed;
+    local_address(reader, &destination, 104);
+    local_address(writer, &expected_source, 105);
+    const u64 completion_key = 0x444741524f4c4150ull;
+    u64 port = CreateIoCompletionPort(INVALID_SOCKET, 0, 0, 1);
+    require(port != 0, 106);
+    require(CreateIoCompletionPort(reader, port, completion_key, 0) == port, 107);
+
+    overlapped receive_op = {0};
+    overlapped send_op = {0};
+    char input[sizeof(payload)];
+    wsabuf receive_buffer = {sizeof(input), input};
+    u32 flags = 0;
+    int source_length = sizeof(observed);
+    int result = WSARecvFrom(reader, &receive_buffer, 1, 0, &flags,
+                             &observed, &source_length, &receive_op, 0);
+    require(result == -1, 108);
+    require(WSAGetLastError() == WSA_IO_PENDING, 109);
+
+    wsabuf send_buffer = {sizeof(payload), payload};
+    u32 sent = 0;
+    result = WSASendTo(writer, &send_buffer, 1, &sent, 0,
+                       &destination, sizeof(destination), &send_op, 0);
+    require(result == 0 && sent == sizeof(payload), 110);
+    require(send_op.internal == 0 && send_op.internal_high == sizeof(payload), 111);
+    check_completion(port, completion_key, &receive_op, sizeof(payload), 112);
+    require(equal_bytes(input, payload, sizeof(payload)), 114);
+    require(source_length == sizeof(observed) && same_address(&expected_source, &observed), 115);
+    u32 completed = 0;
+    require(WSAGetOverlappedResult(reader, &receive_op, &completed, 0, &flags) != 0, 116);
+    require(completed == sizeof(payload) && flags == 0, 117);
+    require(closesocket(writer) == 0 && closesocket(reader) == 0 && CloseHandle(port), 118);
+}
+
+static void check_flow_control_send(u64 port, u64 key, u64 client) {
+    wsabuf fill = {STREAM_WINDOW_BYTES, (char*)window_payload};
+    int result = WSASend(client, &fill, 1, 0, 0, &flow_operations[0], 0);
+    require(result == 0, 120);
+    check_completion(port, key, &flow_operations[0], STREAM_WINDOW_BYTES, 121);
+
+    wsabuf blocked = {sizeof(second_payload), second_payload};
+    result = WSASend(client, &blocked, 1, 0, 0, &flow_operations[1], 0);
+    require(result == -1, 123);
+    require(WSAGetLastError() == WSA_IO_PENDING, 124);
+    check_empty_port(port, 125);
+    char byte = 0;
+    require(recv(peer, &byte, 1, 0) == 1, 127);
+    // One byte of window accepts only the first byte of the pending send;
+    // the overlapped operation still must not complete before its whole
+    // buffer image has been consumed.
+    check_empty_port(port, 129);
+    char rest[sizeof(second_payload) - 1];
+    require(recv(peer, rest, sizeof(rest), 0) == sizeof(rest), 131);
+    check_completion(port, key, &flow_operations[1], sizeof(second_payload), 132);
+}
+
 static void async_roundtrip(u64 client) {
     const u64 completion_key = 0x1020304050607080ull;
     u64 port = CreateIoCompletionPort(INVALID_SOCKET, 0, 0, 1);
@@ -261,6 +335,11 @@ static void async_roundtrip(u64 client) {
     check_empty_port(port, 80);
     require(WaitForSingleObject(receive_event, 0) == WAIT_TIMEOUT, 96);
     require(SetEvent(proceed), 65);
+    // fWait parks this guest thread in the scheduler until the worker's send
+    // completes the pending receive; it is not a host sleep or spin.
+    u32 waited_bytes = 0;
+    require(WSAGetOverlappedResult(client, &receive_operation, &waited_bytes, 1, &flags) != 0, 134);
+    require(waited_bytes == sizeof(payload) && flags == 0, 135);
     check_completion(port, completion_key, &receive_operation, sizeof(payload), 66);
     require(equal_bytes(receive_data, payload, sizeof(payload)), 68);
     require(WaitForSingleObject(receive_event, 0) == 0, 97);
@@ -273,6 +352,7 @@ static void async_roundtrip(u64 client) {
     require(recv(peer, input, sizeof(input), 0) == sizeof(input), 77);
     require(equal_bytes(input, second_payload, sizeof(input)), 78);
     check_batch(port, completion_key, client);
+    check_flow_control_send(port, completion_key, client);
     check_empty_port(port, 93);
     require(closesocket(peer) == 0 && CloseHandle(port), 79);
 }
@@ -310,6 +390,7 @@ void entry(void) {
     require(WaitForSingleObject(ready, WAIT_TIMEOUT_MS) == 0, 14);
 #ifdef OVERLAPPED_WITNESS
     async_roundtrip(client);
+    datagram_overlapped();
 #else
     require(send(client, payload, sizeof(payload), 0) == sizeof(payload), 15);
     require(SetEvent(proceed), 16);

@@ -2674,22 +2674,42 @@ pointer and the model makes no Xbox page-table claim.
 
 The separate `d3d12.dll` COM device path uses vtable slot 14 for
 `CreateDescriptorHeap` and slot 15 for `GetDescriptorHandleIncrementSize`.
-`XENORA_CXXX_HEAP_TRACE=1` logs the creation descriptor, interface ID, output
-pointer, returned object, effective CPU base, HRESULT and rejection reason.
-`XENORA_CXXX_EXTENDED_HEAP=1` opts into
-an experimental 32-byte input layout: four 32-bit words for type, count,
-flags and node mask, followed by a 64-bit requested CPU address and 64-bit
-byte span. A nonzero address must name a writable mapped range aligned to the
+`XENORA_CXXX_HEAP_TRACE=1` logs the creation call with the selected input
+layout, the guest return address, the descriptor pointer, the requested
+interface ID in GUID text order, all eight descriptor words (the four after a
+standard descriptor are informational and never validated), the returned
+object, effective CPU base, HRESULT and rejection reason.
+The input layout is selected explicitly, never inferred from the descriptor
+bytes. `XENORA_CLXXII_HEAP_LAYOUT` chooses the session default:
+`standard` for the public 16-byte `D3D12_DESCRIPTOR_HEAP_DESC`, or
+`extended` for the experimental 32-byte candidate.
+`XENORA_CLXXII_STANDARD_HEAP_CALLERS` and
+`XENORA_CLXXII_EXTENDED_HEAP_CALLERS` take comma-separated guest return
+addresses (hexadecimal with the `0x` prefix, or decimal) and override the
+default per call site. Without these variables, the older
+`XENORA_CXXX_EXTENDED_HEAP` switch keeps its historical meaning as the
+session default. A caller that declares the standard layout owns exactly 16
+bytes: the four 32-bit words for type, count, flags and node mask. Bytes
+after the descriptor are not read to decide the layout and never widen
+validation. A caller that declares the extended layout owns all 32 bytes:
+those words followed by a 64-bit requested CPU address and 64-bit byte span.
+A nonzero address must name a writable mapped range aligned to the
 reported 32-byte increment, and the span must equal count times 32. A zero
 address with an exact nonzero span allocates writable guest memory, released
-with the heap. Heap ranges cannot overlap. The descriptor contents remain in Xenora's checked
+with the heap. A malformed extended descriptor is rejected; it is never
+silently reread as a standard descriptor. Heap ranges cannot overlap. The
+descriptor contents remain in Xenora's checked
 host-side slots; the guest address is used as the CPU descriptor handle.
-Shader-visible heaps retain their existing GPU handle encoding. In extended
-mode, the COM heap-start vtable methods return eight-byte CPU and GPU handles
-in `RAX`; desktop mode retains the authored fixture's output-pointer ABI.
+Shader-visible heaps retain their existing GPU handle encoding. The
+handle-return ABI of the heap-start methods is selected separately through
+`XENORA_CLXXII_HEAP_HANDLE_ABI`: `rax` returns the eight-byte CPU and GPU
+handles in `RAX`, and `out-pointer` writes them through the caller's output
+pointer (the authored desktop fixture form). Without that variable, the older
+`XENORA_CXXX_EXTENDED_HEAP` switch keeps its historical meaning. One ABI
+serves every heap of the session, whichever input layout created it.
 The 32-byte
 layout is a candidate inferred from local traces, not a verified Xbox ABI.
-Without the opt-in switch, desktop calls read only the 16-byte public input.
+The standard layout is the documented desktop contract.
 COM heaps admit at most 2,097,152 descriptors, with sparse storage for large
 empty heaps; the public `xenora_graphics.dll`
 heap and root-table limits remain 64.

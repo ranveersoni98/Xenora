@@ -894,6 +894,13 @@ impl RootSignature {
 /// One filled descriptor.
 #[derive(Clone, Copy, Debug)]
 enum Descriptor {
+    /// Experimental console sampler metadata.
+    /// Native S# encoding and shader execution are unsupported.
+    ConsoleSampler {
+        _words: [u32; 21],
+        _arg4: u64,
+        _arg5: u64,
+    },
     /// Large texture descriptor; native sampling remains unsupported.
     LargeTextureSrv {
         resource: GraphicsHandle,
@@ -910,6 +917,22 @@ enum Descriptor {
     /// Resource-backed raw buffer view.
     /// Shader execution requires a compatible buffer binding.
     RawBufferSrv {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
+    /// Typed unsigned 16-bit buffer view.
+    /// Creation does not imply shader execution support.
+
+    /// Non-owning sparse guest-memory descriptor.
+    /// Admission only: shader execution is unsupported.
+    SparseR16UintSrv {
+        _allocation_base: u64,
+        _allocation_size: u64,
+        _address: u64,
+        _element_count: u32,
+    },
+    R16UintBufferSrv {
         resource: GraphicsHandle,
         _offset: u64,
         _element_count: u32,
@@ -3706,6 +3729,99 @@ impl GraphicsContext {
         )
     }
 
+
+
+    pub(crate) fn clxxvii_create_sparse_r16_srv(
+        &mut self,
+        device: GraphicsHandle,
+        allocation_base: u64,
+        allocation_size: u64,
+        address: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+
+        if element_count == 0
+            || allocation_size == 0
+            || address % 2 != 0
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let bytes = u64::from(element_count)
+            .checked_mul(2)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let end = address.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let allocation_end = allocation_base
+            .checked_add(allocation_size)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        if address < allocation_base || end > allocation_end {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::SparseR16UintSrv {
+                _allocation_base: allocation_base,
+                _allocation_size: allocation_size,
+                _address: address,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn create_r16_uint_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+
+        if res.desc.dimension != ResourceDimension::Buffer
+            || element_count == 0
+            || offset % 2 != 0
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let bytes = u64::from(element_count)
+            .checked_mul(2)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let end = offset.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let device = res.device;
+
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::R16UintBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
     pub(crate) fn create_raw_buffer_unordered_access_view(
         &mut self,
         resource: GraphicsHandle,
@@ -3850,6 +3966,44 @@ impl GraphicsContext {
     }
 
     /// `CreateSampler` into a `SAMPLER` heap slot.
+
+    pub(crate) fn clxxxiii_create_console_sampler(
+        &mut self,
+        device: GraphicsHandle,
+        words: [u32; 21],
+        arg4: u64,
+        arg5: u64,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+
+        clxxxiii_validate_console_sampler(
+            &words,
+            arg4,
+            arg5,
+        )?;
+
+        // Existing write_descriptor enforces:
+        // - live destination heap
+        // - aligned, in-range descriptor slot
+        // - SAMPLER heap type
+        // - matching device ownership
+        //
+        // No synthetic native descriptor bytes are published.
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::Sampler,
+            Descriptor::ConsoleSampler {
+                _words: words,
+                _arg4: arg4,
+                _arg5: arg5,
+            },
+            Some(device),
+        )
+    }
+
     pub fn create_sampler(
         &mut self,
         desc: &SamplerDesc,
@@ -4412,6 +4566,7 @@ impl GraphicsContext {
                         slot,
                         Descriptor::Srv { resource: named, .. }
                             | Descriptor::RawBufferSrv { resource: named, .. }
+                            | Descriptor::R16UintBufferSrv { resource: named, .. }
                             | Descriptor::LargeTextureSrv { resource: named, .. }
                             | Descriptor::RawBufferUav { resource: named, .. }
                             | Descriptor::Cbv { resource: named, .. }
@@ -7416,5 +7571,107 @@ mod phoenix_batch4_presentation_tests {
         // Presenting stale frame after rotating back to bb0 without a new draw -> still fails
         // because neither bb1 nor bb0 was drawn since last present.
         assert_eq!(bb1, buffers[1]);
+    }
+}
+
+
+// CLXXXIII: observed console sampler descriptor prefix.
+//
+// The full console ABI and field meanings remain unverified.
+// Do not reinterpret this as a desktop D3D12_SAMPLER_DESC.
+const CLXXXIII_OBSERVED_SAMPLER: [u32; 21] = [
+    0x00000000,
+    0x00000001,
+    0x00000001,
+    0x00000002,
+    0x00000002,
+    0x00000000,
+    0x00000001,
+    0x00000001,
+    0x00000001,
+    0x00000000,
+    0x41400000,
+    0x00000000,
+    0x00000000,
+    0x00000001,
+    0x00000000,
+    0x00000000,
+    0x00000001,
+    0x00000000,
+    0x00000000,
+    0x00000000,
+    0x00000000,
+];
+
+fn clxxxiii_validate_console_sampler(
+    words: &[u32; 21],
+    arg4: u64,
+    arg5: u64,
+) -> Result<(), GraphicsError> {
+    if arg4 != 1 || arg5 != 1 {
+        return Err(GraphicsError::Unsupported(
+            "unverified console sampler arguments"
+        ));
+    }
+
+    if words != &CLXXXIII_OBSERVED_SAMPLER {
+        return Err(GraphicsError::Unsupported(
+            "unverified console sampler descriptor"
+        ));
+    }
+
+    Ok(())
+}
+
+
+
+#[cfg(test)]
+mod phoenix_clxxxiii_tests {
+    use super::*;
+
+    #[test]
+    fn phoenix_clxxxiii_observed_sampler() {
+        assert!(
+            clxxxiii_validate_console_sampler(
+                &CLXXXIII_OBSERVED_SAMPLER,
+                1,
+                1,
+            ).is_ok()
+        );
+    }
+
+    #[test]
+    fn phoenix_clxxxiii_reject_unknown_arguments() {
+        for (arg4, arg5) in [
+            (0, 1),
+            (1, 0),
+            (2, 1),
+            (1, 2),
+            (u64::MAX, 1),
+        ] {
+            assert!(
+                clxxxiii_validate_console_sampler(
+                    &CLXXXIII_OBSERVED_SAMPLER,
+                    arg4,
+                    arg5,
+                ).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn phoenix_clxxxiii_reject_unknown_descriptor() {
+        for index in 0..21 {
+            let mut words = CLXXXIII_OBSERVED_SAMPLER;
+            words[index] ^= 1;
+
+            assert!(
+                clxxxiii_validate_console_sampler(
+                    &words,
+                    1,
+                    1,
+                ).is_err()
+            );
+        }
     }
 }

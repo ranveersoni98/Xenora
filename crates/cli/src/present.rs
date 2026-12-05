@@ -27,7 +27,7 @@ pub fn command(args: Vec<String>) -> ExitCode {
         Err(message) => {
             eprintln!("{message}");
             eprintln!(
-                "usage: xenora present [--mode headless|window] [--resolution 1080p|1440p] [--width N] [--height N] [--fullscreen] [--frames N]"
+                "usage: xenora present [--mode headless|window] [--resolution 720p|1080p|1440p|1800p|2160p|4k] [--width N] [--height N] [--fullscreen] [--frames N]"
             );
             return ExitCode::from(2);
         }
@@ -68,8 +68,9 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
             }
             "--resolution" => {
                 let raw = value(index, "--resolution")?;
-                let preset = xenora_metal::PresentationPreset::parse(raw)
-                    .ok_or_else(|| "--resolution needs 1080p or 1440p".to_string())?;
+                let preset = xenora_metal::PresentationPreset::parse(raw).ok_or_else(|| {
+                    "--resolution needs 720p, 1080p, 1440p, 1800p, 2160p or 4k".to_string()
+                })?;
                 let (w, h) = preset.extent();
                 options.width = w;
                 options.height = h;
@@ -101,8 +102,13 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
     if !matches!(options.mode.as_str(), "headless" | "window") {
         return Err(format!("unsupported presentation mode {}", options.mode));
     }
-    if !(1..=4096).contains(&options.width) || !(1..=4096).contains(&options.height) {
-        return Err("expected --width and --height in 1..=4096".to_string());
+    if !(1..=xenora_metal::MAX_PRESENT_DIMENSION).contains(&options.width)
+        || !(1..=xenora_metal::MAX_PRESENT_DIMENSION).contains(&options.height)
+    {
+        return Err(format!(
+            "expected --width and --height in 1..={}",
+            xenora_metal::MAX_PRESENT_DIMENSION
+        ));
     }
     if !(1..=MAX_DEMO_FRAMES).contains(&options.frames) {
         return Err(format!("expected --frames in 1..={MAX_DEMO_FRAMES}"));
@@ -239,8 +245,12 @@ fn run_window(options: &Options) -> Result<(), String> {
         let initial_scale = window.backingScaleFactor().max(1.0);
         presenter
             .resize(
-                (view.bounds().size.width * initial_scale).round().min(4096.0) as usize,
-                (view.bounds().size.height * initial_scale).round().min(4096.0) as usize,
+                (view.bounds().size.width * initial_scale)
+                    .round()
+                    .min(4096.0) as usize,
+                (view.bounds().size.height * initial_scale)
+                    .round()
+                    .min(4096.0) as usize,
             )
             .map_err(|error| error.to_string())?;
 

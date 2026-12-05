@@ -46,9 +46,9 @@ fn resolution_flags_reject_invalid_combinations_and_non_metal_backends() {
                 "--graphics-backend",
                 "metal",
                 "--resolution",
-                "720p",
+                "900p",
             ],
-            "--resolution needs 1080p or 1440p",
+            "--resolution needs 720p, 1080p, 1440p, 1800p, 2160p or 4k",
         ),
         (
             vec![
@@ -102,14 +102,18 @@ fn resolution_flags_reject_invalid_combinations_and_non_metal_backends() {
 }
 
 #[test]
-fn cli_headless_1080p_and_1440p_presets_present_120_guest_frames_with_resource_reuse() {
+fn cli_headless_resolution_presets_present_120_guest_frames_with_resource_reuse() {
     if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
         return;
     }
     let pe = first_light_pe();
     let pe = pe.to_str().unwrap();
 
-    for (preset, expected_output) in [("1080p", "1920x1080"), ("1440p", "2560x1440")] {
+    for (preset, expected_output) in [
+        ("1080p", "1920x1080"),
+        ("1440p", "2560x1440"),
+        ("4k", "3840x2160"),
+    ] {
         let out = run_xenora(&[
             "run",
             "--pe",
@@ -136,7 +140,7 @@ fn cli_headless_1080p_and_1440p_presets_present_120_guest_frames_with_resource_r
             "stderr={stderr}"
         );
         let expected_present = format!(
-            "trace present output={expected_output} source=64x64 frames=120 tex_allocs=3 tex_reuses=117 staging_allocs=0"
+            "trace present output={expected_output} source=64x64 frames=120 upscaler=bilinear tex_allocs=3 tex_reuses=117 staging_allocs=0"
         );
         assert!(
             stderr.contains(&expected_present),
@@ -201,5 +205,61 @@ fn cli_present_window_defaults_to_1080p_and_supports_1440p() {
             && stderr_1440p.contains("output=2560x1440")
             && stderr_1440p.contains("tex_allocs=3, tex_reuses=117"),
         "stderr={stderr_1440p}"
+    );
+}
+
+#[test]
+fn cli_headless_nearest_upscaler_is_forwarded_to_metal_presentation() {
+    if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        return;
+    }
+    let pe = first_light_pe();
+    let pe = pe.to_str().unwrap();
+    let out = run_xenora(&[
+        "run",
+        "--pe",
+        pe,
+        "--experimental",
+        "--graphics-backend",
+        "metal",
+        "--resolution",
+        "720p",
+        "--upscaler",
+        "nearest",
+        "--trace",
+        "--wall-seconds",
+        "20",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "nearest run failed: {stderr}");
+    assert!(
+        stderr.contains("trace present output=1280x720 source=64x64 frames=120 upscaler=nearest"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn present_diagnostic_accepts_4k_alias_and_checks_exact_pixels() {
+    if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        return;
+    }
+    let out = run_xenora(&[
+        "present",
+        "--mode",
+        "headless",
+        "--resolution",
+        "4k",
+        "--frames",
+        "2",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "present 4k failed stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("16588800 exact RGBA8 pixels checked at 3840x2160"),
+        "stdout={stdout}"
     );
 }

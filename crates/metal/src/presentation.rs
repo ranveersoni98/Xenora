@@ -16,17 +16,23 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLoadAction, MTLOrigin, MTLPixelFormat,
     MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource, MTLResourceOptions,
-    MTLScissorRect, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
+    MTLSamplerState, MTLScissorRect, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use xenora_texture::{FilterMode, SamplerDesc};
 
-use crate::compute::{MetalError, NativeCompute, check_command_status, compile_options, find_function};
+use crate::compute::{
+    MetalError, NativeCompute, check_command_status, compile_options, find_function,
+};
 use crate::sampler::MetalSampler;
 
 /// Maximum width or height accepted by the bounded presentation contract.
 pub const MAX_PRESENT_DIMENSION: usize = 4096;
+/// Standard native Metal presentation width (720p HD, 16:9).
+pub const HD_PRESENT_WIDTH: usize = 1280;
+/// Standard native Metal presentation height (720p HD, 16:9).
+pub const HD_PRESENT_HEIGHT: usize = 720;
 /// Default native Metal presentation width (1080p Full HD, 16:9).
 pub const DEFAULT_PRESENT_WIDTH: usize = 1920;
 /// Default native Metal presentation height (1080p Full HD, 16:9).
@@ -35,6 +41,14 @@ pub const DEFAULT_PRESENT_HEIGHT: usize = 1080;
 pub const HIGH_QUALITY_PRESENT_WIDTH: usize = 2560;
 /// High-quality native Metal presentation height (1440p QHD, 16:9).
 pub const HIGH_QUALITY_PRESENT_HEIGHT: usize = 1440;
+/// Very-high-quality native Metal presentation width (1800p, 16:9).
+pub const QHD_PLUS_PRESENT_WIDTH: usize = 3200;
+/// Very-high-quality native Metal presentation height (1800p, 16:9).
+pub const QHD_PLUS_PRESENT_HEIGHT: usize = 1800;
+/// Ultra-high-definition native Metal presentation width (2160p/4K UHD, 16:9).
+pub const UHD_PRESENT_WIDTH: usize = 3840;
+/// Ultra-high-definition native Metal presentation height (2160p/4K UHD, 16:9).
+pub const UHD_PRESENT_HEIGHT: usize = 2160;
 /// Maximum number of submitted frames that may be incomplete at once.
 pub const MAX_PRESENT_FRAMES_IN_FLIGHT: usize = 3;
 /// The pixel format used by the headless texture ring.
@@ -79,32 +93,56 @@ fragment float4 xenora_present_fragment(
 /// Standard 16:9 native Metal presentation presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentationPreset {
+    /// 1280 x 720 (16:9), bandwidth-conscious mode.
+    P720,
     /// 1920 x 1080 (16:9), default.
     P1080,
     /// 2560 x 1440 (16:9), high-quality mode.
     P1440,
+    /// 3200 x 1800 (16:9), very-high-quality mode.
+    P1800,
+    /// 3840 x 2160 (16:9), 4K UHD mode. `4k` is accepted as an input alias,
+    /// but `2160p` is the canonical serialized name.
+    P2160,
 }
 
 impl PresentationPreset {
+    pub const ALL: [Self; 5] = [
+        Self::P720,
+        Self::P1080,
+        Self::P1440,
+        Self::P1800,
+        Self::P2160,
+    ];
+
     pub const fn extent(self) -> (usize, usize) {
         match self {
+            Self::P720 => (HD_PRESENT_WIDTH, HD_PRESENT_HEIGHT),
             Self::P1080 => (DEFAULT_PRESENT_WIDTH, DEFAULT_PRESENT_HEIGHT),
             Self::P1440 => (HIGH_QUALITY_PRESENT_WIDTH, HIGH_QUALITY_PRESENT_HEIGHT),
+            Self::P1800 => (QHD_PLUS_PRESENT_WIDTH, QHD_PLUS_PRESENT_HEIGHT),
+            Self::P2160 => (UHD_PRESENT_WIDTH, UHD_PRESENT_HEIGHT),
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         match name {
+            "720p" => Some(Self::P720),
             "1080p" => Some(Self::P1080),
             "1440p" => Some(Self::P1440),
+            "1800p" => Some(Self::P1800),
+            "2160p" | "4k" => Some(Self::P2160),
             _ => None,
         }
     }
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::P720 => "720p",
             Self::P1080 => "1080p",
             Self::P1440 => "1440p",
+            Self::P1800 => "1800p",
+            Self::P2160 => "2160p",
         }
     }
 }
@@ -217,12 +255,138 @@ pub fn retina_drawable_extent(
     (px_w as usize, px_h as usize)
 }
 
+/// Estimate tightly packed RGBA8 bytes for a texture extent before allocation.
+///
+/// This is arithmetic only, not a driver allocation-size query: Metal may align
+/// or otherwise increase the real backing allocation. The checked multiplication
+/// rejects impossible extents before any resource is requested.
+pub fn estimate_rgba8_texture_bytes(width: usize, height: usize) -> Result<usize, MetalError> {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| {
+            MetalError::new(
+                "presentation memory",
+                format!("RGBA8 texture size overflow for {width}x{height}"),
+            )
+        })
+}
+
 /// Sampling filter applied when scaling an independent guest render target to
 /// the native presentation surface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UpscaleFilter {
+    #[default]
     Bilinear,
     Nearest,
+}
+
+impl UpscaleFilter {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "bilinear" => Some(Self::Bilinear),
+            "nearest" => Some(Self::Nearest),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bilinear => "bilinear",
+            Self::Nearest => "nearest",
+        }
+    }
+}
+
+/// Whether a frame is scaled directly into its presentation target or first
+/// reconstructed into a bounded independent output texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationScalingPath {
+    /// Source pixels are scaled straight into the headless texture or drawable.
+    Direct,
+    /// Source pixels are first scaled into the configured output texture and
+    /// then composited into the physical presentation target.
+    OffscreenOutput,
+}
+
+/// The distinct extents involved in one presentation operation.
+///
+/// Xenora's current guest graphics contract supplies already rendered pixels,
+/// so the guest render-target extent and the internal rendering extent are the
+/// same. They remain separate fields: a future renderer-owned internal-resolution
+/// contract must not conflate them with either the upscaler output or the
+/// physical drawable. `window_logical_extent` is measured in AppKit logical
+/// points when a window exists and is `None` for headless presentation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentationExtentChain {
+    pub guest_render_extent: (usize, usize),
+    pub internal_render_extent: (usize, usize),
+    pub upscaler_output_extent: (usize, usize),
+    pub drawable_extent: (usize, usize),
+    pub window_logical_extent: Option<(f64, f64)>,
+}
+
+impl PresentationExtentChain {
+    /// Build the chain for the current guest-controlled rendering contract.
+    /// The guest pixels are both the guest render target and Xenora's internal
+    /// rendering input; presentation scaling never changes the guest's own
+    /// resource dimensions.
+    pub fn for_guest_controlled(
+        guest_render_extent: (usize, usize),
+        upscaler_output_extent: (usize, usize),
+        drawable_extent: (usize, usize),
+        window_logical_extent: Option<(f64, f64)>,
+    ) -> Result<Self, MetalError> {
+        validate_present_extent(guest_render_extent.0, guest_render_extent.1)?;
+        validate_present_extent(upscaler_output_extent.0, upscaler_output_extent.1)?;
+        validate_present_extent(drawable_extent.0, drawable_extent.1)?;
+        if let Some((width, height)) = window_logical_extent
+            && (!width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0)
+        {
+            return Err(MetalError::new(
+                "presentation bounds",
+                format!("invalid logical window extent {width}x{height}"),
+            ));
+        }
+        Ok(Self {
+            guest_render_extent,
+            internal_render_extent: guest_render_extent,
+            upscaler_output_extent,
+            drawable_extent,
+            window_logical_extent,
+        })
+    }
+
+    pub fn uses_offscreen_output(&self) -> bool {
+        self.upscaler_output_extent != self.drawable_extent
+    }
+}
+
+/// Options controlling one scaled presentation encode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentationEncodeOptions {
+    /// Filter used by Xenora's built-in spatial scaler.
+    pub filter: UpscaleFilter,
+    /// Content aspect constraint for the first scaling pass. When an offscreen
+    /// output texture is used, the output texture's own aspect ratio is then
+    /// preserved in the final composite instead of stretching it to the drawable.
+    pub aspect_fit: Option<(usize, usize)>,
+    /// Fixed output extent of the first upscaling stage. `None` means the
+    /// output stage is the physical presentation target itself.
+    pub output_extent: Option<(usize, usize)>,
+    /// Window size in logical points, for reporting and downstream post-processors.
+    pub window_logical_extent: Option<(f64, f64)>,
+}
+
+impl Default for PresentationEncodeOptions {
+    fn default() -> Self {
+        Self {
+            filter: UpscaleFilter::Bilinear,
+            aspect_fit: None,
+            output_extent: None,
+            window_logical_extent: None,
+        }
+    }
 }
 
 /// Descriptor for a single presentation upscale/composite pass.
@@ -240,6 +404,8 @@ pub struct PresentationStageDesc {
     pub sequence: u64,
     pub temporal_jitter: [f32; 2],
     pub delta_time_ns: u64,
+    pub extent_chain: PresentationExtentChain,
+    pub scaling_path: PresentationScalingPath,
 }
 
 /// Extension trait for optional native post-processing / future MetalFX
@@ -249,18 +415,28 @@ pub trait PresentationPostProcessor: Send + Sync {
     fn prepare(&mut self, stage: &PresentationStageDesc) -> Result<(), MetalError>;
 }
 
-/// Bounded resource-reuse and frame-timing metrics collected by [`MetalPresenter`].
+/// Bounded resource-reuse, memory and frame-timing metrics collected by
+/// [`MetalPresenter`]. Byte counts are Xenora's tightly packed RGBA8 estimates,
+/// not driver-reported allocation sizes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresentationStats {
     pub frames_submitted: u64,
     pub resizes: u64,
     pub source_texture_allocations: u64,
     pub source_texture_reuses: u64,
+    pub output_texture_allocations: u64,
+    pub output_texture_reuses: u64,
+    pub output_ring_reconfigures: u64,
     pub staging_buffer_allocations: u64,
+    pub direct_present_passes: u64,
+    pub offscreen_output_passes: u64,
+    pub owned_texture_bytes: u64,
+    pub peak_owned_texture_bytes: u64,
     pub total_encode_ns: u64,
     pub max_encode_ns: u64,
     pub last_source_extent: (usize, usize),
     pub last_target_extent: (usize, usize),
+    pub last_output_extent: (usize, usize),
 }
 
 impl PresentationStats {
@@ -289,14 +465,16 @@ pub struct MetalPresenter {
     next_sequence: u64,
     retired_sequence: u64,
     submitted: VecDeque<SubmittedFrame>,
-    source_ring: [Option<CachedSourceTexture>; MAX_PRESENT_FRAMES_IN_FLIGHT],
+    source_ring: [Option<CachedTexture>; MAX_PRESENT_FRAMES_IN_FLIGHT],
+    output_ring_extent: Option<(usize, usize)>,
+    output_ring: [Option<CachedTexture>; MAX_PRESENT_FRAMES_IN_FLIGHT],
     pipelines: Option<PresentPipelines>,
     post_processor: Option<Box<dyn PresentationPostProcessor>>,
     last_frame_instant: Option<Instant>,
     stats: PresentationStats,
 }
 
-struct CachedSourceTexture {
+struct CachedTexture {
     width: usize,
     height: usize,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
@@ -394,6 +572,13 @@ impl NativeCompute {
             .newSharedEvent()
             .ok_or_else(|| MetalError::new("newSharedEvent", "presentation event unavailable"))?;
         event.setSignaledValue(0);
+        let initial_owned_texture_bytes = match &target {
+            PresentTarget::Headless { ring } => ring
+                .iter()
+                .map(|texture| texture_rgba8_bytes(texture))
+                .sum(),
+            PresentTarget::Layer { .. } => 0,
+        };
         Ok(MetalPresenter {
             device: Message::retain(self.device()),
             queue: Message::retain(self.queue()),
@@ -405,10 +590,16 @@ impl NativeCompute {
             retired_sequence: 0,
             submitted: VecDeque::with_capacity(MAX_PRESENT_FRAMES_IN_FLIGHT),
             source_ring: [None, None, None],
+            output_ring_extent: None,
+            output_ring: [None, None, None],
             pipelines: None,
             post_processor: None,
             last_frame_instant: None,
-            stats: PresentationStats::default(),
+            stats: PresentationStats {
+                owned_texture_bytes: initial_owned_texture_bytes,
+                peak_owned_texture_bytes: initial_owned_texture_bytes,
+                ..PresentationStats::default()
+            },
         })
     }
 }
@@ -467,19 +658,114 @@ impl MetalPresenter {
         };
         descriptor.setStorageMode(MTLStorageMode::Shared);
         descriptor.setUsage(MTLTextureUsage::ShaderRead);
-        let texture = self.device.newTextureWithDescriptor(&descriptor).ok_or_else(|| {
-            MetalError::new(
-                "newTextureWithDescriptor",
-                "reusable source presentation texture allocation failed",
-            )
-        })?;
+        let texture = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .ok_or_else(|| {
+                MetalError::new(
+                    "newTextureWithDescriptor",
+                    "reusable source presentation texture allocation failed",
+                )
+            })?;
         self.stats.source_texture_allocations += 1;
-        self.source_ring[slot] = Some(CachedSourceTexture {
+        let old_bytes = self.source_ring[slot]
+            .as_ref()
+            .map(|cached| texture_rgba8_bytes(&cached.texture))
+            .unwrap_or(0);
+        let new_bytes = texture_rgba8_bytes(&texture);
+        // The allocation succeeds while the old slot texture is still live;
+        // record that transient high-water point before exchanging the slot.
+        self.stats.peak_owned_texture_bytes = self
+            .stats
+            .peak_owned_texture_bytes
+            .max(self.stats.owned_texture_bytes.saturating_add(new_bytes));
+        self.source_ring[slot] = Some(CachedTexture {
             width,
             height,
             texture: texture.clone(),
         });
+        self.adjust_owned_texture_bytes(old_bytes, new_bytes);
         Ok(texture)
+    }
+
+    /// Reconfigure the bounded offscreen output ring. Every prior submission is
+    /// retired first so no in-flight command can still read a texture released
+    /// by the exchange. Reconfiguration is intentionally rare; ordinary frame
+    /// presentation reuses the ring slots.
+    fn prepare_output_ring(&mut self, width: usize, height: usize) -> Result<(), MetalError> {
+        validate_present_extent(width, height)?;
+        if self.output_ring_extent == Some((width, height)) {
+            return Ok(());
+        }
+        self.retire_through(self.next_sequence.saturating_sub(1))?;
+        let old_bytes = self
+            .output_ring
+            .iter()
+            .flatten()
+            .map(|cached| texture_rgba8_bytes(&cached.texture))
+            .sum();
+        self.output_ring = [None, None, None];
+        self.output_ring_extent = Some((width, height));
+        self.stats.output_ring_reconfigures += 1;
+        self.adjust_owned_texture_bytes(old_bytes, 0);
+        Ok(())
+    }
+
+    fn acquire_reusable_output_texture(
+        &mut self,
+        sequence: u64,
+        width: usize,
+        height: usize,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, MetalError> {
+        self.prepare_output_ring(width, height)?;
+        let slot = usize::try_from(sequence.saturating_sub(1))
+            .map_err(|_| MetalError::new("presentation sequence", "sequence does not fit usize"))?
+            % MAX_PRESENT_FRAMES_IN_FLIGHT;
+        if let Some(cached) = &self.output_ring[slot] {
+            self.stats.output_texture_reuses += 1;
+            return Ok(cached.texture.clone());
+        }
+        // SAFETY: Dimensions were validated above and RGBA8Unorm is renderable on Apple GPUs.
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                PRESENT_PIXEL_FORMAT,
+                width,
+                height,
+                false,
+            )
+        };
+        descriptor.setStorageMode(MTLStorageMode::Shared);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let texture = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .ok_or_else(|| {
+                MetalError::new(
+                    "newTextureWithDescriptor",
+                    "offscreen output presentation texture allocation failed",
+                )
+            })?;
+        self.stats.output_texture_allocations += 1;
+        let new_bytes = texture_rgba8_bytes(&texture);
+        self.output_ring[slot] = Some(CachedTexture {
+            width,
+            height,
+            texture: texture.clone(),
+        });
+        self.adjust_owned_texture_bytes(0, new_bytes);
+        Ok(texture)
+    }
+
+    fn adjust_owned_texture_bytes(&mut self, old_bytes: u64, new_bytes: u64) {
+        self.stats.owned_texture_bytes = self
+            .stats
+            .owned_texture_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        self.stats.peak_owned_texture_bytes = self
+            .stats
+            .peak_owned_texture_bytes
+            .max(self.stats.owned_texture_bytes);
     }
 
     fn ensure_pipelines(&mut self) -> Result<&PresentPipelines, MetalError> {
@@ -490,11 +776,17 @@ impl MetalPresenter {
                 .device
                 .newLibraryWithSource_options_error(&source, Some(&options))
                 .map_err(|error| {
-                    MetalError::new("newLibraryWithSource", error.localizedDescription().to_string())
+                    MetalError::new(
+                        "newLibraryWithSource",
+                        error.localizedDescription().to_string(),
+                    )
                 })?;
             let vertex = find_function(&library, "xenora_present_vertex")?;
             let fragment = find_function(&library, "xenora_present_fragment")?;
-            let build_pso = |format: MTLPixelFormat| -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, MetalError> {
+            let build_pso = |format: MTLPixelFormat| -> Result<
+                Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+                MetalError,
+            > {
                 let desc = MTLRenderPipelineDescriptor::new();
                 desc.setVertexFunction(Some(&vertex));
                 desc.setFragmentFunction(Some(&fragment));
@@ -550,10 +842,21 @@ impl MetalPresenter {
             height,
         )?;
         self.retire_through(self.next_sequence.saturating_sub(1))?;
+        let mut replaced_bytes = None;
         autoreleasepool(|_| {
             match &mut self.target {
                 PresentTarget::Headless { ring } => {
-                    *ring = new_present_textures(&self.device, width, height)?;
+                    let old_bytes = ring
+                        .iter()
+                        .map(|texture| texture_rgba8_bytes(texture))
+                        .sum();
+                    let new_ring = new_present_textures(&self.device, width, height)?;
+                    let new_bytes = new_ring
+                        .iter()
+                        .map(|texture| texture_rgba8_bytes(texture))
+                        .sum();
+                    *ring = new_ring;
+                    replaced_bytes = Some((old_bytes, new_bytes));
                 }
                 PresentTarget::Layer { layer } => {
                     layer.setDrawableSize(CGSize::new(width as f64, height as f64));
@@ -562,6 +865,15 @@ impl MetalPresenter {
             self.width = width;
             self.height = height;
             self.stats.resizes += 1;
+            if let Some((old_bytes, new_bytes)) = replaced_bytes {
+                // `new_present_textures` completes before the old ring is
+                // exchanged, so allocation transiently owns both rings.
+                self.stats.peak_owned_texture_bytes = self
+                    .stats
+                    .peak_owned_texture_bytes
+                    .max(self.stats.owned_texture_bytes.saturating_add(new_bytes));
+                self.adjust_owned_texture_bytes(old_bytes, new_bytes);
+            }
             Ok(())
         })
     }
@@ -642,6 +954,13 @@ impl MetalPresenter {
                 command,
             })
         })
+    }
+
+    /// Whether every acquired frame that reached submission has completed.
+    /// Cancelled unsubmitted frames reuse their sequence number and therefore
+    /// do not count as pending submissions.
+    pub fn all_submissions_completed(&self) -> bool {
+        self.completed_sequence() == self.next_sequence.saturating_sub(1)
     }
 
     /// Highest contiguous frame number with both a signaled event and a
@@ -864,9 +1183,14 @@ impl PresentFrame<'_> {
                     MTLResourceOptions::StorageModeShared,
                 )
             }
-            .ok_or_else(|| MetalError::new("newBufferWithBytes", "staging buffer creation failed"))?;
+            .ok_or_else(|| {
+                MetalError::new("newBufferWithBytes", "staging buffer creation failed")
+            })?;
             let blit = self.command.blitCommandEncoder().ok_or_else(|| {
-                MetalError::new("blitCommandEncoder", "presentation blit encoder creation failed")
+                MetalError::new(
+                    "blitCommandEncoder",
+                    "presentation blit encoder creation failed",
+                )
             })?;
             let row_bytes = width * 4;
             // SAFETY: Staging buffer is `row_bytes * height` tightly packed bytes matching
@@ -906,23 +1230,80 @@ impl PresentFrame<'_> {
         filter: UpscaleFilter,
         aspect_fit: Option<(usize, usize)>,
     ) -> Result<PresentationStageDesc, MetalError> {
+        self.encode_present_rgba8_scaled_with_options(
+            rgba8,
+            src_width,
+            src_height,
+            PresentationEncodeOptions {
+                filter,
+                aspect_fit,
+                ..PresentationEncodeOptions::default()
+            },
+        )
+    }
+
+    /// Encode presentation with an explicit output-resolution stage. When
+    /// `options.output_extent` differs from the physical target, the GPU first
+    /// scales the guest image into a bounded RGBA8 output-texture ring and then
+    /// composites that texture into the drawable while preserving the output
+    /// aspect ratio. When the extents match, no unnecessary intermediate
+    /// texture or pass is used.
+    pub fn encode_present_rgba8_scaled_with_options(
+        &mut self,
+        rgba8: &[u8],
+        src_width: usize,
+        src_height: usize,
+        options: PresentationEncodeOptions,
+    ) -> Result<PresentationStageDesc, MetalError> {
         let started = Instant::now();
         validate_present_extent(src_width, src_height)?;
         let expected = src_width
             .checked_mul(src_height)
             .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| MetalError::new("encode_present_rgba8_scaled", "source extent overflow"))?;
+            .ok_or_else(|| {
+                MetalError::new("encode_present_rgba8_scaled", "source extent overflow")
+            })?;
         if rgba8.len() != expected {
             return Err(MetalError::new(
                 "encode_present_rgba8_scaled",
                 "pixel buffer byte length does not match source extent",
             ));
         }
+        estimate_rgba8_texture_bytes(src_width, src_height)?;
+
         let dst_width = self.texture.width();
         let dst_height = self.texture.height();
-        let viewport_rect = match aspect_fit {
-            Some((num, den)) => fit_aspect_rect(dst_width, dst_height, num, den),
-            None => (0, 0, dst_width, dst_height),
+        let output_extent = options.output_extent.unwrap_or((dst_width, dst_height));
+        validate_present_extent(output_extent.0, output_extent.1)?;
+        estimate_rgba8_texture_bytes(output_extent.0, output_extent.1)?;
+        let extent_chain = PresentationExtentChain::for_guest_controlled(
+            (src_width, src_height),
+            output_extent,
+            (dst_width, dst_height),
+            options.window_logical_extent,
+        )?;
+        let scaling_path = if extent_chain.uses_offscreen_output() {
+            PresentationScalingPath::OffscreenOutput
+        } else {
+            PresentationScalingPath::Direct
+        };
+        if let Some((num, den)) = options.aspect_fit
+            && (num == 0 || den == 0)
+        {
+            return Err(MetalError::new(
+                "encode_present_rgba8_scaled",
+                format!("invalid zero aspect ratio {num}:{den}"),
+            ));
+        }
+        let viewport_rect = match options.aspect_fit {
+            Some((num, den)) if scaling_path == PresentationScalingPath::Direct => {
+                fit_aspect_rect(dst_width, dst_height, num, den)
+            }
+            Some((num, den)) => fit_aspect_rect(output_extent.0, output_extent.1, num, den),
+            None if scaling_path == PresentationScalingPath::Direct => {
+                (0, 0, dst_width, dst_height)
+            }
+            None => (0, 0, output_extent.0, output_extent.1),
         };
         let sequence = self.sequence;
         let now = Instant::now();
@@ -938,10 +1319,12 @@ impl PresentFrame<'_> {
             source_extent: (src_width, src_height),
             target_extent: (dst_width, dst_height),
             viewport: viewport_rect,
-            filter,
+            filter: options.filter,
             sequence,
             temporal_jitter: [0.0, 0.0],
             delta_time_ns,
+            extent_chain,
+            scaling_path,
         };
         if let Some(processor) = self.presenter.post_processor.as_mut() {
             processor.prepare(&stage)?;
@@ -950,7 +1333,6 @@ impl PresentFrame<'_> {
         let src_texture = self
             .presenter
             .acquire_reusable_source_texture(sequence, src_width, src_height)?;
-
         let row_bytes = src_width * 4;
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
@@ -965,73 +1347,69 @@ impl PresentFrame<'_> {
         // SAFETY: `acquire_frame()` retired `sequence - MAX_PRESENT_FRAMES_IN_FLIGHT`,
         // so this ring slot texture is idle on the GPU, and `rgba8` is `row_bytes * src_height`.
         unsafe {
-            src_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region,
-                0,
-                ptr,
-                row_bytes,
-            );
+            src_texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, row_bytes);
         }
 
-        let target_format = self.texture.pixelFormat();
-        self.presenter.ensure_pipelines()?;
-        let pipelines = self.presenter.pipelines.as_ref().expect("ensured above");
-        let pso = match target_format {
-            LAYER_PIXEL_FORMAT => &pipelines.pipeline_bgra8,
-            _ => &pipelines.pipeline_rgba8,
+        let output_texture = if scaling_path == PresentationScalingPath::OffscreenOutput {
+            Some(self.presenter.acquire_reusable_output_texture(
+                sequence,
+                output_extent.0,
+                output_extent.1,
+            )?)
+        } else {
+            None
         };
-        let sampler = match filter {
-            UpscaleFilter::Bilinear => pipelines.sampler_bilinear.raw(),
-            UpscaleFilter::Nearest => pipelines.sampler_nearest.raw(),
+        self.presenter.ensure_pipelines()?;
+        let (pipeline_rgba8, pipeline_bgra8, sampler) = {
+            let pipelines = self.presenter.pipelines.as_ref().expect("ensured above");
+            (
+                pipelines.pipeline_rgba8.clone(),
+                pipelines.pipeline_bgra8.clone(),
+                match options.filter {
+                    UpscaleFilter::Bilinear => pipelines.sampler_bilinear.clone(),
+                    UpscaleFilter::Nearest => pipelines.sampler_nearest.clone(),
+                },
+            )
+        };
+        let target_pipeline = |format: MTLPixelFormat| {
+            if format == LAYER_PIXEL_FORMAT {
+                pipeline_bgra8.clone()
+            } else {
+                pipeline_rgba8.clone()
+            }
         };
 
-        autoreleasepool(|_| {
-            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
-            // SAFETY: slot 0 is the target attachment.
-            let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            attachment.setTexture(Some(&self.texture));
-            attachment.setLoadAction(MTLLoadAction::Clear);
-            attachment.setStoreAction(MTLStoreAction::Store);
-            attachment.setClearColor(MTLClearColor {
-                red: 0.0,
-                green: 0.0,
-                blue: 0.0,
-                alpha: 1.0,
-            });
-            let encoder = self
-                .command
-                .renderCommandEncoderWithDescriptor(&pass)
-                .ok_or_else(|| {
-                    MetalError::new(
-                        "renderCommandEncoderWithDescriptor",
-                        "presentation scale pass creation failed",
-                    )
-                })?;
-            encoder.setRenderPipelineState(pso);
-            let (vx, vy, vw, vh) = viewport_rect;
-            encoder.setViewport(MTLViewport {
-                originX: vx as f64,
-                originY: vy as f64,
-                width: vw as f64,
-                height: vh as f64,
-                znear: 0.0,
-                zfar: 1.0,
-            });
-            encoder.setScissorRect(MTLScissorRect {
-                x: vx,
-                y: vy,
-                width: vw,
-                height: vh,
-            });
-            // SAFETY: fragment texture 0 and sampler 0 match `xenora_present_fragment`.
-            unsafe {
-                encoder.setFragmentTexture_atIndex(Some(&src_texture), 0);
-                encoder.setFragmentSamplerState_atIndex(Some(sampler), 0);
-                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
-            }
-            encoder.endEncoding();
-            Ok::<_, MetalError>(())
-        })?;
+        if let Some(output_texture) = output_texture {
+            encode_scale_pass(
+                &self.command,
+                &src_texture,
+                &output_texture,
+                viewport_rect,
+                &pipeline_rgba8,
+                sampler.raw(),
+            )?;
+            let final_viewport =
+                fit_aspect_rect(dst_width, dst_height, output_extent.0, output_extent.1);
+            encode_scale_pass(
+                &self.command,
+                &output_texture,
+                &self.texture,
+                final_viewport,
+                &target_pipeline(self.texture.pixelFormat()),
+                sampler.raw(),
+            )?;
+            self.presenter.stats.offscreen_output_passes += 1;
+        } else {
+            encode_scale_pass(
+                &self.command,
+                &src_texture,
+                &self.texture,
+                viewport_rect,
+                &target_pipeline(self.texture.pixelFormat()),
+                sampler.raw(),
+            )?;
+            self.presenter.stats.direct_present_passes += 1;
+        }
 
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.presenter.stats.total_encode_ns = self
@@ -1042,6 +1420,7 @@ impl PresentFrame<'_> {
         self.presenter.stats.max_encode_ns = self.presenter.stats.max_encode_ns.max(elapsed_ns);
         self.presenter.stats.last_source_extent = (src_width, src_height);
         self.presenter.stats.last_target_extent = (dst_width, dst_height);
+        self.presenter.stats.last_output_extent = output_extent;
         Ok(stage)
     }
 
@@ -1089,6 +1468,68 @@ impl PresentFrame<'_> {
             })
         })
     }
+}
+
+fn encode_scale_pass(
+    command: &ProtocolObject<dyn MTLCommandBuffer>,
+    source: &ProtocolObject<dyn MTLTexture>,
+    target: &ProtocolObject<dyn MTLTexture>,
+    viewport_rect: (usize, usize, usize, usize),
+    pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
+    sampler: &ProtocolObject<dyn MTLSamplerState>,
+) -> Result<(), MetalError> {
+    autoreleasepool(|_| {
+        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+        // SAFETY: slot 0 is the target attachment.
+        let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(target));
+        attachment.setLoadAction(MTLLoadAction::Clear);
+        attachment.setStoreAction(MTLStoreAction::Store);
+        attachment.setClearColor(MTLClearColor {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 1.0,
+        });
+        let encoder = command
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or_else(|| {
+                MetalError::new(
+                    "renderCommandEncoderWithDescriptor",
+                    "presentation scale pass creation failed",
+                )
+            })?;
+        encoder.setRenderPipelineState(pipeline);
+        let (vx, vy, vw, vh) = viewport_rect;
+        encoder.setViewport(MTLViewport {
+            originX: vx as f64,
+            originY: vy as f64,
+            width: vw as f64,
+            height: vh as f64,
+            znear: 0.0,
+            zfar: 1.0,
+        });
+        encoder.setScissorRect(MTLScissorRect {
+            x: vx,
+            y: vy,
+            width: vw,
+            height: vh,
+        });
+        // SAFETY: fragment texture 0 and sampler 0 match `xenora_present_fragment`.
+        unsafe {
+            encoder.setFragmentTexture_atIndex(Some(source), 0);
+            encoder.setFragmentSamplerState_atIndex(Some(sampler), 0);
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        encoder.endEncoding();
+        Ok(())
+    })
+}
+
+fn texture_rgba8_bytes(texture: &ProtocolObject<dyn MTLTexture>) -> u64 {
+    (texture.width() as u64)
+        .saturating_mul(texture.height() as u64)
+        .saturating_mul(4)
 }
 
 fn validate_present_extent(width: usize, height: usize) -> Result<(), MetalError> {
@@ -1149,8 +1590,26 @@ mod tests {
     #[test]
     fn resolution_presets_maintain_16_by_9_and_default_to_1080p() {
         assert_eq!(PresentationResolution::default().extent(), (1920, 1080));
+        assert_eq!(PresentationPreset::P720.extent(), (1280, 720));
         assert_eq!(PresentationPreset::P1080.extent(), (1920, 1080));
         assert_eq!(PresentationPreset::P1440.extent(), (2560, 1440));
+        assert_eq!(PresentationPreset::P1800.extent(), (3200, 1800));
+        assert_eq!(PresentationPreset::P2160.extent(), (3840, 2160));
+        for preset in PresentationPreset::ALL {
+            assert_eq!(PresentationPreset::parse(preset.name()), Some(preset));
+            let (width, height) = preset.extent();
+            assert!(is_16_by_9(width, height));
+        }
+        assert_eq!(
+            PresentationPreset::parse("4k"),
+            Some(PresentationPreset::P2160)
+        );
+        assert_eq!(PresentationPreset::P2160.name(), "2160p");
+        assert_eq!(
+            estimate_rgba8_texture_bytes(3840, 2160).unwrap(),
+            33_177_600
+        );
+        assert!(estimate_rgba8_texture_bytes(usize::MAX, 2).is_err());
         assert!(is_16_by_9(1920, 1080));
         assert!(is_16_by_9(2560, 1440));
         assert!(!is_16_by_9(64, 64));
@@ -1173,9 +1632,10 @@ mod tests {
         let mut presenter = gpu.new_headless_presenter(4, 4).unwrap();
         let frame = presenter.acquire_frame().unwrap();
         let err = frame.encode_upload_rgba8(&[0u8; 16]).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("pixel buffer byte length does not match frame extent"));
+        assert!(
+            err.to_string()
+                .contains("pixel buffer byte length does not match frame extent")
+        );
     }
 
     #[test]

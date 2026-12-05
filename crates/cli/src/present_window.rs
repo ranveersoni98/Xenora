@@ -17,9 +17,10 @@ pub fn run_with_window_config<F>(
 where
     F: FnOnce(WindowFrameObserver, Arc<AtomicBool>) -> Result<ExitCode, String> + Send + 'static,
 {
+    use std::cell::RefCell;
     use std::sync::mpsc::{self, TryRecvError};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
@@ -28,7 +29,10 @@ where
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSString};
-    use xenora_metal::{NativeCompute, PresentationPreset, UpscaleFilter, retina_drawable_extent};
+    use xenora_metal::{
+        NativeCompute, PresentationEncodeOptions, PresentationPreset, PresentationResolution,
+        retina_drawable_extent,
+    };
 
     struct FramePacket {
         pixels: Vec<u8>,
@@ -39,7 +43,7 @@ where
 
     config.resolution.validate().map_err(|e| e.to_string())?;
     let (target_w, target_h) = config.resolution.extent();
-    let aspect_fit = config.resolution.aspect_ratio();
+    let window_aspect = config.resolution.aspect_ratio();
 
     objc2::rc::autoreleasepool(|_| {
         let mtm = MainThreadMarker::new().ok_or("--present-window must run on the main thread")?;
@@ -82,7 +86,7 @@ where
         let logical_h = (target_h as f64 / initial_scale).round().max(1.0);
         let content_size = CGSize::new(logical_w, logical_h);
         window.setContentSize(content_size);
-        if let Some((num, den)) = aspect_fit {
+        if let Some((num, den)) = window_aspect {
             window.setContentAspectRatio(CGSize::new(num as f64, den as f64));
         }
 
@@ -118,6 +122,7 @@ where
         } else {
             (target_w, target_h)
         };
+        let mut pending_resize: Option<((usize, usize), Instant)> = None;
 
         let (frame_tx, frame_rx) = mpsc::sync_channel::<FramePacket>(4);
         let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
@@ -146,6 +151,12 @@ where
             })?;
 
         let mut presented_count = 0u64;
+        let active_output = RefCell::new(if config.explicit_output_resolution {
+            Some(config.resolution)
+        } else {
+            None
+        });
+        let mut last_extent_chain = None;
         let mut first_seq: Option<u64> = None;
         let mut last_source_extent = (0usize, 0usize);
         let mut worker_finished = false;
@@ -154,6 +165,7 @@ where
         let default_mode = unsafe { NSDefaultRunLoopMode };
 
         let apply_preset_without_restart = |preset: PresentationPreset| {
+            *active_output.borrow_mut() = Some(PresentationResolution::Preset(preset));
             let (pw, ph) = preset.extent();
             let scale = window.backingScaleFactor().max(1.0);
             window.setContentSize(CGSize::new(
@@ -179,6 +191,7 @@ where
                     match chars.to_string().as_str() {
                         "1" => apply_preset_without_restart(PresentationPreset::P1080),
                         "2" => apply_preset_without_restart(PresentationPreset::P1440),
+                        "3" => apply_preset_without_restart(PresentationPreset::P2160),
                         "f" | "F" => window.toggleFullScreen(None),
                         _ => {}
                     }
@@ -204,12 +217,21 @@ where
                 && observed_backing.1 > 0
                 && observed_backing != last_observed_backing
             {
-                if observed_backing != presenter.extent() {
-                    presenter
-                        .resize(observed_backing.0, observed_backing.1)
-                        .map_err(|e| e.to_string())?;
-                }
+                pending_resize = Some((observed_backing, Instant::now()));
                 last_observed_backing = observed_backing;
+            }
+            if let Some((resize_extent, requested_at)) = pending_resize {
+                if resize_extent == presenter.extent() {
+                    pending_resize = None;
+                } else if (presenter.all_submissions_completed()
+                    && requested_at.elapsed() >= Duration::from_millis(50))
+                    || requested_at.elapsed() >= Duration::from_millis(500)
+                {
+                    presenter
+                        .resize(resize_extent.0, resize_extent.1)
+                        .map_err(|e| e.to_string())?;
+                    pending_resize = None;
+                }
             }
 
             let mut drained_any = false;
@@ -218,15 +240,25 @@ where
                 if !minimized {
                     match presenter.acquire_frame() {
                         Ok(mut frame) => {
-                            frame
-                                .encode_present_rgba8_scaled(
+                            let stage = frame
+                                .encode_present_rgba8_scaled_with_options(
                                     &packet.pixels,
                                     packet.width,
                                     packet.height,
-                                    UpscaleFilter::Bilinear,
-                                    aspect_fit,
+                                    PresentationEncodeOptions {
+                                        filter: config.upscaler,
+                                        aspect_fit: Some((packet.width, packet.height)),
+                                        output_extent: active_output
+                                            .borrow()
+                                            .map(|resolution| resolution.extent()),
+                                        window_logical_extent: Some((
+                                            bounds.size.width,
+                                            bounds.size.height,
+                                        )),
+                                    },
                                 )
                                 .map_err(|e| e.to_string())?;
+                            last_extent_chain = Some(stage.extent_chain);
                             frame.finish().map_err(|e| e.to_string())?;
                             presented_count += 1;
                             last_source_extent = (packet.width, packet.height);
@@ -234,7 +266,7 @@ where
                                 first_seq = Some(packet.sequence);
                                 let out = presenter.extent();
                                 eprintln!(
-                                    "[first-light] first guest frame presented on native CAMetalLayer: sequence={} source={}x{} output={}x{} scale={}x",
+                                    "[first-light] first guest frame presented on native CAMetalLayer: sequence={} source={}x{} drawable={}x{} scale={}x",
                                     packet.sequence,
                                     packet.width,
                                     packet.height,
@@ -272,19 +304,37 @@ where
         let stats = presenter.stats().clone();
         let output_extent = presenter.extent();
         window.close();
+        // The worker may be blocked in `send` on a full bounded channel after
+        // the window closes. Dropping the receiver before joining releases
+        // that send; undelivered frames are intentionally discarded because
+        // their presentation target is gone.
+        drop(frame_rx);
         let join_result = worker.join();
 
         eprintln!(
-            "window presentation: presented {} guest frames on native CAMetalLayer (first_seq={:?}, source={}x{}, output={}x{}, avg_encode_us={:.1}, tex_allocs={}, tex_reuses={})",
+            "window presentation: presented {} guest frames on native CAMetalLayer (first_seq={:?}, source={}x{}, output={}x{}, drawable={}x{}, window={:?}, avg_encode_us={:.1}, tex_allocs={}, tex_reuses={}, output_tex_allocs={}, output_tex_reuses={}, owned_mib={:.1}, peak_owned_mib={:.1})",
             presented_count,
             first_seq,
             last_source_extent.0,
             last_source_extent.1,
+            last_extent_chain
+                .map(|chain| chain.upscaler_output_extent)
+                .unwrap_or(output_extent)
+                .0,
+            last_extent_chain
+                .map(|chain| chain.upscaler_output_extent)
+                .unwrap_or(output_extent)
+                .1,
             output_extent.0,
             output_extent.1,
+            last_extent_chain.and_then(|chain| chain.window_logical_extent),
             stats.average_encode_ns() as f64 / 1000.0,
             stats.source_texture_allocations,
-            stats.source_texture_reuses
+            stats.source_texture_reuses,
+            stats.output_texture_allocations,
+            stats.output_texture_reuses,
+            stats.owned_texture_bytes as f64 / (1024.0 * 1024.0),
+            stats.peak_owned_texture_bytes as f64 / (1024.0 * 1024.0)
         );
 
         match join_result {

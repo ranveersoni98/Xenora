@@ -3809,7 +3809,10 @@ GPU work. Each encoded command waits for the preceding signal. Before frame
 terminal command status; at most three frames are in flight. The
 `completed_sequence` value advances through the contiguous prefix of
 successfully completed commands, even if later event signals arrive earlier.
-A timeout preserves the submitted command records for retry. A texture may
+`all_submissions_completed` compares that contiguous completion prefix with
+the latest acquired frame number; cancelled unsubmitted frames reuse their
+sequence and do not count as pending submissions. A timeout preserves the
+submitted command records for retry. A texture may
 be reused after completion. The command wait budget is one second per call, and
 failed or unavailable layer acquisition returns an explicit error.
 Layer surfaces may be resized to zero while a native view is minimized;

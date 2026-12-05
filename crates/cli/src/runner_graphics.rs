@@ -86,6 +86,7 @@ pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Syn
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentationConfig {
     pub resolution: PresentationResolution,
+    pub upscaler: UpscaleFilter,
     pub fullscreen: bool,
     pub explicit_output_resolution: bool,
 }
@@ -98,14 +99,26 @@ pub fn install_metal_with_observer(
     state: &ServicesState,
     observer: WindowFrameObserver,
 ) -> Result<(), Box<dyn Error>> {
-    install_metal_with_config(state, None, Some(observer), PresentationConfig::default(), None)
+    install_metal_with_config(
+        state,
+        None,
+        Some(observer),
+        PresentationConfig::default(),
+        None,
+    )
 }
 
 pub fn install_metal_profiled(
     state: &ServicesState,
     profile: Arc<MetalRenderProfile>,
 ) -> Result<(), Box<dyn Error>> {
-    install_metal_with_config(state, Some(profile), None, PresentationConfig::default(), None)
+    install_metal_with_config(
+        state,
+        Some(profile),
+        None,
+        PresentationConfig::default(),
+        None,
+    )
 }
 
 pub fn install_metal_with_config(
@@ -271,8 +284,8 @@ fn install_metal_backend(
                     pixels,
                     width,
                     height,
-                    UpscaleFilter::Bilinear,
-                    config.resolution.aspect_ratio(),
+                    config.upscaler,
+                    Some((width, height)),
                 )
                 .map_err(backend_error)?;
             let presented = frame.finish_and_wait().map_err(backend_error)?;
@@ -304,9 +317,7 @@ fn install_metal_backend(
                 unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, width, height) }
                     .map_err(backend_error)?;
             if readback != pixels {
-                return Err(backend_error(
-                    "native Metal presentation readback mismatch",
-                ));
+                return Err(backend_error("native Metal presentation readback mismatch"));
             }
         }
         if let Some(stats_sink) = &stats_out

@@ -58,7 +58,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600>] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--resolution <720p|1080p|1440p|1800p|2160p|4k>] [--width <n>] [--height <n>] [--upscaler <bilinear|nearest>] [--fullscreen] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --runtime-fixture diagnostics installs Xenora's own authored runtime interface provider for a validated fixture; it is not a Microsoft interface
        --refuse-private-runtime-exports exposes the seven observed DLL names and ordinals but returns unsupported for private calls
        --private-runtime-exports serves the six private names with the measured compatible ABI; it is not a Microsoft interface
@@ -349,6 +349,8 @@ struct Options {
     graphics_backend: Option<graphics::Backend>,
     present_window: bool,
     resolution: Option<xenora_metal::PresentationPreset>,
+    upscaler: xenora_metal::UpscaleFilter,
+    upscaler_explicit: bool,
     width: Option<usize>,
     height: Option<usize>,
     fullscreen: bool,
@@ -402,6 +404,7 @@ impl Options {
         let mut graphics_backend = None;
         let mut present_window = false;
         let mut resolution = None;
+        let mut upscaler = None;
         let mut width = None;
         let mut height = None;
         let mut fullscreen = false;
@@ -512,7 +515,14 @@ impl Options {
                     resolution = Some(
                         args.next()
                             .and_then(|arg| xenora_metal::PresentationPreset::parse(arg.to_str()?))
-                            .ok_or("--resolution needs 1080p or 1440p")?,
+                            .ok_or("--resolution needs 720p, 1080p, 1440p, 1800p, 2160p or 4k")?,
+                    );
+                }
+                Some("--upscaler") if upscaler.is_none() => {
+                    upscaler = Some(
+                        args.next()
+                            .and_then(|arg| xenora_metal::UpscaleFilter::parse(arg.to_str()?))
+                            .ok_or("--upscaler needs bilinear or nearest")?,
                     );
                 }
                 Some("--width") if width.is_none() => {
@@ -704,6 +714,8 @@ impl Options {
             graphics_backend,
             present_window,
             resolution,
+            upscaler: upscaler.unwrap_or(xenora_metal::UpscaleFilter::Bilinear),
+            upscaler_explicit: upscaler.is_some(),
             width,
             height,
             fullscreen,
@@ -758,11 +770,14 @@ impl Options {
         if self.present_window && !matches!(self.graphics_backend, Some(graphics::Backend::Metal)) {
             return Err("--present-window requires --graphics-backend metal".into());
         }
-        if (self.resolution.is_some() || self.width.is_some() || self.fullscreen)
+        if (self.resolution.is_some()
+            || self.width.is_some()
+            || self.fullscreen
+            || self.upscaler_explicit)
             && !matches!(self.graphics_backend, Some(graphics::Backend::Metal))
         {
             return Err(
-                "--resolution, --width, --height and --fullscreen require --graphics-backend metal"
+                "--resolution, --width, --height, --upscaler and --fullscreen require --graphics-backend metal"
                     .into(),
             );
         }
@@ -897,6 +912,9 @@ fn launch_worker(
         }
         if let Some(resolution) = options.resolution {
             command.arg("--resolution").arg(resolution.name());
+        }
+        if options.upscaler != xenora_metal::UpscaleFilter::Bilinear {
+            command.arg("--upscaler").arg(options.upscaler.name());
         }
         if let Some(width) = options.width {
             command.arg("--width").arg(width.to_string());
@@ -1315,6 +1333,7 @@ impl Options {
         };
         graphics::PresentationConfig {
             resolution,
+            upscaler: self.upscaler,
             fullscreen: self.fullscreen,
             explicit_output_resolution: self.resolution.is_some() || self.width.is_some(),
         }
@@ -1756,16 +1775,19 @@ fn run_program_inner(
         {
             let (out_w, out_h) = presentation_config.resolution.extent();
             eprintln!(
-                "trace present output={}x{} source={}x{} frames={} tex_allocs={} tex_reuses={} staging_allocs={} avg_encode_us={:.1}",
+                "trace present output={}x{} source={}x{} frames={} upscaler={} tex_allocs={} tex_reuses={} staging_allocs={} avg_encode_us={:.1} owned_mib={:.1} peak_owned_mib={:.1}",
                 out_w,
                 out_h,
                 stats.last_source_extent.0,
                 stats.last_source_extent.1,
                 stats.frames_submitted,
+                presentation_config.upscaler.name(),
                 stats.source_texture_allocations,
                 stats.source_texture_reuses,
                 stats.staging_buffer_allocations,
-                stats.average_encode_ns() as f64 / 1000.0
+                stats.average_encode_ns() as f64 / 1000.0,
+                stats.owned_texture_bytes as f64 / (1024.0 * 1024.0),
+                stats.peak_owned_texture_bytes as f64 / (1024.0 * 1024.0)
             );
         }
     }

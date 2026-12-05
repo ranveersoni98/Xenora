@@ -312,6 +312,43 @@ fn guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String>, Me
         .filter(|name| valid_key(name)))
 }
 
+/// Why a DirectStorage `OpenFile` guest path did not resolve to a virtual
+/// file. The path is always read through the guest path grammar and resolved
+/// against the synthetic drive; no host path is ever consulted.
+pub(super) enum GuestFileError {
+    InvalidPath,
+    NotFound,
+    Memory(MemoryError),
+}
+
+/// Read one complete virtual file named by a wide guest path. The returned
+/// key is the drive-relative lowercase name used for diagnostics. The drive
+/// itself bounds the snapshot to its 16 MiB file limit.
+pub(super) fn read_guest_file(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    address: u64,
+) -> Result<(String, Vec<u8>), GuestFileError> {
+    let Some(name) = read_guest_path(memory, address).map_err(GuestFileError::Memory)? else {
+        return Err(GuestFileError::InvalidPath);
+    };
+    if is_nul_path(&name) {
+        return Err(GuestFileError::InvalidPath);
+    }
+    let Some(resolved) = resolve_bare_path(state, &name) else {
+        return Err(GuestFileError::InvalidPath);
+    };
+    let key = strip_root_anchor(&resolved).to_owned();
+    if key.is_empty() || !valid_key(&key) {
+        return Err(GuestFileError::InvalidPath);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let bytes = objects
+        .drive_file_bytes(&key)
+        .ok_or(GuestFileError::NotFound)?;
+    Ok((key, bytes))
+}
+
 // The operations the wide and narrow forms share. Each answers the error
 // code it fails with, and the closures translate it through `fail`.
 

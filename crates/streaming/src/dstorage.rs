@@ -76,6 +76,14 @@ impl StorageFile {
         })
     }
 
+    /// Open an immutable snapshot supplied by a caller that already owns the
+    /// bytes. No host path is resolved or opened.
+    pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Self, AssetReadError> {
+        Ok(Self {
+            file: Arc::new(AssetFile::from_bytes(bytes)?),
+        })
+    }
+
     pub fn len(&self) -> u64 {
         self.file.len()
     }

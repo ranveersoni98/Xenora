@@ -12,15 +12,15 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2233 |
+| Canonical services | 2263 |
 | Typed registry services | 1169 |
-| Manual code registrations | 1064 |
-| Canonical libraries | 68 |
+| Manual code registrations | 1094 |
+| Canonical libraries | 69 |
 | Implemented | 435 |
-| Partial | 1719 |
-| Stub | 79 |
+| Partial | 1748 |
+| Stub | 80 |
 | Data-import services | 24 |
-| Aliases of every kind | 1214 |
+| Aliases of every kind | 1216 |
 | API-set aliases | 994 |
 | Ordinal aliases | 36 |
 | Statuses never explicitly set | 19 |
@@ -43,6 +43,7 @@ independent acceptance or compatibility claims.
 | <code>combase.dll</code> | <code>other</code> | 57 | 57 | 0 | 0 | 24 | 33 | 0 | 0 |
 | <code>d3d12.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>d3d12_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| <code>dstorage.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
 | <code>gameinput.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>iphlpapi.dll</code> | <code>other</code> | 27 | 27 | 0 | 0 | 20 | 7 | 0 | 0 |
 | <code>kernel32.dll</code> | <code>windows-system</code> | 376 | 322 | 54 | 0 | 20 | 350 | 6 | 4 |
@@ -71,14 +72,14 @@ independent acceptance or compatibility claims.
 | <code>xapu.dll</code> | <code>other</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xaudio2_9.dll</code> | <code>other</code> | 4 | 4 | 0 | 0 | 0 | 4 | 0 | 0 |
 | <code>xboxbvhbuilder.dll</code> | <code>other</code> | 7 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
-| <code>xcrdapi.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
+| <code>xcrdapi.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
 | <code>xenora_audio_fixture.dll</code> | <code>xenora-fixture</code> | 19 | 0 | 19 | 0 | 0 | 19 | 0 | 0 |
 | <code>xenora_bink_fixture.dll</code> | <code>xenora-fixture</code> | 28 | 0 | 28 | 0 | 0 | 28 | 0 | 0 |
 | <code>xenora_bvh_fixture.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_com_objects.dll</code> | <code>xenora-fixture</code> | 23 | 0 | 23 | 0 | 0 | 23 | 0 | 0 |
 | <code>xenora_d3d12_xs_fixture.dll</code> | <code>xenora-fixture</code> | 10 | 0 | 10 | 0 | 0 | 10 | 0 | 0 |
 | <code>xenora_d3d_blob.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
-| <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| <code>xenora_dstorage_internal.dll</code> | <code>xenora-fixture</code> | 31 | 0 | 31 | 0 | 0 | 31 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 20 | 2 | 0 | 22 | 0 | 0 | 0 |
 | <code>xenora_gameinput_v0.dll</code> | <code>xenora-fixture</code> | 74 | 0 | 74 | 0 | 0 | 74 | 0 | 0 |
 | <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 88 | 0 | 88 | 0 | 88 | 0 | 0 | 0 |
@@ -109,7 +110,7 @@ metadata, are in `inventory.json`.
 | --- | --- |
 | API-set | 994 |
 | Ordinal | 36 |
-| Other module | 184 |
+| Other module | 186 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 

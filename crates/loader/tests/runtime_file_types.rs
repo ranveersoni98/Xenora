@@ -2653,22 +2653,30 @@ fn wave24_fidelityfx_public_queries_and_unavailable_provider() {
 
 #[test]
 fn wave17_storage_factory_identity() {
-    const D: &str = "xcrdapi.dll";
-    const P: &str = "xenora_dstorage_identity.dll";
+    const D: &str = "dstorage.dll";
+    const P: &str = "xenora_dstorage_internal.dll";
     const IMPORTS: &[(&str, &str)] = &[
         (D, "DStorageGetFactory"),
-        (P, "StorageQueryInterface"),
-        (P, "StorageAddRef"),
-        (P, "StorageRelease"),
+        (D, "DStorageSetConfiguration"),
+        (P, "FactoryQueryInterface"),
+        (P, "FactoryAddRef"),
+        (P, "FactoryRelease"),
     ];
     let mut g = Guest::new(IMPORTS, &[]);
     let iid = SCRATCH + 0x100;
     let out = iid + 32;
     let unsupported = iid + 48;
     g.memory
-        .write_bytes(iid, &[0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46])
+        .write_bytes(
+            iid,
+            &[
+                0x0c, 0xea, 0x24, 0x69, 0xcd, 0xc3, 0x26, 0x48, 0xb1, 0x0a, 0xf6, 0x4f, 0x4e, 0xd9,
+                0x27, 0xc1,
+            ],
+        )
         .unwrap();
     g.memory.write_bytes(unsupported, &[0x12; 16]).unwrap();
+    assert_eq!(g.call("DStorageSetConfiguration", &[0]), 0x80004003);
     assert_eq!(
         g.call("DStorageGetFactory", &[unsupported, out]),
         0x80004002
@@ -2682,20 +2690,21 @@ fn wave17_storage_factory_identity() {
     assert_ne!(g.u64_at(table + 16), 0);
     assert_eq!(g.call("DStorageGetFactory", &[iid, out]), 0);
     assert_eq!(g.u64_at(out), f);
-    assert_eq!(g.call("StorageQueryInterface", &[f, iid, out]), 0);
+    assert_eq!(g.call("FactoryQueryInterface", &[f, iid, out]), 0);
     assert_eq!(g.u64_at(out), f);
-    assert_eq!(g.call("StorageAddRef", &[f]), 4);
+    assert_eq!(g.call("FactoryAddRef", &[f]), 4);
     assert_eq!(
-        g.call("StorageQueryInterface", &[f, unsupported, out]),
+        g.call("FactoryQueryInterface", &[f, unsupported, out]),
         0x80004002
     );
     assert_eq!(g.u64_at(out), 0);
     for expected in (0..4).rev() {
-        assert_eq!(g.call("StorageRelease", &[f]), expected);
+        assert_eq!(g.call("FactoryRelease", &[f]), expected);
     }
+    assert_eq!(g.call("FactoryRelease", &[f]), 0);
     assert_eq!(g.call("DStorageGetFactory", &[iid, out]), 0);
     assert_eq!(g.u64_at(out), f);
-    assert_eq!(g.call("StorageRelease", &[f]), 0);
+    assert_eq!(g.call("FactoryRelease", &[f]), 0);
     assert_eq!(g.call("DStorageGetFactory", &[iid, 0]), 0x80004003);
 }
 #[test]

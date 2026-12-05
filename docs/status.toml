@@ -89,8 +89,20 @@ claims = ["CLAIM-DSTORAGE-HOST-M1", "CLAIM-DSTORAGE-GPU-BATCH-M1"]
 architecture = "arm64 macOS"
 semantics = "Host DirectStorage-style prioritized batches decode bounded independent stored, zlib, raw DEFLATE and raw LZ4 requests through Metal compute into zero-copy shared output"
 metal_mapping = "One bounded Metal compute invocation per independent request over page-aligned shared memory"
-limitations = "Host middleware only; no COM or guest registration, authentic Xbox ABI, GPU-private or texture destination, LZ4-frame/GDeflate GPU decoding, recall of dispatched GPU work or commercial-title evidence. Independent acceptance remains pending."
+limitations = "Host middleware. The separate guest-dstorage-com row covers the memory-destination COM adapter; this row does not claim an authentic Xbox ABI, GPU-private or texture destination, LZ4-frame/GDeflate GPU decoding, recall of dispatched GPU work or commercial-title evidence. Independent acceptance remains pending."
 test = "cargo test --locked -p xenora-streaming; MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-streaming --features gpu-tests --test gpu_pipeline -- --test-threads=1"
+
+[[feature]]
+id = "guest-dstorage-com"
+implementation = "implemented"
+correctness = "local-dbt-and-interpreter-witness-passed"
+hardware_verification = "not-applicable"
+claims = []
+architecture = "arm64 macOS"
+semantics = "Original guest PE32+ witnesses reach a deterministic memory-destination DirectStorage COM subset over xenora-streaming: factory, memory/file queues, status arrays, guest events, cancellation, error records and synthetic-VFS file opening"
+metal_mapping = "Not applicable; completion decodes on the CPU and copies into guest memory at Submit"
+limitations = "Public Windows DirectStorage layouts and identifiers only; memory destinations; source types memory and synthetic-VFS file; uncompressed, zlib and raw LZ4 block plus LZ4 frame through Xenora custom-format slots; no GPU/texture destination, GDeflate, Zstandard, authentic Xbox IDStorage*X ABI, asynchronous worker scheduling, real title assets or commercial-title compatibility. xcrdapi.dll!DStorageGetFactory is an explicit E_NOTIMPL stub. Independent acceptance remains pending."
+test = "cargo test --locked -p xenora-loader --test dstorage_com; cargo test --locked -p xenora-loader --test runtime_file_types wave17_storage_factory_identity"
 
 [[feature]]
 id = "host-media-av"

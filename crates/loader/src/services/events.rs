@@ -834,6 +834,96 @@ pub(super) fn set_or_reset_event_typed(
     Ok(1)
 }
 
+/// A resolved guest event object. The queue keeps the object alive through the
+/// `Arc`, so closing the handle after `EnqueueSetEvent` does not cancel the
+/// completion signal, matching the documented object lifetime.
+pub(super) struct GuestEvent {
+    object: Arc<Mutex<Waitable>>,
+    access: u32,
+}
+
+impl GuestEvent {
+    pub(super) const fn can_modify(&self) -> bool {
+        self.access & EVENT_MODIFY_STATE != 0
+    }
+
+    /// Set the event. The caller checked [`Self::can_modify`] when the command
+    /// was enqueued; rights cannot widen afterwards.
+    pub(super) fn signal(&self, hooks: &super::threads::SchedulerHooks) -> bool {
+        if !self.can_modify() {
+            return false;
+        }
+        let mut event = self.object.lock().expect("guest waitable state");
+        let Waitable::Event { signaled, .. } = &mut *event else {
+            return false;
+        };
+        if !*signaled {
+            *signaled = true;
+            hooks.signal();
+        }
+        true
+    }
+
+    /// Clear a manual-reset runtime event after `RetrieveErrorRecord`.
+    pub(super) fn reset(&self) -> bool {
+        if !self.can_modify() {
+            return false;
+        }
+        let mut event = self.object.lock().expect("guest waitable state");
+        let Waitable::Event { signaled, .. } = &mut *event else {
+            return false;
+        };
+        *signaled = false;
+        true
+    }
+}
+
+/// Create a manual-reset event owned by the runtime for a queue error event.
+pub(super) fn create_runtime_event(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
+    insert_waitable(
+        state,
+        teb,
+        Waitable::Event {
+            manual_reset: true,
+            signaled: false,
+        },
+        EVENT_ALL_ACCESS,
+    )
+}
+
+/// Resolve one live event handle for `EnqueueSetEvent`/`GetErrorEvent`.
+pub(super) fn resolve_event_handle(state: &ServicesState, handle: u64) -> Result<GuestEvent, u32> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: object,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    if !matches!(
+        &*object.lock().expect("guest waitable state"),
+        Waitable::Event { .. }
+    ) {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    Ok(GuestEvent {
+        object: Arc::clone(object),
+        access: *access,
+    })
+}
+
+/// Remove one runtime-owned handle. Used when a queue releases its error
+/// event; an already closed guest handle is not an error.
+pub(super) fn remove_runtime_handle(state: &ServicesState, handle: u64) {
+    state
+        .objects
+        .lock()
+        .expect("guest object state")
+        .handles
+        .remove(&handle);
+}
+
 pub(super) fn create_mutex_ex_typed(
     state: &ServicesState,
     teb: u64,

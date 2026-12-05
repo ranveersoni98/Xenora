@@ -3590,8 +3590,9 @@ addresses are not modelled. `UnmapViewOfFile` releases the view.
 The independent `xenora-streaming` crate accepts the original `XSTRM01` synthetic
 chunk archive format, with stored bytes, zlib, raw DEFLATE and raw LZ4. CPU
 decoding validates exact framing and lengths before returning an owned output
-of at most 64 MiB. `AssetFile` retains an explicitly opened regular file and
-supports positioned reads of at most 128 MiB within its captured size. An
+of at most 64 MiB. `AssetFile` retains an explicitly opened regular file or an immutable
+caller-supplied snapshot and supports positioned reads of at most 128 MiB
+within its captured size. An
 `ArchiveQueueFactory` owns up to sixteen queues with up to 256 entries apiece
 and a shared 128 MiB pending encoded-byte budget. The caller stages requests,
 submits batches and processes one completion at a time, in priority order and
@@ -3610,9 +3611,18 @@ synchronous compute dispatch, with 16 MiB aggregate input and output budgets,
 zero-copy shared input/output allocations, logical in-flight cancellation and
 per-request error isolation. It supports stored bytes, zlib, raw DEFLATE and
 raw LZ4 blocks; LZ4 frames remain CPU-only. The model is caller-driven and
-deterministic, has no COM or guest registration, no GPU-private or texture
-destination and no authentic Xbox `IDStorage*X` ABI. Its exact boundary and
-unsupported contracts are documented in
+deterministic and has no GPU-private or texture destination and no authentic
+Xbox `IDStorage*X` ABI. A separate guest adapter exposes the public
+`dstorage.dll`/`dstoragecore.dll` memory-destination COM subset over this model:
+factory, memory/file queues, status arrays, guest events, cancellation, error
+records and synthetic-VFS file opening. Its objects are assembled from private
+dispatch trampolines, completion is synchronous at `Submit`, and file paths
+never leave the synthetic guest drive. The public header has no
+`IDStorageFactory::CreateErrorEvent`; the error event is per queue. ZLIB and raw
+LZ4 are exposed only through Xenora's application-defined custom-format slots,
+not as Windows built-ins. GPU/texture destinations, GDeflate/Zstandard,
+`EnqueueSignal` fences and the Xbox `IDStorage*X` ABI remain refused or
+unsupported. Exact layouts, bounds and evidence are documented in
 [DirectStorage-style host streaming](runtime/directstorage.md).
 
 The crate also decodes the public tiled GDeflate container on the CPU. The original scalar implementation validates the container and tile table, independent 64 KiB pages, 32-lane packet scheduling, stored/static/dynamic Huffman blocks and DEFLATE64 length and distance extensions. Input is limited to 128 MiB and output to 64 MiB. Test vectors are independently authored plaintext compressed out-of-tree by the public Microsoft/NVIDIA reference compressor. Focused negative stress covers exhaustive short prefixes, deterministic byte corruption and 10,000 repeated decode cycles. This is not guest registration, GPU decompression, an authentic Xbox ABI or commercial-title compatibility; GDeflate integration with the DirectStorage host queue remains a separate task.

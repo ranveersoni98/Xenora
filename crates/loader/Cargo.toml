@@ -25,6 +25,7 @@ xenora-gameinput = { path = "../gameinput" }
 xenora-audio = { path = "../audio" }
 xenora-profile = { path = "../profile" }
 xenora-save = { path = "../save" }
+xenora-streaming = { path = "../streaming" }
 sha1 = "0.10.6"
 md-5 = "0.10.6"
 digest = "0.10.7"

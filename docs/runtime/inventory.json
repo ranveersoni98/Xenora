@@ -9881,6 +9881,26 @@
       "symbol": "D3D12SerializeVersionedRootSignature"
     },
     {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "dstorage.dll",
+      "canonical_symbol": "DStorageGetFactory",
+      "kind": "name",
+      "library": "dstoragecore.dll",
+      "status": "partial",
+      "symbol": "DStorageGetFactory"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "dstorage.dll",
+      "canonical_symbol": "DStorageSetConfiguration",
+      "kind": "name",
+      "library": "dstoragecore.dll",
+      "status": "partial",
+      "symbol": "DStorageSetConfiguration"
+    },
+    {
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "user32.dll",
@@ -13942,6 +13962,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "D3D12XboxCreateDevice"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "dstorage.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DStorageGetFactory"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "dstorage.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "DStorageSetConfiguration"
     },
     {
       "data_import": false,
@@ -28459,7 +28499,7 @@
       "kind": "name",
       "library": "xcrdapi.dll",
       "source": "manual",
-      "status": "partial",
+      "status": "stub",
       "status_explicit": true,
       "symbol": "DStorageGetFactory"
     },
@@ -29367,31 +29407,311 @@
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
-      "library": "xenora_dstorage_identity.dll",
+      "library": "xenora_dstorage_internal.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
-      "symbol": "StorageAddRef"
+      "symbol": "FactoryAddRef"
     },
     {
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
-      "library": "xenora_dstorage_identity.dll",
+      "library": "xenora_dstorage_internal.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
-      "symbol": "StorageQueryInterface"
+      "symbol": "FactoryCreateQueue"
     },
     {
       "data_import": false,
       "family": "xenora-fixture",
       "kind": "name",
-      "library": "xenora_dstorage_identity.dll",
+      "library": "xenora_dstorage_internal.dll",
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
-      "symbol": "StorageRelease"
+      "symbol": "FactoryCreateStatusArray"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FactoryOpenFile"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FactoryQueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FactoryRelease"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FactorySetDebugFlags"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FactorySetStagingBufferSize"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FileAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FileClose"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FileGetInformation"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FileQueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "FileRelease"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueCancelRequestsWithTag"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueClose"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueEnqueueRequest"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueEnqueueSetEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueEnqueueSignal"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueEnqueueStatus"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueGetErrorEvent"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueQuery"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueQueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueRelease"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueRetrieveErrorRecord"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueSubmit"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StatusAddRef"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StatusGetHResult"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StatusIsComplete"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StatusQueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_dstorage_internal.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "StatusRelease"
     },
     {
       "data_import": false,
@@ -34665,19 +34985,19 @@
     }
   ],
   "summary": {
-    "aliases": 1214,
+    "aliases": 1216,
     "api_set_aliases": 994,
-    "canonical_services": 2233,
+    "canonical_services": 2263,
     "data_import_services": 24,
     "duplicate_registrations": 0,
     "implemented": 435,
     "implicit_status_services": 19,
-    "libraries": 68,
-    "manual_services": 1064,
+    "libraries": 69,
+    "manual_services": 1094,
     "ordinal_aliases": 36,
-    "partial": 1719,
+    "partial": 1748,
     "structural_consistency_findings": 6,
-    "stub": 79,
+    "stub": 80,
     "typed_registry_entries": 1169,
     "typed_services": 1169,
     "wanted_imports": null,

@@ -633,6 +633,7 @@ dependencies = [
  "xenora-ref",
  "xenora-save",
  "xenora-shader",
+ "xenora-streaming",
  "xenora-texture",
  "xenora-xaudio2",
 ]

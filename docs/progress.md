@@ -46,4 +46,10 @@ The independent CPU validation tests are part of the workspace. The native suite
 
 ## Remaining work
 
+The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence
+class U). An original PE32+ fixture exercises atomic allocator initialization
+and an automatically backed descriptor heap through Xenora's guest execution
+engine; this verifies the local synthetic path only. Independent acceptance,
+the external executable launch and Xbox hardware comparison remain pending.
+
 See the [current limitations](../README.md#current-limitations) for the outstanding items. The active research steps are: finish the remaining RDNA2 wave execution and mesh stages, translated texture sampling, broader resource binding and synchronization. Close independent claims, status, history and review findings against the current candidates, and verify the [runtime redistribution blockers](licenses.md#runtime-redistribution-review) before closing the redistribution gate (G11).

@@ -6,14 +6,14 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1169 |
+| Services with a declared ABI | 1184 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1154 |
-| Unique handler implementations | 1076 |
+| Generated adapters | 1169 |
+| Unique handler implementations | 1091 |
 | Implemented | 299 |
-| Partial | 864 |
+| Partial | 879 |
 | Stub | 6 |
-| Conformance-tested through guest dispatch | 1169 |
+| Conformance-tested through guest dispatch | 1184 |
 | API-set aliases (not services) | 965 |
 | Independently accepted | 0 |
 
@@ -1188,3 +1188,18 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `oleaut32.dll!VariantChangeTypeEx` | `(output: ptr, input: ptr, lcid: u32, flags: u32, target: u32) -> i32` | partial | DISP_E_TYPEMISMATCH for non-invariant LCIDs and the same unsupported coercions as VariantChangeType; Xenora does not fabricate user-locale databases |
 | `oleaut32.dll!VariantCopy` | `(output: ptr, input: ptr) -> i32` | partial | E_INVALIDARG for null input/output or DISP_E_BADVARTYPE for foreign interface, array, vector, or by-reference forms; scalar payloads are copied bitwise, BSTRs deeply, and Xenora interfaces by reference count |
 | `oleaut32.dll!SysReleaseString` | `(text: ptr) -> void` | implemented | never for null or owned strings; foreign non-null memory faults because ownership cannot be honored |
+| `crypt32.dll!CryptBinaryToStringA` | `(binary: ptr, binary_len: u32, flags: u32, string: ptr, string_len: ptr) -> bool32` | partial | with ERROR_INVALID_PARAMETER for an unknown format or null size pointer and ERROR_MORE_DATA for a small output buffer, exactly as documented |
+| `crypt32.dll!CryptBinaryToStringW` | `(binary: ptr, binary_len: u32, flags: u32, string: ptr, string_len: ptr) -> bool32` | partial | with ERROR_INVALID_PARAMETER for an unknown format or null size pointer and ERROR_MORE_DATA for a small output buffer, exactly as documented |
+| `crypt32.dll!CryptStringToBinaryA` | `(string: ptr, string_len: u32, flags: u32, binary: ptr, binary_len: ptr, skip: ptr, out_flags: ptr) -> bool32` | partial | with ERROR_INVALID_DATA for malformed input, ERROR_INVALID_PARAMETER for an unknown format and ERROR_MORE_DATA for a small output buffer, exactly as documented |
+| `crypt32.dll!CryptStringToBinaryW` | `(string: ptr, string_len: u32, flags: u32, binary: ptr, binary_len: ptr, skip: ptr, out_flags: ptr) -> bool32` | partial | with ERROR_INVALID_DATA for malformed input, ERROR_INVALID_PARAMETER for an unknown format and ERROR_MORE_DATA for a small output buffer, exactly as documented |
+| `crypt32.dll!CryptProtectData` | `(input: ptr, descr: ptr, entropy: ptr, reserved: ptr, prompt: ptr, flags: u32, output: ptr) -> bool32` | partial | with ERROR_INVALID_PARAMETER for a null or wild input blob, nonzero reserved or prompt parameters or unknown flags, and ERROR_NOT_ENOUGH_MEMORY when the host entropy source or process heap fails |
+| `crypt32.dll!CryptUnprotectData` | `(input: ptr, descr_out: ptr, entropy: ptr, reserved: ptr, prompt: ptr, flags: u32, output: ptr) -> bool32` | partial | with ERROR_INVALID_DATA for a corrupted, foreign or wrongly keyed envelope and ERROR_INVALID_PARAMETER for null or wild input, exactly as documented |
+| `crypt32.dll!CryptProtectMemory` | `(data: ptr, len: u32, flags: u32) -> bool32` | partial | with ERROR_INVALID_USER_BUFFER when the length is not an exact multiple of the 16-byte block size and ERROR_INVALID_PARAMETER for a null block or unknown flags, exactly as documented |
+| `crypt32.dll!CryptUnprotectMemory` | `(data: ptr, len: u32, flags: u32) -> bool32` | partial | with ERROR_INVALID_USER_BUFFER when the length is not an exact multiple of the 16-byte block size and ERROR_INVALID_PARAMETER for a null block or unknown flags, exactly as documented |
+| `crypt32.dll!CertOpenStore` | `(provider: ptr, encoding: u32, crypt_prov: ptr, flags: u32, para: ptr) -> handle` | partial | with ERROR_NOT_SUPPORTED for external providers Xenora does not implement and ERROR_INVALID_PARAMETER for nonzero provider-instance parameters |
+| `crypt32.dll!CertCloseStore` | `(store: handle, flags: u32) -> bool32` | partial | with CRYPT_E_PENDING_CLOSE when CERT_CLOSE_STORE_CHECK_FLAG finds live contexts and ERROR_INVALID_PARAMETER for a foreign store handle, exactly as documented |
+| `crypt32.dll!CertAddEncodedCertificateToStore` | `(store: handle, encoding: u32, encoded: ptr, encoded_len: u32, disposition: u32, context_out: ptr) -> bool32` | partial | with ERROR_INVALID_DATA for input failing the DER SEQUENCE shape check, CRYPT_E_EXISTS for CERT_STORE_ADD_NEW duplicates and ERROR_INVALID_PARAMETER for wild input or non-X509 encoding types |
+| `crypt32.dll!CertEnumCertificatesInStore` | `(store: handle, prev: ptr) -> ptr` | partial | with ERROR_INVALID_PARAMETER for a foreign store handle or a previous context that does not belong to the store |
+| `crypt32.dll!CertFindCertificateInStore` | `(store: handle, encoding: u32, find_flags: u32, find_type: u32, find_para: ptr, prev: ptr) -> ptr` | partial | with ERROR_NOT_SUPPORTED for find types other than CERT_FIND_ANY and CERT_FIND_SHA1_HASH and ERROR_INVALID_PARAMETER for malformed search criteria |
+| `crypt32.dll!CertDuplicateCertificateContext` | `(cert_context: ptr) -> ptr` | partial | with ERROR_INVALID_PARAMETER for a nonnull context the store never issued |
+| `crypt32.dll!CertFreeCertificateContext` | `(cert_context: ptr) -> bool32` | partial | never fails, exactly as documented |

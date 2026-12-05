@@ -9663,3 +9663,138 @@ service oleaut32.dll SysReleaseString(text: ptr) -> void
     fails never for null or owned strings; foreign non-null memory faults because ownership cannot be honored
     ref oleauto.h SysReleaseString
     test runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle
+
+service crypt32.dll CryptBinaryToStringA(binary: ptr, binary_len: u32, flags: u32, string: ptr, string_len: ptr) -> bool32
+    handler crypt_binary_to_string_a
+    status partial
+    fails with ERROR_INVALID_PARAMETER for an unknown format or null size pointer and ERROR_MORE_DATA for a small output buffer, exactly as documented
+    note the documented base64, headered base64, hex, hex-ASCII, hex-address and raw hex formats with exact two-pass size probing; newline flags NOCR and NOCRLF are honoured; unsupported flags and malformed input fail with ERROR_INVALID_PARAMETER or ERROR_INVALID_DATA, and small output buffers fail with ERROR_MORE_DATA; the hex-dump column layout is Xenora's documented canonical form because Microsoft Learn does not publish one
+    ref wincrypt.h CryptBinaryToStringA
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CryptBinaryToStringW(binary: ptr, binary_len: u32, flags: u32, string: ptr, string_len: ptr) -> bool32
+    handler crypt_binary_to_string_w
+    status partial
+    fails with ERROR_INVALID_PARAMETER for an unknown format or null size pointer and ERROR_MORE_DATA for a small output buffer, exactly as documented
+    note wide UTF-16LE twin of CryptBinaryToStringA with identical format coverage, size probing and failure contract
+    ref wincrypt.h CryptBinaryToStringW
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CryptStringToBinaryA(string: ptr, string_len: u32, flags: u32, binary: ptr, binary_len: ptr, skip: ptr, out_flags: ptr) -> bool32
+    handler crypt_string_to_binary_a
+    status partial
+    fails with ERROR_INVALID_DATA for malformed input, ERROR_INVALID_PARAMETER for an unknown format and ERROR_MORE_DATA for a small output buffer, exactly as documented
+    note decodes the base64 and hex formats produced by CryptBinaryToStringA plus the ANY decode variants, with a zero length meaning null-terminated input, strict malformed-input rejection and exact size probing
+    ref wincrypt.h CryptStringToBinaryA
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CryptStringToBinaryW(string: ptr, string_len: u32, flags: u32, binary: ptr, binary_len: ptr, skip: ptr, out_flags: ptr) -> bool32
+    handler crypt_string_to_binary_w
+    status partial
+    fails with ERROR_INVALID_DATA for malformed input, ERROR_INVALID_PARAMETER for an unknown format and ERROR_MORE_DATA for a small output buffer, exactly as documented
+    note wide UTF-16LE twin of CryptStringToBinaryA with identical decode coverage and failure contract
+    ref wincrypt.h CryptStringToBinaryW
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CryptProtectData(input: ptr, descr: ptr, entropy: ptr, reserved: ptr, prompt: ptr, flags: u32, output: ptr) -> bool32
+    handler crypt_protect_data
+    status partial
+    fails with ERROR_INVALID_PARAMETER for a null or wild input blob, nonzero reserved or prompt parameters or unknown flags, and ERROR_NOT_ENOUGH_MEMORY when the host entropy source or process heap fails
+    note authenticated AES-256-GCM protection scoped to the emulated process session with a versioned Xenora envelope, optional entropy mixing and description coverage; output is allocated in the process heap so guests release it with LocalFree; this is not Windows DPAPI credential storage, uses no macOS keychain and protects nothing across sessions or machines
+    ref dpapi.h CryptProtectData
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CryptUnprotectData(input: ptr, descr_out: ptr, entropy: ptr, reserved: ptr, prompt: ptr, flags: u32, output: ptr) -> bool32
+    handler crypt_unprotect_data
+    status partial
+    fails with ERROR_INVALID_DATA for a corrupted, foreign or wrongly keyed envelope and ERROR_INVALID_PARAMETER for null or wild input, exactly as documented
+    note reverses CryptProtectData envelopes with strict authentication-tag verification, optional entropy and description restitution through the process heap; corrupted or wrongly keyed input fails with ERROR_INVALID_DATA and null or unmapped input fails cleanly
+    ref dpapi.h CryptUnprotectData
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CryptProtectMemory(data: ptr, len: u32, flags: u32) -> bool32
+    handler crypt_protect_memory
+    status partial
+    fails with ERROR_INVALID_USER_BUFFER when the length is not an exact multiple of the 16-byte block size and ERROR_INVALID_PARAMETER for a null block or unknown flags, exactly as documented
+    note in-place session-keyed memory obfuscation for exact multiples of the 16-byte block size, reversible in the same process with the same flags; sizes that are not multiples fail with ERROR_INVALID_USER_BUFFER; provides confidentiality but no integrity, matching the documented in-place contract
+    ref dpapi.h CryptProtectMemory
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CryptUnprotectMemory(data: ptr, len: u32, flags: u32) -> bool32
+    handler crypt_unprotect_memory
+    status partial
+    fails with ERROR_INVALID_USER_BUFFER when the length is not an exact multiple of the 16-byte block size and ERROR_INVALID_PARAMETER for a null block or unknown flags, exactly as documented
+    note reverses CryptProtectMemory in place under the same session key, length and flags
+    ref dpapi.h CryptUnprotectMemory
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CertOpenStore(provider: ptr, encoding: u32, crypt_prov: ptr, flags: u32, para: ptr) -> handle
+    handler cert_open_store
+    status partial
+    fails with ERROR_NOT_SUPPORTED for external providers Xenora does not implement and ERROR_INVALID_PARAMETER for nonzero provider-instance parameters
+    note opens bounded in-memory certificate stores for the memory provider and the documented system provider names, which are empty local memory stores because Xenora exposes no macOS or Windows system certificate database; unknown external providers fail with ERROR_NOT_SUPPORTED
+    ref wincrypt.h CertOpenStore
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CertCloseStore(store: handle, flags: u32) -> bool32
+    handler cert_close_store
+    status partial
+    fails with CRYPT_E_PENDING_CLOSE when CERT_CLOSE_STORE_CHECK_FLAG finds live contexts and ERROR_INVALID_PARAMETER for a foreign store handle, exactly as documented
+    note always closes the store, reports CRYPT_E_PENDING_CLOSE with CERT_CLOSE_STORE_CHECK_FLAG when contexts remain live, and drops outstanding contexts with CERT_CLOSE_STORE_FORCE_FLAG, exactly as documented
+    ref wincrypt.h CertCloseStore
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CertAddEncodedCertificateToStore(store: handle, encoding: u32, encoded: ptr, encoded_len: u32, disposition: u32, context_out: ptr) -> bool32
+    handler cert_add_encoded_certificate_to_store
+    status partial
+    fails with ERROR_INVALID_DATA for input failing the DER SEQUENCE shape check, CRYPT_E_EXISTS for CERT_STORE_ADD_NEW duplicates and ERROR_INVALID_PARAMETER for wild input or non-X509 encoding types
+    note validates the outer DER SEQUENCE shape and stores the encoded certificate, creating a stable guest CERT_CONTEXT with a null CERT_INFO because no X.509 semantic parsing, chain building or revocation checking exists
+    ref wincrypt.h CertAddEncodedCertificateToStore
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CertEnumCertificatesInStore(store: handle, prev: ptr) -> ptr
+    handler cert_enum_certificates_in_store
+    status partial
+    fails with ERROR_INVALID_PARAMETER for a foreign store handle or a previous context that does not belong to the store
+    note enumerates memory-store certificates in insertion order, consuming the previous context exactly as the public documentation describes
+    ref wincrypt.h CertEnumCertificatesInStore
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CertFindCertificateInStore(store: handle, encoding: u32, find_flags: u32, find_type: u32, find_para: ptr, prev: ptr) -> ptr
+    handler cert_find_certificate_in_store
+    status partial
+    fails with ERROR_NOT_SUPPORTED for find types other than CERT_FIND_ANY and CERT_FIND_SHA1_HASH and ERROR_INVALID_PARAMETER for malformed search criteria
+    note implements CERT_FIND_ANY and CERT_FIND_SHA1_HASH over the encoded certificate bytes; every other find type fails with ERROR_NOT_SUPPORTED
+    ref wincrypt.h CertFindCertificateInStore
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CertDuplicateCertificateContext(cert_context: ptr) -> ptr
+    handler cert_duplicate_certificate_context
+    status partial
+    fails with ERROR_INVALID_PARAMETER for a nonnull context the store never issued
+    note returns the same context pointer with an incremented reference count, or null for a null input, exactly as documented
+    ref wincrypt.h CertDuplicateCertificateContext
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow
+
+service crypt32.dll CertFreeCertificateContext(cert_context: ptr) -> bool32
+    handler cert_free_certificate_context
+    status partial
+    fails never fails, exactly as documented
+    note decrements the context reference count, releasing the guest memory when it reaches zero, and always succeeds
+    ref wincrypt.h CertFreeCertificateContext
+    test guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow
+    test guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1169] = [
+pub static SERVICES: [ServiceMetadata; 1184] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -12878,6 +12878,186 @@ pub static SERVICES: [ServiceMetadata; 1169] = [
         reference: "oleauto.h SysReleaseString",
         tests: &["runtime_eventing_ole::oleautomation_bstr_variant_copy_clear_lifecycle"],
     },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CryptBinaryToStringA",
+        parameters: &[Parameter { name: "binary", kind: "ptr" }, Parameter { name: "binary_len", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "string", kind: "ptr" }, Parameter { name: "string_len", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // the documented base64, headered base64, hex, hex-ASCII, hex-address and raw hex formats with exact two-pass size probing; newline flags NOCR and NOCRLF are honoured; unsupported flags and malformed input fail with ERROR_INVALID_PARAMETER or ERROR_INVALID_DATA, and small output buffers fail with ERROR_MORE_DATA; the hex-dump column layout is Xenora's documented canonical form because Microsoft Learn does not publish one
+        aliases: &[],
+        failure: "with ERROR_INVALID_PARAMETER for an unknown format or null size pointer and ERROR_MORE_DATA for a small output buffer, exactly as documented",
+        reference: "wincrypt.h CryptBinaryToStringA",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CryptBinaryToStringW",
+        parameters: &[Parameter { name: "binary", kind: "ptr" }, Parameter { name: "binary_len", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "string", kind: "ptr" }, Parameter { name: "string_len", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // wide UTF-16LE twin of CryptBinaryToStringA with identical format coverage, size probing and failure contract
+        aliases: &[],
+        failure: "with ERROR_INVALID_PARAMETER for an unknown format or null size pointer and ERROR_MORE_DATA for a small output buffer, exactly as documented",
+        reference: "wincrypt.h CryptBinaryToStringW",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CryptStringToBinaryA",
+        parameters: &[Parameter { name: "string", kind: "ptr" }, Parameter { name: "string_len", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "binary", kind: "ptr" }, Parameter { name: "binary_len", kind: "ptr" }, Parameter { name: "skip", kind: "ptr" }, Parameter { name: "out_flags", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // decodes the base64 and hex formats produced by CryptBinaryToStringA plus the ANY decode variants, with a zero length meaning null-terminated input, strict malformed-input rejection and exact size probing
+        aliases: &[],
+        failure: "with ERROR_INVALID_DATA for malformed input, ERROR_INVALID_PARAMETER for an unknown format and ERROR_MORE_DATA for a small output buffer, exactly as documented",
+        reference: "wincrypt.h CryptStringToBinaryA",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CryptStringToBinaryW",
+        parameters: &[Parameter { name: "string", kind: "ptr" }, Parameter { name: "string_len", kind: "u32" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "binary", kind: "ptr" }, Parameter { name: "binary_len", kind: "ptr" }, Parameter { name: "skip", kind: "ptr" }, Parameter { name: "out_flags", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // wide UTF-16LE twin of CryptStringToBinaryA with identical decode coverage and failure contract
+        aliases: &[],
+        failure: "with ERROR_INVALID_DATA for malformed input, ERROR_INVALID_PARAMETER for an unknown format and ERROR_MORE_DATA for a small output buffer, exactly as documented",
+        reference: "wincrypt.h CryptStringToBinaryW",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CryptProtectData",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "descr", kind: "ptr" }, Parameter { name: "entropy", kind: "ptr" }, Parameter { name: "reserved", kind: "ptr" }, Parameter { name: "prompt", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "output", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // authenticated AES-256-GCM protection scoped to the emulated process session with a versioned Xenora envelope, optional entropy mixing and description coverage; output is allocated in the process heap so guests release it with LocalFree; this is not Windows DPAPI credential storage, uses no macOS keychain and protects nothing across sessions or machines
+        aliases: &[],
+        failure: "with ERROR_INVALID_PARAMETER for a null or wild input blob, nonzero reserved or prompt parameters or unknown flags, and ERROR_NOT_ENOUGH_MEMORY when the host entropy source or process heap fails",
+        reference: "dpapi.h CryptProtectData",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CryptUnprotectData",
+        parameters: &[Parameter { name: "input", kind: "ptr" }, Parameter { name: "descr_out", kind: "ptr" }, Parameter { name: "entropy", kind: "ptr" }, Parameter { name: "reserved", kind: "ptr" }, Parameter { name: "prompt", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "output", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // reverses CryptProtectData envelopes with strict authentication-tag verification, optional entropy and description restitution through the process heap; corrupted or wrongly keyed input fails with ERROR_INVALID_DATA and null or unmapped input fails cleanly
+        aliases: &[],
+        failure: "with ERROR_INVALID_DATA for a corrupted, foreign or wrongly keyed envelope and ERROR_INVALID_PARAMETER for null or wild input, exactly as documented",
+        reference: "dpapi.h CryptUnprotectData",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CryptProtectMemory",
+        parameters: &[Parameter { name: "data", kind: "ptr" }, Parameter { name: "len", kind: "u32" }, Parameter { name: "flags", kind: "u32" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // in-place session-keyed memory obfuscation for exact multiples of the 16-byte block size, reversible in the same process with the same flags; sizes that are not multiples fail with ERROR_INVALID_USER_BUFFER; provides confidentiality but no integrity, matching the documented in-place contract
+        aliases: &[],
+        failure: "with ERROR_INVALID_USER_BUFFER when the length is not an exact multiple of the 16-byte block size and ERROR_INVALID_PARAMETER for a null block or unknown flags, exactly as documented",
+        reference: "dpapi.h CryptProtectMemory",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CryptUnprotectMemory",
+        parameters: &[Parameter { name: "data", kind: "ptr" }, Parameter { name: "len", kind: "u32" }, Parameter { name: "flags", kind: "u32" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // reverses CryptProtectMemory in place under the same session key, length and flags
+        aliases: &[],
+        failure: "with ERROR_INVALID_USER_BUFFER when the length is not an exact multiple of the 16-byte block size and ERROR_INVALID_PARAMETER for a null block or unknown flags, exactly as documented",
+        reference: "dpapi.h CryptUnprotectMemory",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CertOpenStore",
+        parameters: &[Parameter { name: "provider", kind: "ptr" }, Parameter { name: "encoding", kind: "u32" }, Parameter { name: "crypt_prov", kind: "ptr" }, Parameter { name: "flags", kind: "u32" }, Parameter { name: "para", kind: "ptr" }],
+        result: "handle",
+        status: ServiceStatus::Partial,
+        // opens bounded in-memory certificate stores for the memory provider and the documented system provider names, which are empty local memory stores because Xenora exposes no macOS or Windows system certificate database; unknown external providers fail with ERROR_NOT_SUPPORTED
+        aliases: &[],
+        failure: "with ERROR_NOT_SUPPORTED for external providers Xenora does not implement and ERROR_INVALID_PARAMETER for nonzero provider-instance parameters",
+        reference: "wincrypt.h CertOpenStore",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CertCloseStore",
+        parameters: &[Parameter { name: "store", kind: "handle" }, Parameter { name: "flags", kind: "u32" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // always closes the store, reports CRYPT_E_PENDING_CLOSE with CERT_CLOSE_STORE_CHECK_FLAG when contexts remain live, and drops outstanding contexts with CERT_CLOSE_STORE_FORCE_FLAG, exactly as documented
+        aliases: &[],
+        failure: "with CRYPT_E_PENDING_CLOSE when CERT_CLOSE_STORE_CHECK_FLAG finds live contexts and ERROR_INVALID_PARAMETER for a foreign store handle, exactly as documented",
+        reference: "wincrypt.h CertCloseStore",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CertAddEncodedCertificateToStore",
+        parameters: &[Parameter { name: "store", kind: "handle" }, Parameter { name: "encoding", kind: "u32" }, Parameter { name: "encoded", kind: "ptr" }, Parameter { name: "encoded_len", kind: "u32" }, Parameter { name: "disposition", kind: "u32" }, Parameter { name: "context_out", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // validates the outer DER SEQUENCE shape and stores the encoded certificate, creating a stable guest CERT_CONTEXT with a null CERT_INFO because no X.509 semantic parsing, chain building or revocation checking exists
+        aliases: &[],
+        failure: "with ERROR_INVALID_DATA for input failing the DER SEQUENCE shape check, CRYPT_E_EXISTS for CERT_STORE_ADD_NEW duplicates and ERROR_INVALID_PARAMETER for wild input or non-X509 encoding types",
+        reference: "wincrypt.h CertAddEncodedCertificateToStore",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CertEnumCertificatesInStore",
+        parameters: &[Parameter { name: "store", kind: "handle" }, Parameter { name: "prev", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        // enumerates memory-store certificates in insertion order, consuming the previous context exactly as the public documentation describes
+        aliases: &[],
+        failure: "with ERROR_INVALID_PARAMETER for a foreign store handle or a previous context that does not belong to the store",
+        reference: "wincrypt.h CertEnumCertificatesInStore",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CertFindCertificateInStore",
+        parameters: &[Parameter { name: "store", kind: "handle" }, Parameter { name: "encoding", kind: "u32" }, Parameter { name: "find_flags", kind: "u32" }, Parameter { name: "find_type", kind: "u32" }, Parameter { name: "find_para", kind: "ptr" }, Parameter { name: "prev", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        // implements CERT_FIND_ANY and CERT_FIND_SHA1_HASH over the encoded certificate bytes; every other find type fails with ERROR_NOT_SUPPORTED
+        aliases: &[],
+        failure: "with ERROR_NOT_SUPPORTED for find types other than CERT_FIND_ANY and CERT_FIND_SHA1_HASH and ERROR_INVALID_PARAMETER for malformed search criteria",
+        reference: "wincrypt.h CertFindCertificateInStore",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CertDuplicateCertificateContext",
+        parameters: &[Parameter { name: "cert_context", kind: "ptr" }],
+        result: "ptr",
+        status: ServiceStatus::Partial,
+        // returns the same context pointer with an incremented reference count, or null for a null input, exactly as documented
+        aliases: &[],
+        failure: "with ERROR_INVALID_PARAMETER for a nonnull context the store never issued",
+        reference: "wincrypt.h CertDuplicateCertificateContext",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
+    ServiceMetadata {
+        library: "crypt32.dll",
+        symbol: "CertFreeCertificateContext",
+        parameters: &[Parameter { name: "cert_context", kind: "ptr" }],
+        result: "bool32",
+        status: ServiceStatus::Partial,
+        // decrements the context reference count, releasing the guest memory when it reaches zero, and always succeeds
+        aliases: &[],
+        failure: "never fails, exactly as documented",
+        reference: "wincrypt.h CertFreeCertificateContext",
+        tests: &["guest_crypt32::dbt_string_dpapi_memory_and_certstore_workflow", "guest_crypt32::interpreter_string_dpapi_memory_and_certstore_workflow"],
+    },
 ];
 
 /// Register every generated service and its API-set aliases.
@@ -23502,6 +23682,178 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let () = handlers::sys_release_string(&mut context, a0)?;
         Ok(0)
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CryptBinaryToStringA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::crypt_binary_to_string_a(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CryptBinaryToStringW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::crypt_binary_to_string_w(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CryptStringToBinaryA", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::crypt_string_to_binary_a(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CryptStringToBinaryW", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::crypt_string_to_binary_w(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CryptProtectData", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u32(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::crypt_protect_data(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CryptUnprotectData", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u64(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u32(5)?;
+        let a6 = call.u64(6)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::crypt_unprotect_data(&mut context, a0, a1, a2, a3, a4, a5, a6)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CryptProtectMemory", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::crypt_protect_memory(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CryptUnprotectMemory", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::crypt_unprotect_memory(&mut context, a0, a1, a2)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CertOpenStore", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cert_open_store(&mut context, a0, a1, a2, a3, a4)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CertCloseStore", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::cert_close_store(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CertAddEncodedCertificateToStore", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u64(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u32(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::cert_add_encoded_certificate_to_store(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CertEnumCertificatesInStore", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u64(1)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cert_enum_certificates_in_store(&mut context, a0, a1)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CertFindCertificateInStore", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let a1 = call.u32(1)?;
+        let a2 = call.u32(2)?;
+        let a3 = call.u32(3)?;
+        let a4 = call.u64(4)?;
+        let a5 = call.u64(5)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cert_find_certificate_in_store(&mut context, a0, a1, a2, a3, a4, a5)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CertDuplicateCertificateContext", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::cert_duplicate_certificate_context(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("crypt32.dll", "CertFreeCertificateContext", ServiceStatus::Partial, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.u64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: bool = handlers::cert_free_certificate_context(&mut context, a0)?;
+        Ok(result.place(cpu))
     });
     for service in &SERVICES {
         if registry.is_image_provider(service.library) { continue; }

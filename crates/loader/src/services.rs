@@ -43,6 +43,7 @@ mod crt_streams;
 mod crt_wcstok;
 mod crt_wformat;
 mod crt_wide;
+pub(crate) mod crypt32;
 mod cxx;
 mod cxx_abi;
 mod d3d12_xs_fixture;
@@ -575,6 +576,7 @@ pub struct ServicesState {
     /// neither the wide release nor a process-heap free can release them.
     pub(crate) narrow_environment_heap: Mutex<Option<u64>>,
     pub(crate) crypto_providers: Mutex<advapi::CryptoProviders>,
+    pub(crate) crypt32: Mutex<crypt32::Crypt32State>,
     /// The legacy CRT's `rand` seeds per thread, independent of the UCRT's —
     /// the two libraries are separate CRT instances on Windows.
     pub(crate) crt_rand_legacy: crt_legacy::RandState,
@@ -825,6 +827,7 @@ impl ServicesState {
             local_heap_backing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             narrow_environment_heap: Mutex::new(None),
             crypto_providers: Mutex::new(advapi::CryptoProviders::default()),
+            crypt32: Mutex::new(crypt32::Crypt32State::default()),
             cng: Mutex::default(),
             crt_rand_legacy: crt_legacy::RandState::default(),
             crt_rand_ucrt: crt_legacy::RandState::default(),
@@ -3253,6 +3256,303 @@ pub(crate) mod handlers {
             algorithm,
             implementation,
             flags,
+        )
+    }
+
+    /// CryptBinaryToStringA encodes binary data into an ANSI string.
+    pub fn crypt_binary_to_string_a(
+        context: &mut ServiceContext<'_>,
+        binary: u64,
+        binary_len: u32,
+        flags: u32,
+        string: u64,
+        string_len: u64,
+    ) -> Outcome<bool> {
+        super::crypt32::crypt_binary_to_string_a_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            binary,
+            binary_len as u64,
+            flags as u64,
+            string,
+            string_len,
+        )
+    }
+
+    /// CryptBinaryToStringW encodes binary data into a wide string.
+    pub fn crypt_binary_to_string_w(
+        context: &mut ServiceContext<'_>,
+        binary: u64,
+        binary_len: u32,
+        flags: u32,
+        string: u64,
+        string_len: u64,
+    ) -> Outcome<bool> {
+        super::crypt32::crypt_binary_to_string_w_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            binary,
+            binary_len as u64,
+            flags as u64,
+            string,
+            string_len,
+        )
+    }
+
+    /// CryptStringToBinaryA decodes an ANSI string into binary data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crypt_string_to_binary_a(
+        context: &mut ServiceContext<'_>,
+        string: u64,
+        string_len: u32,
+        flags: u32,
+        binary: u64,
+        binary_len: u64,
+        skip: u64,
+        out_flags: u64,
+    ) -> Outcome<bool> {
+        super::crypt32::crypt_string_to_binary_a_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            string,
+            string_len as u64,
+            flags as u64,
+            binary,
+            binary_len,
+            skip,
+            out_flags,
+        )
+    }
+
+    /// CryptStringToBinaryW decodes a wide string into binary data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crypt_string_to_binary_w(
+        context: &mut ServiceContext<'_>,
+        string: u64,
+        string_len: u32,
+        flags: u32,
+        binary: u64,
+        binary_len: u64,
+        skip: u64,
+        out_flags: u64,
+    ) -> Outcome<bool> {
+        super::crypt32::crypt_string_to_binary_w_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            string,
+            string_len as u64,
+            flags as u64,
+            binary,
+            binary_len,
+            skip,
+            out_flags,
+        )
+    }
+
+    /// CryptProtectData encrypts caller data with the local session key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crypt_protect_data(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        descr: u64,
+        entropy: u64,
+        reserved: u64,
+        prompt: u64,
+        flags: u32,
+        output: u64,
+    ) -> Outcome<bool> {
+        super::crypt32::crypt_protect_data_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            input,
+            descr,
+            entropy,
+            reserved,
+            prompt,
+            flags as u64,
+            output,
+        )
+    }
+
+    /// CryptUnprotectData decrypts a Xenora DPAPI envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crypt_unprotect_data(
+        context: &mut ServiceContext<'_>,
+        input: u64,
+        descr_out: u64,
+        entropy: u64,
+        reserved: u64,
+        prompt: u64,
+        flags: u32,
+        output: u64,
+    ) -> Outcome<bool> {
+        super::crypt32::crypt_unprotect_data_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            input,
+            descr_out,
+            entropy,
+            reserved,
+            prompt,
+            flags as u64,
+            output,
+        )
+    }
+
+    /// CryptProtectMemory obfuscates aligned in-process memory.
+    pub fn crypt_protect_memory(
+        context: &mut ServiceContext<'_>,
+        data: u64,
+        len: u32,
+        flags: u32,
+    ) -> Outcome<bool> {
+        super::crypt32::crypt_protect_memory_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            data,
+            len as u64,
+            flags as u64,
+        )
+    }
+
+    /// CryptUnprotectMemory reverses CryptProtectMemory in place.
+    pub fn crypt_unprotect_memory(
+        context: &mut ServiceContext<'_>,
+        data: u64,
+        len: u32,
+        flags: u32,
+    ) -> Outcome<bool> {
+        super::crypt32::crypt_unprotect_memory_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            data,
+            len as u64,
+            flags as u64,
+        )
+    }
+
+    /// CertOpenStore opens a bounded memory certificate store.
+    pub fn cert_open_store(
+        context: &mut ServiceContext<'_>,
+        provider: u64,
+        encoding: u32,
+        crypt_prov: u64,
+        flags: u32,
+        para: u64,
+    ) -> Outcome<u64> {
+        super::crypt32::cert_open_store_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            provider,
+            encoding as u64,
+            crypt_prov,
+            flags as u64,
+            para,
+        )
+    }
+
+    /// CertCloseStore closes a certificate store handle.
+    pub fn cert_close_store(
+        context: &mut ServiceContext<'_>,
+        store: u64,
+        flags: u32,
+    ) -> Outcome<bool> {
+        super::crypt32::cert_close_store_typed(context.state, context.teb, store, flags as u64)
+    }
+
+    /// CertAddEncodedCertificateToStore validates and stores a DER certificate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cert_add_encoded_certificate_to_store(
+        context: &mut ServiceContext<'_>,
+        store: u64,
+        encoding: u32,
+        encoded: u64,
+        encoded_len: u32,
+        disposition: u32,
+        context_out: u64,
+    ) -> Outcome<bool> {
+        super::crypt32::cert_add_encoded_certificate_to_store_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            store,
+            encoding as u64,
+            encoded,
+            encoded_len as u64,
+            disposition as u64,
+            context_out,
+        )
+    }
+
+    /// CertEnumCertificatesInStore walks a memory store, consuming the previous context.
+    pub fn cert_enum_certificates_in_store(
+        context: &mut ServiceContext<'_>,
+        store: u64,
+        prev: u64,
+    ) -> Outcome<u64> {
+        super::crypt32::cert_enum_certificates_in_store_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            store,
+            prev,
+        )
+    }
+
+    /// CertFindCertificateInStore implements CERT_FIND_ANY and CERT_FIND_SHA1_HASH.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cert_find_certificate_in_store(
+        context: &mut ServiceContext<'_>,
+        store: u64,
+        encoding: u32,
+        find_flags: u32,
+        find_type: u32,
+        find_para: u64,
+        prev: u64,
+    ) -> Outcome<u64> {
+        super::crypt32::cert_find_certificate_in_store_typed(
+            context.state,
+            context.memory,
+            context.teb,
+            store,
+            encoding as u64,
+            find_flags as u64,
+            find_type as u64,
+            find_para,
+            prev,
+        )
+    }
+
+    /// CertDuplicateCertificateContext increments the context reference count.
+    pub fn cert_duplicate_certificate_context(
+        context: &mut ServiceContext<'_>,
+        cert_context: u64,
+    ) -> Outcome<u64> {
+        super::crypt32::cert_duplicate_certificate_context_typed(
+            context.state,
+            context.teb,
+            cert_context,
+        )
+    }
+
+    /// CertFreeCertificateContext decrements the reference count.
+    pub fn cert_free_certificate_context(
+        context: &mut ServiceContext<'_>,
+        cert_context: u64,
+    ) -> Outcome<bool> {
+        super::crypt32::cert_free_certificate_context_typed(
+            context.state,
+            context.memory,
+            cert_context,
         )
     }
 

@@ -269,6 +269,11 @@ Run the app tests from the repository root after building the static library
 (see `scripts/build-app.sh`):
 
 ```sh
-swift test --package-path app --arch arm64 \
+swift test --package-path app --arch arm64 --no-parallel \
     -Xlinker -L -Xlinker "$PWD/target/aarch64-apple-darwin/release"
 ```
+
+Keep `--no-parallel`. Many tests run on the main actor, which also delivers
+the results that the session and library models wait for. In a parallel run a
+test that holds the main thread, for example while the GPU finishes, uses up
+the few seconds that other tests allow for their own results.

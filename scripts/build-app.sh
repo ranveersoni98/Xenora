@@ -149,8 +149,10 @@ if [ "$mode" = --test ]; then
     session_fixtures=$(mktemp -d "${TMPDIR:-/tmp}/xenora-bundle-session.XXXXXX")
     trap 'rm -rf "$session_fixtures"' EXIT
     sh fixtures/pe/authored-session/build-authored-session.sh "$session_fixtures"
+    # One test at a time: many tests share the main actor and wait a few seconds
+    # for results delivered on it, so a parallel run times them against each other.
     XENORA_PE_SESSION_TEST_DIRECTORY="$session_fixtures" XENORA_PE_SESSION="$session" \
-        swift test --package-path app -c release --arch arm64 --jobs 2 \
+        swift test --package-path app -c release --arch arm64 --jobs 2 --no-parallel \
         -Xlinker -L -Xlinker "$rust_release"
     "$binary" --smoke-loop-lifecycle
     "$binary" --smoke-audio-vfs-controls

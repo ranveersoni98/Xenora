@@ -267,6 +267,8 @@ ldmxcsr = { ref = "sdm LDMXCSR" }
 lfence = { ref = "sdm LFENCE" }
 mfence = { ref = "sdm MFENCE" }
 sfence = { ref = "sdm SFENCE" }
+clwb = { ref = "sdm CLWB" }
+clflushopt = { ref = "sdm CLFLUSHOPT" }
 stmxcsr = { ref = "sdm STMXCSR" }
 # SSSE3
 pshufb = { ref = "sdm PSHUFB" }
@@ -3327,6 +3329,31 @@ memory_only = true
 # The fences are the register forms of digits 5 to 7; the r/m field is ignored.
 # The memory forms of those digits (XRSTOR, XSAVEOPT and CLFLUSH) are not
 # declared.
+# CLWB: memory-only cache-line writeback.
+[[form]]
+op = "clwb"
+map = "0f"
+prefix = "66"
+opcode = 0xAE
+digit = 6
+enc = "rm"
+size = "b"
+memory_only = true
+
+# CLFLUSHOPT: memory-only cache-line invalidate with the ordered hint.
+# The unprefixed /7 memory form is CLFLUSH, which shares its digit with the
+# register-only SFENCE form. The table has one operation per group digit, so
+# CLFLUSH remains undeclared until that representation can distinguish both.
+[[form]]
+op = "clflushopt"
+map = "0f"
+prefix = "66"
+opcode = 0xAE
+digit = 7
+enc = "rm"
+size = "b"
+memory_only = true
+
 [[form]]
 op = "lfence"
 map = "0f"

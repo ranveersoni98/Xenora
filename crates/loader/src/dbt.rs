@@ -136,7 +136,16 @@ fn phoenix_xciii_record(cpu: &CpuState, memory: &GuestMemory) {
 }
 
 fn phoenix_xciii_dump(cpu: &CpuState) {
-    if phoenix_xciii_range().is_some_and(|(_, _, fault)| cpu.rip == fault) {
+    let clviii_dump =
+        std::env::var_os("XENORA_CLVIII_CALLBACK_TRACE").is_some()
+        && cpu.rip == 0x15247af2d;
+
+    if phoenix_xciii_range().is_some_and(|(_, _, fault)| cpu.rip == fault)
+        || clviii_dump
+    {
+        if clviii_dump {
+            eprintln!("[CLVIII] callback provenance");
+        }
         PHOENIX_XCIII_RING.with(|ring| {
             let ring = ring.borrow();
             eprintln!("[xciii] provenance-start count={}", ring.len());
@@ -152,6 +161,76 @@ fn phoenix_xciii_dump(cpu: &CpuState) {
 /// guest instruction bytes are never copied into diagnostics.
 fn guest_fault_context(cpu: &CpuState, memory: &GuestMemory) -> String {
     let rsp = cpu.get(Register::Rsp);
+
+    if cpu.rip == 0x15247af2d
+        && std::env::var_os("XENORA_CLV_ACCOUNTING_TRACE").is_some()
+    {
+        let start = rsp.checked_add(0x70)
+            .and_then(|at| memory.read_u64(at).ok());
+
+        let end = rsp.checked_add(0x78)
+            .and_then(|at| memory.read_u64(at).ok());
+
+        let global = memory.read_u64(0x1575e6ff0).ok();
+
+        let expected = rsp.checked_add(0x70);
+        let head = memory.read_u64(0x156843770).ok();
+        let free = memory.read_u64(0x156843360).ok();
+
+        eprintln!(
+            "[CLVII] tracker head={head:016x?} free={free:016x?} expected_account={expected:016x?}"
+        );
+
+        let mut node = head.unwrap_or(0);
+        let mut seen = Vec::new();
+
+        for index in 0..16 {
+            if node == 0 || seen.contains(&node) {
+                break;
+            }
+
+            seen.push(node);
+
+            let read = |offset: u64| {
+                node.checked_add(offset)
+                    .and_then(|at| memory.read_u64(at).ok())
+            };
+
+            let key = read(0);
+            let account = read(8);
+            let thread = read(16);
+            let next = read(24);
+
+            eprintln!(
+                "[CLVII] tracker index={index} node={node:#x} key={key:016x?} account={account:016x?} thread={thread:016x?} next={next:016x?} matching={}",
+                account.is_some() && account == expected
+            );
+
+            node = next.unwrap_or(0);
+        }
+
+
+        eprintln!(
+            "[CLV] accounting start={start:016x?} end={end:016x?} global={global:016x?}"
+        );
+
+        if let (Some(start), Some(end), Some(global)) =
+            (start, end, global)
+        {
+            let calculated = end
+                .wrapping_sub(start)
+                .wrapping_add(global);
+
+            eprintln!(
+                "[CLV] accounting delta={:#x} calculated={calculated:#x} actual_rax={:#x} limit={:#x}",
+                end.wrapping_sub(start),
+                cpu.get(Register::Rax),
+                0x1fffffu64
+            );
+        }
+    }
+
+
     let stack = (0..4u64)
         .map(|index| rsp.checked_add(index * 8).and_then(|at| memory.read_u64(at).ok()))
         .map(|value| value.map_or_else(|| "unreadable".to_owned(), |word| format!("{word:#x}")))
@@ -5249,6 +5328,89 @@ mod tests {
         assert_eq!(emitted[0], 0xa9bd7bfd); // stp x29, x30, [sp, #-48]!
         assert_eq!(emitted[emitted.len() - 2], 0xa8c37bfd); // ldp x29, x30, [sp], #48
         assert_eq!(*emitted.last().unwrap(), 0xd65f03c0); // ret
+    }
+
+    #[test]
+    fn phoenix_cxxxviii_clwb_execution() {
+        // mov r9, ENTRY; clwb [r9]; sfence; hlt
+        let mut code = vec![0x49, 0xB9];
+        code.extend_from_slice(&ENTRY.to_le_bytes());
+        code.extend_from_slice(&[
+            0x66, 0x41, 0x0F, 0xAE, 0x31,
+            0x0F, 0xAE, 0xF8,
+            0xF4,
+        ]);
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let outcome = engine.run(&mut cpu, &mut memory, 16);
+
+        assert_eq!(outcome.exit_reason, ExitReason::Halt);
+        assert_eq!(outcome.instructions_executed, 4);
+        assert_eq!(cpu.get(Register::R9), ENTRY);
+
+        agree_three_ways(
+            &code,
+            MemoryPermissions::READ_EXECUTE,
+            16,
+        );
+    }
+
+    #[test]
+    fn phoenix_cxxxix_clflushopt_execution() {
+        // mov r9, ENTRY; clflushopt [r9]; sfence; hlt
+        let mut code = vec![0x49, 0xB9];
+        code.extend_from_slice(&ENTRY.to_le_bytes());
+        code.extend_from_slice(&[
+            0x66, 0x41, 0x0F, 0xAE, 0x39,
+            0x0F, 0xAE, 0xF8,
+            0xF4,
+        ]);
+
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let outcome = engine.run(&mut cpu, &mut memory, 16);
+
+        assert_eq!(outcome.exit_reason, ExitReason::Halt);
+        assert_eq!(outcome.instructions_executed, 4);
+        assert_eq!(cpu.get(Register::R9), ENTRY);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+
+        agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, 16);
+    }
+
+    #[test]
+    fn phoenix_cxxxix_clflushopt_unmapped_fault() {
+        let code = [
+            0x49, 0xB9,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x66, 0x41, 0x0F, 0xAE, 0x39,
+            0xF4,
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let outcome = engine.run(&mut cpu, &mut memory, 16);
+
+        assert!(matches!(
+            outcome.exit_reason,
+            ExitReason::MemoryFault(_)
+        ));
+    }
+
+    #[test]
+    fn phoenix_cxxxviii_clwb_unmapped_fault() {
+        let code = [
+            0x49, 0xB9,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x66, 0x41, 0x0F, 0xAE, 0x31,
+            0xF4,
+        ];
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        let outcome = engine.run(&mut cpu, &mut memory, 16);
+
+        assert!(matches!(
+            outcome.exit_reason,
+            ExitReason::MemoryFault(_)
+        ));
     }
 
     #[test]

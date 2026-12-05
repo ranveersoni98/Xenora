@@ -1643,6 +1643,10 @@ fn native_metal_textured_draw_matches_references() {
                     Some((&texture, &sampler)),
                 )
             }
+            TextureFormat::R32Uint => Err(xenora_metal::MetalError {
+                operation: "integer texture format",
+                detail: "R32_UINT sampling is unsupported by the safe fixture backend".into(),
+            }),
             TextureFormat::Bc1Unorm => {
                 let row_pitch = width.div_ceil(4) * 8;
                 let desc = Bc1UploadDesc {

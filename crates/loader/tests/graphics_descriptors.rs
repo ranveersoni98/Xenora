@@ -329,7 +329,11 @@ fn null_srv_copied_after_recording_reads_zero_without_a_resource() {
         .cpu_descriptor_handle_for_heap_start(rig.srv_heap)
         .unwrap();
     rig.ctx
-        .create_null_shader_resource_view(SrvDimension::Texture2D, start.offset(1).unwrap())
+        .create_null_shader_resource_view(
+            SrvDimension::Texture2D,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            start.offset(1).unwrap(),
+        )
         .unwrap();
     rig.ctx
         .copy_descriptors_simple(rig.srv_heap, 0, 1, 1)
@@ -340,4 +344,66 @@ fn null_srv_copied_after_recording_reads_zero_without_a_resource() {
         .execute_command_list(rig.queue, rig.list, &rig.memory)
         .unwrap();
     assert_eq!(outcome.pixels, [0u8, 0, 0, 0].repeat(4));
+}
+
+#[test]
+fn null_srv_of_incompatible_dimension_is_rejected_at_execution() {
+    let mut rig = rig();
+    record(&mut rig).expect("record textured draw");
+    let start = rig
+        .ctx
+        .cpu_descriptor_handle_for_heap_start(rig.srv_heap)
+        .unwrap();
+    // Descriptor creation accepts every documented dimension. Binding it to
+    // the executing Texture2D.Sample contract must fail instead.
+    rig.ctx
+        .create_null_shader_resource_view(
+            SrvDimension::Texture2DArray,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            start.offset(1).unwrap(),
+        )
+        .unwrap();
+    rig.ctx
+        .copy_descriptors_simple(rig.srv_heap, 0, 1, 1)
+        .unwrap();
+    rig.ctx.close_command_list(rig.list).unwrap();
+    let error = rig
+        .ctx
+        .execute_command_list(rig.queue, rig.list, &rig.memory)
+        .unwrap_err();
+    assert!(
+        matches!(error, GraphicsError::Unsupported(_)),
+        "expected an explicit unsupported binding error, got {error:?}"
+    );
+}
+
+#[test]
+fn null_srv_of_integer_format_is_rejected_at_execution() {
+    let mut rig = rig();
+    record(&mut rig).expect("record textured draw");
+    let start = rig
+        .ctx
+        .cpu_descriptor_handle_for_heap_start(rig.srv_heap)
+        .unwrap();
+    // R32_UINT is a valid null descriptor, but an integer view is not
+    // interchangeable with the float sample contract the shader executes.
+    rig.ctx
+        .create_null_shader_resource_view(
+            SrvDimension::Texture2D,
+            42,
+            start.offset(1).unwrap(),
+        )
+        .unwrap();
+    rig.ctx
+        .copy_descriptors_simple(rig.srv_heap, 0, 1, 1)
+        .unwrap();
+    rig.ctx.close_command_list(rig.list).unwrap();
+    let error = rig
+        .ctx
+        .execute_command_list(rig.queue, rig.list, &rig.memory)
+        .unwrap_err();
+    assert!(
+        matches!(error, GraphicsError::Unsupported(_)),
+        "expected an explicit unsupported binding error, got {error:?}"
+    );
 }

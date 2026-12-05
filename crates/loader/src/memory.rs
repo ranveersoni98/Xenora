@@ -262,6 +262,24 @@ fn heap_commit(size: usize) -> usize {
         .unwrap_or(size)
 }
 const MAX_DYNAMIC_BYTES: usize = 64 * 1024 * 1024;
+
+// CLXVIII: bounded experimental virtual/XMem arena budget.
+// Heap and module-data budgets remain unchanged.
+fn clxviii_dynamic_budget(
+    allocation: AllocationKind,
+) -> usize {
+    if matches!(
+        allocation,
+        AllocationKind::Virtual | AllocationKind::Xmem
+    ) && std::env::var_os("XENORA_CLXVIII_XMEM_BUDGET")
+        .is_some_and(|v| v == "1")
+    {
+        128 * 1024 * 1024
+    } else {
+        MAX_DYNAMIC_BYTES
+    }
+}
+
 /// Host storage bound for each dynamic allocation kind.
 pub(crate) const DYNAMIC_BUDGET: u64 = MAX_DYNAMIC_BYTES as u64;
 /// How many regions at the front of the table a lookup checks in order before
@@ -1665,7 +1683,8 @@ impl GuestMemory {
     ) -> Result<u64, MemoryError> {
         // Bound retained host storage independently for each allocation kind.
         let allocated = self.dynamic_bytes(allocation);
-        if size > MAX_DYNAMIC_BYTES - allocated
+        if size > clxviii_dynamic_budget(allocation)
+            .saturating_sub(allocated)
             || (matches!(allocation, AllocationKind::Heap(_))
                 && self
                     .regions
@@ -2797,7 +2816,8 @@ impl GuestMemory {
         }
 
         let new_bytes: u64 = gaps.iter().map(|&(a, b)| b - a).sum();
-        let remaining = (MAX_DYNAMIC_BYTES - self.dynamic_bytes(AllocationKind::Virtual)) as u64;
+        let remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
+            .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual)) as u64;
         if new_bytes > remaining {
             return Err(VirtualError::OutOfMemory);
         }
@@ -2916,7 +2936,8 @@ impl GuestMemory {
                 .ok_or(VirtualError::InvalidParameter)?;
             end - base
         };
-        let remaining = (MAX_DYNAMIC_BYTES - self.dynamic_bytes(AllocationKind::Virtual)) as u64;
+        let remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
+            .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual)) as u64;
         if span > remaining {
             return Err(VirtualError::OutOfMemory);
         }
@@ -5656,5 +5677,55 @@ mod phoenix_cxiv_tests {
         assert!(m.cxiv_physical_pages.is_empty());
         assert_eq!(m.cxiv_allocate_pages(0x280, count, array), Ok(2));
         assert_ne!(m.read_u64(array).unwrap(), a);
+    }
+}
+
+
+#[cfg(test)]
+mod phoenix_clxviii_tests {
+    use super::*;
+
+    #[test]
+    fn phoenix_clxviii_arena_budget() {
+        let mut m = GuestMemory::new();
+
+        let existing = m.map_virtual_allocation(
+            0,
+            12288,
+            MemoryPermissions::READ_WRITE,
+        ).unwrap();
+
+        let result = m.map_xmem_allocation(
+            0,
+            64 * 1024 * 1024,
+            MemoryPermissions::READ_WRITE,
+        );
+
+        let enabled =
+            std::env::var_os("XENORA_CLXVIII_XMEM_BUDGET")
+                .is_some_and(|v| v == "1");
+
+        if enabled {
+            let arena = result.expect("64 MiB arena");
+            assert_eq!(arena & 0xffff, 0);
+
+            m.write_u8(arena, 0x5a).unwrap();
+            m.write_u8(arena + 0x3ffffff, 0xa5).unwrap();
+
+            assert_eq!(m.read_u8(arena), Ok(0x5a));
+            assert_eq!(m.read_u8(arena + 0x3ffffff), Ok(0xa5));
+
+            assert!(m.map_xmem_allocation(
+                0,
+                64 * 1024 * 1024,
+                MemoryPermissions::READ_WRITE,
+            ).is_err());
+
+            assert!(m.release_xmem_allocation(arena));
+        } else {
+            assert!(result.is_err());
+        }
+
+        assert!(m.release_virtual_allocation(existing));
     }
 }

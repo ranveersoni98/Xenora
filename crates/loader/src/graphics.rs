@@ -315,6 +315,8 @@ pub const DESCRIPTOR_HANDLE_INCREMENT: u32 = 32;
 pub const DESCRIPTOR_RANGE_OFFSET_APPEND: u32 = 0xffff_ffff;
 /// DXGI format code of `R8G8B8A8_UNORM`.
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+/// DXGI format code of `R32_UINT`.
+pub const DXGI_FORMAT_R32_UINT: u32 = 42;
 /// DXGI format code of `BC1_UNORM`.
 pub const DXGI_FORMAT_BC1_UNORM: u32 = 71;
 /// `D3D12_FILTER_MIN_MAG_MIP_POINT`.
@@ -416,14 +418,17 @@ impl GpuDescriptorHandle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureFormat {
     Rgba8Unorm,
+    R32Uint,
     Bc1Unorm,
 }
 
 impl TextureFormat {
-    /// The format for a DXGI format code, `R8G8B8A8_UNORM` (28) or `BC1_UNORM` (71).
+    /// The format for a DXGI format code, `R8G8B8A8_UNORM` (28),
+    /// `R32_UINT` (42) or `BC1_UNORM` (71).
     pub const fn from_dxgi(format: u32) -> Option<Self> {
         match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Some(Self::Rgba8Unorm),
+            DXGI_FORMAT_R32_UINT => Some(Self::R32Uint),
             DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
             _ => None,
         }
@@ -432,7 +437,7 @@ impl TextureFormat {
     /// Bytes of one level of `width` × `height` texels.
     pub const fn level_size(self, width: u32, height: u32) -> usize {
         match self {
-            Self::Rgba8Unorm => width as usize * height as usize * 4,
+            Self::Rgba8Unorm | Self::R32Uint => width as usize * height as usize * 4,
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
         }
     }
@@ -460,14 +465,43 @@ impl TextureFormat {
 }
 
 /// `D3D12_SRV_DIMENSION`.
+///
+/// Value 11 is `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`; it is
+/// not a buffer variant. Xenora recognises it so a raytracing descriptor fails
+/// with an explicit unsupported error instead of being reinterpreted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SrvDimension {
     Buffer,
     Texture1D,
+    Texture1DArray,
     Texture2D,
     Texture2DArray,
+    Texture2DMs,
+    Texture2DMsArray,
     Texture3D,
     TextureCube,
+    TextureCubeArray,
+    RaytracingAccelerationStructure,
+}
+
+impl SrvDimension {
+    /// Whether the executing 2D float texture pipeline can bind a view of this
+    /// dimension. The current shader ABI performs a `Texture2D.Sample`, so only
+    /// `TEXTURE2D` is compatible. Descriptor creation accepts the other
+    /// documented dimensions; that is a separate capability from shader
+    /// execution.
+    #[must_use]
+    pub const fn supports_texture2d_sample(self) -> bool {
+        matches!(self, Self::Texture2D)
+    }
+}
+
+/// Whether an SRV format can feed the executing float `Texture2D.Sample`
+/// contract. `R32_UINT` and other integer formats are sampled as integers and
+/// are not interchangeable with a float sample, even for a null view.
+#[must_use]
+pub const fn float_sample_compatible_format(format: u32) -> bool {
+    matches!(format, 28 | 29 | 40 | 45 | 71 | 87 | 91)
 }
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` for a single-level 2D texture.
@@ -860,6 +894,26 @@ impl RootSignature {
 /// One filled descriptor.
 #[derive(Clone, Copy, Debug)]
 enum Descriptor {
+    /// Large texture descriptor; native sampling remains unsupported.
+    LargeTextureSrv {
+        resource: GraphicsHandle,
+        _format: TextureFormat,
+        _first_mip: u32,
+        _mip_count: u32,
+    },
+    /// Resource-backed raw unordered access view.
+    RawBufferUav {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
+    /// Resource-backed raw buffer view.
+    /// Shader execution requires a compatible buffer binding.
+    RawBufferSrv {
+        resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
     Cbv {
         resource: GraphicsHandle,
         _offset: u64,
@@ -873,9 +927,12 @@ enum Descriptor {
         /// The view's most detailed mip, which a level-zero sample reads.
         level: u32,
     },
-    /// A typed null view. It owns no resource and samples as zero.
+    /// A typed null view. It owns no resource. The dimension and DXGI format
+    /// are retained so shader binding can reject a null view whose access
+    /// contract differs from the executing pipeline.
     NullSrv {
         dimension: SrvDimension,
+        format: u32,
     },
     Uav {
         resource: GraphicsHandle,
@@ -883,7 +940,13 @@ enum Descriptor {
         _stride_bytes: u32,
     },
     /// A null UAV owns no resource; unsupported UAV execution remains rejected.
-    NullUav,
+    /// The raw `D3D12_UAV_DIMENSION` and DXGI format are retained so descriptor
+    /// identity survives copies and diagnostics.
+    #[allow(dead_code)] // read once a UAV execution path exists
+    NullUav {
+        dimension: u32,
+        format: u32,
+    },
     Sampler(SamplerDesc),
 }
 
@@ -2319,6 +2382,20 @@ impl GraphicsContext {
     }
 
     /// Create committed resource (Buffer or Texture).
+    // Associate an already validated guest allocation with a texture shadow.
+    // This does not implement GPU tiling or coherent native Metal storage.
+    pub(crate) fn clxvi_bind_guest_backing(
+        &mut self, resource: GraphicsHandle, address: u64,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources.get_mut(&resource).ok_or(GraphicsError::InvalidResourceHandle)?;
+        if res.desc.dimension != ResourceDimension::Texture2D
+            || res.guest_backing_addr.is_some() || address == 0 || address % 65536 != 0 {
+            return Err(GraphicsError::Unsupported("invalid CLXVI backing"));
+        }
+        res.guest_backing_addr = Some(address);
+        Ok(())
+    }
+
     pub fn create_committed_resource(
         &mut self,
         device: GraphicsHandle,
@@ -2326,18 +2403,61 @@ impl GraphicsContext {
         initial_state: ResourceStates,
         guest_addr: Option<u64>,
     ) -> Result<GraphicsHandle, GraphicsError> {
+        let texture_format = (desc.dimension == ResourceDimension::Texture2D && desc.format_rgba8)
+            .then_some(TextureFormat::Rgba8Unorm);
+        self.create_committed_resource_with_texture_format(
+            device,
+            desc,
+            texture_format,
+            initial_state,
+            guest_addr,
+        )
+    }
+
+    /// Create a committed resource while recording the texel format of a 2D
+    /// texture. The guest resource path uses this for textures that are larger
+    /// than the bounded software texture cache, so descriptors and UAVs see the
+    /// same format metadata as for a mip-aware texture.
+    pub(crate) fn create_committed_resource_with_texture_format(
+        &mut self,
+        device: GraphicsHandle,
+        desc: ResourceDesc,
+        texture_format: Option<TextureFormat>,
+        initial_state: ResourceStates,
+        guest_addr: Option<u64>,
+    ) -> Result<GraphicsHandle, GraphicsError> {
         if !self.devices.contains_key(&device) {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
+        if texture_format.is_some() && desc.dimension != ResourceDimension::Texture2D {
+            return Err(GraphicsError::Unsupported(
+                "texel format on a non-texture resource",
+            ));
+        }
         let handle = self.allocate_handle();
-        let texture_format = (desc.dimension == ResourceDimension::Texture2D && desc.format_rgba8)
-            .then_some(TextureFormat::Rgba8Unorm);
-        let size = match desc.dimension {
-            ResourceDimension::Buffer => desc.width as usize,
-            ResourceDimension::Texture2D => (desc.width as usize) * (desc.height as usize) * 4,
-            _ => desc.width as usize,
+        let size = match (desc.dimension, texture_format) {
+            (ResourceDimension::Buffer, _) => usize::try_from(desc.width)
+                .map_err(|_| GraphicsError::Unsupported("buffer size"))?,
+            (ResourceDimension::Texture2D, Some(format)) => {
+                let width = u32::try_from(desc.width)
+                    .map_err(|_| GraphicsError::Unsupported("texture width"))?;
+                format.level_offset(width, desc.height, u32::from(desc.mip_levels.max(1)))
+            }
+            (ResourceDimension::Texture2D, None) => usize::try_from(desc.width)
+                .ok()
+                .and_then(|width| width.checked_mul(desc.height as usize))
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or(GraphicsError::Unsupported("texture size"))?,
+            _ => usize::try_from(desc.width)
+                .map_err(|_| GraphicsError::Unsupported("resource size"))?,
         };
-        let dxgi_format = if desc.format_rgba8 { 28 } else { 0 };
+        let dxgi_format = texture_format
+            .map(|format| match format {
+                TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+                TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
+                TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+            })
+            .unwrap_or(0);
         // CXXVIII: fail cleanly when the software shadow cannot be allocated.
         let mut shadow = Vec::new();
         shadow
@@ -3057,8 +3177,9 @@ impl GraphicsContext {
                 last_submitted_ns: 0,
                 last_gpu_completed_ns: 0,
                 dxgi_format: match format {
-                    TextureFormat::Rgba8Unorm => 28,
-                    TextureFormat::Bc1Unorm => 71,
+                    TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+                    TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
+                    TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
                 },
             },
         );
@@ -3387,6 +3508,22 @@ impl GraphicsContext {
         desc: &ShaderResourceViewDesc,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
+        self.create_shader_resource_view_impl(
+            resource,
+            desc,
+            dest,
+            std::env::var_os("XENORA_CLI_LARGE_SRV")
+                .is_some_and(|v| v == "1"),
+        )
+    }
+
+    fn create_shader_resource_view_impl(
+        &mut self,
+        resource: GraphicsHandle,
+        desc: &ShaderResourceViewDesc,
+        dest: CpuDescriptorHandle,
+        allow_large: bool,
+    ) -> Result<(), GraphicsError> {
         let res = self
             .resources
             .get(&resource)
@@ -3421,6 +3558,49 @@ impl GraphicsContext {
         let max = u64::from(MAX_TEXTURE_DIMENSION);
         if !(1..=max).contains(&res.desc.width) || !(1..=max).contains(&u64::from(res.desc.height))
         {
+            // Phoenix CLI: descriptor creation is independent
+            // of the currently supported shader execution subset.
+            if allow_large
+                && format == TextureFormat::Rgba8Unorm
+                && (1..=4096).contains(&res.desc.width)
+                && (1..=4096).contains(&res.desc.height)
+                && res.desc.mip_levels == 1
+                && desc.most_detailed_mip == 0
+                && matches!(desc.mip_levels, 1 | u32::MAX)
+            {
+                let bytes = res.desc.width
+                    .checked_mul(u64::from(res.desc.height))
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+
+                if bytes > res.data.len() as u64 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+
+                let device = res.device;
+                let width = res.desc.width;
+                let height = res.desc.height;
+
+                self.write_descriptor(
+                    dest,
+                    DescriptorHeapType::CbvSrvUav,
+                    Descriptor::LargeTextureSrv {
+                        resource,
+                        _format: format,
+                        _first_mip: 0,
+                        _mip_count: 1,
+                    },
+                    Some(device),
+                )?;
+
+                eprintln!(
+                    "[CLI] LargeTextureSrv resource={resource:?} width={width} height={height} bytes={bytes} dest={:#x}",
+                    dest.0
+                );
+
+                return Ok(());
+            }
+
             return Err(GraphicsError::Unsupported("texture size"));
         }
         self.write_descriptor(
@@ -3436,15 +3616,18 @@ impl GraphicsContext {
     }
 
     /// Install a validated null SRV without inventing a backing resource.
+    /// Creation records the declared dimension and format. Bind compatibility
+    /// is enforced when a pipeline attempts to sample the view.
     pub fn create_null_shader_resource_view(
         &mut self,
         dimension: SrvDimension,
+        format: u32,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::NullSrv { dimension },
+            Descriptor::NullSrv { dimension, format },
             None,
         )
     }
@@ -3452,12 +3635,14 @@ impl GraphicsContext {
     /// Install a validated null UAV without inventing a backing resource.
     pub fn create_null_unordered_access_view(
         &mut self,
+        dimension: u32,
+        format: u32,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::NullUav,
+            Descriptor::NullUav { dimension, format },
             None,
         )
     }
@@ -3476,6 +3661,95 @@ impl GraphicsContext {
     }
 
     /// `CreateConstantBufferView` into a `CBV_SRV_UAV` heap slot.
+    /// Create a validated raw buffer SRV over existing storage.
+    pub(crate) fn create_raw_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        if element_count == 0 || offset % 16 != 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let bytes = u64::from(element_count)
+            .checked_mul(4)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let end = offset.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let device = res.device;
+
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::RawBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn create_raw_buffer_unordered_access_view(
+        &mut self,
+        resource: GraphicsHandle,
+        offset: u64,
+        element_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources
+            .get(&resource)
+            .ok_or(GraphicsError::InvalidResourceHandle)?;
+
+        if res.desc.dimension != ResourceDimension::Buffer {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        if element_count == 0 || offset % 16 != 0 {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let bytes = u64::from(element_count)
+            .checked_mul(4)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        let end = offset.checked_add(bytes)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+
+        if end > res.desc.width {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+
+        let device = res.device;
+
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::RawBufferUav {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
+            Some(device),
+        )
+    }
+
     pub fn create_constant_buffer_view(
         &mut self,
         resource: GraphicsHandle,
@@ -4137,6 +4411,9 @@ impl GraphicsContext {
                     matches!(
                         slot,
                         Descriptor::Srv { resource: named, .. }
+                            | Descriptor::RawBufferSrv { resource: named, .. }
+                            | Descriptor::LargeTextureSrv { resource: named, .. }
+                            | Descriptor::RawBufferUav { resource: named, .. }
                             | Descriptor::Cbv { resource: named, .. }
                             | Descriptor::Uav { resource: named, .. }
                         if named == resource
@@ -5094,11 +5371,11 @@ impl GraphicsContext {
                     let (w, h) = (dst_res.desc.width as u32, dst_res.desc.height);
                     let (lw, lh) = TextureFormat::level_extent(w, h, *dst_mip);
                     let min_row_bytes = match format {
-                        TextureFormat::Rgba8Unorm => lw as usize * 4,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint => lw as usize * 4,
                         TextureFormat::Bc1Unorm => lw.div_ceil(4) as usize * 8,
                     };
                     let row_count = match format {
-                        TextureFormat::Rgba8Unorm => lh as usize,
+                        TextureFormat::Rgba8Unorm | TextureFormat::R32Uint => lh as usize,
                         TextureFormat::Bc1Unorm => lh.div_ceil(4) as usize,
                     };
                     let row_pitch = *row_pitch as usize;
@@ -5768,12 +6045,20 @@ impl GraphicsContext {
     ) -> Result<(), GraphicsError> {
         let srv_req = signature.srv.ok_or(GraphicsError::InvalidDescriptor)?;
         let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
-        if matches!(
-            srv,
-            Descriptor::NullSrv {
-                dimension: SrvDimension::Texture2D
+        // A null view owns no resource, but its declared dimension and format
+        // still have to match the executing sample contract. Descriptor
+        // creation accepts every documented dimension; shader binding does not.
+        if let Descriptor::NullSrv { dimension, format } = srv {
+            if !dimension.supports_texture2d_sample() {
+                return Err(GraphicsError::Unsupported(
+                    "null SRV dimension is incompatible with the 2D texture sample binding",
+                ));
             }
-        ) {
+            if !float_sample_compatible_format(format) {
+                return Err(GraphicsError::Unsupported(
+                    "null SRV format is incompatible with the 2D float sample binding",
+                ));
+            }
             return Ok(());
         }
         let Descriptor::Srv { resource, .. } = srv else {
@@ -5880,10 +6165,17 @@ impl GraphicsContext {
             return Err(GraphicsError::InvalidDescriptor);
         };
         let (format, width, height, bytes) = match srv {
-            Descriptor::NullSrv {
-                dimension: SrvDimension::Texture2D,
-            } => {
-                // A zero texel and a zero border make every sample zero.
+            Descriptor::NullSrv { dimension, format } => {
+                // A null view reads zero, but only under a compatible access
+                // contract. Revalidate here so a direct call path cannot feed a
+                // mismatched view into the 2D float sampler.
+                if !dimension.supports_texture2d_sample()
+                    || !float_sample_compatible_format(format)
+                {
+                    return Err(GraphicsError::Unsupported(
+                        "null SRV is incompatible with the 2D float sample pipeline",
+                    ));
+                }
                 sampler.border_color = [0.0; 4];
                 (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4])
             }
@@ -6299,6 +6591,12 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     }
     match texture.format {
         TextureFormat::Rgba8Unorm => Ok(texture.bytes.to_vec()),
+        // The software reference renders RGBA8 only. An integer texel cannot be
+        // reinterpreted as colour without inventing a conversion, so sampling a
+        // R32_UINT view through this path is an explicit unsupported operation.
+        TextureFormat::R32Uint => Err(GraphicsError::Unsupported(
+            "integer (R32_UINT) texture sampling in the RGBA8 reference renderer",
+        )),
         TextureFormat::Bc1Unorm => {
             let blocks_wide = width.div_ceil(4);
             let mut texels = vec![0; width * height * 4];
@@ -6329,6 +6627,193 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phoenix_cxxxix_large_texture_records_format_and_tight_mip_bytes() {
+        let mut graphics = GraphicsContext::new();
+        let device = graphics.create_device().unwrap();
+        let desc = |width, height, mip_levels, format_rgba8| ResourceDesc {
+            dimension: ResourceDimension::Texture2D,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels,
+            format_rgba8,
+        };
+        let bc1 = graphics
+            .create_committed_resource_with_texture_format(
+                device,
+                desc(128, 128, 3, false),
+                Some(TextureFormat::Bc1Unorm),
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        let r32 = graphics
+            .create_committed_resource_with_texture_format(
+                device,
+                desc(128, 64, 1, false),
+                Some(TextureFormat::R32Uint),
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        let bc1 = &graphics.resources[&bc1];
+        assert_eq!(bc1.texture_format, Some(TextureFormat::Bc1Unorm));
+        assert_eq!(bc1.dxgi_format, DXGI_FORMAT_BC1_UNORM);
+        assert_eq!(
+            bc1.data.len(),
+            TextureFormat::Bc1Unorm.level_offset(128, 128, 3)
+        );
+        assert_eq!(bc1.data.len(), 8_192 + 2_048 + 512);
+        let r32 = &graphics.resources[&r32];
+        assert_eq!(r32.texture_format, Some(TextureFormat::R32Uint));
+        assert_eq!(r32.dxgi_format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(r32.data.len(), 128 * 64 * 4);
+    }
+
+    #[test]
+    fn phoenix_cxliii_raw_buffer_srv_range_and_lifetime() {
+        let mut graphics = GraphicsContext::new();
+        let device = graphics.create_device().unwrap();
+
+        let resource = graphics.create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Buffer,
+                width: 4096,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            },
+            ResourceStates::COMMON,
+            None,
+        ).unwrap();
+
+        let heap = graphics
+            .create_com_descriptor_heap(device, 0, 4, true)
+            .unwrap();
+
+        let dest = graphics
+            .cpu_descriptor_handle_for_heap_start(heap)
+            .unwrap();
+
+        assert!(graphics
+            .create_raw_buffer_shader_resource_view(
+                resource, 0, 1025, dest
+            ).is_err());
+
+        assert!(graphics
+            .create_raw_buffer_shader_resource_view(
+                resource, 4, 16, dest
+            ).is_err());
+
+        graphics.create_raw_buffer_shader_resource_view(
+            resource, 0, 1024, dest
+        ).unwrap();
+
+        assert!(graphics.destroy_resource(resource).is_err());
+
+        graphics.create_null_constant_buffer_view(dest).unwrap();
+        graphics.destroy_resource(resource).unwrap();
+    }
+
+    #[test]
+    fn phoenix_cxlv_raw_buffer_uav_range_and_lifetime() {
+        let mut graphics = GraphicsContext::new();
+        let device = graphics.create_device().unwrap();
+
+        let resource = graphics.create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Buffer,
+                width: 4096,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            },
+            ResourceStates::COMMON,
+            None,
+        ).unwrap();
+
+        let heap = graphics
+            .create_com_descriptor_heap(device, 0, 4, true)
+            .unwrap();
+
+        let dest = graphics
+            .cpu_descriptor_handle_for_heap_start(heap)
+            .unwrap();
+
+        assert!(graphics
+            .create_raw_buffer_unordered_access_view(
+                resource, 0, 1025, dest
+            ).is_err());
+
+        assert!(graphics
+            .create_raw_buffer_unordered_access_view(
+                resource, 4, 16, dest
+            ).is_err());
+
+        graphics.create_raw_buffer_unordered_access_view(
+            resource, 0, 1024, dest
+        ).unwrap();
+
+        assert!(graphics.destroy_resource(resource).is_err());
+
+        graphics.create_null_constant_buffer_view(dest).unwrap();
+        graphics.destroy_resource(resource).unwrap();
+    }
+
+    #[test]
+    fn phoenix_cli_large_texture_srv() {
+        let mut graphics = GraphicsContext::new();
+        let device = graphics.create_device().unwrap();
+
+        let resource = graphics.create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Texture2D,
+                width: 128,
+                height: 128,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: true,
+            },
+            ResourceStates::COMMON,
+            None,
+        ).unwrap();
+
+        let heap = graphics
+            .create_com_descriptor_heap(device, 0, 4, true)
+            .unwrap();
+
+        let dest = graphics
+            .cpu_descriptor_handle_for_heap_start(heap)
+            .unwrap();
+
+        let desc = ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        };
+
+        assert!(graphics.create_shader_resource_view_impl(
+            resource, &desc, dest, false
+        ).is_err());
+
+        graphics.create_shader_resource_view_impl(
+            resource, &desc, dest, true
+        ).unwrap();
+
+        // The descriptor must retain a resource dependency.
+        assert!(graphics.destroy_resource(resource).is_err());
+
+        graphics.create_null_constant_buffer_view(dest).unwrap();
+        graphics.destroy_resource(resource).unwrap();
+    }
+
+    #[test]
     fn phoenix_cxxxii_null_views_copy_and_large_sparse_destination() {
         let mut graphics = GraphicsContext::new();
         let device = graphics.create_device().unwrap();
@@ -6343,10 +6828,14 @@ mod tests {
             .unwrap()
             .0;
         graphics
-            .create_null_shader_resource_view(SrvDimension::Texture2D, CpuDescriptorHandle(cpu))
+            .create_null_shader_resource_view(
+                SrvDimension::Texture2D,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                CpuDescriptorHandle(cpu),
+            )
             .unwrap();
         graphics
-            .create_null_unordered_access_view(CpuDescriptorHandle(cpu + 32))
+            .create_null_unordered_access_view(4, 28, CpuDescriptorHandle(cpu + 32))
             .unwrap();
         graphics
             .create_null_constant_buffer_view(CpuDescriptorHandle(cpu + 64))
@@ -6360,14 +6849,18 @@ mod tests {
                 .slots
                 .get(1_245_181),
             Some(Descriptor::NullSrv {
-                dimension: SrvDimension::Texture2D
+                dimension: SrvDimension::Texture2D,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
             })
         ));
         assert!(matches!(
             graphics.descriptor_heaps[&destination.id]
                 .slots
                 .get(1_245_182),
-            Some(Descriptor::NullUav)
+            Some(Descriptor::NullUav {
+                dimension: 4,
+                format: 28,
+            })
         ));
         assert!(matches!(
             graphics.descriptor_heaps[&destination.id]

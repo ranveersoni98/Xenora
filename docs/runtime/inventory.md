@@ -12,11 +12,11 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2233 |
+| Canonical services | 2239 |
 | Typed registry services | 1169 |
-| Manual code registrations | 1064 |
+| Manual code registrations | 1070 |
 | Canonical libraries | 68 |
-| Implemented | 435 |
+| Implemented | 441 |
 | Partial | 1719 |
 | Stub | 79 |
 | Data-import services | 24 |
@@ -81,7 +81,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
 | <code>xenora_fixture.dll</code> | <code>xenora-fixture</code> | 22 | 20 | 2 | 0 | 22 | 0 | 0 | 0 |
 | <code>xenora_gameinput_v0.dll</code> | <code>xenora-fixture</code> | 74 | 0 | 74 | 0 | 0 | 74 | 0 | 0 |
-| <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 88 | 0 | 88 | 0 | 88 | 0 | 0 | 0 |
+| <code>xenora_graphics.dll</code> | <code>xenora-fixture</code> | 94 | 0 | 94 | 0 | 94 | 0 | 0 | 0 |
 | <code>xenora_mf_attributes.dll</code> | <code>xenora-fixture</code> | 38 | 0 | 38 | 0 | 0 | 16 | 22 | 0 |
 | <code>xenora_mf_pcm.dll</code> | <code>xenora-fixture</code> | 91 | 0 | 91 | 0 | 0 | 40 | 51 | 0 |
 | <code>xenora_msvc_class_exception.dll</code> | <code>xenora-fixture</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |

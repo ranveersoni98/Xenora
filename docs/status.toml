@@ -55,6 +55,19 @@ limitations = "A synthetic ABI, not Direct3D 12, with three authored programs in
 test = "MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-loader --features gpu-tests --test guest_frame_scene --test frame_metal"
 
 [[feature]]
+id = "guest-raytracing"
+implementation = "implemented"
+correctness = "synthetic-guest-parity-passed"
+hardware_verification = "verified"
+hardware_target = "Apple M1 Max"
+claims = ["CLAIM-GUEST-RAYTRACING-METAL"]
+architecture = "arm64 macOS, synthetic PE32+ x86-64 guest"
+semantics = "Persistent triangle BLAS and instance TLAS with trace, scene update and destruction behind a synthetic Win64 guest ABI; deterministic software BVH and native Metal adapters"
+metal_mapping = "Native compute intersector over persistent primitive and instance acceleration structures"
+limitations = "64 BLAS, 16 TLAS, 64 MiB live structure budget, 1,024 instances, 65,536 rays per batch, synchronous operations. Local unambiguous-scene evidence on one Apple M1 Max with Metal API/shader validation, maintainer acceptance pending. Game execution unsupported. DXR and Xbox compatibility unverified."
+test = "MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-loader --features gpu-tests --test guest_raytracing -- --test-threads=1"
+
+[[feature]]
 id = "guest-cpp-path"
 implementation = "implemented"
 correctness = "guest-cpp-program-passed"

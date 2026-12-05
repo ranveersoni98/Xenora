@@ -6,6 +6,8 @@ pub mod blend;
 pub mod depth;
 pub mod graphics;
 pub mod indexed;
+pub mod raytracing;
+
 pub mod texture_sampling;
 
 use std::fmt;

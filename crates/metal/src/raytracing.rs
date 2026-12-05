@@ -15,14 +15,16 @@
 //! The input layouts are Xenora host contracts. They are not DXR or Xbox
 //! layouts, and results on Apple GPUs are not verification on Xbox hardware.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::{size_of, size_of_val};
 use std::ptr::NonNull;
+use std::sync::{Mutex, PoisonError};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::sel;
+use objc2::{Message, sel};
 use objc2_foundation::{NSArray, NSString};
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder,
@@ -35,6 +37,7 @@ use objc2_metal::{
 };
 
 use crate::compute::{MetalError, NativeCompute, compile_options, complete_command};
+use xenora_ref::raytracing as shared;
 
 /// Most triangles in one bottom-level structure.
 pub const MAX_TRIANGLES: usize = 1 << 16;
@@ -436,7 +439,7 @@ pub fn validate_instances(
                 "instance {number} has a transform element that is not finite and bounded"
             ));
         }
-        let determinant = linear_determinant(&instance.transform);
+        let determinant = shared::linear_determinant(&instance.transform);
         if determinant.abs() < MIN_TRANSFORM_DETERMINANT {
             return invalid(format!(
                 "instance {number} has a singular transform (determinant {determinant:e})"
@@ -444,13 +447,6 @@ pub fn validate_instances(
         }
     }
     Ok(())
-}
-
-fn linear_determinant(rows: &[[f32; 4]; 3]) -> f64 {
-    let m = |row: usize, column: usize| f64::from(rows[row][column]);
-    m(0, 0) * (m(1, 1) * m(2, 2) - m(1, 2) * m(2, 1))
-        - m(0, 1) * (m(1, 0) * m(2, 2) - m(1, 2) * m(2, 0))
-        + m(0, 2) * (m(1, 0) * m(2, 1) - m(1, 1) * m(2, 0))
 }
 
 fn bounded(value: f32) -> bool {
@@ -647,12 +643,64 @@ fn require_support(
 /// after Metal reports completion. That wait is the barrier between a
 /// bottom-level build, the top-level build that references it and the trace.
 pub struct RaytracingContext<'gpu> {
-    gpu: &'gpu NativeCompute,
-    pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    shader_validation: bool,
+    owned: OwnedRaytracingContext,
+    _gpu: &'gpu NativeCompute,
 }
 
 impl<'gpu> RaytracingContext<'gpu> {
+    /// Check device support and compile the intersection kernel.
+    pub fn new(gpu: &'gpu NativeCompute) -> Result<Self, RaytracingError> {
+        Ok(Self {
+            owned: OwnedRaytracingContext::new(gpu)?,
+            _gpu: gpu,
+        })
+    }
+
+    /// Whether shader validation was requested and reported active.
+    #[must_use]
+    pub const fn shader_validation_verified(&self) -> bool {
+        self.owned.shader_validation
+    }
+
+    /// Build a primitive acceleration structure from indexed triangles.
+    pub fn build_bottom_level(
+        &self,
+        geometry: &TriangleGeometry<'_>,
+        options: BuildOptions,
+    ) -> Result<BottomLevelAccelerationStructure, RaytracingError> {
+        self.owned
+            .build_bottom_level_with_limit(geometry, options, MAX_STRUCTURE_BYTES)
+    }
+
+    /// Build an instance acceleration structure over completed bottom-level structures.
+    pub fn build_top_level(
+        &self,
+        structures: &[&BottomLevelAccelerationStructure],
+        instances: &[Instance],
+    ) -> Result<TopLevelAccelerationStructure, RaytracingError> {
+        self.owned
+            .build_top_level_with_limit(structures, instances, MAX_STRUCTURE_BYTES, false)
+    }
+
+    /// Trace a batch and return its closest hits in input order.
+    pub fn trace(
+        &self,
+        scene: &TopLevelAccelerationStructure,
+        rays: &[Ray],
+        options: TraceOptions,
+    ) -> Result<Vec<Option<RayHit>>, RaytracingError> {
+        self.owned.trace(scene, rays, options)
+    }
+}
+
+struct OwnedRaytracingContext {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pipeline: Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    shader_validation: bool,
+}
+
+impl OwnedRaytracingContext {
     /// Check device support and compile the intersection kernel.
     ///
     /// # Errors
@@ -660,12 +708,30 @@ impl<'gpu> RaytracingContext<'gpu> {
     /// Returns [`RaytracingError::UnsupportedHardware`] when the device reports
     /// no ray tracing support, or a Metal error when compilation fails or a
     /// requested shader validation is not active.
-    pub fn new(gpu: &'gpu NativeCompute) -> Result<Self, RaytracingError> {
+    fn new(gpu: &NativeCompute) -> Result<Self, RaytracingError> {
+        let mut context = Self::uncompiled(gpu)?;
+        context.ensure_pipeline()?;
+        Ok(context)
+    }
+
+    fn uncompiled(gpu: &NativeCompute) -> Result<Self, RaytracingError> {
         require_support(gpu.supports_raytracing(), || gpu.device_name())?;
+        Ok(Self {
+            device: Message::retain(gpu.device()),
+            queue: Message::retain(gpu.queue()),
+            pipeline: None,
+            shader_validation: false,
+        })
+    }
+
+    fn ensure_pipeline(&mut self) -> Result<(), RaytracingError> {
+        if self.pipeline.is_some() {
+            return Ok(());
+        }
         autoreleasepool(|_| {
             let options = compile_options()?;
-            let library = gpu
-                .device()
+            let library = self
+                .device
                 .newLibraryWithSource_options_error(
                     &NSString::from_str(TRACE_KERNEL),
                     Some(&options),
@@ -681,8 +747,8 @@ impl<'gpu> RaytracingContext<'gpu> {
                 .ok_or_else(|| {
                     MetalError::new("newFunctionWithName", format!("missing {TRACE_ENTRY}"))
                 })?;
-            let pipeline = gpu
-                .device()
+            let pipeline = self
+                .device
                 .newComputePipelineStateWithFunction_error(&function)
                 .map_err(|error| {
                     MetalError::new(
@@ -694,31 +760,17 @@ impl<'gpu> RaytracingContext<'gpu> {
             if shader_validation {
                 require_active_validation(&pipeline)?;
             }
-            Ok(Self {
-                gpu,
-                pipeline,
-                shader_validation,
-            })
+            self.pipeline = Some(pipeline);
+            self.shader_validation = shader_validation;
+            Ok(())
         })
     }
 
-    /// Whether `MTL_SHADER_VALIDATION=1` was set and the trace pipeline reported
-    /// shader validation as enabled.
-    #[must_use]
-    pub const fn shader_validation_verified(&self) -> bool {
-        self.shader_validation
-    }
-
-    /// Build a primitive acceleration structure from indexed triangles.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RaytracingError::InvalidGeometry`] before any Metal call when
-    /// the input is invalid, or a resource or Metal error from the build.
-    pub fn build_bottom_level(
+    fn build_bottom_level_with_limit(
         &self,
         geometry: &TriangleGeometry<'_>,
         options: BuildOptions,
+        byte_limit: usize,
     ) -> Result<BottomLevelAccelerationStructure, RaytracingError> {
         let triangle_count = geometry.validate()?;
         autoreleasepool(|_| {
@@ -737,7 +789,7 @@ impl<'gpu> RaytracingContext<'gpu> {
             let geometries = NSArray::from_retained_slice(&[Retained::into_super(triangles)]);
             descriptor.setGeometryDescriptors(Some(&geometries));
 
-            let (mut structure, mut report) = self.build(&descriptor)?;
+            let (mut structure, mut report) = self.build(&descriptor, byte_limit)?;
             if options.compact {
                 let (compacted, bytes) = self.compact(&structure, report.structure_bytes)?;
                 structure = compacted;
@@ -751,25 +803,28 @@ impl<'gpu> RaytracingContext<'gpu> {
         })
     }
 
-    /// Build an instance acceleration structure over completed bottom-level
-    /// structures.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RaytracingError::InvalidInstance`] or
-    /// [`RaytracingError::DeviceMismatch`] before any build, or a resource or
-    /// Metal error from the build.
-    pub fn build_top_level(
+    fn build_top_level_with_limit(
         &self,
         structures: &[&BottomLevelAccelerationStructure],
         instances: &[Instance],
+        byte_limit: usize,
+        world_facing: bool,
     ) -> Result<TopLevelAccelerationStructure, RaytracingError> {
         validate_instances(structures.len(), instances)?;
         autoreleasepool(|_| {
             for bottom in structures {
                 self.require_same_device(&bottom.structure)?;
             }
-            let records: Vec<_> = instances.iter().map(Instance::native).collect();
+            let records: Vec<_> = instances.iter().map(|instance| {
+                let mut native = instance.native();
+                // The shared guest contract defines facing in world space.
+                // Reflection reverses winding, so override Metal's default
+                // object-space winding only for these guest instances.
+                if world_facing && shared::linear_determinant(&instance.transform) < 0.0 {
+                    native.options |= MTLAccelerationStructureInstanceOptions::TriangleFrontFacingWindingCounterClockwise;
+                }
+                native
+            }).collect();
             let instance_buffer = self.input_buffer(plain_bytes(&records))?;
             let bottom_level: Vec<Structure> = structures
                 .iter()
@@ -790,7 +845,7 @@ impl<'gpu> RaytracingContext<'gpu> {
                 >());
             }
 
-            let (structure, report) = self.build(&descriptor)?;
+            let (structure, report) = self.build(&descriptor, byte_limit)?;
             Ok(TopLevelAccelerationStructure {
                 structure,
                 instance_triangles: instances
@@ -817,6 +872,12 @@ impl<'gpu> RaytracingContext<'gpu> {
         options: TraceOptions,
     ) -> Result<Vec<Option<RayHit>>, RaytracingError> {
         validate_rays(rays)?;
+        let pipeline = self.pipeline.as_ref().ok_or_else(|| {
+            MetalError::new(
+                "ray tracing pipeline",
+                "intersection pipeline is not initialized",
+            )
+        })?;
         autoreleasepool(|_| {
             self.require_same_device(&scene.structure)?;
             let records: Vec<RayRecord> = rays.iter().map(RayRecord::from).collect();
@@ -839,7 +900,7 @@ impl<'gpu> RaytracingContext<'gpu> {
             let encoder = command.computeCommandEncoder().ok_or_else(|| {
                 MetalError::new("computeCommandEncoder", "encoder creation failed")
             })?;
-            encoder.setComputePipelineState(&self.pipeline);
+            encoder.setComputePipelineState(pipeline);
             // SAFETY: The indices and record layouts match the trusted kernel.
             // Both buffers hold `rays.len()` records, the parameter bytes are
             // copied during the call, and the scene and every structure it
@@ -860,8 +921,7 @@ impl<'gpu> RaytracingContext<'gpu> {
                 encoder
                     .useResource_usage(ProtocolObject::from_ref(&**bottom), MTLResourceUsage::Read);
             }
-            let group = self
-                .pipeline
+            let group = pipeline
                 .maxTotalThreadsPerThreadgroup()
                 .min(MAX_TRACE_THREADS_PER_GROUP);
             encoder.dispatchThreads_threadsPerThreadgroup(row(rays.len()), row(group));
@@ -873,7 +933,7 @@ impl<'gpu> RaytracingContext<'gpu> {
     }
 
     fn require_same_device(&self, structure: &Structure) -> Result<(), RaytracingError> {
-        if structure.device().registryID() == self.gpu.device().registryID() {
+        if structure.device().registryID() == self.device.registryID() {
             Ok(())
         } else {
             Err(RaytracingError::DeviceMismatch)
@@ -884,7 +944,7 @@ impl<'gpu> RaytracingContext<'gpu> {
         // SAFETY: Metal copies exactly `bytes.len()` initialized bytes from the
         // live slice during this call. Callers never pass an empty slice.
         unsafe {
-            self.gpu.device().newBufferWithBytes_length_options(
+            self.device.newBufferWithBytes_length_options(
                 NonNull::from(bytes).cast::<c_void>(),
                 bytes.len(),
                 MTLResourceOptions::StorageModeShared,
@@ -894,8 +954,7 @@ impl<'gpu> RaytracingContext<'gpu> {
     }
 
     fn command_buffer(&self) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, MetalError> {
-        self.gpu
-            .queue()
+        self.queue
             .commandBuffer()
             .ok_or_else(|| MetalError::new("commandBuffer", "command buffer creation failed"))
     }
@@ -921,8 +980,7 @@ impl<'gpu> RaytracingContext<'gpu> {
     }
 
     fn allocate_structure(&self, bytes: usize) -> Result<Structure, MetalError> {
-        self.gpu
-            .device()
+        self.device
             .newAccelerationStructureWithSize(bytes)
             .ok_or_else(|| {
                 MetalError::new(
@@ -935,25 +993,29 @@ impl<'gpu> RaytracingContext<'gpu> {
     fn build(
         &self,
         descriptor: &MTLAccelerationStructureDescriptor,
+        byte_limit: usize,
     ) -> Result<(Structure, BuildReport), RaytracingError> {
         let sizes = self
-            .gpu
-            .device()
+            .device
             .accelerationStructureSizesWithDescriptor(descriptor);
         let structure_bytes = sizes.accelerationStructureSize;
         let scratch_bytes = sizes.buildScratchBufferSize;
         if structure_bytes == 0
-            || structure_bytes > MAX_STRUCTURE_BYTES
+            || structure_bytes > byte_limit
             || scratch_bytes > MAX_STRUCTURE_BYTES
         {
             return Err(RaytracingError::ResourceLimit(format!(
-                "build needs {structure_bytes} structure and {scratch_bytes} scratch bytes, limit {MAX_STRUCTURE_BYTES}"
+                "build needs {structure_bytes} structure and {scratch_bytes} scratch bytes, structure limit {byte_limit}, scratch limit {MAX_STRUCTURE_BYTES}"
             )));
         }
         let structure = self.allocate_structure(structure_bytes)?;
+        if structure.size() > byte_limit {
+            return Err(RaytracingError::ResourceLimit(format!(
+                "allocated structure exceeds {byte_limit} bytes"
+            )));
+        }
         let scratch = self
-            .gpu
-            .device()
+            .device
             .newBufferWithLength_options(
                 scratch_bytes.max(1),
                 MTLResourceOptions::StorageModePrivate,
@@ -1005,6 +1067,329 @@ impl<'gpu> RaytracingContext<'gpu> {
                 .copyAndCompactAccelerationStructure_toAccelerationStructure(source, &destination);
         })?;
         Ok((destination, bytes))
+    }
+}
+
+/// Maximum live bottom-level structures in a persistent backend.
+const MAX_LIVE_BLAS: usize = shared::MAX_BOTTOM_LEVEL_STRUCTURES;
+/// Maximum live top-level structures in a persistent backend.
+const MAX_LIVE_TLAS: usize = shared::MAX_TOP_LEVEL_STRUCTURES;
+
+struct PersistentScene {
+    scene: TopLevelAccelerationStructure,
+    bottom_handles: Vec<u64>,
+}
+
+/// Persistent guest-facing implementation of the shared ray tracing contract.
+/// Each successful build owns a native acceleration structure until destruction.
+/// The context retains the device and queue independently of the caller.
+pub struct PersistentRaytracingBackend {
+    state: Mutex<PersistentState>,
+}
+
+struct PersistentState {
+    context: OwnedRaytracingContext,
+    bottom: BTreeMap<u64, BottomLevelAccelerationStructure>,
+    top: BTreeMap<u64, PersistentScene>,
+    next_handle: u64,
+}
+
+// SAFETY: Metal resource objects may move between threads. All access to
+// this state is serialized by its owning mutex, and every submitted command
+// completes before the state can be moved or accessed by another thread.
+unsafe impl Send for PersistentState {}
+
+impl PersistentRaytracingBackend {
+    /// Retain the native device and queue if the device reports ray tracing support.
+    /// The first BLAS creation compiles the intersection pipeline, keeping
+    /// initialization failures local to the ray tracing service.
+    pub fn new(gpu: &NativeCompute) -> Result<Self, RaytracingError> {
+        Ok(Self {
+            state: Mutex::new(PersistentState {
+                context: OwnedRaytracingContext::uncompiled(gpu)?,
+                bottom: BTreeMap::new(),
+                top: BTreeMap::new(),
+                next_handle: 1,
+            }),
+        })
+    }
+}
+
+impl PersistentState {
+    fn available_bytes(&self) -> usize {
+        autoreleasepool(|_| {
+            let bottom: usize = self.bottom.values().map(|blas| blas.structure.size()).sum();
+            let top: usize = self
+                .top
+                .values()
+                .map(|tlas| tlas.scene.structure.size())
+                .sum();
+            MAX_STRUCTURE_BYTES - bottom - top
+        })
+    }
+
+    fn next_handle(&self) -> Result<u64, shared::RaytracingError> {
+        if self.next_handle == u64::MAX {
+            return Err(shared::RaytracingError::ResourceLimit(
+                "handle space exhausted".into(),
+            ));
+        }
+        Ok(self.next_handle)
+    }
+
+    fn build_scene(
+        &self,
+        structures: &[u64],
+        instances: &[shared::Instance],
+    ) -> Result<PersistentScene, shared::RaytracingError> {
+        if structures.len() > MAX_BOTTOM_LEVEL_STRUCTURES || instances.len() > MAX_INSTANCES {
+            return Err(shared::RaytracingError::InvalidInstance(
+                "too many structures or instances".into(),
+            ));
+        }
+        let bottom: Vec<_> = structures
+            .iter()
+            .map(|handle| {
+                self.bottom
+                    .get(handle)
+                    .ok_or(shared::RaytracingError::InvalidHandle)
+            })
+            .collect::<Result<_, _>>()?;
+        let instances: Vec<_> = instances
+            .iter()
+            .map(|instance| Instance {
+                transform: instance.transform,
+                structure_index: instance.structure_index,
+                mask: instance.mask,
+                options: InstanceOptions {
+                    opaque: instance.options.opaque,
+                    disable_triangle_culling: instance.options.disable_triangle_culling,
+                },
+            })
+            .collect();
+        // The old scene remains live during an update until the replacement
+        // has completed. Its allocation counts against the budget here.
+        let scene = self.context.build_top_level_with_limit(
+            &bottom,
+            &instances,
+            self.available_bytes(),
+            true,
+        )?;
+        Ok(PersistentScene {
+            scene,
+            bottom_handles: structures.to_vec(),
+        })
+    }
+}
+
+impl From<RaytracingError> for shared::RaytracingError {
+    fn from(error: RaytracingError) -> Self {
+        match error {
+            RaytracingError::UnsupportedHardware { .. } => Self::UnsupportedHardware,
+            RaytracingError::InvalidGeometry(detail) => Self::InvalidGeometry(detail),
+            RaytracingError::InvalidInstance(detail) => Self::InvalidInstance(detail),
+            RaytracingError::InvalidRay(detail) => Self::InvalidRay(detail),
+            RaytracingError::ResourceLimit(detail) => Self::ResourceLimit(detail),
+            other => Self::Backend(other.to_string()),
+        }
+    }
+}
+
+impl PersistentState {
+    fn create_blas(
+        &mut self,
+        geometry: &shared::TriangleGeometry<'_>,
+    ) -> Result<u64, shared::RaytracingError> {
+        if self.bottom.len() >= MAX_LIVE_BLAS {
+            return Err(shared::RaytracingError::ResourceLimit(
+                "live BLAS limit".into(),
+            ));
+        }
+        let handle = self.next_handle()?;
+        let geometry = TriangleGeometry {
+            vertices: geometry.vertices,
+            vertex_count: geometry.vertex_count,
+            vertex_stride: geometry.vertex_stride,
+            indices: match geometry.indices {
+                shared::TriangleIndices::U16(indices) => TriangleIndices::U16(indices),
+                shared::TriangleIndices::U32(indices) => TriangleIndices::U32(indices),
+            },
+            opaque: geometry.opaque,
+        };
+        // Refuse malformed input before compiling the optional pipeline.
+        geometry.validate()?;
+        self.context.ensure_pipeline()?;
+        let blas = self.context.build_bottom_level_with_limit(
+            &geometry,
+            BuildOptions::default(),
+            self.available_bytes(),
+        )?;
+        self.bottom.insert(handle, blas);
+        self.next_handle += 1;
+        Ok(handle)
+    }
+
+    fn create_tlas(
+        &mut self,
+        structures: &[u64],
+        instances: &[shared::Instance],
+    ) -> Result<u64, shared::RaytracingError> {
+        if self.top.len() >= MAX_LIVE_TLAS {
+            return Err(shared::RaytracingError::ResourceLimit(
+                "live TLAS limit".into(),
+            ));
+        }
+        let handle = self.next_handle()?;
+        let scene = self.build_scene(structures, instances)?;
+        self.top.insert(handle, scene);
+        self.next_handle += 1;
+        Ok(handle)
+    }
+
+    fn update_tlas(
+        &mut self,
+        handle: u64,
+        structures: &[u64],
+        instances: &[shared::Instance],
+    ) -> Result<(), shared::RaytracingError> {
+        if !self.top.contains_key(&handle) {
+            return Err(shared::RaytracingError::InvalidHandle);
+        }
+        let scene = self.build_scene(structures, instances)?;
+        autoreleasepool(|_| drop(self.top.insert(handle, scene)));
+        Ok(())
+    }
+
+    fn trace(
+        &self,
+        handle: u64,
+        rays: &[shared::Ray],
+        options: shared::TraceOptions,
+    ) -> Result<Vec<Option<shared::RayHit>>, shared::RaytracingError> {
+        let scene = &self
+            .top
+            .get(&handle)
+            .ok_or(shared::RaytracingError::InvalidHandle)?
+            .scene;
+        if rays.len() > MAX_RAYS {
+            return Err(shared::RaytracingError::InvalidRay(
+                "ray batch exceeds limit".into(),
+            ));
+        }
+        let rays: Vec<_> = rays
+            .iter()
+            .map(|ray| Ray {
+                origin: ray.origin,
+                direction: ray.direction,
+                t_min: ray.t_min,
+                t_max: ray.t_max,
+                mask: ray.mask,
+            })
+            .collect();
+        let options = TraceOptions {
+            cull: match options.cull {
+                shared::CullFaces::None => CullFaces::None,
+                shared::CullFaces::Back => CullFaces::Back,
+                shared::CullFaces::Front => CullFaces::Front,
+            },
+            opaque_only: options.opaque_only,
+        };
+        let hits = self.context.trace(scene, &rays, options)?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| {
+                hit.map(|hit| shared::RayHit {
+                    distance: hit.distance,
+                    primitive_id: hit.primitive_id,
+                    instance_id: hit.instance_id,
+                    barycentric: hit.barycentric,
+                })
+            })
+            .collect())
+    }
+
+    fn destroy(&mut self, handle: u64) -> Result<(), shared::RaytracingError> {
+        if self
+            .top
+            .values()
+            .any(|scene| scene.bottom_handles.contains(&handle))
+        {
+            return Err(shared::RaytracingError::Lifetime);
+        }
+        autoreleasepool(|_| {
+            if self.top.remove(&handle).is_some() || self.bottom.remove(&handle).is_some() {
+                Ok(())
+            } else {
+                Err(shared::RaytracingError::InvalidHandle)
+            }
+        })
+    }
+}
+
+impl shared::Backend for PersistentRaytracingBackend {
+    fn supported(&self) -> bool {
+        true
+    }
+
+    fn create_blas(
+        &mut self,
+        geometry: &shared::TriangleGeometry<'_>,
+    ) -> Result<u64, shared::RaytracingError> {
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .create_blas(geometry)
+    }
+
+    fn create_tlas(
+        &mut self,
+        structures: &[u64],
+        instances: &[shared::Instance],
+    ) -> Result<u64, shared::RaytracingError> {
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .create_tlas(structures, instances)
+    }
+
+    fn update_tlas(
+        &mut self,
+        handle: u64,
+        structures: &[u64],
+        instances: &[shared::Instance],
+    ) -> Result<(), shared::RaytracingError> {
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update_tlas(handle, structures, instances)
+    }
+
+    fn trace(
+        &self,
+        handle: u64,
+        rays: &[shared::Ray],
+        options: shared::TraceOptions,
+    ) -> Result<Vec<Option<shared::RayHit>>, shared::RaytracingError> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .trace(handle, rays, options)
+    }
+
+    fn destroy(&mut self, handle: u64) -> Result<(), shared::RaytracingError> {
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .destroy(handle)
+    }
+}
+
+impl Drop for PersistentState {
+    fn drop(&mut self) {
+        autoreleasepool(|_| {
+            self.top.clear();
+            self.bottom.clear();
+        });
     }
 }
 

@@ -54,6 +54,11 @@ cargo test --locked -p xenora-metal --features gpu-tests --test raytracing --no-
 timeout 120s cargo test --locked -p xenora-metal --features gpu-tests --test raytracing -- \
     --nocapture --test-threads=1
 
+# Original guest BLAS/TLAS witness, including CPU and Metal parity (#2888).
+cargo test --locked -p xenora-loader --features gpu-tests --test guest_raytracing --no-run
+timeout 120s cargo test --locked -p xenora-loader --features gpu-tests --test guest_raytracing -- \
+    --nocapture --test-threads=1
+
 cargo test --locked -p xenora-loader --features gpu-tests --test dbt_render --no-run
 timeout 30s cargo test --locked -p xenora-loader --features gpu-tests --test dbt_render -- \
     --nocapture --test-threads=1

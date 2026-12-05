@@ -184,6 +184,18 @@ fn instance_transforms_must_be_finite_and_invertible() {
     collapsed.transform[1] = collapsed.transform[0];
     refused_instances(1, &[collapsed], "singular");
 
+    // The third row is exactly the sum of the first two. Naive triple
+    // products in binary64 can suffer cancellation and report a nonzero determinant.
+    let singular = Instance {
+        transform: [
+            [3127531.0, 4495856.0, 2618440.0, 0.0],
+            [3407625.0, 2471825.0, 3240190.0, 0.0],
+            [6535156.0, 6967681.0, 5858630.0, 0.0],
+        ],
+        ..instance()
+    };
+    refused_instances(1, &[singular], "singular");
+
     let mut mirrored = instance();
     mirrored.transform[0][0] = -1.0;
     validate_instances(1, &[mirrored]).expect("a mirrored transform is invertible");

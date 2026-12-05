@@ -2614,10 +2614,23 @@ format.
 
 ## Native Metal ray tracing (`xenora_metal::raytracing`)
 
-A host interface for trusted callers that builds Metal acceleration structures
-over triangles and traces bounded ray batches from compute. It is not DXR or an
-Xbox layout, and no guest or loader path calls it. The CPU reference structures
-in `xenora-loader` are separate and unchanged.
+A host interface for authored triangle geometry that builds Metal acceleration
+structures and traces bounded ray batches from compute. The persistent
+`PersistentRaytracingBackend` implements the same bounded tracing contract as
+`xenora_ref::raytracing::SoftwareBackend` and backs the synthetic
+[guest triangle ray tracing ABI](runtime/guest-raytracing.md) in
+`xenora_graphics.dll`. These are Xenora layouts.
+
+Persistent BLAS and TLAS handles remain live until destroyed. A TLAS retains
+its listed BLAS objects and a rebuild replaces only the TLAS after success.
+The persistent context limits live BLAS to 64, live TLAS to 16 and aggregate
+Metal acceleration structure storage to 64 MiB. The software backend builds
+median-split AABB hierarchies at both levels and uses binary64 ray and
+triangle mathematics. Both backends reject exactly singular binary32 affine
+transforms using an error-free determinant expansion. The guest ABI requires
+finite interval endpoints. The persistent native adapter reports capability
+at installation and compiles its intersection pipeline on the first valid
+BLAS creation; the host context retains eager compile and validation.
 
 ### Capability
 
@@ -2654,7 +2667,9 @@ barycentric weights of triangle vertices 1 and 2.
 `TraceOptions` can cull front or back faces, following the Metal intersector's
 default winding, and can skip triangles that are not effectively opaque;
 otherwise every triangle is treated as opaque. No intersection functions are
-bound.
+bound. Persistent guest traces define facing in world space, including
+a winding override for negative-determinant instance transforms. The original
+host trace keeps Metal's default facing convention.
 
 Each build, compaction step and trace commits its own command buffer and waits
 for completion, so bottom-level builds have finished before a top-level build
@@ -2683,9 +2698,20 @@ instance masks, interval limits, culling and opacity options, the triangle,
 instance and ray limits, and recovery after refused requests. CPU-only tests
 cover the input contracts and hand-worked answers of the reference.
 
-Not covered: a device without ray tracing support (the refusal is tested only
-through the capability check itself), any other Apple GPU, behaviour exactly on
-a shared edge or interval limit, which side Metal calls the front, refit, motion,
+The persistent adapter adds three focused native tests with class A local
+evidence on the same Apple M1 Max, covering software/oracle trace parity
+and replacement, world-space culling of reflected instances, count and
+allocation budget refusal and recovery. The allocation test measured
+11,535,104 bytes for each 65,536-triangle BLAS and admitted five under the
+64 MiB cap; a sixth was refused, then destruction allowed a new build.
+The PE witness tests also passed under the interpreter and the ARM64 DBT
+with both backends (`CLAIM-GUEST-RAYTRACING-METAL`).
+The [guest contract](runtime/guest-raytracing.md) specifies the record layouts
+and evidence boundaries.
+
+Not covered: an actual device without ray tracing support (the refusal is tested
+through the capability check or absent adapter), any other Apple GPU, behaviour
+exactly on a shared edge or interval limit, refit, motion,
 curve or bounding-box geometry, intersection functions, ray tracing from render
 stages, performance and Xbox behaviour. Independent acceptance is pending
 (#2868).

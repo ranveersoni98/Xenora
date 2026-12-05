@@ -284,6 +284,16 @@ test = "MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-
 uncertainty = "One original scene and one Apple GPU. The programs are authored for a synthetic interface, undecided boundary pixels are excluded from the ray-cast comparison, and a bounded number of edge pixels may differ from the software reference. No console hardware was observed and no commercial-title compatibility is claimed."
 
 [[claim]]
+id = "CLAIM-GUEST-RAYTRACING-METAL"
+class = "A"
+claim = "An original freestanding PE32+ x86-64 guest exercised the synthetic triangle ray tracing ABI on the interpreter, ARM64 DBT with the software BVH, and ARM64 DBT with native Metal. Forty primary, shadow and opacity-filtered hit records matched independently calculated identifiers and distances/barycentrics within the documented tolerance, and sixteen RGBA8 pixels matched exactly across two TLAS placements."
+sources = ["fixtures/pe/guest-raytracing.c", "crates/loader/tests/guest_raytracing.rs", "crates/ref/tests/raytracing.rs", "crates/metal/tests/native/raytracing.rs", "docs/runtime/guest-raytracing.md"]
+retrieved = "2026-12-05"
+architecture = "Apple M1 Max, macOS 27.2.1, native aarch64-apple-darwin Rust 1.100.0, Homebrew clang 23.1.6, Metal API and shader validation"
+test = "MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p xenora-loader --features gpu-tests --test guest_raytracing -- --test-threads=1"
+uncertainty = "One original bounded scene and one Apple GPU. Hit IDs and pixels are exact; distances and barycentrics have 1e-4 tolerances. Shared edges, equal-distance hits, extreme ill-conditioned affine transforms and other GPUs are outside this parity evidence. Dedicated ray tracing hardware, DXR and Xbox compatibility remain unverified. Game execution remains unsupported. Maintainer acceptance is pending."
+
+[[claim]]
 id = "CLAIM-GUEST-CPP-PATH"
 class = "A"
 claim = "An original mingw-w64 C++ guest program ran through the loader and the ARM64 dynamic binary translation at four optimisation levels, created a second guest thread, read a thread-local variable per thread, wrote and read back a file, and ended with its own exit status."

@@ -543,6 +543,14 @@ fn install_metal(services: &ServicesState, native_draws: Arc<AtomicUsize>) -> Re
     graphics
         .set_frame_backend(frame)
         .map_err(|error| format!("Metal frame: {error}"))?;
+    let raytracing = if gpu.supports_raytracing() {
+        Some(
+            xenora_metal::raytracing::PersistentRaytracingBackend::new(&gpu)
+                .map_err(|error| format!("Metal ray tracing: {error}"))?,
+        )
+    } else {
+        None
+    };
     graphics.set_metal_backend(move |vertices, (width, height), clear| {
         let pixels = gpu
             .render_rgba8(
@@ -557,5 +565,10 @@ fn install_metal(services: &ServicesState, native_draws: Arc<AtomicUsize>) -> Re
         native_draws.fetch_add(1, Ordering::Relaxed);
         Ok(pixels)
     });
+    if let Some(backend) = raytracing {
+        graphics
+            .set_raytracing_backend(backend)
+            .map_err(|error| format!("Metal ray tracing: {error}"))?;
+    }
     Ok(())
 }

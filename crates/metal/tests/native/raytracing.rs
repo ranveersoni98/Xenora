@@ -963,3 +963,424 @@ fn refused_requests_leave_the_context_usable() {
         .expect("trace after refusals");
     assert!(found[0].is_some());
 }
+
+#[test]
+fn persistent_backend_scene_updates_and_shadow_batches() {
+    use shared::Backend;
+    use xenora_metal::raytracing::PersistentRaytracingBackend;
+    use xenora_ref::raytracing as shared;
+
+    let gpu = gpu();
+    let mut metal = PersistentRaytracingBackend::new(&gpu).expect("persistent native context");
+    let mut software = shared::SoftwareBackend::default();
+    assert!(metal.supported());
+    // Verify the native context retains its command resources itself.
+    drop(gpu);
+
+    let meshes = [triangle(false), triangle(true)];
+    let mut placements = [
+        placed(0, translation(0.0, 0.0, 1.0), 1),
+        placed(1, IDENTITY_TRANSFORM, 3),
+    ];
+    let mut native_handles = Vec::new();
+    let mut software_handles = Vec::new();
+    for mesh in &meshes {
+        let vertices: Vec<_> = mesh
+            .positions
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let indices: Vec<_> = mesh.triangles.iter().flatten().copied().collect();
+        let geometry = shared::TriangleGeometry {
+            vertices: &vertices,
+            vertex_count: mesh.positions.len(),
+            vertex_stride: 12,
+            indices: shared::TriangleIndices::U32(&indices),
+            opaque: mesh.opaque,
+        };
+        native_handles.push(metal.create_blas(&geometry).expect("native BLAS"));
+        software_handles.push(software.create_blas(&geometry).expect("software BLAS"));
+    }
+    let instances_of = |placements: &[oracle::Placement]| {
+        placements
+            .iter()
+            .map(|placement| shared::Instance {
+                transform: placement.rows,
+                structure_index: placement.mesh as u32,
+                mask: placement.mask,
+                options: shared::InstanceOptions {
+                    opaque: placement.force_opaque,
+                    disable_triangle_culling: placement.mesh == 1,
+                },
+            })
+            .collect::<Vec<_>>()
+    };
+    let native_scene = metal
+        .create_tlas(&native_handles, &instances_of(&placements))
+        .expect("native TLAS");
+    let software_scene = software
+        .create_tlas(&software_handles, &instances_of(&placements))
+        .expect("software TLAS");
+    assert_eq!(
+        metal.destroy(native_handles[0]),
+        Err(shared::RaytracingError::Lifetime)
+    );
+    assert_eq!(
+        software.destroy(software_handles[0]),
+        Err(shared::RaytracingError::Lifetime)
+    );
+    let compare = |metal: &PersistentRaytracingBackend,
+                   software: &shared::SoftwareBackend,
+                   placements: &[oracle::Placement]| {
+        for opaque_only in [false, true] {
+            let queries: Vec<_> = (0..128)
+                .map(|index| oracle::Query {
+                    opaque_only,
+                    mask: [1, 2, 4, 0][index % 4],
+                    t_max: if index % 3 == 0 { 1.25 } else { 4.0 },
+                    ..down(0.2 + (index / 4) as f32 * 0.01, 0.2, 2.0)
+                })
+                .collect();
+            let rays: Vec<_> = queries
+                .iter()
+                .map(|ray| shared::Ray {
+                    origin: ray.origin,
+                    direction: ray.direction,
+                    t_min: ray.t_min,
+                    t_max: ray.t_max,
+                    mask: ray.mask,
+                })
+                .collect();
+            for cull in [
+                shared::CullFaces::None,
+                shared::CullFaces::Back,
+                shared::CullFaces::Front,
+            ] {
+                let options = shared::TraceOptions { cull, opaque_only };
+                let actual = metal
+                    .trace(native_scene, &rays, options)
+                    .expect("native trace");
+                let reference = software
+                    .trace(software_scene, &rays, options)
+                    .expect("software trace");
+                assert_eq!(actual.len(), rays.len());
+                assert_eq!(reference.len(), rays.len());
+                for (index, (native, cpu)) in actual.into_iter().zip(reference).enumerate() {
+                    let convert = |hit: shared::RayHit| RayHit {
+                        distance: hit.distance,
+                        instance_id: hit.instance_id,
+                        primitive_id: hit.primitive_id,
+                        barycentric: hit.barycentric,
+                    };
+                    if cull == shared::CullFaces::None {
+                        let expected = oracle::solve(&meshes, placements, &queries[index]);
+                        assert!(!expected.ambiguous);
+                        Comparison::default().check(
+                            "persistent native shadow ray",
+                            expected,
+                            native.map(convert),
+                        );
+                        Comparison::default().check(
+                            "persistent software shadow ray",
+                            expected,
+                            cpu.map(convert),
+                        );
+                    }
+                    let expected = oracle::Answer {
+                        closest: cpu.map(|hit| oracle::Intersection {
+                            distance: f64::from(hit.distance),
+                            instance: hit.instance_id,
+                            primitive: hit.primitive_id,
+                            u: f64::from(hit.barycentric[0]),
+                            v: f64::from(hit.barycentric[1]),
+                        }),
+                        ambiguous: false,
+                    };
+                    Comparison::default().check(
+                        "native/software parity",
+                        expected,
+                        native.map(convert),
+                    );
+                }
+            }
+        }
+    };
+    compare(&metal, &software, &placements);
+
+    let mut invalid = instances_of(&placements);
+    invalid[0].structure_index = 2;
+    assert!(matches!(
+        metal.update_tlas(native_scene, &native_handles, &invalid),
+        Err(shared::RaytracingError::InvalidInstance(_))
+    ));
+    assert!(matches!(
+        software.update_tlas(software_scene, &software_handles, &invalid),
+        Err(shared::RaytracingError::InvalidInstance(_))
+    ));
+    compare(&metal, &software, &placements);
+
+    placements[0].rows = translation(2.0, 0.0, 1.0);
+    placements[1].rows = translation(0.0, 0.0, 0.5);
+    // Move the second triangle without rebuilding its BLAS.
+    metal
+        .update_tlas(native_scene, &native_handles, &instances_of(&placements))
+        .expect("native update");
+    software
+        .update_tlas(
+            software_scene,
+            &software_handles,
+            &instances_of(&placements),
+        )
+        .expect("software update");
+    compare(&metal, &software, &placements);
+
+    // Drop the first structure from the replacement scene and verify that its
+    // handle is released while the second structure remains protected.
+    let mut remaining = instances_of(&placements[1..]);
+    remaining[0].structure_index = 0;
+    metal
+        .update_tlas(native_scene, &native_handles[1..], &remaining)
+        .expect("native dependency update");
+    software
+        .update_tlas(software_scene, &software_handles[1..], &remaining)
+        .expect("software dependency update");
+    for (backend, scene, handles) in [
+        (
+            &mut metal as &mut dyn shared::Backend,
+            native_scene,
+            &native_handles,
+        ),
+        (
+            &mut software as &mut dyn shared::Backend,
+            software_scene,
+            &software_handles,
+        ),
+    ] {
+        backend
+            .destroy(handles[0])
+            .expect("unreferenced BLAS destroy");
+        assert_eq!(
+            backend.destroy(handles[1]),
+            Err(shared::RaytracingError::Lifetime)
+        );
+        backend.destroy(scene).expect("TLAS destroy");
+        backend.destroy(handles[1]).expect("remaining BLAS destroy");
+        assert_eq!(
+            backend.destroy(scene),
+            Err(shared::RaytracingError::InvalidHandle)
+        );
+    }
+}
+
+#[test]
+fn persistent_backend_live_limits_and_recovery() {
+    use shared::Backend;
+    use xenora_metal::raytracing::PersistentRaytracingBackend;
+    use xenora_ref::raytracing as shared;
+
+    let gpu = gpu();
+    let mut metal = PersistentRaytracingBackend::new(&gpu).expect("persistent context");
+    let small_vertices: Vec<_> = triangle(true)
+        .positions
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let small = shared::TriangleGeometry {
+        vertices: &small_vertices,
+        vertex_count: 3,
+        vertex_stride: 12,
+        indices: shared::TriangleIndices::U16(&[0, 1, 2]),
+        opaque: true,
+    };
+    let mut bottom: Vec<_> = (0..shared::MAX_BOTTOM_LEVEL_STRUCTURES)
+        .map(|_| metal.create_blas(&small).expect("BLAS count admission"))
+        .collect();
+    assert!(matches!(
+        metal.create_blas(&small),
+        Err(shared::RaytracingError::ResourceLimit(_))
+    ));
+    let instance = shared::Instance {
+        transform: IDENTITY_TRANSFORM,
+        structure_index: 0,
+        mask: 0xff,
+        options: shared::InstanceOptions::default(),
+    };
+    let mut top: Vec<_> = (0..shared::MAX_TOP_LEVEL_STRUCTURES)
+        .map(|_| {
+            metal
+                .create_tlas(&bottom[..1], &[instance])
+                .expect("TLAS count admission")
+        })
+        .collect();
+    assert!(matches!(
+        metal.create_tlas(&bottom[..1], &[instance]),
+        Err(shared::RaytracingError::ResourceLimit(_))
+    ));
+    let removed = top.pop().unwrap();
+    metal.destroy(removed).expect("release TLAS slot");
+    let replacement = metal
+        .create_tlas(&bottom[..1], &[instance])
+        .expect("reuse TLAS slot");
+    assert_ne!(replacement, removed);
+    top.push(replacement);
+    let removed = bottom.pop().unwrap();
+    metal.destroy(removed).expect("release BLAS slot");
+    let replacement = metal.create_blas(&small).expect("reuse BLAS slot");
+    assert_ne!(replacement, removed);
+    bottom.push(replacement);
+    for handle in top.into_iter().chain(bottom) {
+        metal.destroy(handle).expect("release count test resource");
+    }
+
+    // Query the actual structure size on this device using the existing
+    // standalone host API. Rebuild this same geometry into the persistent
+    // table until either its byte budget or handle count is exhausted.
+    let mesh = grid(256, 128);
+    let vertices: Vec<_> = mesh
+        .positions
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let indices: Vec<_> = mesh.triangles.iter().flatten().copied().collect();
+    let geometry = shared::TriangleGeometry {
+        vertices: &vertices,
+        vertex_count: mesh.positions.len(),
+        vertex_stride: 12,
+        indices: shared::TriangleIndices::U32(&indices),
+        opaque: true,
+    };
+    let probe = context(&gpu)
+        .build_bottom_level(
+            &TriangleGeometry {
+                vertices: &vertices,
+                vertex_count: mesh.positions.len(),
+                vertex_stride: 12,
+                indices: TriangleIndices::U32(&indices),
+                opaque: true,
+            },
+            BuildOptions::default(),
+        )
+        .expect("native size probe");
+    let single_bytes = probe.allocated_bytes();
+    let required = single_bytes.max(probe.report().structure_bytes);
+    drop(probe);
+    assert!(single_bytes > 0 && required <= shared::MAX_STRUCTURE_BYTES);
+    let admitted = (1 + (shared::MAX_STRUCTURE_BYTES - required) / single_bytes)
+        .min(shared::MAX_BOTTOM_LEVEL_STRUCTURES);
+    assert!(admitted > 0);
+    let mut handles: Vec<_> = (0..admitted)
+        .map(|_| metal.create_blas(&geometry).expect("budget admission"))
+        .collect();
+    assert!(matches!(
+        metal.create_blas(&geometry),
+        Err(shared::RaytracingError::ResourceLimit(_))
+    ));
+    println!(
+        "persistent BLAS budget: native bytes per structure={single_bytes}, admitted={admitted}, byte limit={}",
+        shared::MAX_STRUCTURE_BYTES
+    );
+    let removed = handles.pop().unwrap();
+    metal
+        .destroy(removed)
+        .expect("return native allocation to budget");
+    let replacement = metal.create_blas(&geometry).expect("reclaim budget");
+    assert_ne!(replacement, removed);
+    handles.push(replacement);
+    for handle in handles {
+        metal.destroy(handle).expect("release budget test resource");
+    }
+}
+
+#[test]
+fn persistent_backend_mirrored_instance_culling() {
+    use xenora_metal::raytracing::PersistentRaytracingBackend;
+    use xenora_ref::raytracing as shared;
+
+    let gpu = gpu();
+    let mut metal = PersistentRaytracingBackend::new(&gpu).expect("persistent context");
+    let mut software = shared::SoftwareBackend::default();
+    let vertices: Vec<_> = triangle(true)
+        .positions
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let geometry = shared::TriangleGeometry {
+        vertices: &vertices,
+        vertex_count: 3,
+        vertex_stride: 12,
+        indices: shared::TriangleIndices::U16(&[0, 1, 2]),
+        opaque: true,
+    };
+    let identity = shared::Instance {
+        transform: IDENTITY_TRANSFORM,
+        structure_index: 0,
+        mask: 0xff,
+        options: shared::InstanceOptions::default(),
+    };
+    let reflected = shared::Instance {
+        transform: [
+            [-1.0, 0.0, 0.0, 3.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        ..identity
+    };
+    let ray = shared::Ray {
+        origin: [0.25, 0.25, 1.0],
+        direction: [0.0, 0.0, -1.0],
+        t_min: 0.0,
+        t_max: 2.0,
+        mask: 0xff,
+    };
+    let rays = [
+        ray,
+        shared::Ray {
+            origin: [2.75, 0.25, 1.0],
+            ..ray
+        },
+    ];
+    for backend in [&mut metal as &mut dyn shared::Backend, &mut software] {
+        let bottom = backend.create_blas(&geometry).unwrap();
+        let top = backend
+            .create_tlas(&[bottom], &[identity, reflected])
+            .unwrap();
+        // In world space the identity triangle has normal +Z, while an
+        // X reflection changes the cross product to -Z. Both rays hit the
+        // triangle interiors at t=1 and weights (1/4, 1/4).
+        for (cull, expected) in [
+            (shared::CullFaces::None, [true, true]),
+            (shared::CullFaces::Back, [true, false]),
+            (shared::CullFaces::Front, [false, true]),
+        ] {
+            let hits = backend
+                .trace(
+                    top,
+                    &rays,
+                    shared::TraceOptions {
+                        cull,
+                        opaque_only: true,
+                    },
+                )
+                .unwrap();
+            assert_eq!(hits.len(), expected.len());
+            for (index, (hit, wanted)) in hits.into_iter().zip(expected).enumerate() {
+                assert_eq!(hit.is_some(), wanted, "ray={index} cull={cull:?}");
+                if let Some(hit) = hit {
+                    assert_eq!((hit.instance_id, hit.primitive_id), (index as u32, 0));
+                    assert!((hit.distance - 1.0).abs() <= 1.0e-4);
+                    assert!(
+                        hit.barycentric
+                            .iter()
+                            .all(|value| (value - 0.25).abs() <= 1.0e-4)
+                    );
+                }
+            }
+        }
+        backend.destroy(top).unwrap();
+        backend.destroy(bottom).unwrap();
+    }
+}

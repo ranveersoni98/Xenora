@@ -144,6 +144,11 @@ fn install_metal_backend(
     });
     let translated_gpu = Arc::clone(&gpu);
     graphics.set_metal_translated_backend(move |draw| render_translated(&translated_gpu, draw));
+    if gpu.supports_raytracing() {
+        graphics.set_raytracing_backend(
+            xenora_metal::raytracing::PersistentRaytracingBackend::new(&gpu)?,
+        )?;
+    }
     Ok(())
 }
 
